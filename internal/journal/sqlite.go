@@ -1,0 +1,259 @@
+package journal
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	_ "github.com/mattn/go-sqlite3"
+)
+
+// SQLite is a Store on one SQLite file in WAL mode. ":memory:" works for
+// tests. All SQL goes through database/sql so the driver can be swapped
+// for a pure-Go one without touching this file.
+type SQLite struct {
+	db *sql.DB
+}
+
+const schema = `
+CREATE TABLE IF NOT EXISTS entries (
+  seq       INTEGER PRIMARY KEY AUTOINCREMENT,
+  tbl       TEXT    NOT NULL,
+  key       TEXT    NOT NULL,
+  op        TEXT    NOT NULL,
+  scope_key TEXT    NOT NULL,
+  version   TEXT    NOT NULL DEFAULT '',
+  at        INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS entries_scope_seq ON entries (scope_key, seq);
+CREATE INDEX IF NOT EXISTS entries_row_seq   ON entries (tbl, key, seq);
+CREATE INDEX IF NOT EXISTS entries_at        ON entries (at);
+CREATE TABLE IF NOT EXISTS positions (
+  connector TEXT PRIMARY KEY,
+  pos       TEXT NOT NULL,
+  seq       INTEGER NOT NULL
+);
+`
+
+// OpenSQLite opens or creates the journal at path.
+func OpenSQLite(path string) (*SQLite, error) {
+	dsn := path
+	if path != ":memory:" {
+		dsn = "file:" + path + "?_journal_mode=WAL&_busy_timeout=5000&_synchronous=NORMAL&_foreign_keys=on"
+	} else {
+		dsn = "file::memory:?cache=shared"
+	}
+	db, err := sql.Open("sqlite3", dsn)
+	if err != nil {
+		return nil, err
+	}
+	// One writer; SQLite serializes anyway and this avoids SQLITE_BUSY
+	// surprises from the pool on an in-memory database.
+	if path == ":memory:" {
+		db.SetMaxOpenConns(1)
+	}
+	if _, err := db.Exec(schema); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("journal schema: %w", err)
+	}
+	return &SQLite{db: db}, nil
+}
+
+// Close implements Store.
+func (s *SQLite) Close() error { return s.db.Close() }
+
+// Append implements Store.
+func (s *SQLite) Append(ctx context.Context, entries []Entry, pos Position) (uint64, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	var last uint64
+	if len(entries) > 0 {
+		stmt, err := tx.PrepareContext(ctx, `INSERT INTO entries (tbl, key, op, scope_key, version, at) VALUES (?, ?, ?, ?, ?, ?)`)
+		if err != nil {
+			return 0, err
+		}
+		defer stmt.Close()
+		for i := range entries {
+			e := &entries[i]
+			if e.At.IsZero() {
+				e.At = time.Now()
+			}
+			res, err := stmt.ExecContext(ctx, e.Table, e.Key, string(e.Op), ScopeKey(e.Scopes), e.Version, e.At.UnixNano())
+			if err != nil {
+				return 0, err
+			}
+			id, err := res.LastInsertId()
+			if err != nil {
+				return 0, err
+			}
+			e.Seq = uint64(id)
+			last = e.Seq
+		}
+	} else {
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM entries`).Scan(&last); err != nil {
+			return 0, err
+		}
+	}
+	if pos.Connector != "" {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO positions (connector, pos, seq) VALUES (?, ?, ?)
+			 ON CONFLICT(connector) DO UPDATE SET pos = excluded.pos, seq = excluded.seq`,
+			pos.Connector, pos.Pos, last); err != nil {
+			return 0, err
+		}
+	}
+	return last, tx.Commit()
+}
+
+// Head implements Store.
+func (s *SQLite) Head(ctx context.Context) (uint64, error) {
+	var n uint64
+	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM entries`).Scan(&n)
+	return n, err
+}
+
+// Oldest implements Store.
+func (s *SQLite) Oldest(ctx context.Context) (uint64, error) {
+	var n uint64
+	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MIN(seq), 0) FROM entries`).Scan(&n)
+	return n, err
+}
+
+// After implements Store. A cursor older than the oldest held entry
+// (minus one) returns ErrCursorTooOld, because entries between it and the
+// oldest have been pruned and the client would silently miss them.
+func (s *SQLite) After(ctx context.Context, after uint64, scopeKeys []string, limit int) ([]Change, uint64, bool, error) {
+	if len(scopeKeys) == 0 || limit <= 0 {
+		return nil, after, false, nil
+	}
+	oldest, err := s.Oldest(ctx)
+	if err != nil {
+		return nil, after, false, err
+	}
+	if oldest > 0 && after+1 < oldest {
+		return nil, after, false, ErrCursorTooOld
+	}
+
+	// Fetch limit+1 raw entries to learn whether more remain, then
+	// coalesce to the newest per row within what we fetched.
+	placeholders := strings.Repeat("?,", len(scopeKeys))
+	placeholders = placeholders[:len(placeholders)-1]
+	args := make([]any, 0, len(scopeKeys)+2)
+	args = append(args, after)
+	for _, k := range scopeKeys {
+		args = append(args, k)
+	}
+	args = append(args, limit+1)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT seq, tbl, key, op, version FROM entries
+		WHERE seq > ? AND scope_key IN (`+placeholders+`)
+		ORDER BY seq LIMIT ?`, args...)
+	if err != nil {
+		return nil, after, false, err
+	}
+	defer rows.Close()
+
+	type rk struct{ t, k string }
+	index := map[rk]int{}
+	var out []Change
+	next := after
+	n := 0
+	for rows.Next() {
+		var c Change
+		var op string
+		if err := rows.Scan(&c.Seq, &c.Table, &c.Key, &op, &c.Version); err != nil {
+			return nil, after, false, err
+		}
+		n++
+		if n > limit {
+			return out, next, true, rows.Err()
+		}
+		c.Op = Op(op)
+		next = c.Seq
+		k := rk{c.Table, c.Key}
+		if i, seen := index[k]; seen {
+			out[i] = c
+			continue
+		}
+		index[k] = len(out)
+		out = append(out, c)
+	}
+	return out, next, false, rows.Err()
+}
+
+// Since implements Store.
+func (s *SQLite) Since(ctx context.Context, table, key string, after uint64) ([]Entry, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT seq, op, scope_key, version, at FROM entries
+		WHERE tbl = ? AND key = ? AND seq > ? ORDER BY seq`, table, key, after)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Entry
+	for rows.Next() {
+		e, err := scanEntry(rows, table, key)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// Latest implements Store.
+func (s *SQLite) Latest(ctx context.Context, table, key string) (Entry, bool, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT seq, op, scope_key, version, at FROM entries
+		WHERE tbl = ? AND key = ? ORDER BY seq DESC LIMIT 1`, table, key)
+	if err != nil {
+		return Entry{}, false, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return Entry{}, false, rows.Err()
+	}
+	e, err := scanEntry(rows, table, key)
+	return e, err == nil, err
+}
+
+// Position implements Store.
+func (s *SQLite) Position(ctx context.Context, connector string) (Position, bool, error) {
+	p := Position{Connector: connector}
+	err := s.db.QueryRowContext(ctx, `SELECT pos, seq FROM positions WHERE connector = ?`, connector).Scan(&p.Pos, &p.Seq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return p, false, nil
+	}
+	return p, err == nil, err
+}
+
+// Prune implements Store.
+func (s *SQLite) Prune(ctx context.Context, cutoff time.Time) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `
+		DELETE FROM entries WHERE at < ? AND seq < (SELECT COALESCE(MAX(seq), 0) FROM entries)`, cutoff.UnixNano())
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+func scanEntry(rows *sql.Rows, table, key string) (Entry, error) {
+	var e Entry
+	var op, scopeKey string
+	var at int64
+	if err := rows.Scan(&e.Seq, &op, &scopeKey, &e.Version, &at); err != nil {
+		return e, err
+	}
+	e.Table, e.Key, e.Op, e.At = table, key, Op(op), time.Unix(0, at)
+	if scopeKey != "" {
+		e.Scopes = strings.Split(scopeKey, "\x1f")
+	}
+	return e, nil
+}
