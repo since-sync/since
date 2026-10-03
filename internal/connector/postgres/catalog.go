@@ -1,0 +1,293 @@
+// Package postgres is the PostgreSQL connector, built on logical replication
+// with the pgoutput plugin. The replication slot's LSN is the feed position.
+//
+// This file implements config.Catalog: what the connector knows about the
+// database from its system catalogs, without reading any rows.
+package postgres
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/lib/pq"
+
+	"github.com/since-sync/since/internal/config"
+)
+
+// Catalog answers config.Catalog from pg_catalog and information_schema.
+// It is built once per validation run and caches nothing across runs, so a
+// reload always sees the live schema.
+type Catalog struct {
+	db     *sql.DB
+	schema string
+	// Publication is the logical-replication publication the feed reads.
+	// Empty means "any publication that covers the configured tables".
+	Publication string
+	tables      map[string]config.TableInfo
+	role        string
+}
+
+// DSN builds a lib/pq connection string from the environment connection.
+// The password is URL-escaped; nothing here is ever logged.
+func DSN(d *config.Database) string {
+	u := url.URL{
+		Scheme: "postgres",
+		User:   url.UserPassword(d.User, d.Password),
+		Host:   fmt.Sprintf("%s:%d", d.Host, d.Port),
+		Path:   "/" + d.Name,
+	}
+	q := url.Values{}
+	if d.TLS {
+		q.Set("sslmode", "require")
+	} else {
+		q.Set("sslmode", "disable")
+	}
+	for k, v := range d.Params {
+		q.Set(k, v)
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+// Open connects with the given connection and loads the catalog for the
+// configured schema. Only the tables named in cfg are introspected.
+func Open(ctx context.Context, d *config.Database, cfg *config.Config) (*Catalog, error) {
+	db, err := sql.Open("postgres", DSN(d))
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(2)
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if err := db.PingContext(ctx); err != nil {
+		db.Close()
+		return nil, redact(err)
+	}
+	c := &Catalog{db: db, schema: d.Schema, role: d.User, tables: map[string]config.TableInfo{}}
+	if err := c.load(ctx, cfg.TableNames()); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return c, nil
+}
+
+// Close releases the connection.
+func (c *Catalog) Close() error { return c.db.Close() }
+
+// Table implements config.Catalog.
+func (c *Catalog) Table(name string) (config.TableInfo, bool) {
+	t, ok := c.tables[name]
+	return t, ok
+}
+
+// DeclaresForeignKeys implements config.Catalog.
+func (c *Catalog) DeclaresForeignKeys() bool { return true }
+
+// CanWrite implements config.Catalog.
+func (c *Catalog) CanWrite(table string) bool {
+	var ok bool
+	q := `SELECT has_table_privilege($1, $2, 'INSERT')
+	         AND has_table_privilege($1, $2, 'UPDATE')
+	         AND has_table_privilege($1, $2, 'DELETE')`
+	if err := c.db.QueryRow(q, c.role, pq.QuoteIdentifier(c.schema)+"."+pq.QuoteIdentifier(table)).Scan(&ok); err != nil {
+		return false
+	}
+	return ok
+}
+
+// ChangeFeed implements config.Catalog. It checks wal_level, the role's
+// REPLICATION attribute, and that a publication covers the configured
+// tables. Each failure names the statement that fixes it.
+func (c *Catalog) ChangeFeed() error {
+	var walLevel string
+	if err := c.db.QueryRow(`SHOW wal_level`).Scan(&walLevel); err != nil {
+		return redact(err)
+	}
+	if walLevel != "logical" {
+		return fmt.Errorf("wal_level is %q; set wal_level = logical in postgresql.conf and restart the server", walLevel)
+	}
+
+	var canRepl bool
+	if err := c.db.QueryRow(`SELECT rolreplication OR rolsuper FROM pg_roles WHERE rolname = current_user`).Scan(&canRepl); err != nil {
+		return redact(err)
+	}
+	if !canRepl {
+		return fmt.Errorf("role %q cannot open a replication connection; run ALTER ROLE %s REPLICATION", c.role, pq.QuoteIdentifier(c.role))
+	}
+
+	var pubs []string
+	rows, err := c.db.Query(`SELECT pubname FROM pg_publication WHERE puballtables OR pubname IN (
+	    SELECT pubname FROM pg_publication_tables WHERE schemaname = $1)`, c.schema)
+	if err != nil {
+		return redact(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return err
+		}
+		pubs = append(pubs, p)
+	}
+	if c.Publication != "" {
+		for _, p := range pubs {
+			if p == c.Publication {
+				return nil
+			}
+		}
+		return fmt.Errorf("publication %q does not exist or covers no table in schema %q; run CREATE PUBLICATION %s FOR ALL TABLES", c.Publication, c.schema, pq.QuoteIdentifier(c.Publication))
+	}
+	if len(pubs) == 0 {
+		return fmt.Errorf("no publication covers schema %q; run CREATE PUBLICATION since_pub FOR ALL TABLES", c.schema)
+	}
+	return nil
+}
+
+// IndexStatement renders CREATE INDEX in Postgres syntax, CONCURRENTLY so
+// it can be pasted against a live database.
+func IndexStatement(table string, cols []string) string {
+	quoted := make([]string, len(cols))
+	for i, col := range cols {
+		quoted[i] = pq.QuoteIdentifier(col)
+	}
+	name := table + "_" + strings.Join(cols, "_") + "_idx"
+	return fmt.Sprintf("CREATE INDEX CONCURRENTLY %s ON %s (%s);", pq.QuoteIdentifier(name), pq.QuoteIdentifier(table), strings.Join(quoted, ", "))
+}
+
+func (c *Catalog) load(ctx context.Context, names []string) error {
+	for _, name := range names {
+		info, ok, err := c.loadTable(ctx, name)
+		if err != nil {
+			return fmt.Errorf("introspecting %s.%s: %w", c.schema, name, redact(err))
+		}
+		if ok {
+			c.tables[name] = info
+		}
+	}
+	return nil
+}
+
+func (c *Catalog) loadTable(ctx context.Context, name string) (config.TableInfo, bool, error) {
+	info := config.TableInfo{Columns: map[string]config.Column{}}
+
+	var oid uint32
+	err := c.db.QueryRowContext(ctx, `
+	    SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+	    WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r','p')`, c.schema, name).Scan(&oid)
+	if errors.Is(err, sql.ErrNoRows) {
+		return info, false, nil
+	}
+	if err != nil {
+		return info, false, err
+	}
+
+	rows, err := c.db.QueryContext(ctx, `
+	    SELECT a.attname, format_type(a.atttypid, a.atttypmod), t.typcategory
+	    FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid
+	    WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped
+	    ORDER BY a.attnum`, oid)
+	if err != nil {
+		return info, false, err
+	}
+	for rows.Next() {
+		var col, typ, cat string
+		if err := rows.Scan(&col, &typ, &cat); err != nil {
+			rows.Close()
+			return info, false, err
+		}
+		info.Columns[col] = config.Column{Kind: kindOf(cat, typ), Type: typ}
+	}
+	rows.Close()
+
+	// Constraints: primary key and foreign keys, with column names in order.
+	rows, err = c.db.QueryContext(ctx, `
+	    SELECT con.contype,
+	           ARRAY(SELECT a.attname FROM unnest(con.conkey) WITH ORDINALITY k(attnum, ord)
+	                 JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum ORDER BY k.ord),
+	           COALESCE(fc.relname, ''),
+	           ARRAY(SELECT a.attname FROM unnest(con.confkey) WITH ORDINALITY k(attnum, ord)
+	                 JOIN pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = k.attnum ORDER BY k.ord)
+	    FROM pg_constraint con LEFT JOIN pg_class fc ON fc.oid = con.confrelid
+	    WHERE con.conrelid = $1 AND con.contype IN ('p','f')`, oid)
+	if err != nil {
+		return info, false, err
+	}
+	for rows.Next() {
+		var typ, target string
+		var cols, tcols []string
+		if err := rows.Scan(&typ, pq.Array(&cols), &target, pq.Array(&tcols)); err != nil {
+			rows.Close()
+			return info, false, err
+		}
+		switch typ {
+		case "p":
+			info.PrimaryKey = cols
+		case "f":
+			info.ForeignKeys = append(info.ForeignKeys, config.ForeignKey{Columns: cols, TargetTable: target, TargetColumns: tcols})
+		}
+	}
+	rows.Close()
+
+	// Indexes, as ordered column lists. Expression indexes contribute an
+	// empty name for that position and are skipped by the prefix check.
+	rows, err = c.db.QueryContext(ctx, `
+	    SELECT ARRAY(SELECT COALESCE(a.attname, '') FROM unnest(i.indkey) WITH ORDINALITY k(attnum, ord)
+	                 LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum ORDER BY k.ord)
+	    FROM pg_index i WHERE i.indrelid = $1 AND i.indisvalid`, oid)
+	if err != nil {
+		return info, false, err
+	}
+	for rows.Next() {
+		var cols []string
+		if err := rows.Scan(pq.Array(&cols)); err != nil {
+			rows.Close()
+			return info, false, err
+		}
+		info.Indexes = append(info.Indexes, cols)
+	}
+	rows.Close()
+
+	return info, true, nil
+}
+
+// kindOf maps a Postgres type category to the broad kind conflict rules
+// are checked against. Categories: N numeric, S string, D date/time,
+// B boolean, U user-defined (bytea, uuid, json live here).
+func kindOf(category, typ string) config.Kind {
+	switch category {
+	case "N":
+		return config.KindNumber
+	case "S":
+		return config.KindString
+	case "D":
+		return config.KindTime
+	case "B":
+		return config.KindBool
+	}
+	switch {
+	case typ == "bytea":
+		return config.KindBinary
+	case typ == "json", typ == "jsonb":
+		return config.KindJSON
+	case typ == "text", strings.HasPrefix(typ, "character"), typ == "citext":
+		return config.KindString
+	}
+	return config.KindUnknown
+}
+
+// redact strips anything that could carry a password from a driver error.
+func redact(err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	if i := strings.Index(msg, "password="); i >= 0 {
+		msg = msg[:i] + "password=<redacted>"
+	}
+	return errors.New(msg)
+}

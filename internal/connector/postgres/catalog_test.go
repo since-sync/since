@@ -1,0 +1,169 @@
+package postgres
+
+import (
+	"context"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/since-sync/since/internal/config"
+)
+
+// These tests need a live Postgres with the schema in testdata/schema.sql
+// loaded. Point SINCE_TEST_PG at it as host:port, for example
+// SINCE_TEST_PG=localhost:5432. They skip otherwise.
+
+func testDB(t *testing.T) *config.Database {
+	t.Helper()
+	hp := os.Getenv("SINCE_TEST_PG")
+	if hp == "" {
+		t.Skip("SINCE_TEST_PG not set")
+	}
+	host, port, _ := strings.Cut(hp, ":")
+	db := &config.Database{Type: config.Postgres, Host: host, Port: 5432, Name: "app", User: "since_rw", Password: "x", Schema: "public", TLS: false}
+	if port != "" {
+		var p int
+		for _, c := range port {
+			p = p*10 + int(c-'0')
+		}
+		db.Port = p
+	}
+	return db
+}
+
+func testConfig(t *testing.T, src string) *config.Config {
+	t.Helper()
+	cfg, err := config.Parse([]byte(src), config.Resolver{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+const good = `{
+  "mode": "pull-push",
+  "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
+  "tables": {
+    "employees": { "scopes": { "tenant_id": true, "site_id": true }, "exclude": ["password_hash"],
+                   "conflict": { "fields": { "notes": "append" } } },
+    "training_records": { "scopeFk": { "employee_id": "employees" },
+                          "conflict": { "fields": { "score": "max", "taken_at": "max" } } },
+    "shift_types": { "scopes": { "tenant_id": true }, "writable": false }
+  }
+}`
+
+func TestCatalogAgainstPostgres(t *testing.T) {
+	db := testDB(t)
+	cfg := testConfig(t, good)
+	cat, err := Open(context.Background(), db, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+
+	emp, ok := cat.Table("employees")
+	if !ok {
+		t.Fatal("employees not found")
+	}
+	if got := strings.Join(emp.PrimaryKey, ","); got != "id" {
+		t.Errorf("employees pk = %q", got)
+	}
+	if emp.Columns["notes"].Kind != config.KindString || emp.Columns["pay_rate"].Kind != config.KindNumber ||
+		emp.Columns["hired_on"].Kind != config.KindTime || emp.Columns["active"].Kind != config.KindBool {
+		t.Errorf("employees kinds = %+v", emp.Columns)
+	}
+	tr, _ := cat.Table("training_records")
+	if tr.Columns["id"].Type != "uuid" || len(tr.ForeignKeys) != 1 || tr.ForeignKeys[0].TargetTable != "employees" {
+		t.Errorf("training_records = %+v", tr)
+	}
+
+	warnings, err := cfg.ValidateCatalog(cat, IndexStatement)
+	if err != nil {
+		t.Fatalf("expected a clean validation, got: %v", err)
+	}
+	var fixes []string
+	for _, w := range warnings {
+		fixes = append(fixes, w.Fix)
+	}
+	joined := strings.Join(fixes, "\n")
+	if !strings.Contains(joined, `ON "training_records" ("employee_id")`) || !strings.Contains(joined, `ON "shift_types" ("tenant_id")`) {
+		t.Errorf("expected index warnings for training_records.employee_id and shift_types.tenant_id, got:\n%s", joined)
+	}
+	if strings.Contains(joined, `"employees"`) {
+		t.Errorf("employees has a composite scope index and should not warn:\n%s", joined)
+	}
+}
+
+func TestCatalogFailuresAgainstPostgres(t *testing.T) {
+	db := testDB(t)
+	cfg := testConfig(t, `{
+  "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
+  "tables": {
+    "sites": { "scopes": { "tenant_id": true } },
+    "employees": { "scopes": { "tenant_id": true, "site_id": true }, "exclude": ["pasword_hash"],
+                   "conflict": { "fields": { "hired_on": "append" } } },
+    "training_records": { "scopeFk": { "employee_id": "sites" } },
+    "audit_log": { "scopes": { "who": true } },
+    "ghost": { "scopes": { "tenant_id": true } }
+  }
+}`)
+	cat, err := Open(context.Background(), db, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+	_, err = cfg.ValidateCatalog(cat, IndexStatement)
+	if err == nil {
+		t.Fatal("expected problems")
+	}
+	for _, want := range []string{
+		"tables.audit_log: table has no primary key",
+		`tables.employees.exclude: column "pasword_hash" does not exist`,
+		`tables.employees.conflict.fields.hired_on: "append" applies to string columns; this column is date`,
+		"tables.ghost: table does not exist",
+		`tables.training_records.scopeFk.employee_id: foreign key points at "employees", not "sites"`,
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("missing %q in:\n%v", want, err)
+		}
+	}
+}
+
+func TestChangeFeedRequiresReplicationRole(t *testing.T) {
+	db := testDB(t)
+	db.User = "since_ro"
+	cfg := testConfig(t, good)
+	cat, err := Open(context.Background(), db, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+	if err := cat.ChangeFeed(); err == nil || !strings.Contains(err.Error(), "ALTER ROLE") {
+		t.Errorf("expected a replication-role error with the fix, got %v", err)
+	}
+	if cat.CanWrite("employees") {
+		t.Error("since_ro should not be able to write employees")
+	}
+}
+
+func TestDSNEscapesPassword(t *testing.T) {
+	d := &config.Database{Type: config.Postgres, Host: "h", Port: 5432, Name: "d", User: "u", Password: "p@ss w/rd#1", TLS: true}
+	dsn := DSN(d)
+	if strings.Contains(dsn, "p@ss w/rd#1") || !strings.Contains(dsn, "sslmode=require") {
+		t.Errorf("dsn = %q", dsn)
+	}
+}
+
+func TestKindOf(t *testing.T) {
+	cases := map[[2]string]config.Kind{
+		{"N", "integer"}: config.KindNumber, {"N", "numeric(10,2)"}: config.KindNumber,
+		{"S", "text"}: config.KindString, {"D", "timestamp with time zone"}: config.KindTime,
+		{"B", "boolean"}: config.KindBool, {"U", "uuid"}: config.KindUnknown,
+		{"U", "jsonb"}: config.KindJSON, {"U", "bytea"}: config.KindBinary,
+	}
+	for in, want := range cases {
+		if got := kindOf(in[0], in[1]); got != want {
+			t.Errorf("kindOf(%q, %q) = %q, want %q", in[0], in[1], got, want)
+		}
+	}
+}

@@ -19,3 +19,31 @@ jobs:
       - run: go vet ./...
       - run: go build ./...
       - run: go test ./...
+
+  postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: app
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+        ports: ["5432:5432"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Enable logical replication
+        run: |
+          docker exec $(docker ps -q -f ancestor=postgres:16) \
+            psql -U postgres -c "ALTER SYSTEM SET wal_level = logical"
+          docker restart $(docker ps -q -f ancestor=postgres:16)
+          for i in $(seq 1 20); do pg_isready -h localhost -U postgres && break; sleep 1; done
+      - name: Load test schema
+        run: psql -h localhost -U postgres -d app -v ON_ERROR_STOP=1 -f internal/connector/postgres/testdata/schema.sql
+        env: { PGPASSWORD: postgres }
+      - run: go test ./internal/connector/postgres/...
+        env: { SINCE_TEST_PG: "localhost:5432" }

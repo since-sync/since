@@ -152,7 +152,7 @@ Validation has two layers, and a configuration is valid only when both pass. The
 - every `scopes` column and every `exclude` column exists (a misspelled exclusion would otherwise leak the column forever);
 - every `scopeFk` column exists and, where the database declares foreign keys, its constraint points at the configured target table (a mismatch is an error; a schema with no declared foreign keys passes on the file's word);
 - conflict rules match the column's actual type (`append` on an integer is an error);
-- the change feed is enabled and readable by the role: `wal_level=logical` plus a publication on Postgres, a replica set on MongoDB, `CHANGE_TRACKING` on SQL Server, row-format binlog on MySQL;
+- the change feed is enabled and readable by the role: `wal_level=logical`, the `REPLICATION` attribute on the role, and a publication covering the schema on Postgres; a replica set on MongoDB; `CHANGE_TRACKING` on SQL Server; row-format binlog on MySQL;
 - in `pull-push` mode the role can write to every writable table.
 
 Layer 2 also produces warnings, which never block: a scope column or `scopeFk` column without an index, reported with the `CREATE INDEX` statement for that database ready to paste.
@@ -163,10 +163,39 @@ All problems from both layers are reported together, each with the path to the f
 
 | Command | Layer 1 | Layer 2 |
 | --- | --- | --- |
-| `since check-config` | yes | yes once the first connector lands; `--offline` will skip it for CI without database access |
+| `since check-config` | yes | yes; `--offline` skips it for CI without database access |
 | `since serve` at startup | yes | yes; the server refuses to start on any failure |
 | `since serve` on reload | yes | yes; on any failure the running configuration stays in effect and the problems are logged |
 
 ## Reloading
 
 Loading is a pure function of the file, the environment, the filesystem, and the catalog. A reload reads the file again and runs both validation layers before the new configuration takes effect. A running server never degrades because someone edited the file: a bad reload is rejected and the previous configuration keeps serving.
+
+## PostgreSQL setup
+
+What the database needs before `check-config` passes layer 2. Run as a superuser once.
+
+```sql
+-- postgresql.conf, then restart:
+--   wal_level = logical
+
+CREATE ROLE since LOGIN PASSWORD '...' REPLICATION;
+GRANT USAGE ON SCHEMA public TO since;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO since;
+-- pull-push mode only, and only the tables that accept client writes:
+GRANT INSERT, UPDATE, DELETE ON employees, training_records TO since;
+
+CREATE PUBLICATION since_pub FOR ALL TABLES;
+```
+
+Layer 2 reads `pg_catalog` only: `pg_class`, `pg_attribute`, `pg_constraint`, `pg_index`, `pg_publication`, `pg_roles`, and `has_table_privilege`. It never selects from a configured table. Index suggestions use `CREATE INDEX CONCURRENTLY` so they can be pasted against a live database.
+
+Example output against a schema with two missing indexes:
+
+```
+catalog: ok, 2 warning(s)
+  tables.shift_types: scope columns (tenant_id) have no covering index; bootstrap will scan the table
+      CREATE INDEX CONCURRENTLY "shift_types_tenant_id_idx" ON "shift_types" ("tenant_id");
+  tables.training_records: scopeFk column "employee_id" is not indexed; the scope lookup on every change and the bootstrap join will scan
+      CREATE INDEX CONCURRENTLY "training_records_employee_id_idx" ON "training_records" ("employee_id");
+```

@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/since-sync/since/internal/config"
+	"github.com/since-sync/since/internal/connector/postgres"
 )
 
 // Set at build time via -ldflags "-X main.version=...".
@@ -65,6 +67,9 @@ func serve(args []string) {
 	if !ok {
 		os.Exit(1)
 	}
+	if _, ok := validateCatalog(cfg, db, true); !ok {
+		os.Exit(1)
+	}
 	fmt.Fprintf(os.Stderr, "since: serve is not implemented yet (mode=%s tables=%d db=%s listen=%s)\n",
 		cfg.Mode, len(cfg.Tables), db.Type, *listen)
 	os.Exit(1)
@@ -73,6 +78,7 @@ func serve(args []string) {
 func checkConfig(args []string) {
 	fs := flag.NewFlagSet("check-config", flag.ExitOnError)
 	configPath := fs.String("config", "since.json", "path to the JSON config file")
+	offline := fs.Bool("offline", false, "check the file against itself only; do not connect to the database")
 	_ = fs.Parse(args)
 
 	cfg, db, ok := load(*configPath)
@@ -111,7 +117,58 @@ func checkConfig(args []string) {
 		fmt.Println(line)
 	}
 	fmt.Printf("database: %s\n", db)
-	fmt.Println("catalog checks (tables, keys, foreign keys, indexes, change feed) run once the first connector lands")
+	if *offline {
+		fmt.Println("catalog checks skipped (--offline)")
+		return
+	}
+	warnings, ok := validateCatalog(cfg, db, false)
+	if !ok {
+		os.Exit(1)
+	}
+	if len(warnings) == 0 {
+		fmt.Println("catalog: ok")
+		return
+	}
+	fmt.Printf("catalog: ok, %d warning(s)\n", len(warnings))
+	for _, w := range warnings {
+		fmt.Println("  " + w.String())
+	}
+}
+
+// validateCatalog runs layer 2 against the live database. It prints every
+// problem and returns ok=false on any; warnings are returned for the
+// caller to print (check-config) or log (serve).
+func validateCatalog(cfg *config.Config, db *config.Database, logWarnings bool) ([]config.Warning, bool) {
+	ctx := context.Background()
+	var cat config.Catalog
+	var dialect config.IndexDialect
+	var closeFn func() error
+
+	switch db.Type {
+	case config.Postgres:
+		pg, err := postgres.Open(ctx, db, cfg)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "since: database: %v\n", err)
+			return nil, false
+		}
+		cat, dialect, closeFn = pg, postgres.IndexStatement, pg.Close
+	default:
+		fmt.Fprintf(os.Stderr, "since: catalog checks for %s are not implemented yet; the file passed its own checks\n", db.Type)
+		return nil, true
+	}
+	defer closeFn()
+
+	warnings, err := cfg.ValidateCatalog(cat, dialect)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "since: %v\n", err)
+		return warnings, false
+	}
+	if logWarnings {
+		for _, w := range warnings {
+			fmt.Fprintf(os.Stderr, "since: warning: %s\n", w)
+		}
+	}
+	return warnings, true
 }
 
 // describeConflict renders a policy on one line for check-config output.
