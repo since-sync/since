@@ -40,7 +40,7 @@ Postgres · MongoDB · MySQL · SQL Server                             SQLite ·
       "exclude": ["password_hash"]
     },
     "training_records": {
-      "scopeFk": "employee_id"
+      "scopeFk": { "employee_id": "employees" }
     }
   }
 }

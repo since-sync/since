@@ -93,7 +93,7 @@ The token never carries more than one value per dimension. A token with 100 site
 
 **Matching rule (AND).** A row is delivered only if *every* scope column declared for its table has a value in the token and that value matches. A declared column with no entry in the token means the row is skipped. A table that declares only `tenant_id` matches on tenant and ignores site.
 
-**Foreign-key hop.** A table without a scope column of its own reaches one through a foreign key, at most one hop. The config names the column (`scopeFk: "employee_id"`); the catalog's foreign-key constraint says which table it points at; that table's `scopes` supply the values. When the table has exactly one foreign key to a scoped table, nothing is declared at all. Schemas without declared foreign keys (MongoDB, or SQL schemas that dropped them) use the explicit form `{ "employee_id": "employees" }`. At capture time the connector looks up the parent's scope values once, cached, and stamps them on the child's journal entry; bootstrap is a join on the same key. Beyond one hop, the developer denormalizes the scope column.
+**Foreign-key hop.** A table without a scope column of its own reaches one through a foreign key, at most one hop, stated in full: `scopeFk: { "employee_id": "employees" }` — the column on this table and the scoped table it points at. The file reads on its own; the catalog check confirms the database's foreign key agrees. At capture time the connector looks up the parent's scope values once, cached, and stamps them on the child's journal entry; bootstrap is a join on the same key. Beyond one hop, the developer denormalizes the scope column.
 
 **Constraint on the schema, not the developer:** every synced table must either have scope columns or a one-hop foreign key to a table that does. Anything else is global reference data or not syncable. The developer never restates a relationship the database already knows.
 
@@ -136,7 +136,7 @@ The JSON file holds references, never secrets: `${ENV_VAR}` and `file:///path` a
       "conflict": { "default": "server-wins", "fields": { "notes": "append" } }
     },
     "training_records": {
-      "scopeFk": "employee_id",             // catalog supplies the target
+      "scopeFk": { "employee_id": "employees" },
       "conflict": "last-write-wins"
     },
     "shift_types": {
@@ -265,7 +265,7 @@ Everything is bounded by config: retention window, journal size cap, concurrent 
 **Startup checks (catalog only)**
 
 - Every configured table and scope column exists; the primary key is known. Missing → fail.
-- Every `scopeFk` column has a foreign-key constraint to a configured, scoped table; a table with neither `scopes` nor `scopeFk` has exactly one such foreign key. Otherwise → fail, listing candidates.
+- Every `scopeFk` column exists and its foreign-key constraint, where declared, points at the configured target. Mismatch → fail.
 - No scope column is excluded. Violation → fail.
 - Every `exclude` column exists. Missing → fail.
 - Scope and `scopeFk` columns are indexed. Missing → **warn, not fail**: one log line per table with the `CREATE INDEX` statement ready to paste.

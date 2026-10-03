@@ -20,7 +20,7 @@
     },
     "training_records": {
       // No scope columns of its own: follows the foreign key to employees.
-      "scopeFk": "employee_id",
+      "scopeFk": { "employee_id": "employees" },
       "conflict": "last-write-wins"
     },
     "shift_types": {

@@ -44,7 +44,7 @@ The file is JSON with `//` line comments allowed. Unknown fields are errors, so 
       }
     },
     "training_records": {
-      "scopeFk": "employee_id",             // follows the FK to employees
+      "scopeFk": { "employee_id": "employees" },
       "conflict": "last-write-wins"
     },
     "shift_types": {
@@ -86,17 +86,15 @@ This works with Kubernetes secrets, Vault Agent, Infisical, and AWS Secrets Mana
 
 ### `tables.<name>`
 
-Each table reaches scope one of three ways: it has scope columns of its own (`scopes`), it points at a table that does through a foreign key (`scopeFk`), or it has exactly one foreign key to a scoped table and says nothing, in which case the catalog decides.
+Each table reaches scope one of two ways: it has scope columns of its own (`scopes`), or it points at a table that does through a foreign key (`scopeFk`). Exactly one is set.
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `scopes` | object of `column: true` | — | The columns that count as scope. A row is delivered only when every listed column matches the token. A table that lists only `tenant_id` matches on tenant and ignores site. |
-| `scopeFk` | column name, or `{ column: table }` | inferred | Reach scope through a foreign key, one hop. As a bare column name, the catalog supplies the target table from the foreign-key constraint on that column. As `{ "employee_id": "employees" }`, the target is explicit; use this when the schema has no declared foreign keys (MongoDB, or SQL schemas that dropped them). The target must be a configured table that declares `scopes`. |
+| `scopeFk` | one entry `{ column: table }` | — | Reach scope through a foreign key, one hop: the column on this table and the configured table it points at, for example `{ "employee_id": "employees" }`. The target must declare `scopes` itself. The file states the relationship so it reads on its own; the catalog check then confirms the database agrees. |
 | `exclude` | array of column names | `[]` | Columns never delivered. All other columns sync. Scope columns, the `scopeFk` column, and the primary key cannot be excluded. |
 | `conflict` | policy object or shorthand | `"server-wins"` | How a push that collides with a newer server change is resolved, field by field. See [Conflict policy](#conflict-policy). Only consulted in `pull-push` mode. |
 | `writable` | boolean | `true` | `false` marks reference data that never accepts client writes, whatever the mode. |
-
-When `scopeFk` is omitted and the table has no `scopes`, startup inspects the catalog: exactly one foreign key to a configured, scoped table is accepted silently; zero or several is a failure that lists the candidates, and the fix is to name one with `scopeFk`.
 
 The `scopeFk` column carries the row's scope, so clients cannot change it on update; moving a child row to a parent in another site is a server-side operation.
 
@@ -141,8 +139,8 @@ Validation has two layers, and a configuration is valid only when both pass. The
 - every field is known, with a suggestion for likely typos;
 - every `${NAME}` and `file://` reference resolves;
 - `mode`, `conflict` rules, and the auth URLs have valid values;
-- every table has `scopes`, or `scopeFk`, or neither (deferred to the catalog), never `scopes` and `scopeFk` together;
-- an explicit `scopeFk` target is a configured table that declares `scopes` (one hop);
+- every table has exactly one of `scopes` and `scopeFk`;
+- every `scopeFk` target is a configured table that declares `scopes` (one hop);
 - no scope column or `scopeFk` column is excluded;
 - conflict rules match what is known of the column from the file (a `sum` on a column also listed in `exclude` is an error);
 - `retentionHours` is positive;
@@ -152,8 +150,7 @@ Validation has two layers, and a configuration is valid only when both pass. The
 
 - every configured table exists in the schema and has a primary key;
 - every `scopes` column and every `exclude` column exists (a misspelled exclusion would otherwise leak the column forever);
-- a bare `scopeFk` column has a foreign-key constraint, and its target is a configured table that declares `scopes`;
-- a table with neither `scopes` nor `scopeFk` has exactly one foreign key to a configured, scoped table;
+- every `scopeFk` column exists and, where the database declares foreign keys, its constraint points at the configured target table (a mismatch is an error; a schema with no declared foreign keys passes on the file's word);
 - conflict rules match the column's actual type (`append` on an integer is an error);
 - the change feed is enabled and readable by the role: `wal_level=logical` plus a publication on Postgres, a replica set on MongoDB, `CHANGE_TRACKING` on SQL Server, row-format binlog on MySQL;
 - in `pull-push` mode the role can write to every writable table.
