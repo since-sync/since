@@ -14,6 +14,7 @@ Thanks for your interest. Since is early; the design in `docs/requirements.md` i
 - Keep the configuration small. A change that adds a knob needs a reason a small team would recognize.
 - The server never reads application data except to answer a client request. Changes that inspect rows for any other purpose will not be merged.
 - `go vet`, `go build`, and `go test` must pass.
+- No em-dashes anywhere, in code or prose. Use a comma, a colon, or parentheses. CI checks.
 
 ## Developer certificate of origin
 

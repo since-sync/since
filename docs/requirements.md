@@ -1,4 +1,4 @@
-# Since — Requirements and Scope
+# Since: Requirements and Scope
 
 Version 2 · 2026-10-03
 
@@ -48,7 +48,7 @@ Two failures recur. Nobody owns the write path end to end, so conflict detection
 1. **The schema is the source of truth, and it lives in one place: theirs.** Scopes, keys, and foreign keys are read from the customer's catalog. Columns sync by default; the developer names exclusions.
 2. **The server owns sync metadata; the customer owns the dataset.** Journal, cursors, scope tags, and version hashes belong to the server. Application rows do not, unless a table explicitly opts into row caching.
 3. **Everything the server stores is rebuildable.** Drop the SQLite file, replay from the database, and the server is correct again.
-4. **Data-model blind, schema-aware.** Tables, primary keys, operations, scope columns, sequences, hashes — never entities or business meaning.
+4. **Data-model blind, schema-aware.** Tables, primary keys, operations, scope columns, sequences, hashes; never entities or business meaning.
 5. **Nothing is written without proof of what the client saw.** Every push is a compare-and-set against the version the client last received.
 
 The test for any new feature: *would a small, tired team still get this running in an afternoon?*
@@ -57,9 +57,9 @@ The test for any new feature: *would a small, tired team still get this running 
 
 Two audiences, not a maturity ladder.
 
-**Level 1 — the API.** The server gives you changes and accepts mutations. Local persistence, local change capture, outbox, and conflict handling in the UI are the developer's. Any client in any language can implement it.
+**Level 1: the API.** The server gives you changes and accepts mutations. Local persistence, local change capture, outbox, and conflict handling in the UI are the developer's. Any client in any language can implement it.
 
-**Level 2 — the SDK with a supported engine.** The SDK brings no database. The developer hands it their database handle, and an adapter does four things: apply a pull batch atomically into the existing schema, capture local changes, suppress echoes of applied pulls, and keep an outbox of pending pushes. Level 2 always ships with an explicit supported-engine list; an engine not on the list is Level 1, not a gap.
+**Level 2: the SDK with a supported engine.** The SDK brings no database. The developer hands it their database handle, and an adapter does four things: apply a pull batch atomically into the existing schema, capture local changes, suppress echoes of applied pulls, and keep an outbox of pending pushes. Level 2 always ships with an explicit supported-engine list; an engine not on the list is Level 1, not a gap.
 
 Adapter constraints:
 
@@ -93,7 +93,7 @@ The token never carries more than one value per dimension. A token with 100 site
 
 **Matching rule (AND).** A row is delivered only if *every* scope column declared for its table has a value in the token and that value matches. A declared column with no entry in the token means the row is skipped. A table that declares only `tenant_id` matches on tenant and ignores site.
 
-**Foreign-key hop.** A table without a scope column of its own reaches one through a foreign key, at most one hop, stated in full: `scopeFk: { "employee_id": "employees" }` — the column on this table and the scoped table it points at. The file reads on its own; the catalog check confirms the database's foreign key agrees. At capture time the connector looks up the parent's scope values once, cached, and stamps them on the child's journal entry; bootstrap is a join on the same key. Beyond one hop, the developer denormalizes the scope column.
+**Foreign-key hop.** A table without a scope column of its own reaches one through a foreign key, at most one hop, stated in full: `scopeFk: { "employee_id": "employees" }`, the column on this table and the scoped table it points at. The file reads on its own; the catalog check confirms the database's foreign key agrees. At capture time the connector looks up the parent's scope values once, cached, and stamps them on the child's journal entry; bootstrap is a join on the same key. Beyond one hop, the developer denormalizes the scope column.
 
 **Constraint on the schema, not the developer:** every synced table must either have scope columns or a one-hop foreign key to a table that does. Anything else is global reference data or not syncable. The developer never restates a relationship the database already knows.
 
@@ -110,10 +110,10 @@ Five environment variables and one JSON file that fits on a screen.
 | Variable | Required | Default |
 | --- | --- | --- |
 | `SYNC_DB_TYPE` | yes | `postgres`, `mongodb`, `sqlserver`, `mysql` |
-| `SYNC_DB_HOST` | yes | — |
-| `SYNC_DB_NAME` | yes | — |
-| `SYNC_DB_USER` | yes | — |
-| `SYNC_DB_PASSWORD` | yes | — |
+| `SYNC_DB_HOST` | yes | none |
+| `SYNC_DB_NAME` | yes | none |
+| `SYNC_DB_USER` | yes | none |
+| `SYNC_DB_PASSWORD` | yes | none |
 | `SYNC_DB_PORT` | no | 5432 / 27017 / 1433 / 3306 |
 | `SYNC_DB_SCHEMA` | no | `public` / `dbo`; ignored for MongoDB |
 | `SYNC_DB_TLS` | no | `true` |
@@ -179,7 +179,7 @@ Cursors are opaque, resumable, and idempotent to repeat.
 **Bootstrap (first sync).** A pull with no cursor:
 
 1. Note the current journal position **P** before reading any row.
-2. Run the scoped snapshot per table — `WHERE tenant_id = ? AND site_id = ? ORDER BY pk LIMIT n` — paginated by primary key. The client records the last key per table so an interrupted bootstrap resumes.
+2. Run the scoped snapshot per table (`WHERE tenant_id = ? AND site_id = ? ORDER BY pk LIMIT n`), paginated by primary key. The client records the last key per table so an interrupted bootstrap resumes.
 3. Hand the client cursor **P** when every table is done.
 4. The client pulls from P. Changes during the snapshot are in the journal after P; duplicates are harmless; deletes arrive as delete entries.
 
@@ -195,7 +195,7 @@ Bootstrap bypasses the journal entirely. Retention must exceed bootstrap duratio
 
 The server owns compare-and-set, versioning, and field-level merge. The full contract is in `protocol/push.md`.
 
-**A mutation** carries `id`, `table`, `op`, `key`, the changed fields only (`set`), and `base` — the version of the row as the client last received it. Inserts carry `base: null`.
+**A mutation** carries `id`, `table`, `op`, `key`, the changed fields only (`set`), and `base`: the version of the row as the client last received it. Inserts carry `base: null`.
 
 **Order of checks**
 
@@ -234,8 +234,8 @@ The server owns compare-and-set, versioning, and field-level merge. The full con
 | 1 | MongoDB | Change streams | Resume token | Replica set |
 | 2 | MySQL / MariaDB | Binlog, ROW format, GTIDs | GTID | Two server flags |
 | 2 | SQL Server | Change Tracking | Change version | `ALTER DATABASE … SET CHANGE_TRACKING = ON` |
-| Later | DynamoDB, CosmosDB, CockroachDB | Native feeds | — | — |
-| Skip | Oracle, SQLite-as-server, a document store | — | — | — |
+| Later | DynamoDB, CosmosDB, CockroachDB | Native feeds | none | none |
+| Skip | Oracle, SQLite-as-server, a document store | none | none | none |
 
 Each connector converts its native feed into the common journal entry, provides catalog introspection, executes scoped snapshot and fetch-by-id queries, and applies pushed writes inside a transaction. The engine contains no database-specific logic.
 

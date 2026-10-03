@@ -16,6 +16,11 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: No em-dashes in code or docs
+        run: |
+          if grep -rn $'\xe2\x80\x94' --exclude-dir=.git . ; then
+            echo "em-dash found; use a comma, colon, or parentheses" >&2; exit 1
+          fi
       - run: go vet ./...
       - run: go build ./...
       - run: go test ./...

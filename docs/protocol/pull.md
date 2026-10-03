@@ -26,7 +26,7 @@ Authorization: Bearer …
 { "hasChanges": true, "cursor": "c:1f4b0" }
 ```
 
-`hasChanges` is whether the journal holds anything after the cursor that this token's scope covers. `cursor` is the journal head, informational. An empty or bootstrap cursor always has changes. Check is cheap — one indexed lookup — and is what a client polls; pull is what it calls when check says yes.
+`hasChanges` is whether the journal holds anything after the cursor that this token's scope covers. `cursor` is the journal head, informational. An empty or bootstrap cursor always has changes. Check is cheap, one indexed lookup, and is what a client polls; pull is what it calls when check says yes.
 
 ## Pull
 

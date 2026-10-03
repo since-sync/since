@@ -18,11 +18,11 @@ Your database ──native change feed──▶ since ──check / pull / push�
 Postgres · MongoDB · MySQL · SQL Server                             SQLite · Room · IndexedDB · yours
 ```
 
-**Scoping is a column, not a rule.** Tell Since which columns are your tenant and site. Grants arrive in the JWT you already issue — Since never mints a token of its own — and we recommend encrypting that claim with `scopeCipher`. A row is delivered only when every declared scope column matches the token.
+**Scoping is a column, not a rule.** Tell Since which columns are your tenant and site. Grants arrive in the JWT you already issue (Since never mints a token of its own), and we recommend encrypting that claim with `scopeCipher`. A row is delivered only when every declared scope column matches the token.
 
 **Writes go back to your database.** Every push is a compare-and-set against the version the client last saw. The server detects stale writes from its own journal before touching the database, then verifies against the row inside the transaction. Nothing is written blind.
 
-**The server holds metadata, never your data.** The journal records what changed — table, key, operation, scopes, hash — and rows are read from your database when a client asks. Delete the journal and Since rebuilds it.
+**The server holds metadata, never your data.** The journal records what changed (table, key, operation, scopes, hash); rows are read from your database when a client asks. Delete the journal and Since rebuilds it.
 
 ## Quick look
 
@@ -56,8 +56,8 @@ A client with a token carrying `["tenant:42", "site:7"]` then calls `check`, `pu
 
 ## Integration levels
 
-- **Level 1 — the API.** Three HTTP calls, an opaque cursor, a JSON change format. You own local persistence and change capture. Works with any storage engine in any language.
-- **Level 2 — the SDK.** Brings no database. Hand it your database handle and an adapter applies pulls, captures local changes, suppresses echoes, and keeps an outbox. Ships with an explicit list of supported engines; anything else is Level 1.
+- **Level 1: the API.** Three HTTP calls, an opaque cursor, a JSON change format. You own local persistence and change capture. Works with any storage engine in any language.
+- **Level 2: the SDK.** Brings no database. Hand it your database handle and an adapter applies pulls, captures local changes, suppresses echoes, and keeps an outbox. Ships with an explicit list of supported engines; anything else is Level 1.
 
 ## Database support
 

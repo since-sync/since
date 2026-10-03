@@ -6,15 +6,15 @@ Since reads its configuration from two places: the database connection from the 
 
 | Variable | Required | Default | Notes |
 | --- | --- | --- | --- |
-| `SYNC_DB_TYPE` | yes | — | `postgres`, `mongodb`, `mysql`, `sqlserver` |
-| `SYNC_DB_HOST` | yes | — | |
-| `SYNC_DB_NAME` | yes | — | Database name |
-| `SYNC_DB_USER` | yes | — | A least-privilege role |
-| `SYNC_DB_PASSWORD` | yes | — | |
+| `SYNC_DB_TYPE` | yes | none | `postgres`, `mongodb`, `mysql`, `sqlserver` |
+| `SYNC_DB_HOST` | yes | none | |
+| `SYNC_DB_NAME` | yes | none | Database name |
+| `SYNC_DB_USER` | yes | none | A least-privilege role |
+| `SYNC_DB_PASSWORD` | yes | none | |
 | `SYNC_DB_PORT` | no | 5432 / 27017 / 3306 / 1433 | By type |
 | `SYNC_DB_SCHEMA` | no | `public` / `dbo` | Postgres and SQL Server only; ignored elsewhere |
 | `SYNC_DB_TLS` | no | `true` | `true` or `false` |
-| `DATABASE_URL` | alternative | — | One connection URL instead of the above |
+| `DATABASE_URL` | alternative | none | One connection URL instead of the above |
 
 `DATABASE_URL` accepts `postgres://`, `postgresql://`, `mongodb://`, `mongodb+srv://`, `mysql://`, `mariadb://`, `sqlserver://`, and `mssql://`. The database name comes from the path, or from a `database=` query parameter for SQL Server. A query parameter of `sslmode`, `ssl`, `tls`, or `encrypt` set to `disable` or `false` turns TLS off. Any other query parameters are passed through to the driver untouched.
 
@@ -87,7 +87,7 @@ This works with Kubernetes secrets, Vault Agent, Infisical, and AWS Secrets Mana
 
 ### Scope claim encryption
 
-The JWT is yours: Since reads only the claims it is told to and never issues tokens of its own. A JWT is signed, not secret — anyone holding one can read its claims, and the signature is what stops them changing the scope. **We strongly recommend encrypting the scope claim's value** so that scope identifiers are never exposed in transit or in client storage; `scopeCipher` does this with no change to verification order: signature → issuer → expiry → decrypt the claim → parse the array. The plain array is accepted for teams that cannot change their issuer yet. The issuer encrypts the JSON array with AES-256-GCM under a shared 32-byte key and sets the claim to `base64url(nonce || ciphertext || tag)` with a 12-byte random nonce. A decryption failure rejects the token exactly like a bad signature, and a plain array is rejected when a cipher is configured, so there is no partial trust.
+The JWT is yours: Since reads only the claims it is told to and never issues tokens of its own. A JWT is signed, not secret: anyone holding one can read its claims, and the signature is what stops them changing the scope. **We strongly recommend encrypting the scope claim's value** so that scope identifiers are never exposed in transit or in client storage; `scopeCipher` does this with no change to verification order: signature → issuer → expiry → decrypt the claim → parse the array. The plain array is accepted for teams that cannot change their issuer yet. The issuer encrypts the JSON array with AES-256-GCM under a shared 32-byte key and sets the claim to `base64url(nonce || ciphertext || tag)` with a 12-byte random nonce. A decryption failure rejects the token exactly like a bad signature, and a plain array is rejected when a cipher is configured, so there is no partial trust.
 
 ```jsonc
 "auth": {
@@ -106,8 +106,8 @@ Each table reaches scope one of two ways: it has scope columns of its own (`scop
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `scopes` | object of `column: true` | — | The columns that count as scope. A row is delivered only when every listed column matches the token. A table that lists only `tenant_id` matches on tenant and ignores site. |
-| `scopeFk` | one entry `{ column: table }` | — | Reach scope through a foreign key, one hop: the column on this table and the configured table it points at, for example `{ "employee_id": "employees" }`. The target must declare `scopes` itself. The file states the relationship so it reads on its own; the catalog check then confirms the database agrees. |
+| `scopes` | object of `column: true` | none | The columns that count as scope. A row is delivered only when every listed column matches the token. A table that lists only `tenant_id` matches on tenant and ignores site. |
+| `scopeFk` | one entry `{ column: table }` | none | Reach scope through a foreign key, one hop: the column on this table and the configured table it points at, for example `{ "employee_id": "employees" }`. The target must declare `scopes` itself. The file states the relationship so it reads on its own; the catalog check then confirms the database agrees. |
 | `exclude` | array of column names | `[]` | Columns never delivered. All other columns sync. Scope columns, the `scopeFk` column, and the primary key cannot be excluded. |
 | `conflict` | policy object or shorthand | `"server-wins"` | How a push that collides with a newer server change is resolved, field by field. See [Conflict policy](#conflict-policy). Only consulted in `pull-push` mode. |
 | `writable` | boolean | `true` | `false` marks reference data that never accepts client writes, whatever the mode. |
@@ -149,7 +149,7 @@ Shorthands: `"conflict": "reject"` means every colliding field rejects; `"confli
 
 Validation has two layers, and a configuration is valid only when both pass. The first needs no database and catches typos and broken references instantly. The second connects and confirms that everything the file names is true of the database.
 
-**Layer 1 — the file against itself.** Runs on every load.
+**Layer 1: the file against itself.** Runs on every load.
 
 - the file parses, with line and column on a syntax error;
 - every field is known, with a suggestion for likely typos;
@@ -162,7 +162,7 @@ Validation has two layers, and a configuration is valid only when both pass. The
 - `retentionHours` is positive;
 - the database connection is complete and the type is supported.
 
-**Layer 2 — the file against the catalog.** Connects with the configured role and reads metadata only; it never reads rows.
+**Layer 2: the file against the catalog.** Connects with the configured role and reads metadata only; it never reads rows.
 
 - every configured table exists in the schema and has a primary key;
 - every `scopes` column and every `exclude` column exists (a misspelled exclusion would otherwise leak the column forever);
