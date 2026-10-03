@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"net/url"
+	"sort"
 	"strings"
 )
 
@@ -32,9 +33,8 @@ func (e *ValidationError) orNil() error {
 	return e
 }
 
-// Validate checks the configuration against itself. It needs no database:
-// catalog checks (columns exist, keys known, indexes present, feed enabled)
-// run at startup through the connector.
+// Validate is layer 1: the file against itself. It needs no database.
+// Layer 2, the file against the catalog, is ValidateCatalog.
 func (c *Config) Validate() error {
 	var v ValidationError
 
@@ -90,12 +90,12 @@ func (c *Config) validateTable(v *ValidationError, name string, t Table) {
 		v.addf("tables: table name %q must not be empty or padded with whitespace", name)
 	}
 
-	hasScopes, hasVia := len(t.Scopes) > 0, len(t.ScopeVia) > 0
+	hasScopes, hasFk := len(t.Scopes) > 0, len(t.ScopeFk) > 0
 	switch {
-	case hasScopes && hasVia:
-		v.addf("%s: declare either scopes or scopeVia, not both", p)
-	case !hasScopes && !hasVia:
-		v.addf("%s: declare scope columns (scopes) or a one-hop foreign key to a scoped table (scopeVia)", p)
+	case hasScopes && hasFk:
+		v.addf("%s: declare either scopes or scopeFk, not both", p)
+	case !hasScopes && !hasFk:
+		v.addf("%s: declare scope columns (scopes) or a one-hop foreign key to a scoped table (scopeFk)", p)
 	}
 
 	for _, col := range t.ScopeColumns() {
@@ -107,47 +107,78 @@ func (c *Config) validateTable(v *ValidationError, name string, t Table) {
 		}
 	}
 
-	if hasVia {
-		if len(t.ScopeVia) > 1 {
-			v.addf("%s.scopeVia: declare exactly one foreign key; scope resolves through at most one hop", p)
+	if hasFk {
+		if len(t.ScopeFk) > 1 {
+			v.addf("%s.scopeFk: declare exactly one foreign key; scope resolves through at most one hop", p)
 		}
-		for col, target := range t.ScopeVia {
+		for col, target := range t.ScopeFk {
 			switch {
 			case col == "":
-				v.addf("%s.scopeVia: foreign-key column name must not be empty", p)
+				v.addf("%s.scopeFk: foreign-key column name must not be empty", p)
 			case target == "":
-				v.addf("%s.scopeVia.%s: target table must not be empty", p, col)
+				v.addf("%s.scopeFk.%s: target table must not be empty", p, col)
 			case target == name:
-				v.addf("%s.scopeVia.%s: a table cannot reach scope through itself", p, col)
+				v.addf("%s.scopeFk.%s: a table cannot reach scope through itself", p, col)
 			default:
 				tt, ok := c.Tables[target]
 				switch {
 				case !ok:
-					v.addf("%s.scopeVia.%s: table %q is not configured; add it with its scope columns", p, col, target)
+					v.addf("%s.scopeFk.%s: table %q is not configured; add it with its scope columns", p, col, target)
 				case len(tt.Scopes) == 0:
-					v.addf("%s.scopeVia.%s: table %q declares no scope columns; scope resolves through at most one hop", p, col, target)
+					v.addf("%s.scopeFk.%s: table %q declares no scope columns; scope resolves through at most one hop", p, col, target)
 				}
 			}
 		}
 	}
 
+	seen := map[string]bool{}
 	for _, ex := range t.Exclude {
 		switch {
 		case ex == "":
 			v.addf("%s.exclude: column name must not be empty", p)
+		case seen[ex]:
+			v.addf("%s.exclude: %q is listed twice", p, ex)
 		case t.Scopes[ex]:
 			v.addf("%s.exclude: scope column %q cannot be excluded", p, ex)
 		default:
-			if _, isVia := t.ScopeVia[ex]; isVia {
+			if _, isFk := t.ScopeFk[ex]; isFk {
 				v.addf("%s.exclude: foreign key %q carries this table's scope and cannot be excluded", p, ex)
 			}
 		}
+		seen[ex] = true
 	}
 
-	switch t.Conflict {
-	case ConflictReject, ConflictLastWriteWins:
+	c.validateConflict(v, p, t)
+}
+
+func (c *Config) validateConflict(v *ValidationError, p string, t Table) {
+	if !knownRule(t.Conflict.Default) {
+		v.addf("%s.conflict.default: %q is not a rule; use one of %s", p, t.Conflict.Default, joinRules())
+	}
+	switch t.Conflict.OnDelete {
+	case DeleteWins, UpdateWins:
 	default:
-		v.addf("%s.conflict: %q is not valid; use %q or %q", p, t.Conflict, ConflictReject, ConflictLastWriteWins)
+		v.addf("%s.conflict.onDelete: %q is not valid; use %q or %q", p, t.Conflict.OnDelete, DeleteWins, UpdateWins)
+	}
+	for _, col := range sortedFieldRules(t.Conflict.Fields) {
+		r := t.Conflict.Fields[col]
+		fp := p + ".conflict.fields." + col
+		switch {
+		case col == "":
+			v.addf("%s.conflict.fields: column name must not be empty", p)
+		case !knownRule(r.Rule):
+			v.addf("%s: %q is not a rule; use one of %s", fp, r.Rule, joinRules())
+		case t.Scopes[col]:
+			v.addf("%s: scope column %q is never merged; clients cannot change it", fp, col)
+		case t.Excluded(col):
+			v.addf("%s: column %q is excluded and never pushed", fp, col)
+		}
+		if _, isFk := t.ScopeFk[col]; isFk {
+			v.addf("%s: foreign key %q carries this table's scope; clients cannot change it", fp, col)
+		}
+		if r.Sep != "" && r.Rule != RuleAppend {
+			v.addf("%s: sep applies only to %q", fp, RuleAppend)
+		}
 	}
 }
 
@@ -160,4 +191,30 @@ func checkHTTPURL(s string) error {
 		return fmt.Errorf("%q must be an http(s) URL", s)
 	}
 	return nil
+}
+
+func knownRule(r Rule) bool {
+	for _, k := range Rules {
+		if k == r {
+			return true
+		}
+	}
+	return false
+}
+
+func joinRules() string {
+	s := make([]string, len(Rules))
+	for i, r := range Rules {
+		s[i] = string(r)
+	}
+	return strings.Join(s, ", ")
+}
+
+func sortedFieldRules(m map[string]FieldRule) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }

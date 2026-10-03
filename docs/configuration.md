@@ -163,7 +163,7 @@ All problems from both layers are reported together, each with the path to the f
 
 | Command | Layer 1 | Layer 2 |
 | --- | --- | --- |
-| `since check-config` | yes | yes; `--offline` skips it for CI without database access |
+| `since check-config` | yes | yes once the first connector lands; `--offline` will skip it for CI without database access |
 | `since serve` at startup | yes | yes; the server refuses to start on any failure |
 | `since serve` on reload | yes | yes; on any failure the running configuration stays in effect and the problems are logged |
 

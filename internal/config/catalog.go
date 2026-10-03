@@ -1,0 +1,236 @@
+package config
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+)
+
+// Catalog is what a connector knows about the database without reading any
+// rows. ValidateCatalog checks the configuration against it (layer 2).
+type Catalog interface {
+	// Table returns metadata for a table in the configured schema, and
+	// false when it does not exist.
+	Table(name string) (TableInfo, bool)
+	// ChangeFeed reports whether the database's change mechanism is enabled
+	// and readable by the configured role. A non-nil error carries the
+	// enablement steps for the operator.
+	ChangeFeed() error
+	// CanWrite reports whether the configured role may insert, update and
+	// delete on the table. Only consulted in pull-push mode.
+	CanWrite(table string) bool
+	// DeclaresForeignKeys is false for databases without foreign-key
+	// constraints (MongoDB). ScopeFk is then taken on the file's word.
+	DeclaresForeignKeys() bool
+}
+
+// TableInfo is the catalog's view of one table.
+type TableInfo struct {
+	Columns     map[string]Column
+	PrimaryKey  []string
+	ForeignKeys []ForeignKey
+	// Indexes lists each index by its column names in order. The primary key
+	// index is included.
+	Indexes [][]string
+}
+
+// Column is one column's type, in the connector's own terms.
+type Column struct {
+	// Kind is the broad category a conflict rule is checked against.
+	Kind Kind
+	// Type is the database's own type name, for messages.
+	Type string
+}
+
+// Kind is the broad type category a conflict rule applies to.
+type Kind string
+
+const (
+	KindString  Kind = "string"
+	KindNumber  Kind = "number"
+	KindTime    Kind = "time"
+	KindBool    Kind = "bool"
+	KindBinary  Kind = "binary"
+	KindJSON    Kind = "json"
+	KindUnknown Kind = "unknown"
+)
+
+// ForeignKey is one foreign-key constraint, possibly multi-column.
+type ForeignKey struct {
+	Columns       []string
+	TargetTable   string
+	TargetColumns []string
+}
+
+// Warning is a layer-2 finding that does not block startup.
+type Warning struct {
+	Table   string
+	Message string
+	// Fix is a statement the operator can run as-is, when there is one.
+	Fix string
+}
+
+func (w Warning) String() string {
+	s := "tables." + w.Table + ": " + w.Message
+	if w.Fix != "" {
+		s += "\n      " + w.Fix
+	}
+	return s
+}
+
+// IndexStatement builds the CREATE INDEX an operator can paste. Connectors
+// override the dialect through IndexDialect.
+type IndexDialect func(table string, columns []string) string
+
+// ValidateCatalog is layer 2: the file against the database. It assumes
+// Validate passed. Problems are returned as a ValidationError; warnings
+// are returned separately and never block.
+func (c *Config) ValidateCatalog(cat Catalog, dialect IndexDialect) ([]Warning, error) {
+	var v ValidationError
+	var warnings []Warning
+	if dialect == nil {
+		dialect = genericIndex
+	}
+
+	if err := cat.ChangeFeed(); err != nil {
+		v.addf("change feed: %v", err)
+	}
+
+	for _, name := range c.TableNames() {
+		t := c.Tables[name]
+		p := "tables." + name
+		info, ok := cat.Table(name)
+		if !ok {
+			v.addf("%s: table does not exist in the configured schema", p)
+			continue
+		}
+		if len(info.PrimaryKey) == 0 {
+			v.addf("%s: table has no primary key; sync needs one to address rows", p)
+		}
+
+		// Columns the file names must exist.
+		for _, col := range t.ScopeColumns() {
+			if _, ok := info.Columns[col]; !ok {
+				v.addf("%s.scopes.%s: column does not exist", p, col)
+			}
+		}
+		for _, col := range t.Exclude {
+			if _, ok := info.Columns[col]; !ok {
+				v.addf("%s.exclude: column %q does not exist; a misspelled exclusion would leak the column", p, col)
+			}
+			if contains(info.PrimaryKey, col) {
+				v.addf("%s.exclude: primary key column %q cannot be excluded", p, col)
+			}
+		}
+
+		// The foreign key must be real and point where the file says.
+		if col, target, ok := t.Fk(); ok {
+			if _, exists := info.Columns[col]; !exists {
+				v.addf("%s.scopeFk.%s: column does not exist", p, col)
+			} else if cat.DeclaresForeignKeys() {
+				fk, found := findFK(info, col)
+				switch {
+				case !found:
+					v.addf("%s.scopeFk.%s: column has no foreign-key constraint; add one to %s or use a table that declares it", p, col, target)
+				case fk.TargetTable != target:
+					v.addf("%s.scopeFk.%s: foreign key points at %q, not %q", p, col, fk.TargetTable, target)
+				case len(fk.Columns) > 1:
+					v.addf("%s.scopeFk.%s: foreign key is multi-column (%s); scopeFk needs a single-column key", p, col, strings.Join(fk.Columns, ", "))
+				}
+			}
+			if !hasIndexPrefix(info, []string{col}) {
+				warnings = append(warnings, Warning{
+					Table:   name,
+					Message: fmt.Sprintf("scopeFk column %q is not indexed; the scope lookup on every change and the bootstrap join will scan", col),
+					Fix:     dialect(name, []string{col}),
+				})
+			}
+		}
+
+		// Scope columns should be indexed together, in declared order.
+		if cols := t.ScopeColumns(); len(cols) > 0 && allExist(info, cols) && !hasIndexPrefix(info, cols) {
+			warnings = append(warnings, Warning{
+				Table:   name,
+				Message: fmt.Sprintf("scope columns (%s) have no covering index; bootstrap will scan the table", strings.Join(cols, ", ")),
+				Fix:     dialect(name, cols),
+			})
+		}
+
+		// Conflict rules must fit the column's type.
+		for _, col := range sortedFieldRules(t.Conflict.Fields) {
+			ci, ok := info.Columns[col]
+			if !ok {
+				v.addf("%s.conflict.fields.%s: column does not exist", p, col)
+				continue
+			}
+			if msg := ruleFits(t.Conflict.Fields[col].Rule, ci); msg != "" {
+				v.addf("%s.conflict.fields.%s: %s", p, col, msg)
+			}
+		}
+
+		if c.PushEnabled() && t.IsWritable() && !cat.CanWrite(name) {
+			v.addf("%s: the database role cannot write to this table; grant INSERT, UPDATE, DELETE or set writable: false", p)
+		}
+	}
+
+	return warnings, v.orNil()
+}
+
+func ruleFits(r Rule, c Column) string {
+	switch r {
+	case RuleAppend:
+		if c.Kind != KindString {
+			return fmt.Sprintf("%q applies to string columns; this column is %s", r, c.Type)
+		}
+	case RuleMax, RuleMin:
+		if c.Kind != KindNumber && c.Kind != KindTime {
+			return fmt.Sprintf("%q applies to number and timestamp columns; this column is %s", r, c.Type)
+		}
+	case RuleSum:
+		if c.Kind != KindNumber {
+			return fmt.Sprintf("%q applies to number columns; this column is %s", r, c.Type)
+		}
+	}
+	return ""
+}
+
+func findFK(info TableInfo, col string) (ForeignKey, bool) {
+	for _, fk := range info.ForeignKeys {
+		if contains(fk.Columns, col) {
+			return fk, true
+		}
+	}
+	return ForeignKey{}, false
+}
+
+func allExist(info TableInfo, cols []string) bool {
+	for _, c := range cols {
+		if _, ok := info.Columns[c]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// hasIndexPrefix reports whether some index starts with the given columns in
+// any order. A composite index with the scope columns leading serves the
+// bootstrap query whatever their order within the prefix.
+func hasIndexPrefix(info TableInfo, cols []string) bool {
+	want := append([]string(nil), cols...)
+	sort.Strings(want)
+	for _, idx := range info.Indexes {
+		if len(idx) < len(want) {
+			continue
+		}
+		prefix := append([]string(nil), idx[:len(want)]...)
+		sort.Strings(prefix)
+		if strings.Join(prefix, "\x00") == strings.Join(want, "\x00") {
+			return true
+		}
+	}
+	return false
+}
+
+func genericIndex(table string, cols []string) string {
+	return fmt.Sprintf("CREATE INDEX %s_%s_idx ON %s (%s);", table, strings.Join(cols, "_"), table, strings.Join(cols, ", "))
+}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"sort"
 	"strings"
 
 	"github.com/since-sync/since/internal/config"
@@ -87,7 +88,7 @@ func checkConfig(args []string) {
 	for _, name := range cfg.TableNames() {
 		t := cfg.Tables[name]
 		var scope string
-		if col, target, ok := t.Via(); ok {
+		if col, target, ok := t.Fk(); ok {
 			scope = fmt.Sprintf("scope via %s -> %s", col, target)
 		} else {
 			scope = "scopes " + strings.Join(t.ScopeColumns(), ", ")
@@ -98,7 +99,7 @@ func checkConfig(args []string) {
 		}
 		if cfg.PushEnabled() {
 			if t.IsWritable() {
-				notes = append(notes, "conflict "+string(t.Conflict))
+				notes = append(notes, describeConflict(t.Conflict))
 			} else {
 				notes = append(notes, "read-only")
 			}
@@ -110,7 +111,28 @@ func checkConfig(args []string) {
 		fmt.Println(line)
 	}
 	fmt.Printf("database: %s\n", db)
-	fmt.Println("database checks (tables, keys, indexes, change feed) are not implemented yet")
+	fmt.Println("catalog checks (tables, keys, foreign keys, indexes, change feed) run once the first connector lands")
+}
+
+// describeConflict renders a policy on one line for check-config output.
+func describeConflict(c config.Conflict) string {
+	s := "conflict " + string(c.Default)
+	if len(c.Fields) > 0 {
+		cols := make([]string, 0, len(c.Fields))
+		for col := range c.Fields {
+			cols = append(cols, col)
+		}
+		sort.Strings(cols)
+		parts := make([]string, len(cols))
+		for i, col := range cols {
+			parts[i] = col + "=" + string(c.Fields[col].Rule)
+		}
+		s += " [" + strings.Join(parts, " ") + "]"
+	}
+	if c.OnDelete != config.DefaultDeleteRule {
+		s += " " + string(c.OnDelete)
+	}
+	return s
 }
 
 // load reads the config file and the database environment, reporting every

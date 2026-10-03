@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -17,6 +18,9 @@ import (
 type Resolver struct {
 	LookupEnv func(key string) (string, bool)
 	ReadFile  func(name string) ([]byte, error)
+	// BaseDir is the directory relative file:// paths resolve against:
+	// the config file's own directory under Load.
+	BaseDir string
 }
 
 func (r Resolver) lookupEnv(key string) (string, bool) {
@@ -40,7 +44,7 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	cfg, err := Parse(src, Resolver{})
+	cfg, err := Parse(src, Resolver{BaseDir: filepath.Dir(path)})
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
@@ -139,7 +143,7 @@ func positionError(src []byte, err error) error {
 func typeError(err error) error {
 	var ute *json.UnmarshalTypeError
 	if !errors.As(err, &ute) {
-		return err
+		return &ValidationError{Problems: []string{err.Error()}}
 	}
 	return &ValidationError{Problems: []string{
 		fmt.Sprintf("%s: expected %s, got %s", ute.Field, ute.Type, ute.Value),
@@ -149,10 +153,11 @@ func typeError(err error) error {
 // Known field names per object. Unknown fields are reported with their path
 // and a suggestion, which encoding/json alone cannot do.
 var (
-	rootKeys    = []string{"mode", "auth", "tables", "journal"}
-	authKeys    = []string{"issuer", "jwks", "scopeClaim"}
-	journalKeys = []string{"retentionHours"}
-	tableKeys   = []string{"scopes", "scopeVia", "exclude", "conflict", "writable"}
+	rootKeys     = []string{"mode", "auth", "tables", "journal"}
+	authKeys     = []string{"issuer", "jwks", "scopeClaim"}
+	journalKeys  = []string{"retentionHours"}
+	tableKeys    = []string{"scopes", "scopeFk", "exclude", "conflict", "writable"}
+	conflictKeys = []string{"default", "fields", "onDelete"}
 )
 
 func checkShape(root map[string]any) error {
@@ -168,6 +173,9 @@ func checkShape(root map[string]any) error {
 		for _, name := range sortedKeys(ts) {
 			if t, ok := ts[name].(map[string]any); ok {
 				v.unknownFields("tables."+name, t, tableKeys)
+				if cf, ok := t["conflict"].(map[string]any); ok {
+					v.unknownFields("tables."+name+".conflict", cf, conflictKeys)
+				}
 			}
 		}
 	}
@@ -298,6 +306,9 @@ func resolveString(s, path string, r Resolver) (string, error) {
 		return "", fmt.Errorf("%s: environment variable %s is not set", path, missing)
 	}
 	if name, ok := strings.CutPrefix(s, "file://"); ok {
+		if !filepath.IsAbs(name) && r.BaseDir != "" {
+			name = filepath.Join(r.BaseDir, name)
+		}
 		b, err := r.readFile(name)
 		if err != nil {
 			return "", fmt.Errorf("%s: %w", path, err)
