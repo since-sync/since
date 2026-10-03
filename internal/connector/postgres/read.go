@@ -1,0 +1,352 @@
+package postgres
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/lib/pq"
+
+	"github.com/since-sync/since/internal/config"
+	"github.com/since-sync/since/internal/connector"
+	"github.com/since-sync/since/internal/version"
+)
+
+// Reader implements connector.Reader for PostgreSQL. It is built from a
+// loaded Catalog so it knows each table's columns, primary key, and the
+// scope path, and it never issues a query the catalog has not validated.
+type Reader struct {
+	db     *sql.DB
+	schema string
+	cfg    *config.Config
+	tables map[string]config.TableInfo
+
+	parentMu    sync.Mutex
+	parentCache map[string]parentEntry
+	// ParentTTL bounds how long a parent's scope is cached. Default 5m.
+	ParentTTL time.Duration
+}
+
+type parentEntry struct {
+	scope map[string]string
+	at    time.Time
+}
+
+// NewReader builds a Reader over the catalog's connection.
+func NewReader(cat *Catalog, cfg *config.Config) *Reader {
+	return &Reader{db: cat.db, schema: cat.schema, cfg: cfg, tables: cat.tables,
+		parentCache: map[string]parentEntry{}, ParentTTL: 5 * time.Minute}
+}
+
+// Columns returns the synced columns of a table in catalog order: every
+// column except those excluded. Exposed so the engine can build the
+// column list a client receives.
+func (r *Reader) Columns(table string) []string {
+	t := r.cfg.Tables[table]
+	info := r.tables[table]
+	names := make([]string, 0, len(info.Columns))
+	for name := range info.Columns {
+		if !t.Excluded(name) {
+			names = append(names, name)
+		}
+	}
+	sortStrings(names)
+	return names
+}
+
+func (r *Reader) qualified(table string) string {
+	return pq.QuoteIdentifier(r.schema) + "." + pq.QuoteIdentifier(table)
+}
+
+func quoteAll(cols []string, prefix string) []string {
+	out := make([]string, len(cols))
+	for i, c := range cols {
+		out[i] = prefix + pq.QuoteIdentifier(c)
+	}
+	return out
+}
+
+// Snapshot implements connector.Reader.
+func (r *Reader) Snapshot(ctx context.Context, table string, scopeCols, scopeVals []string, afterKey string, limit int) ([]connector.Row, string, bool, error) {
+	t, ok := r.cfg.Tables[table]
+	if !ok {
+		return nil, "", false, fmt.Errorf("table %q is not configured", table)
+	}
+	info := r.tables[table]
+	cols := r.Columns(table)
+	pk := info.PrimaryKey
+	if len(pk) == 0 {
+		return nil, "", false, fmt.Errorf("table %q has no primary key", table)
+	}
+
+	var sb strings.Builder
+	args := []any{}
+	sb.WriteString("SELECT " + strings.Join(quoteAll(cols, "t."), ", ") + " FROM " + r.qualified(table) + " t")
+
+	// Scope: on this table, or on the parent through the foreign key.
+	var where []string
+	if fkCol, parent, isFk := t.Fk(); isFk {
+		pinfo := r.tables[parent]
+		ptarget := pinfo.PrimaryKey
+		for _, fk := range info.ForeignKeys {
+			if len(fk.Columns) == 1 && fk.Columns[0] == fkCol && len(fk.TargetColumns) == 1 {
+				ptarget = fk.TargetColumns
+			}
+		}
+		sb.WriteString(" JOIN " + r.qualified(parent) + " p ON p." + pq.QuoteIdentifier(ptarget[0]) + " = t." + pq.QuoteIdentifier(fkCol))
+		for i, c := range scopeCols {
+			args = append(args, scopeVals[i])
+			where = append(where, fmt.Sprintf("p.%s = $%d", pq.QuoteIdentifier(c), len(args)))
+		}
+	} else {
+		for i, c := range scopeCols {
+			args = append(args, scopeVals[i])
+			where = append(where, fmt.Sprintf("t.%s = $%d", pq.QuoteIdentifier(c), len(args)))
+		}
+	}
+
+	// Keyset pagination on the primary key, composite keys via row comparison.
+	if afterKey != "" {
+		parts := connector.SplitKey(afterKey)
+		if len(parts) != len(pk) {
+			return nil, "", false, fmt.Errorf("afterKey has %d parts, primary key has %d", len(parts), len(pk))
+		}
+		ph := make([]string, len(parts))
+		for i, p := range parts {
+			args = append(args, p)
+			ph[i] = fmt.Sprintf("$%d", len(args))
+		}
+		where = append(where, "("+strings.Join(quoteAll(pk, "t."), ", ")+") > ("+strings.Join(ph, ", ")+")")
+	}
+	if len(where) > 0 {
+		sb.WriteString(" WHERE " + strings.Join(where, " AND "))
+	}
+	sb.WriteString(" ORDER BY " + strings.Join(quoteAll(pk, "t."), ", "))
+	args = append(args, limit+1)
+	sb.WriteString(fmt.Sprintf(" LIMIT $%d", len(args)))
+
+	rows, err := r.db.QueryContext(ctx, sb.String(), args...)
+	if err != nil {
+		return nil, "", false, redact(err)
+	}
+	defer rows.Close()
+
+	out, err := r.scanRows(rows, table, cols, info, limit)
+	if err != nil {
+		return nil, "", false, err
+	}
+	more := len(out) > limit
+	if more {
+		out = out[:limit]
+	}
+	last := ""
+	if len(out) > 0 {
+		last = out[len(out)-1].Key
+	}
+	return out, last, more, nil
+}
+
+// Fetch implements connector.Reader.
+func (r *Reader) Fetch(ctx context.Context, table string, keys []string) ([]connector.Row, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	info := r.tables[table]
+	cols := r.Columns(table)
+	pk := info.PrimaryKey
+	if len(pk) == 0 {
+		return nil, fmt.Errorf("table %q has no primary key", table)
+	}
+
+	var out []connector.Row
+	const batch = 500
+	for start := 0; start < len(keys); start += batch {
+		end := min(start+batch, len(keys))
+		chunk := keys[start:end]
+
+		var where string
+		var args []any
+		if len(pk) == 1 {
+			args = append(args, pq.Array(chunk))
+			// Cast through text so any key type matches: the key arrives as
+			// its text form and the comparison happens in the column's type.
+			where = fmt.Sprintf("%s::text = ANY($1::text[])", pq.QuoteIdentifier(pk[0]))
+		} else {
+			tuples := make([]string, len(chunk))
+			for i, k := range chunk {
+				parts := connector.SplitKey(k)
+				ph := make([]string, len(parts))
+				for j, p := range parts {
+					args = append(args, p)
+					ph[j] = fmt.Sprintf("$%d", len(args))
+				}
+				tuples[i] = "(" + strings.Join(ph, ", ") + ")"
+			}
+			where = "(" + strings.Join(quoteAll(pk, ""), ", ") + ") IN (" + strings.Join(tuples, ", ") + ")"
+		}
+		q := "SELECT " + strings.Join(quoteAll(cols, ""), ", ") + " FROM " + r.qualified(table) + " WHERE " + where
+		rows, err := r.db.QueryContext(ctx, q, args...)
+		if err != nil {
+			return nil, redact(err)
+		}
+		got, err := r.scanRows(rows, table, cols, info, len(chunk))
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, got...)
+	}
+	return out, nil
+}
+
+// ParentScope implements connector.Reader with a small TTL cache, since the
+// same parent is looked up for every one of its children's changes.
+func (r *Reader) ParentScope(table, key string) (map[string]string, bool, error) {
+	ck := table + "\x00" + key
+	r.parentMu.Lock()
+	if e, ok := r.parentCache[ck]; ok && time.Since(e.at) < r.ParentTTL {
+		r.parentMu.Unlock()
+		return e.scope, e.scope != nil, nil
+	}
+	r.parentMu.Unlock()
+
+	t := r.cfg.Tables[table]
+	info := r.tables[table]
+	cols := t.ScopeColumns()
+	if len(cols) == 0 || len(info.PrimaryKey) == 0 {
+		return nil, false, fmt.Errorf("table %q is not a scoped table with a primary key", table)
+	}
+	parts := connector.SplitKey(key)
+	if len(parts) != len(info.PrimaryKey) {
+		return nil, false, nil
+	}
+	where := make([]string, len(parts))
+	args := make([]any, len(parts))
+	for i, p := range parts {
+		where[i] = fmt.Sprintf("%s::text = $%d", pq.QuoteIdentifier(info.PrimaryKey[i]), i+1)
+		args[i] = p
+	}
+	q := "SELECT " + strings.Join(quoteAll(cols, ""), ", ") + " FROM " + r.qualified(table) + " WHERE " + strings.Join(where, " AND ")
+	dest := make([]any, len(cols))
+	ptrs := make([]any, len(cols))
+	for i := range dest {
+		ptrs[i] = &dest[i]
+	}
+	err := r.db.QueryRow(q, args...).Scan(ptrs...)
+	var scope map[string]string
+	switch {
+	case err == sql.ErrNoRows:
+		scope = nil
+	case err != nil:
+		return nil, false, redact(err)
+	default:
+		scope = map[string]string{}
+		for i, c := range cols {
+			if dest[i] == nil {
+				scope = nil // a NULL scope column: never deliverable
+				break
+			}
+			scope[c] = asText(dest[i])
+		}
+	}
+	r.parentMu.Lock()
+	r.parentCache[ck] = parentEntry{scope: scope, at: time.Now()}
+	r.parentMu.Unlock()
+	return scope, scope != nil, nil
+}
+
+// Invalidate drops a parent from the cache; the feed calls it when a
+// scoped table's row changes.
+func (r *Reader) Invalidate(table, key string) {
+	r.parentMu.Lock()
+	delete(r.parentCache, table+"\x00"+key)
+	r.parentMu.Unlock()
+}
+
+func (r *Reader) scanRows(rows *sql.Rows, table string, cols []string, info config.TableInfo, capHint int) ([]connector.Row, error) {
+	out := make([]connector.Row, 0, capHint)
+	dest := make([]any, len(cols))
+	ptrs := make([]any, len(cols))
+	for i := range dest {
+		ptrs[i] = &dest[i]
+	}
+	for rows.Next() {
+		if err := rows.Scan(ptrs...); err != nil {
+			return nil, err
+		}
+		vals := make(version.Row, len(cols))
+		for i, c := range cols {
+			vals[c] = normalize(dest[i], info.Columns[c])
+		}
+		keyParts := make([]string, len(info.PrimaryKey))
+		for i, pkc := range info.PrimaryKey {
+			keyParts[i] = asText(vals[pkc])
+		}
+		out = append(out, connector.Row{Table: table, Key: connector.JoinKey(keyParts), Values: vals, Version: version.Of(vals)})
+	}
+	return out, rows.Err()
+}
+
+// normalize converts what lib/pq returned into the value kinds the version
+// package canonicalizes: numerics as exact decimal text, uuid and text as
+// strings, json as decoded JSON, bytea as bytes, timestamps as time.Time.
+func normalize(v any, col config.Column) any {
+	switch x := v.(type) {
+	case nil:
+		return nil
+	case []byte:
+		switch {
+		case col.Type == "bytea":
+			return x
+		case col.Type == "json" || col.Type == "jsonb":
+			var j any
+			if err := json.Unmarshal(x, &j); err == nil {
+				return j
+			}
+			return string(x)
+		case col.Kind == config.KindNumber:
+			return json.Number(string(x))
+		default:
+			return string(x)
+		}
+	case string:
+		if col.Kind == config.KindNumber {
+			return json.Number(x)
+		}
+		return x
+	case time.Time:
+		if col.Type == "date" {
+			return time.Date(x.Year(), x.Month(), x.Day(), 0, 0, 0, 0, time.UTC)
+		}
+		return x
+	}
+	return v
+}
+
+func asText(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return x
+	case json.Number:
+		return string(x)
+	case []byte:
+		return string(x)
+	case time.Time:
+		return x.UTC().Format(time.RFC3339Nano)
+	}
+	return fmt.Sprint(v)
+}
+
+func sortStrings(s []string) {
+	for i := 1; i < len(s); i++ {
+		for j := i; j > 0 && s[j] < s[j-1]; j-- {
+			s[j], s[j-1] = s[j-1], s[j]
+		}
+	}
+}

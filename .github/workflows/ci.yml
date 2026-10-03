@@ -43,7 +43,9 @@ jobs:
           docker restart $(docker ps -q -f ancestor=postgres:16)
           for i in $(seq 1 20); do pg_isready -h localhost -U postgres && break; sleep 1; done
       - name: Load test schema
-        run: psql -h localhost -U postgres -d app -v ON_ERROR_STOP=1 -f internal/connector/postgres/testdata/schema.sql
+        run: |
+          psql -h localhost -U postgres -d app -v ON_ERROR_STOP=1 -f internal/connector/postgres/testdata/schema.sql
+          psql -h localhost -U postgres -d app -v ON_ERROR_STOP=1 -f internal/connector/postgres/testdata/seed.sql
         env: { PGPASSWORD: postgres }
       - run: go test ./internal/connector/postgres/...
         env: { SINCE_TEST_PG: "localhost:5432" }
