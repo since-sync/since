@@ -82,7 +82,25 @@ This works with Kubernetes secrets, Vault Agent, Infisical, and AWS Secrets Mana
 | --- | --- | --- | --- |
 | `issuer` | http(s) URL | required | The expected `iss` claim. |
 | `jwks` | http(s) URL or JSON | required | Where to fetch the issuer's signing keys. A value that starts with `{` is taken as the key set itself, which is how a `file://` reference to a JWKS document is used. |
-| `scopeClaim` | string | `"scope"` | The claim carrying the scope array, for example `["tenant:42", "site:7"]`. At most one value per dimension. |
+| `scopeClaim` | string | `"scope"` | The claim carrying the scope array, for example `["tenant:42", "site:7"]`. At most one value per dimension. A single string is accepted as a one-entry array. |
+| `scopeCipher` | object | none | Optional. `{ "alg": "aes-256-gcm", "key": "${SCOPE_KEY}" }`. When set, the scope claim is ciphertext and is decrypted with this key; see [Scope claim encryption](#scope-claim-encryption). |
+
+### Scope claim encryption
+
+Not needed for security, and off by default. A JWT is signed, not secret: anyone holding one can read its claims, and the signature is what stops them changing the scope. Reading `["tenant:42", "site:7"]` out of your own token tells you nothing you didn't know. Every major identity provider issues readable signed tokens for this reason. Keep scope values opaque IDs rather than customer names, keep tokens short-lived, and Since never logs them.
+
+Some deployments encrypt claim values anyway, as policy. `scopeCipher` supports that without any change to verification order: signature → issuer → expiry → decrypt the claim → parse the array. The issuer encrypts the JSON array with AES-256-GCM under a shared 32-byte key and sets the claim to `base64url(nonce || ciphertext || tag)` with a 12-byte random nonce. A decryption failure rejects the token exactly like a bad signature, and a plain array is rejected when a cipher is configured, so there is no partial trust.
+
+```jsonc
+"auth": {
+  "issuer": "https://auth.example.com",
+  "jwks": "https://auth.example.com/.well-known/jwks.json",
+  "scopeClaim": "scope",
+  "scopeCipher": { "alg": "aes-256-gcm", "key": "${SCOPE_KEY}" }   // optional
+}
+```
+
+`jwks` accepts three forms: an `https://` URL (fetched, cached for an hour, refreshed once on an unknown `kid`), an inline key set (typically `file://jwks.json`), or `secret:<value>` for HS256 tokens with a shared secret of at least 32 bytes. Shared secrets never verify RS/ES tokens and public keys never verify HS tokens.
 
 ### `tables.<name>`
 

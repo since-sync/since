@@ -83,6 +83,21 @@ type Auth struct {
 	JWKS string `json:"jwks"`
 	// ScopeClaim names the claim carrying the flat scope array. Default "scope".
 	ScopeClaim string `json:"scopeClaim"`
+	// ScopeCipher, when set, means the scope claim is ciphertext: the
+	// issuer encrypted the JSON array with the shared key and Since
+	// decrypts it. Omitted means the claim is the plain array, which is
+	// standard practice and secure: a JWT is signed, not secret, and the
+	// signature is what stops the scope being changed.
+	ScopeCipher *ScopeCipher `json:"scopeCipher,omitempty"`
+}
+
+// ScopeCipher configures decryption of the scope claim.
+type ScopeCipher struct {
+	// Alg is the only supported value, "aes-256-gcm".
+	Alg string `json:"alg"`
+	// Key is the 32-byte key, base64 (standard or URL encoding), usually via
+	// a ${ENV} or file:// reference.
+	Key string `json:"key"`
 }
 
 // Table configures one synced table. Exactly one of Scopes and ScopeFk is set.

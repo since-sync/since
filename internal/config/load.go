@@ -154,7 +154,8 @@ func typeError(err error) error {
 // and a suggestion, which encoding/json alone cannot do.
 var (
 	rootKeys     = []string{"mode", "auth", "tables", "journal"}
-	authKeys     = []string{"issuer", "jwks", "scopeClaim"}
+	authKeys     = []string{"issuer", "jwks", "scopeClaim", "scopeCipher"}
+	cipherKeys   = []string{"alg", "key"}
 	journalKeys  = []string{"retentionHours"}
 	tableKeys    = []string{"scopes", "scopeFk", "exclude", "conflict", "writable"}
 	conflictKeys = []string{"default", "fields", "onDelete"}
@@ -165,6 +166,9 @@ func checkShape(root map[string]any) error {
 	v.unknownFields("", root, rootKeys)
 	if a, ok := root["auth"].(map[string]any); ok {
 		v.unknownFields("auth", a, authKeys)
+		if sc, ok := a["scopeCipher"].(map[string]any); ok {
+			v.unknownFields("auth.scopeCipher", sc, cipherKeys)
+		}
 	}
 	if j, ok := root["journal"].(map[string]any); ok {
 		v.unknownFields("journal", j, journalKeys)

@@ -1,6 +1,8 @@
 package config
 
 import (
+	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/url"
 	"sort"
@@ -81,6 +83,17 @@ func (c *Config) validateAuth(v *ValidationError) {
 
 	if strings.TrimSpace(c.Auth.ScopeClaim) == "" {
 		v.add("auth.scopeClaim: must name a claim")
+	}
+
+	if sc := c.Auth.ScopeCipher; sc != nil {
+		if sc.Alg != "aes-256-gcm" {
+			v.addf("auth.scopeCipher.alg: %q is not supported; use %q", sc.Alg, "aes-256-gcm")
+		}
+		if key, err := sc.KeyBytes(); err != nil {
+			v.addf("auth.scopeCipher.key: %v", err)
+		} else if len(key) != 32 {
+			v.addf("auth.scopeCipher.key: must decode to 32 bytes for AES-256, got %d", len(key))
+		}
 	}
 }
 
@@ -180,6 +193,21 @@ func (c *Config) validateConflict(v *ValidationError, p string, t Table) {
 			v.addf("%s: sep applies only to %q", fp, RuleAppend)
 		}
 	}
+}
+
+// KeyBytes decodes the base64 key. It accepts standard and URL encodings,
+// padded or not.
+func (sc *ScopeCipher) KeyBytes() ([]byte, error) {
+	k := strings.TrimSpace(sc.Key)
+	if k == "" {
+		return nil, errors.New("required")
+	}
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+		if b, err := enc.DecodeString(k); err == nil {
+			return b, nil
+		}
+	}
+	return nil, errors.New("is not valid base64")
 }
 
 func checkHTTPURL(s string) error {

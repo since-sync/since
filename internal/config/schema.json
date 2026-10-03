@@ -41,6 +41,28 @@
           "type": "string",
           "minLength": 1,
           "default": "scope"
+        },
+        "scopeCipher": {
+          "description": "Optional. When set, the scope claim is AES-256-GCM ciphertext of the JSON array (base64 of nonce || ciphertext || tag) and is decrypted with this key. Omit for a plain signed claim, which is standard practice.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "alg",
+            "key"
+          ],
+          "properties": {
+            "alg": {
+              "type": "string",
+              "enum": [
+                "aes-256-gcm"
+              ]
+            },
+            "key": {
+              "type": "string",
+              "description": "32-byte key, base64, usually via ${ENV} or file://.",
+              "minLength": 1
+            }
+          }
         }
       }
     },
