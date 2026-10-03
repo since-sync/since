@@ -38,10 +38,13 @@ The file is JSON with `//` line comments allowed. Unknown fields are errors, so 
     "employees": {
       "scopes": { "tenant_id": true, "site_id": true },
       "exclude": ["password_hash", "internal_notes"],
-      "conflict": "reject"                   // "reject" | "last-write-wins"
+      "conflict": {
+        "default": "server-wins",
+        "fields": { "notes": "append", "quantity": "max" }
+      }
     },
     "training_records": {
-      "scopeVia": { "employee_id": "employees" },
+      "scopeFk": "employee_id",             // follows the FK to employees
       "conflict": "last-write-wins"
     },
     "shift_types": {
@@ -60,7 +63,7 @@ String values may reference the environment and the filesystem. References are r
 | Form | Meaning |
 | --- | --- |
 | `${NAME}` | Replaced by the environment variable `NAME`. An unset variable is an error. Several references may appear in one value. |
-| `file://path` | The whole value is replaced by the contents of `path`, with trailing whitespace removed. Relative paths resolve against the working directory. `${NAME}` inside the path is expanded first. |
+| `file://path` | The whole value is replaced by the contents of `path`, with trailing whitespace removed. Relative paths resolve against the directory of the config file, so a deployment can move as a unit. `${NAME}` inside the path is expanded first. |
 
 This works with Kubernetes secrets, Vault Agent, Infisical, and AWS Secrets Manager through their file or environment injectors, without a vendor SDK in the binary.
 
@@ -83,15 +86,44 @@ This works with Kubernetes secrets, Vault Agent, Infisical, and AWS Secrets Mana
 
 ### `tables.<name>`
 
-Each table declares exactly one of `scopes` and `scopeVia`.
+Each table reaches scope one of three ways: it has scope columns of its own (`scopes`), it points at a table that does through a foreign key (`scopeFk`), or it has exactly one foreign key to a scoped table and says nothing, in which case the catalog decides.
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `scopes` | object of `column: true` | — | The columns that count as scope. A row is delivered only when every listed column matches the token. A table that lists only `tenant_id` matches on tenant and ignores site. |
-| `scopeVia` | object with one entry `fkColumn: table` | — | Reach scope through a foreign key. The target must be a configured table that declares `scopes` itself: one hop, never two. |
-| `exclude` | array of column names | `[]` | Columns never delivered. All other columns sync. Scope columns and the `scopeVia` foreign key cannot be excluded. |
-| `conflict` | `"reject"` or `"last-write-wins"` | `"reject"` | What happens when a push fails compare-and-set. `reject` returns the current row, the attempted change, and the fields that differ. `last-write-wins` applies the write anyway. Only consulted in `pull-push` mode. |
+| `scopeFk` | column name, or `{ column: table }` | inferred | Reach scope through a foreign key, one hop. As a bare column name, the catalog supplies the target table from the foreign-key constraint on that column. As `{ "employee_id": "employees" }`, the target is explicit; use this when the schema has no declared foreign keys (MongoDB, or SQL schemas that dropped them). The target must be a configured table that declares `scopes`. |
+| `exclude` | array of column names | `[]` | Columns never delivered. All other columns sync. Scope columns, the `scopeFk` column, and the primary key cannot be excluded. |
+| `conflict` | policy object or shorthand | `"server-wins"` | How a push that collides with a newer server change is resolved, field by field. See [Conflict policy](#conflict-policy). Only consulted in `pull-push` mode. |
 | `writable` | boolean | `true` | `false` marks reference data that never accepts client writes, whatever the mode. |
+
+When `scopeFk` is omitted and the table has no `scopes`, startup inspects the catalog: exactly one foreign key to a configured, scoped table is accepted silently; zero or several is a failure that lists the candidates, and the fix is to name one with `scopeFk`.
+
+The `scopeFk` column carries the row's scope, so clients cannot change it on update; moving a child row to a parent in another site is a server-side operation.
+
+### Conflict policy
+
+A push always says which version of the row the client last saw. If the row has not changed since, the push applies. If it has, the server merges: fields only the client changed are written, and fields both sides changed are resolved by rule. No client value is dropped without being returned in the push response. The full behavior is in [protocol/push.md](protocol/push.md).
+
+```jsonc
+"conflict": {
+  "default": "server-wins",
+  "fields": { "notes": "append", "quantity": "max", "status": "reject" },
+  "onDelete": "delete-wins"
+}
+```
+
+| Rule | Behavior | Column types |
+| --- | --- | --- |
+| `server-wins` | Keep the current value; report the client's in the response. **Default.** | any |
+| `client-wins` | Write the client's value. | any |
+| `append` | Current value, a separator, then the client's. `{ "append": { "sep": " | " } }` sets the separator; default newline. | string |
+| `max` / `min` | Keep the greater / lesser. | number, timestamp |
+| `sum` | Current plus the client's delta from its base. | number |
+| `reject` | Write nothing from this push; return both versions and the differing fields to the client. | any |
+
+`onDelete` is `delete-wins` (default: a delete against a changed row still deletes) or `update-wins` (the row survives and the client gets a conflict).
+
+Shorthands: `"conflict": "reject"` means every colliding field rejects; `"conflict": "last-write-wins"` means every colliding field is `client-wins`. A rule that does not fit the column's type is a configuration error.
 
 ### `journal`
 
@@ -101,20 +133,43 @@ Each table declares exactly one of `scopes` and `scopeVia`.
 
 ## Validation
 
-`since check-config --config since.json` loads the file and the environment and reports every problem at once, with the path to each field. These checks need no database:
+Validation has two layers, and a configuration is valid only when both pass. The first needs no database and catches typos and broken references instantly. The second connects and confirms that everything the file names is true of the database.
+
+**Layer 1 — the file against itself.** Runs on every load.
 
 - the file parses, with line and column on a syntax error;
 - every field is known, with a suggestion for likely typos;
-- every reference resolves;
-- `mode`, `conflict`, and the auth URLs have valid values;
-- every table declares `scopes` or `scopeVia`, not both and not neither;
-- every `scopeVia` points at a configured table that declares `scopes`;
-- no scope column or `scopeVia` foreign key is excluded;
+- every `${NAME}` and `file://` reference resolves;
+- `mode`, `conflict` rules, and the auth URLs have valid values;
+- every table has `scopes`, or `scopeFk`, or neither (deferred to the catalog), never `scopes` and `scopeFk` together;
+- an explicit `scopeFk` target is a configured table that declares `scopes` (one hop);
+- no scope column or `scopeFk` column is excluded;
+- conflict rules match what is known of the column from the file (a `sum` on a column also listed in `exclude` is an error);
 - `retentionHours` is positive;
 - the database connection is complete and the type is supported.
 
-Checks that need the database catalog run at server startup, after these pass: configured tables and columns exist, the primary key is known, `scopeVia` columns are real foreign keys, scope columns are indexed (a warning with the `CREATE INDEX` statement, not a failure), and the change feed is enabled. `check-config` will run them too once the first connector lands.
+**Layer 2 — the file against the catalog.** Connects with the configured role and reads metadata only; it never reads rows.
+
+- every configured table exists in the schema and has a primary key;
+- every `scopes` column and every `exclude` column exists (a misspelled exclusion would otherwise leak the column forever);
+- a bare `scopeFk` column has a foreign-key constraint, and its target is a configured table that declares `scopes`;
+- a table with neither `scopes` nor `scopeFk` has exactly one foreign key to a configured, scoped table;
+- conflict rules match the column's actual type (`append` on an integer is an error);
+- the change feed is enabled and readable by the role: `wal_level=logical` plus a publication on Postgres, a replica set on MongoDB, `CHANGE_TRACKING` on SQL Server, row-format binlog on MySQL;
+- in `pull-push` mode the role can write to every writable table.
+
+Layer 2 also produces warnings, which never block: a scope column or `scopeFk` column without an index, reported with the `CREATE INDEX` statement for that database ready to paste.
+
+All problems from both layers are reported together, each with the path to the field that caused it.
+
+**Where it runs**
+
+| Command | Layer 1 | Layer 2 |
+| --- | --- | --- |
+| `since check-config` | yes | yes; `--offline` skips it for CI without database access |
+| `since serve` at startup | yes | yes; the server refuses to start on any failure |
+| `since serve` on reload | yes | yes; on any failure the running configuration stays in effect and the problems are logged |
 
 ## Reloading
 
-Loading is a pure function of the file, the environment, and the filesystem. A reload reads the file again and re-runs every check above before the new configuration takes effect.
+Loading is a pure function of the file, the environment, the filesystem, and the catalog. A reload reads the file again and runs both validation layers before the new configuration takes effect. A running server never degrades because someone edited the file: a bad reload is rejected and the previous configuration keeps serving.

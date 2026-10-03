@@ -93,9 +93,9 @@ The token never carries more than one value per dimension. A token with 100 site
 
 **Matching rule (AND).** A row is delivered only if *every* scope column declared for its table has a value in the token and that value matches. A declared column with no entry in the token means the row is skipped. A table that declares only `tenant_id` matches on tenant and ignores site.
 
-**Join hop.** A table without a scope column of its own may reach one through a foreign key, at most one hop, declared in config. The connector resolves and caches it at capture time. Beyond one hop, the developer denormalizes the scope column.
+**Foreign-key hop.** A table without a scope column of its own reaches one through a foreign key, at most one hop. The config names the column (`scopeFk: "employee_id"`); the catalog's foreign-key constraint says which table it points at; that table's `scopes` supply the values. When the table has exactly one foreign key to a scoped table, nothing is declared at all. Schemas without declared foreign keys (MongoDB, or SQL schemas that dropped them) use the explicit form `{ "employee_id": "employees" }`. At capture time the connector looks up the parent's scope values once, cached, and stamps them on the child's journal entry; bootstrap is a join on the same key. Beyond one hop, the developer denormalizes the scope column.
 
-**Constraint on the schema, not the developer:** every synced table must either declare scope columns or declare a one-hop foreign-key path to a table that does. Anything else is global reference data or not syncable.
+**Constraint on the schema, not the developer:** every synced table must either have scope columns or a one-hop foreign key to a table that does. Anything else is global reference data or not syncable. The developer never restates a relationship the database already knows.
 
 **Scope changes.** A new token with a different scope set is treated as a new bootstrap for that set. Revocation latency equals token lifetime; use short-lived tokens with refresh.
 
@@ -133,10 +133,10 @@ The JSON file holds references, never secrets: `${ENV_VAR}` and `file:///path` a
     "employees": {
       "scopes": { "tenant_id": true, "site_id": true },
       "exclude": ["password_hash", "internal_notes"],
-      "conflict": "reject"                   // "reject" | "last-write-wins"
+      "conflict": { "default": "server-wins", "fields": { "notes": "append" } }
     },
     "training_records": {
-      "scopeVia": { "employee_id": "employees" },
+      "scopeFk": "employee_id",             // catalog supplies the target
       "conflict": "last-write-wins"
     },
     "shift_types": {
@@ -154,7 +154,7 @@ Rules:
 - JSON with `//` comments accepted. A JSON Schema ships with the binary.
 - `mode` is top-level. Per-table `writable: false` covers reference tables that must never accept client writes.
 - No per-table performance knobs in v1.
-- Config is reloadable without restart; a reload re-runs startup validation.
+- Validation has two layers, both mandatory: the file against itself (no database) and the file against the catalog (tables, columns, keys, foreign keys, change feed; indexes as warnings). `since check-config` runs both; `serve` refuses to start on either; a reload that fails either layer is rejected and the old config keeps serving.
 
 ## Pull
 
@@ -193,33 +193,38 @@ Bootstrap bypasses the journal entirely. Retention must exceed bootstrap duratio
 
 ## Push and conflicts
 
-The server owns compare-and-set, versioning, and per-table resolution.
+The server owns compare-and-set, versioning, and field-level merge. The full contract is in `protocol/push.md`.
 
-**A mutation** carries `mutationId`, `table`, `key`, `operation`, the changed fields only, and `baseVersion` — the hash of the row as the client last received it. Inserts carry `baseVersion: none`.
+**A mutation** carries `id`, `table`, `op`, `key`, the changed fields only (`set`), and `base` — the version of the row as the client last received it. Inserts carry `base: null`.
 
 **Order of checks**
 
-1. **Scope.** Incoming row's scope columns must match the token; for updates and deletes, the existing row's too.
-2. **Journal staleness check.** If the journal has entries for this key after the client's cursor, return a conflict before touching the database, carrying what the client missed.
-3. **Compare-and-set on the row.** Hash the current row and compare to `baseVersion` inside the transaction. For inserts, if a row exists, compare its hash to the hash of what the client sent: equal means the client's own retry; different means someone else created it.
-4. **Apply** inside a transaction; the database's constraints reject anything else.
+1. **Shape and writability.** Table configured, mode is `pull-push`, table is writable.
+2. **Scope.** Incoming scope columns match the token; on update the client may not change scope columns or the `scopeFk` column; the existing row's scope must match too.
+3. **Retry.** A recently seen `id` returns its stored result.
+4. **Journal staleness check.** Entries for this key after the client's cursor mean the row moved; the server knows before touching the database and can say what was missed.
+5. **Compare-and-set in the transaction.** Hash the current row and compare to `base`. Equal → write. For inserts, an existing row with the same hash as `set` is this client's own retry; a different one is a conflict.
+6. **Merge when the base does not match.** Fields only the client changed are written. Fields both sides changed are resolved by the table's rule per field. No client value is dropped without being returned.
 
-**Version without touching the schema.** The hash of the row at capture time is its version. No `updated_at`, no `version` column, no clocks.
+**Version without touching the schema.** The hash of the row's synced columns is its version. No `updated_at`, no `version` column, no clocks.
 
-**Resolution policy: one switch per table.**
+**Field rules**, per table with per-field overrides: `server-wins` (default), `client-wins`, `append`, `max`, `min`, `sum`, `reject`; `onDelete` is `delete-wins` or `update-wins`. Shorthands `"reject"` and `"last-write-wins"` set every field. Rules that don't fit the column type fail validation.
 
-| Policy | On conflict |
+| Outcome | Meaning |
 | --- | --- |
-| `reject` (default) | Refuse; return the current row, the attempted change, and which fields differ |
-| `last-write-wins` | Apply anyway |
+| `applied` | Base matched; everything written |
+| `merged` | Base did not match; non-colliding fields written, colliding ones resolved; `overridden` lists what the server chose instead |
+| `conflict` | A colliding field has rule `reject`; nothing written; current row and diff returned |
+| `rejected` | Can never apply: scope, read-only, constraint, excluded column, malformed |
+| `gone` | Row no longer exists |
 
-Field-level merge (apply when server and client touched disjoint fields) is cheap later and deferred.
+**Why this and not what others do.** a document database keeps both versions and picks a winner by edit count; an embedded document database picks by edit count or, since 4.0, by timestamp; another engine replaces the whole object by server arrival order; another product merges per field with CRDTs but only because it owns the whole data model. None merge by default except another product, and none can do it on a brownfield SQL table. Since can, because the schema names the fields and clients send only the ones they changed. The one idea borrowed from a document database is that a losing value is never silently lost; the one rejected is storing conflict branches, which would make the journal a dataset.
 
-**Deletes.** Deleting a row that changed since the client saw it is a conflict. Updating a deleted row is a rejection with `gone`.
+**Idempotency.** `id` lives in a short-TTL in-memory map. Lost on restart, compare-and-set answers retries. No durable mutation table.
 
-**Idempotency without a mutation ledger.** `mutationId` lives in a short-TTL in-memory map to the resulting sequence. Losing it on restart costs nothing; compare-and-set answers retries.
+**Echo.** Every accepted write re-enters through the change feed; the originating client sees its own `version` arrive and skips the apply.
 
-**Echo.** Every accepted write re-enters through the change feed. The originating client's confirmation is seeing its change arrive in the journal.
+**Batching.** Push is capped (default 500 mutations) well below pull, since a mutation is a transaction and a pull row is a read. A client with more sends requests in order and waits for each result before the next.
 
 ## Database support
 
@@ -260,9 +265,10 @@ Everything is bounded by config: retention window, journal size cap, concurrent 
 **Startup checks (catalog only)**
 
 - Every configured table and scope column exists; the primary key is known. Missing → fail.
-- Every `scopeVia` foreign key reaches a scoped table in one hop. Missing → fail.
+- Every `scopeFk` column has a foreign-key constraint to a configured, scoped table; a table with neither `scopes` nor `scopeFk` has exactly one such foreign key. Otherwise → fail, listing candidates.
 - No scope column is excluded. Violation → fail.
-- Scope columns are indexed. Missing → **warn, not fail**: one log line per table with the `CREATE INDEX` statement ready to paste.
+- Every `exclude` column exists. Missing → fail.
+- Scope and `scopeFk` columns are indexed. Missing → **warn, not fail**: one log line per table with the `CREATE INDEX` statement ready to paste.
 - The change feed is enabled on the database. Missing → fail with the enablement steps.
 
 **Retention.** Entries older than the window are deleted in batches. Default 72 hours.
