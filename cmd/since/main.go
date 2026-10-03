@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/since-sync/since/internal/config"
+	"github.com/since-sync/since/internal/connector/mongodb"
 	"github.com/since-sync/since/internal/connector/postgres"
 )
 
@@ -152,6 +153,13 @@ func validateCatalog(cfg *config.Config, db *config.Database, logWarnings bool) 
 			return nil, false
 		}
 		cat, dialect, closeFn = pg, postgres.IndexStatement, pg.Close
+	case config.MongoDB:
+		mg, closer, err := mongodb.Open(ctx, db, cfg)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "since: database: %v\n", err)
+			return nil, false
+		}
+		cat, dialect, closeFn = mg, mongodb.IndexStatement, closer
 	default:
 		fmt.Fprintf(os.Stderr, "since: catalog checks for %s are not implemented yet; the file passed its own checks\n", db.Type)
 		return nil, true

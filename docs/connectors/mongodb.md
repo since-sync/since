@@ -1,6 +1,17 @@
 # MongoDB connector
 
-Design notes for the MongoDB connector, written before the code so the code is a fill-in. Everything here follows the connector contract; the differences from Postgres come from MongoDB having no catalog of constraints.
+The catalog half is implemented in `internal/connector/mongodb`; the feed and push halves follow the design below. The differences from Postgres come from MongoDB having no catalog of constraints.
+
+## Building with the driver
+
+The catalog logic is written over a small `Source` interface and tested with a fake, so the package builds and tests without the driver. The real `Source` lives in `driver.go` behind the `mongo` build tag:
+
+```sh
+go get go.mongodb.org/mongo-driver/v2
+go build -tags mongo ./cmd/since
+```
+
+A binary built without the tag reports `this build has no MongoDB driver; build with -tags mongo` when `SYNC_DB_TYPE=mongodb`. Once the module is in `go.mod` the tag is dropped and the driver is always included.
 
 ## Catalog (layer-2 validation)
 
@@ -8,10 +19,10 @@ Design notes for the MongoDB connector, written before the code so the code is a
 | --- | --- |
 | Collection exists | `listCollections` on the configured database |
 | Primary key | Always `_id`. A configured `exclude` naming `_id` is an error. |
-| Columns and kinds | From the collection's `$jsonSchema` validator when one exists (`bsonType` → kind). A collection with no validator has unknown columns: scope fields and `scopeFk` fields are accepted on the file's word, and `check-config` **warns** that nothing validates writes to the collection. |
+| Columns and kinds | From the collection's `$jsonSchema` validator when one exists (top-level `properties` and `bsonType` → kind). A collection with no validator has unknown columns: scope, `scopeFk`, `exclude`, and rule fields are accepted on the file's word, and `check-config` **warns** that nothing validates writes to the collection, with a `collMod` skeleton to paste. |
 | Foreign keys | None. `DeclaresForeignKeys()` is false, so `scopeFk` is always the explicit `{ field: collection }` form and is taken on the file's word. |
 | Indexes | `listIndexes`, keys in order. Same prefix rule as Postgres. |
-| Write grants | `connectionStatus` → `authenticatedUserPrivileges`; `insert`, `update`, `remove` on the collection. |
+| Write grants | `connectionStatus` with `showPrivileges` → `authenticatedUserPrivileges`; `insert`, `update`, `remove` on the collection or on the whole database. |
 
 `ChangeFeed()` requires a replica set or `mongos` (`hello` reports `setName` or `msg: "isdbgrid"`) and the `changeStream` and `find` actions on the configured collections. A standalone `mongod` fails with: *"change streams need a replica set; start mongod with `--replSet rs0` and run `rs.initiate()`"*.
 

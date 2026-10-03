@@ -26,9 +26,13 @@ type Catalog interface {
 
 // TableInfo is the catalog's view of one table.
 type TableInfo struct {
-	Columns     map[string]Column
-	PrimaryKey  []string
-	ForeignKeys []ForeignKey
+	Columns map[string]Column
+	// ColumnsUnknown is true when the database cannot enumerate columns (a
+	// MongoDB collection without a $jsonSchema validator). Column existence
+	// and rule-type checks are then skipped and the file is taken on its word.
+	ColumnsUnknown bool
+	PrimaryKey     []string
+	ForeignKeys    []ForeignKey
 	// Indexes lists each index by its column names in order. The primary key
 	// index is included.
 	Indexes [][]string
@@ -60,6 +64,12 @@ type ForeignKey struct {
 	Columns       []string
 	TargetTable   string
 	TargetColumns []string
+}
+
+// Warner is implemented by catalogs that have warnings of their own beyond
+// the index checks, such as a collection with no schema validator.
+type Warner interface {
+	Warnings() []Warning
 }
 
 // Warning is a layer-2 finding that does not block startup.
@@ -95,6 +105,9 @@ func (c *Config) ValidateCatalog(cat Catalog, dialect IndexDialect) ([]Warning, 
 	if err := cat.ChangeFeed(); err != nil {
 		v.addf("change feed: %v", err)
 	}
+	if w, ok := cat.(Warner); ok {
+		warnings = append(warnings, w.Warnings()...)
+	}
 
 	for _, name := range c.TableNames() {
 		t := c.Tables[name]
@@ -108,14 +121,22 @@ func (c *Config) ValidateCatalog(cat Catalog, dialect IndexDialect) ([]Warning, 
 			v.addf("%s: table has no primary key; sync needs one to address rows", p)
 		}
 
-		// Columns the file names must exist.
+		// Columns the file names must exist, when the database can say.
+		known := !info.ColumnsUnknown
+		exists := func(col string) bool {
+			if !known {
+				return true
+			}
+			_, ok := info.Columns[col]
+			return ok
+		}
 		for _, col := range t.ScopeColumns() {
-			if _, ok := info.Columns[col]; !ok {
+			if !exists(col) {
 				v.addf("%s.scopes.%s: column does not exist", p, col)
 			}
 		}
 		for _, col := range t.Exclude {
-			if _, ok := info.Columns[col]; !ok {
+			if !exists(col) {
 				v.addf("%s.exclude: column %q does not exist; a misspelled exclusion would leak the column", p, col)
 			}
 			if contains(info.PrimaryKey, col) {
@@ -125,7 +146,7 @@ func (c *Config) ValidateCatalog(cat Catalog, dialect IndexDialect) ([]Warning, 
 
 		// The foreign key must be real and point where the file says.
 		if col, target, ok := t.Fk(); ok {
-			if _, exists := info.Columns[col]; !exists {
+			if !exists(col) {
 				v.addf("%s.scopeFk.%s: column does not exist", p, col)
 			} else if cat.DeclaresForeignKeys() {
 				fk, found := findFK(info, col)
@@ -148,7 +169,7 @@ func (c *Config) ValidateCatalog(cat Catalog, dialect IndexDialect) ([]Warning, 
 		}
 
 		// Scope columns should be indexed together, in declared order.
-		if cols := t.ScopeColumns(); len(cols) > 0 && allExist(info, cols) && !hasIndexPrefix(info, cols) {
+		if cols := t.ScopeColumns(); len(cols) > 0 && (!known || allExist(info, cols)) && !hasIndexPrefix(info, cols) {
 			warnings = append(warnings, Warning{
 				Table:   name,
 				Message: fmt.Sprintf("scope columns (%s) have no covering index; bootstrap will scan the table", strings.Join(cols, ", ")),
@@ -160,7 +181,9 @@ func (c *Config) ValidateCatalog(cat Catalog, dialect IndexDialect) ([]Warning, 
 		for _, col := range sortedFieldRules(t.Conflict.Fields) {
 			ci, ok := info.Columns[col]
 			if !ok {
-				v.addf("%s.conflict.fields.%s: column does not exist", p, col)
+				if known {
+					v.addf("%s.conflict.fields.%s: column does not exist", p, col)
+				}
 				continue
 			}
 			if msg := ruleFits(t.Conflict.Fields[col].Rule, ci); msg != "" {

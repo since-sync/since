@@ -37,6 +37,9 @@ type Database struct {
 	Schema string
 	// TLS is whether to encrypt the connection. Default true.
 	TLS bool
+	// SRV is true for a mongodb+srv:// URL: the host is a DNS seed list
+	// and carries no port.
+	SRV bool
 	// Params holds any query parameters from DATABASE_URL that Since does
 	// not interpret itself. Connectors pass them through to the driver.
 	Params map[string]string
@@ -148,7 +151,7 @@ func DatabaseFromEnv(lookup func(string) (string, bool)) (*Database, error) {
 }
 
 func (db *Database) applyDefaults() {
-	if db.Port == 0 {
+	if db.Port == 0 && !db.SRV {
 		db.Port = map[DBType]int{Postgres: 5432, MongoDB: 27017, SQLServer: 1433, MySQL: 3306}[db.Type]
 	}
 	switch db.Type {
@@ -185,8 +188,9 @@ func (db *Database) fromURL(raw string) error {
 		return fmt.Errorf("unsupported scheme %q", u.Scheme)
 	}
 	db.Type = t
+	db.SRV = strings.EqualFold(u.Scheme, "mongodb+srv")
 
-	if t == MongoDB && strings.Contains(u.Host, ",") {
+	if t == MongoDB && (db.SRV || strings.Contains(u.Host, ",")) {
 		db.Host = u.Host
 	} else {
 		db.Host = u.Hostname()
@@ -235,6 +239,9 @@ func (db *Database) String() string {
 		fmt.Fprintf(&b, " schema=%s", db.Schema)
 	}
 	fmt.Fprintf(&b, " tls=%t", db.TLS)
+	if db.SRV {
+		b.WriteString(" srv=true")
+	}
 	if len(db.Params) > 0 {
 		keys := make([]string, 0, len(db.Params))
 		for k := range db.Params {

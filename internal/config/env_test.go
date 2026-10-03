@@ -134,3 +134,20 @@ func TestDatabaseErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestDatabaseSRV(t *testing.T) {
+	env := map[string]string{EnvDBURL: "mongodb+srv://u:p@cluster0.example.net/app?retryWrites=true"}
+	db, err := DatabaseFromEnv(func(k string) (string, bool) { v, ok := env[k]; return v, ok })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !db.SRV || db.Port != 0 || db.Host != "cluster0.example.net" || db.Type != MongoDB {
+		t.Errorf("srv db = %+v", db)
+	}
+	if db.Params["retryWrites"] != "true" {
+		t.Errorf("params = %v", db.Params)
+	}
+	if !strings.Contains(db.String(), "srv=true") {
+		t.Errorf("String() = %q", db.String())
+	}
+}

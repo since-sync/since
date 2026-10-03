@@ -4,7 +4,7 @@
 try {
   rs.status();
 } catch (e) {
-  rs.initiate({ _id: "rs0", members: [{ _id: 0, host: "mongo:27017" }] });
+  rs.initiate({ _id: "rs0", members: [{ _id: 0, host: (typeof process !== "undefined" && process.env.MONGO_HOST) || "mongo:27017" }] });
   while (!db.hello().isWritablePrimary) sleep(200);
 }
 
