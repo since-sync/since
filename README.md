@@ -1,0 +1,87 @@
+# Since
+
+**Keep your database. Keep your local storage. Add sync.**
+
+Since is an open-source synchronization server for existing applications. It reads your database's native change feed, delivers scoped changes to clients over a three-call HTTP API, and writes client changes back with conflict detection the server owns.
+
+- No proprietary database on the server or the client.
+- No sync rules or sync queries to write and maintain.
+- No SDK you have to rebuild your app around.
+- One static binary, one SQLite file, one JSON config.
+
+> Status: pre-release. The design is settled; the code is not. See [docs/requirements.md](docs/requirements.md) for the requirements and scope and [docs/roadmap.md](docs/roadmap.md) for milestones.
+
+## How it works
+
+```
+Your database ──native change feed──▶ since ──check / pull / push──▶ your clients
+Postgres · MongoDB · MySQL · SQL Server                             SQLite · Room · IndexedDB · yours
+```
+
+**Scoping is a column, not a rule.** Tell Since which columns are your tenant and site. Grants arrive in the JWT you already issue. A row is delivered only when every declared scope column matches the token.
+
+**Writes go back to your database.** Every push is a compare-and-set against the version the client last saw. The server detects stale writes from its own journal before touching the database, then verifies against the row inside the transaction. Nothing is written blind.
+
+**The server holds metadata, never your data.** The journal records what changed — table, key, operation, scopes, hash — and rows are read from your database when a client asks. Delete the journal and Since rebuilds it.
+
+## Quick look
+
+```json
+{
+  "mode": "pull",
+  "auth": {
+    "issuer": "https://auth.example.com",
+    "jwks": "https://auth.example.com/.well-known/jwks.json",
+    "scopeClaim": "scope"
+  },
+  "tables": {
+    "employees": {
+      "scopes": { "tenant_id": true, "site_id": true },
+      "exclude": ["password_hash"]
+    },
+    "training_records": {
+      "scopeVia": { "employee_id": "employees" }
+    }
+  }
+}
+```
+
+```sh
+export SYNC_DB_TYPE=postgres SYNC_DB_HOST=db.internal SYNC_DB_NAME=app \
+       SYNC_DB_USER=since SYNC_DB_PASSWORD=...
+since serve --config since.json
+```
+
+A client with a token carrying `["tenant:42", "site:7"]` then calls `check`, `pull`, and `push`. That's the whole public surface.
+
+## Integration levels
+
+- **Level 1 — the API.** Three HTTP calls, an opaque cursor, a JSON change format. You own local persistence and change capture. Works with any storage engine in any language.
+- **Level 2 — the SDK.** Brings no database. Hand it your database handle and an adapter applies pulls, captures local changes, suppresses echoes, and keeps an outbox. Ships with an explicit list of supported engines; anything else is Level 1.
+
+## Database support
+
+| Tier | Database | Mechanism |
+| --- | --- | --- |
+| 1 | PostgreSQL | Logical replication (`pgoutput`) |
+| 1 | MongoDB | Change streams |
+| 2 | MySQL / MariaDB | Row-format binlog with GTIDs |
+| 2 | SQL Server | Change Tracking |
+
+Postgres ships first.
+
+## Building
+
+```sh
+go build ./cmd/since
+```
+
+Requires Go 1.24 or later. Produces a single static binary.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Database connectors and local-storage adapters have a clear extension contract and are the easiest place to start.
+
+## License
+
+[Apache-2.0](LICENSE)

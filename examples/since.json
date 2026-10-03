@@ -1,0 +1,28 @@
+{
+  // Start pull-only. Switch to "pull-push" once writes should flow back.
+  "mode": "pull",
+
+  "auth": {
+    "issuer": "https://auth.example.com",
+    "jwks": "https://auth.example.com/.well-known/jwks.json",
+    "scopeClaim": "scope"
+  },
+
+  "tables": {
+    "employees": {
+      "scopes": { "tenant_id": true, "site_id": true },
+      "exclude": ["password_hash", "internal_notes"],
+      "conflict": "reject"
+    },
+    "training_records": {
+      "scopeVia": { "employee_id": "employees" },
+      "conflict": "last-write-wins"
+    },
+    "shift_types": {
+      "scopes": { "tenant_id": true },
+      "writable": false
+    }
+  },
+
+  "journal": { "retentionHours": 72 }
+}

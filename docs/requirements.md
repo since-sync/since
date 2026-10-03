@@ -1,0 +1,284 @@
+# Since — Requirements and Scope
+
+Version 2 · 2026-10-03
+
+## Positioning
+
+A brownfield sync server for small teams: keep your server database, keep your client storage, add offline sync in an afternoon.
+
+Existing sync engines are built for new apps. They own the server dataset (a document store), the client database (a sync service, Zero, a query-sync engine), or push the write path onto the developer (a sync service, Electric). Since owns neither end. It reads your database's native change feed, delivers scoped changes over HTTP, and writes client changes back into your database with conflict detection.
+
+The product is a wrapper over features the databases already have: change feeds, scoping by column, signed tokens. Its value is that someone did the tedious part correctly once, in a single binary a two-person team can run.
+
+## Problem
+
+| Engine | Server data lives | Client storage | Write path | Scoping |
+| --- | --- | --- | --- | --- |
+| a document store's sync gateway | In a document store (second dataset) | an embedded document database | Built in | Developer-written sync function assigns channels |
+| a sync service | Your database | a sync service-owned SQLite | Developer implements upload to their own API | Developer-written sync rules |
+| a shape-stream engine | Your Postgres | Developer materializes a stream | Through your API | Developer-defined shapes |
+| Zero / a query-sync engine | Your database | Engine-owned client state | Developer-written server mutators | Developer-defined queries |
+| **Since** | **Your database** | **Yours, or a supported engine via adapter** | **Built in, with conflict detection** | **Scope columns declared once; grants in the JWT** |
+
+Two failures recur. Nobody owns the write path end to end, so conflict detection becomes the developer's problem and is usually left unsolved. And scoping is always developer-authored rules that drift from the data and must be maintained forever.
+
+## Goals
+
+1. Sync against an existing database using its native change feed; never require a migration.
+2. Deliver only the rows a user is scoped to, with scoping declared once as columns, not as rules.
+3. Write client changes back to the source database with correct conflict detection, owned by the server.
+4. Let clients keep their existing local storage; provide adapters for a short list of supported engines.
+5. Expose a three-call HTTP API (`check`, `pull`, `push`) that any client can implement without the SDK.
+6. Run as one static binary on an edge device or a heavy server with the same config.
+7. Hold no application data by default; everything the server stores is rebuildable from the customer's database.
+8. Be installable by a small team in an afternoon.
+
+## Non-goals
+
+- An ORM, query engine, replacement database, or client database.
+- An RBAC or policy engine. Since solves *containment* (which tenant and site), not *permission* (which fields, which actions).
+- Developer-written sync rules, sync queries, or channel-assignment functions as the primary path.
+- Understanding application entities. The engine knows tables, keys, operations, scopes, sequences, and hashes.
+- Cross-scope queries on the client. One token syncs one scope set, by design.
+- Watching or inspecting application data. The server reads rows only when a client asks for them.
+- a document store as a source database.
+
+## Core principles
+
+1. **The schema is the source of truth, and it lives in one place: theirs.** Scopes, keys, and foreign keys are read from the customer's catalog. Columns sync by default; the developer names exclusions.
+2. **The server owns sync metadata; the customer owns the dataset.** Journal, cursors, scope tags, and version hashes belong to the server. Application rows do not, unless a table explicitly opts into row caching.
+3. **Everything the server stores is rebuildable.** Drop the SQLite file, replay from the database, and the server is correct again.
+4. **Data-model blind, schema-aware.** Tables, primary keys, operations, scope columns, sequences, hashes — never entities or business meaning.
+5. **Nothing is written without proof of what the client saw.** Every push is a compare-and-set against the version the client last received.
+
+The test for any new feature: *would a small, tired team still get this running in an afternoon?*
+
+## Integration levels
+
+Two audiences, not a maturity ladder.
+
+**Level 1 — the API.** The server gives you changes and accepts mutations. Local persistence, local change capture, outbox, and conflict handling in the UI are the developer's. Any client in any language can implement it.
+
+**Level 2 — the SDK with a supported engine.** The SDK brings no database. The developer hands it their database handle, and an adapter does four things: apply a pull batch atomically into the existing schema, capture local changes, suppress echoes of applied pulls, and keep an outbox of pending pushes. Level 2 always ships with an explicit supported-engine list; an engine not on the list is Level 1, not a gap.
+
+Adapter constraints:
+
+- An adapter may install SQLite triggers into a local change-log table for capture (Room, Drift, GRDB, raw SQLite). Engines without triggers or row-level hooks require writes to go through the adapter, documented as such.
+- Adapters are small and community-contributable; the SDK core has no storage opinion.
+- Conflicts and rejections surface to the app as events; the adapter never drops a write silently.
+
+HTTP is the baseline transport. Server-Sent Events or long polling may be added later as a "changes available" hint; a client must always be able to sync with HTTP alone.
+
+## Authorization
+
+Authorization is a short list in the token and a short list of column names per table.
+
+**Scopes are columns.** For each synced table, the config names the columns that count as scope. All named columns must exist; the server fails at startup if one doesn't.
+
+```json
+"scopes": {
+  "employees":   { "tenant_id": true, "site_id": true },
+  "work_orders": { "tenant_id": true, "site_id": true },
+  "shift_types": { "tenant_id": true }
+}
+```
+
+**Grants are in the JWT.** The developer registers their issuer and signing keys and names one mandatory claim carrying a flat array of scope values, one value per dimension:
+
+```json
+"scope": ["tenant:42", "site:7"]
+```
+
+The token never carries more than one value per dimension. A token with 100 sites is a flaw in the customer's auth design and is rejected, not accommodated.
+
+**Matching rule (AND).** A row is delivered only if *every* scope column declared for its table has a value in the token and that value matches. A declared column with no entry in the token means the row is skipped. A table that declares only `tenant_id` matches on tenant and ignores site.
+
+**Join hop.** A table without a scope column of its own may reach one through a foreign key, at most one hop, declared in config. The connector resolves and caches it at capture time. Beyond one hop, the developer denormalizes the scope column.
+
+**Constraint on the schema, not the developer:** every synced table must either declare scope columns or declare a one-hop foreign-key path to a table that does. Anything else is global reference data or not syncable.
+
+**Scope changes.** A new token with a different scope set is treated as a new bootstrap for that set. Revocation latency equals token lifetime; use short-lived tokens with refresh.
+
+**Push side.** The scope columns of the incoming row and, for updates, of the existing row must both match the token. Everything else is enforced by the database's own constraints.
+
+**What this does not do.** Containment only. Field-level visibility, row-level permission within a scope, and action-level rights stay in the application. An optional JavaScript hook for adjusting scopes may ship later, off by default.
+
+## Configuration
+
+Five environment variables and one JSON file that fits on a screen.
+
+| Variable | Required | Default |
+| --- | --- | --- |
+| `SYNC_DB_TYPE` | yes | `postgres`, `mongodb`, `sqlserver`, `mysql` |
+| `SYNC_DB_HOST` | yes | — |
+| `SYNC_DB_NAME` | yes | — |
+| `SYNC_DB_USER` | yes | — |
+| `SYNC_DB_PASSWORD` | yes | — |
+| `SYNC_DB_PORT` | no | 5432 / 27017 / 1433 / 3306 |
+| `SYNC_DB_SCHEMA` | no | `public` / `dbo`; ignored for MongoDB |
+| `SYNC_DB_TLS` | no | `true` |
+| `DATABASE_URL` | alternative | a single connection string; discrete variables win if both are set |
+
+The JSON file holds references, never secrets: `${ENV_VAR}` and `file:///path` are resolved at startup. Works with Infisical, AWS Secrets Manager, Vault, and Kubernetes secrets through their injectors without a vendor SDK in the binary.
+
+```jsonc
+{
+  "mode": "pull",                          // "pull" | "pull-push"
+  "auth": {
+    "issuer": "https://auth.example.com",
+    "jwks": "https://auth.example.com/.well-known/jwks.json",
+    "scopeClaim": "scope"
+  },
+  "tables": {
+    "employees": {
+      "scopes": { "tenant_id": true, "site_id": true },
+      "exclude": ["password_hash", "internal_notes"],
+      "conflict": "reject"                   // "reject" | "last-write-wins"
+    },
+    "training_records": {
+      "scopeVia": { "employee_id": "employees" },
+      "conflict": "last-write-wins"
+    },
+    "shift_types": {
+      "scopes": { "tenant_id": true },
+      "writable": false
+    }
+  },
+  "journal": { "retentionHours": 72 }
+}
+```
+
+Rules:
+
+- All columns sync by default; `exclude` lists the few that don't. Scope columns cannot be excluded.
+- JSON with `//` comments accepted. A JSON Schema ships with the binary.
+- `mode` is top-level. Per-table `writable: false` covers reference tables that must never accept client writes.
+- No per-table performance knobs in v1.
+- Config is reloadable without restart; a reload re-runs startup validation.
+
+## Pull
+
+The journal holds metadata about what changed, never the rows. Rows are read from the customer's database only when a client asks.
+
+**Feed consumption runs always.** Postgres retains WAL for an unconsumed slot until the disk fills; Mongo's oplog is a rolling window. SQL Server Change Tracking is pull-based, but one model is used everywhere.
+
+**Journal entry.** `sequence`, `table`, `row_id`, `operation`, `scopes`, `hash`. No application data. Journal size is bounded by change rate × retention, never by table size. Rows that never changed within retention have no journal entry, and nothing on the pull or push path needs one.
+
+**The three calls**
+
+| Call | Client sends | Server returns |
+| --- | --- | --- |
+| `check` | cursor | `hasChanges`, latest sequence |
+| `pull` | cursor, batch limit | changes (rows fetched by id), deletes, next cursor |
+| `push` | cursor, mutations | per-mutation result: accepted, rejected (reason), conflict (current row + diff) |
+
+Cursors are opaque, resumable, and idempotent to repeat.
+
+**Incremental pull.** Read journal entries after the cursor matching the token's scopes; fetch those rows by primary key in batches; return them with hashes. Ten updates to one row coalesce into one fetch. A row deleted between capture and fetch becomes a delete.
+
+**Bootstrap (first sync).** A pull with no cursor:
+
+1. Note the current journal position **P** before reading any row.
+2. Run the scoped snapshot per table — `WHERE tenant_id = ? AND site_id = ? ORDER BY pk LIMIT n` — paginated by primary key. The client records the last key per table so an interrupted bootstrap resumes.
+3. Hand the client cursor **P** when every table is done.
+4. The client pulls from P. Changes during the snapshot are in the journal after P; duplicates are harmless; deletes arrive as delete entries.
+
+Bootstrap bypasses the journal entirely. Retention must exceed bootstrap duration. A client whose cursor has fallen off retention bootstraps again.
+
+**Why `WHERE` for bootstrap and `id` for incremental.** With an index on the scope columns, the scoped `WHERE` is one contiguous index range scan. Fetching the same million rows by id is a million random reads. Holding every key in the server's SQLite would not save the customer's database: delivering a bootstrap still means reading row data from it.
+
+**Per-table row cache (deferred).** A later switch stores full rows in the journal for a table, so pull and bootstrap never touch the database, at the cost of the server holding that table's recent rows. A footprint knob: edge runs metadata-only; heavy central servers may enable it on hot tables.
+
+**Freshness.** For Postgres and Mongo there is no timer; the journal lags the database by milliseconds. A change not yet journaled is delivered on the next pull, never missed. For SQL Server, poll on demand when `check` arrives and the last poll is older than a small threshold; default 1–2 s.
+
+## Push and conflicts
+
+The server owns compare-and-set, versioning, and per-table resolution.
+
+**A mutation** carries `mutationId`, `table`, `key`, `operation`, the changed fields only, and `baseVersion` — the hash of the row as the client last received it. Inserts carry `baseVersion: none`.
+
+**Order of checks**
+
+1. **Scope.** Incoming row's scope columns must match the token; for updates and deletes, the existing row's too.
+2. **Journal staleness check.** If the journal has entries for this key after the client's cursor, return a conflict before touching the database, carrying what the client missed.
+3. **Compare-and-set on the row.** Hash the current row and compare to `baseVersion` inside the transaction. For inserts, if a row exists, compare its hash to the hash of what the client sent: equal means the client's own retry; different means someone else created it.
+4. **Apply** inside a transaction; the database's constraints reject anything else.
+
+**Version without touching the schema.** The hash of the row at capture time is its version. No `updated_at`, no `version` column, no clocks.
+
+**Resolution policy: one switch per table.**
+
+| Policy | On conflict |
+| --- | --- |
+| `reject` (default) | Refuse; return the current row, the attempted change, and which fields differ |
+| `last-write-wins` | Apply anyway |
+
+Field-level merge (apply when server and client touched disjoint fields) is cheap later and deferred.
+
+**Deletes.** Deleting a row that changed since the client saw it is a conflict. Updating a deleted row is a rejection with `gone`.
+
+**Idempotency without a mutation ledger.** `mutationId` lives in a short-TTL in-memory map to the resulting sequence. Losing it on restart costs nothing; compare-and-set answers retries.
+
+**Echo.** Every accepted write re-enters through the change feed. The originating client's confirmation is seeing its change arrive in the journal.
+
+## Database support
+
+| Tier | Database | Mechanism | Cursor | Customer setup |
+| --- | --- | --- | --- | --- |
+| 1 | PostgreSQL | Logical replication (`pgoutput`) | LSN | `wal_level=logical`, a publication, a slot |
+| 1 | MongoDB | Change streams | Resume token | Replica set |
+| 2 | MySQL / MariaDB | Binlog, ROW format, GTIDs | GTID | Two server flags |
+| 2 | SQL Server | Change Tracking | Change version | `ALTER DATABASE … SET CHANGE_TRACKING = ON` |
+| Later | DynamoDB, CosmosDB, CockroachDB | Native feeds | — | — |
+| Skip | Oracle, SQLite-as-server, a document store | — | — | — |
+
+Each connector converts its native feed into the common journal entry, provides catalog introspection, executes scoped snapshot and fetch-by-id queries, and applies pushed writes inside a transaction. The engine contains no database-specific logic.
+
+## Server runtime
+
+One static Go binary, one SQLite file, one JSON config.
+
+**Go**: cross-compiles to a static binary, small resident memory, mature libraries for every Tier 1 and 2 feed.
+
+**SQLite** for the journal, in WAL mode, via a pure-Go driver so the binary stays static. The workload is small appends, range scans by scope and sequence, and point lookups by key. DuckDB was considered and rejected: columnar, single-writer, CGO, tuned for analytical scans this workload never issues.
+
+Everything is bounded by config: retention window, journal size cap, concurrent bootstraps, batch sizes. The storage interface exists from day one so a shared journal can replace SQLite when a customer needs more than one node.
+
+## Security
+
+- Secrets never in config; `${ENV_VAR}` and `file://` references only.
+- Never log a connection string.
+- TLS to the database and from clients by default.
+- Least-privilege database role, with the `CREATE ROLE` snippet per database in the docs.
+- JWT verification against the registered issuer and JWKS; identity comes only from the token.
+- Tokens with more than one value per scope dimension are rejected.
+- Request size limits, rate limits on `push`, a cap on concurrent bootstraps.
+- A row outside the token's scope is indistinguishable from a row that doesn't exist.
+
+## Operational behavior
+
+**Startup checks (catalog only)**
+
+- Every configured table and scope column exists; the primary key is known. Missing → fail.
+- Every `scopeVia` foreign key reaches a scoped table in one hop. Missing → fail.
+- No scope column is excluded. Violation → fail.
+- Scope columns are indexed. Missing → **warn, not fail**: one log line per table with the `CREATE INDEX` statement ready to paste.
+- The change feed is enabled on the database. Missing → fail with the enablement steps.
+
+**Retention.** Entries older than the window are deleted in batches. Default 72 hours.
+
+**Failure recovery.** Feed interruption resumes from the persisted position. Corrupt or deleted SQLite → rebuild from the feed, mark all cursors stale, clients bootstrap.
+
+**Observability.** Feed lag, journal size, pull/push throughput, conflict rate by table, bootstrap count and duration, active clients, oldest cursor age. Logs never include row data.
+
+## Open items
+
+- First Level 2 engine.
+- Scope-value type coercion against integer or UUID columns.
+- Canonical hash definition across connectors and SDK.
+- Scope-column changes on an existing row (parent moving tenants).
+- Schema drift handling on reload.
+- Large-scope bootstrap sizing on mobile.
+- Cursor format: single sequence or per-table vector.
+- Global reference tables: sync to everyone by default, or explicit `global: true`.
+- Postgres exported-snapshot bootstrap as strict mode.
