@@ -40,7 +40,7 @@ Postgres · MongoDB · MySQL · SQL Server                             SQLite ·
       "exclude": ["password_hash"]
     },
     "training_records": {
-      "scopeVia": { "employee_id": "employees" }
+      "scopeFk": { "employee_id": "employees" }
     }
   }
 }
@@ -52,7 +52,7 @@ export SYNC_DB_TYPE=postgres SYNC_DB_HOST=db.internal SYNC_DB_NAME=app \
 since serve --config since.json
 ```
 
-A client with a token carrying `["tenant:42", "site:7"]` then calls `check`, `pull`, and `push`. That's the whole public surface.
+A client with a token carrying `["tenant:42", "site:7"]` then calls `check`, `pull`, and `push`. That's the whole public surface. Every field is documented in [docs/configuration.md](docs/configuration.md); `since check-config` validates a file, and `since schema` prints the JSON Schema.
 
 ## Integration levels
 

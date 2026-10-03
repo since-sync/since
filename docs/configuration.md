@@ -1,0 +1,172 @@
+# Configuration
+
+Since reads its configuration from two places: the database connection from the environment, and everything else from one JSON file. The file holds no secrets. The reference below is normative; the JSON Schema printed by `since schema` enforces the same rules in an editor, and `since check-config` enforces them from the command line.
+
+## Database connection (environment)
+
+| Variable | Required | Default | Notes |
+| --- | --- | --- | --- |
+| `SYNC_DB_TYPE` | yes | — | `postgres`, `mongodb`, `mysql`, `sqlserver` |
+| `SYNC_DB_HOST` | yes | — | |
+| `SYNC_DB_NAME` | yes | — | Database name |
+| `SYNC_DB_USER` | yes | — | A least-privilege role |
+| `SYNC_DB_PASSWORD` | yes | — | |
+| `SYNC_DB_PORT` | no | 5432 / 27017 / 3306 / 1433 | By type |
+| `SYNC_DB_SCHEMA` | no | `public` / `dbo` | Postgres and SQL Server only; ignored elsewhere |
+| `SYNC_DB_TLS` | no | `true` | `true` or `false` |
+| `DATABASE_URL` | alternative | — | One connection URL instead of the above |
+
+`DATABASE_URL` accepts `postgres://`, `postgresql://`, `mongodb://`, `mongodb+srv://`, `mysql://`, `mariadb://`, `sqlserver://`, and `mssql://`. The database name comes from the path, or from a `database=` query parameter for SQL Server. A query parameter of `sslmode`, `ssl`, `tls`, or `encrypt` set to `disable` or `false` turns TLS off. Any other query parameters are passed through to the driver untouched.
+
+If both are set, every `SYNC_DB_*` variable that is present overrides the value parsed from `DATABASE_URL`. This lets a platform supply the URL while a secret store supplies the password.
+
+Since never logs a password or a raw connection URL.
+
+## The config file
+
+The file is JSON with `//` line comments allowed. Unknown fields are errors, so a typo cannot silently disable a table. Example:
+
+```jsonc
+{
+  "mode": "pull",                          // "pull" | "pull-push"
+  "auth": {
+    "issuer": "https://auth.example.com",
+    "jwks": "https://auth.example.com/.well-known/jwks.json",
+    "scopeClaim": "scope"
+  },
+  "tables": {
+    "employees": {
+      "scopes": { "tenant_id": true, "site_id": true },
+      "exclude": ["password_hash", "internal_notes"],
+      "conflict": {
+        "default": "server-wins",
+        "fields": { "notes": "append", "quantity": "max" }
+      }
+    },
+    "training_records": {
+      "scopeFk": { "employee_id": "employees" },
+      "conflict": "last-write-wins"
+    },
+    "shift_types": {
+      "scopes": { "tenant_id": true },
+      "writable": false
+    }
+  },
+  "journal": { "retentionHours": 72 }
+}
+```
+
+### Secret references
+
+String values may reference the environment and the filesystem. References are resolved once, when the file is loaded.
+
+| Form | Meaning |
+| --- | --- |
+| `${NAME}` | Replaced by the environment variable `NAME`. An unset variable is an error. Several references may appear in one value. |
+| `file://path` | The whole value is replaced by the contents of `path`, with trailing whitespace removed. Relative paths resolve against the directory of the config file, so a deployment can move as a unit. `${NAME}` inside the path is expanded first. |
+
+This works with Kubernetes secrets, Vault Agent, Infisical, and AWS Secrets Manager through their file or environment injectors, without a vendor SDK in the binary.
+
+### Top level
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `mode` | `"pull"` or `"pull-push"` | `"pull"` | `pull` delivers changes and rejects every push. `pull-push` also accepts client writes on writable tables. |
+| `auth` | object | required | How client tokens are verified. |
+| `tables` | object | required, at least one | The synced tables, by name. |
+| `journal` | object | `{}` | Bounds on the change journal. |
+
+### `auth`
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `issuer` | http(s) URL | required | The expected `iss` claim. |
+| `jwks` | http(s) URL or JSON | required | Where to fetch the issuer's signing keys. A value that starts with `{` is taken as the key set itself, which is how a `file://` reference to a JWKS document is used. |
+| `scopeClaim` | string | `"scope"` | The claim carrying the scope array, for example `["tenant:42", "site:7"]`. At most one value per dimension. |
+
+### `tables.<name>`
+
+Each table reaches scope one of two ways: it has scope columns of its own (`scopes`), or it points at a table that does through a foreign key (`scopeFk`). Exactly one is set.
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `scopes` | object of `column: true` | — | The columns that count as scope. A row is delivered only when every listed column matches the token. A table that lists only `tenant_id` matches on tenant and ignores site. |
+| `scopeFk` | one entry `{ column: table }` | — | Reach scope through a foreign key, one hop: the column on this table and the configured table it points at, for example `{ "employee_id": "employees" }`. The target must declare `scopes` itself. The file states the relationship so it reads on its own; the catalog check then confirms the database agrees. |
+| `exclude` | array of column names | `[]` | Columns never delivered. All other columns sync. Scope columns, the `scopeFk` column, and the primary key cannot be excluded. |
+| `conflict` | policy object or shorthand | `"server-wins"` | How a push that collides with a newer server change is resolved, field by field. See [Conflict policy](#conflict-policy). Only consulted in `pull-push` mode. |
+| `writable` | boolean | `true` | `false` marks reference data that never accepts client writes, whatever the mode. |
+
+The `scopeFk` column carries the row's scope, so clients cannot change it on update; moving a child row to a parent in another site is a server-side operation.
+
+### Conflict policy
+
+A push always says which version of the row the client last saw. If the row has not changed since, the push applies. If it has, the server merges: fields only the client changed are written, and fields both sides changed are resolved by rule. No client value is dropped without being returned in the push response. The full behavior is in [protocol/push.md](protocol/push.md).
+
+```jsonc
+"conflict": {
+  "default": "server-wins",
+  "fields": { "notes": "append", "quantity": "max", "status": "reject" },
+  "onDelete": "delete-wins"
+}
+```
+
+| Rule | Behavior | Column types |
+| --- | --- | --- |
+| `server-wins` | Keep the current value; report the client's in the response. **Default.** | any |
+| `client-wins` | Write the client's value. | any |
+| `append` | Current value, a separator, then the client's. `{ "append": { "sep": " | " } }` sets the separator; default newline. | string |
+| `max` / `min` | Keep the greater / lesser. | number, timestamp |
+| `sum` | Current plus the client's delta from its base. | number |
+| `reject` | Write nothing from this push; return both versions and the differing fields to the client. | any |
+
+`onDelete` is `delete-wins` (default: a delete against a changed row still deletes) or `update-wins` (the row survives and the client gets a conflict).
+
+Shorthands: `"conflict": "reject"` means every colliding field rejects; `"conflict": "last-write-wins"` means every colliding field is `client-wins`. A rule that does not fit the column's type is a configuration error.
+
+### `journal`
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `retentionHours` | positive integer | `72` | How long journal entries are kept. Must exceed the longest bootstrap; a client whose cursor falls off retention bootstraps again. |
+
+## Validation
+
+Validation has two layers, and a configuration is valid only when both pass. The first needs no database and catches typos and broken references instantly. The second connects and confirms that everything the file names is true of the database.
+
+**Layer 1 — the file against itself.** Runs on every load.
+
+- the file parses, with line and column on a syntax error;
+- every field is known, with a suggestion for likely typos;
+- every `${NAME}` and `file://` reference resolves;
+- `mode`, `conflict` rules, and the auth URLs have valid values;
+- every table has exactly one of `scopes` and `scopeFk`;
+- every `scopeFk` target is a configured table that declares `scopes` (one hop);
+- no scope column or `scopeFk` column is excluded;
+- conflict rules match what is known of the column from the file (a `sum` on a column also listed in `exclude` is an error);
+- `retentionHours` is positive;
+- the database connection is complete and the type is supported.
+
+**Layer 2 — the file against the catalog.** Connects with the configured role and reads metadata only; it never reads rows.
+
+- every configured table exists in the schema and has a primary key;
+- every `scopes` column and every `exclude` column exists (a misspelled exclusion would otherwise leak the column forever);
+- every `scopeFk` column exists and, where the database declares foreign keys, its constraint points at the configured target table (a mismatch is an error; a schema with no declared foreign keys passes on the file's word);
+- conflict rules match the column's actual type (`append` on an integer is an error);
+- the change feed is enabled and readable by the role: `wal_level=logical` plus a publication on Postgres, a replica set on MongoDB, `CHANGE_TRACKING` on SQL Server, row-format binlog on MySQL;
+- in `pull-push` mode the role can write to every writable table.
+
+Layer 2 also produces warnings, which never block: a scope column or `scopeFk` column without an index, reported with the `CREATE INDEX` statement for that database ready to paste.
+
+All problems from both layers are reported together, each with the path to the field that caused it.
+
+**Where it runs**
+
+| Command | Layer 1 | Layer 2 |
+| --- | --- | --- |
+| `since check-config` | yes | yes once the first connector lands; `--offline` will skip it for CI without database access |
+| `since serve` at startup | yes | yes; the server refuses to start on any failure |
+| `since serve` on reload | yes | yes; on any failure the running configuration stays in effect and the problems are logged |
+
+## Reloading
+
+Loading is a pure function of the file, the environment, the filesystem, and the catalog. A reload reads the file again and runs both validation layers before the new configuration takes effect. A running server never degrades because someone edited the file: a bad reload is rejected and the previous configuration keeps serving.

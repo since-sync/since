@@ -12,10 +12,15 @@
     "employees": {
       "scopes": { "tenant_id": true, "site_id": true },
       "exclude": ["password_hash", "internal_notes"],
-      "conflict": "reject"
+      // Fields both sides changed: keep the server's, except notes append.
+      "conflict": {
+        "default": "server-wins",
+        "fields": { "notes": "append" }
+      }
     },
     "training_records": {
-      "scopeVia": { "employee_id": "employees" },
+      // No scope columns of its own: follows the foreign key to employees.
+      "scopeFk": { "employee_id": "employees" },
       "conflict": "last-write-wins"
     },
     "shift_types": {

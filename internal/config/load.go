@@ -1,0 +1,337 @@
+package config
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+)
+
+// Resolver supplies the environment and filesystem used to resolve
+// ${ENV_VAR} and file:// references. A nil field falls back to the OS.
+type Resolver struct {
+	LookupEnv func(key string) (string, bool)
+	ReadFile  func(name string) ([]byte, error)
+	// BaseDir is the directory relative file:// paths resolve against:
+	// the config file's own directory under Load.
+	BaseDir string
+}
+
+func (r Resolver) lookupEnv(key string) (string, bool) {
+	if r.LookupEnv == nil {
+		return os.LookupEnv(key)
+	}
+	return r.LookupEnv(key)
+}
+
+func (r Resolver) readFile(name string) ([]byte, error) {
+	if r.ReadFile == nil {
+		return os.ReadFile(name)
+	}
+	return r.ReadFile(name)
+}
+
+// Load reads the config file at path, resolves references against the
+// process environment and filesystem, applies defaults, and validates.
+func Load(path string) (*Config, error) {
+	src, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := Parse(src, Resolver{BaseDir: filepath.Dir(path)})
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return cfg, nil
+}
+
+// Parse is Load for an in-memory document. The pipeline is: strip //
+// comments, decode, reject unknown fields, resolve ${ENV_VAR} and file://
+// references in string values, apply defaults, validate.
+func Parse(src []byte, r Resolver) (*Config, error) {
+	clean := stripComments(src)
+
+	var tree any
+	dec := json.NewDecoder(bytes.NewReader(clean))
+	dec.UseNumber()
+	if err := dec.Decode(&tree); err != nil {
+		return nil, positionError(clean, err)
+	}
+	if err := dec.Decode(new(any)); !errors.Is(err, io.EOF) {
+		return nil, errors.New("unexpected content after the top-level object")
+	}
+	root, ok := tree.(map[string]any)
+	if !ok {
+		return nil, errors.New("the top level must be a JSON object")
+	}
+
+	if err := checkShape(root); err != nil {
+		return nil, err
+	}
+	if err := resolveRefs(root, "", r); err != nil {
+		return nil, err
+	}
+
+	buf, err := json.Marshal(root)
+	if err != nil {
+		return nil, err
+	}
+	var cfg Config
+	strict := json.NewDecoder(bytes.NewReader(buf))
+	strict.DisallowUnknownFields()
+	if err := strict.Decode(&cfg); err != nil {
+		return nil, typeError(err)
+	}
+
+	cfg.applyDefaults()
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
+// stripComments blanks out // line comments outside of strings. Comment
+// bytes become spaces so byte offsets, and therefore error positions, are
+// unchanged.
+func stripComments(src []byte) []byte {
+	out := bytes.Clone(src)
+	inString, escaped := false, false
+	for i := 0; i < len(out); i++ {
+		c := out[i]
+		if inString {
+			switch {
+			case escaped:
+				escaped = false
+			case c == '\\':
+				escaped = true
+			case c == '"':
+				inString = false
+			}
+			continue
+		}
+		switch {
+		case c == '"':
+			inString = true
+		case c == '/' && i+1 < len(out) && out[i+1] == '/':
+			for i < len(out) && out[i] != '\n' {
+				out[i] = ' '
+				i++
+			}
+		}
+	}
+	return out
+}
+
+func positionError(src []byte, err error) error {
+	var se *json.SyntaxError
+	if !errors.As(err, &se) {
+		return err
+	}
+	off := min(se.Offset, int64(len(src)))
+	line := 1 + bytes.Count(src[:off], []byte{'\n'})
+	col := int(off) - bytes.LastIndexByte(src[:off], '\n')
+	return fmt.Errorf("line %d, column %d: %s", line, col, se.Error())
+}
+
+// typeError rewrites encoding/json's type mismatch into the file's own terms.
+func typeError(err error) error {
+	var ute *json.UnmarshalTypeError
+	if !errors.As(err, &ute) {
+		return &ValidationError{Problems: []string{err.Error()}}
+	}
+	return &ValidationError{Problems: []string{
+		fmt.Sprintf("%s: expected %s, got %s", ute.Field, ute.Type, ute.Value),
+	}}
+}
+
+// Known field names per object. Unknown fields are reported with their path
+// and a suggestion, which encoding/json alone cannot do.
+var (
+	rootKeys     = []string{"mode", "auth", "tables", "journal"}
+	authKeys     = []string{"issuer", "jwks", "scopeClaim"}
+	journalKeys  = []string{"retentionHours"}
+	tableKeys    = []string{"scopes", "scopeFk", "exclude", "conflict", "writable"}
+	conflictKeys = []string{"default", "fields", "onDelete"}
+)
+
+func checkShape(root map[string]any) error {
+	var v ValidationError
+	v.unknownFields("", root, rootKeys)
+	if a, ok := root["auth"].(map[string]any); ok {
+		v.unknownFields("auth", a, authKeys)
+	}
+	if j, ok := root["journal"].(map[string]any); ok {
+		v.unknownFields("journal", j, journalKeys)
+	}
+	if ts, ok := root["tables"].(map[string]any); ok {
+		for _, name := range sortedKeys(ts) {
+			if t, ok := ts[name].(map[string]any); ok {
+				v.unknownFields("tables."+name, t, tableKeys)
+				if cf, ok := t["conflict"].(map[string]any); ok {
+					v.unknownFields("tables."+name+".conflict", cf, conflictKeys)
+				}
+			}
+		}
+	}
+	return v.orNil()
+}
+
+func (v *ValidationError) unknownFields(path string, obj map[string]any, known []string) {
+	for _, k := range sortedKeys(obj) {
+		if contains(known, k) {
+			continue
+		}
+		msg := fmt.Sprintf("unknown field %q", k)
+		if path != "" {
+			msg = path + ": " + msg
+		}
+		if want, ok := suggest(k, known); ok {
+			msg += fmt.Sprintf(" (did you mean %q?)", want)
+		}
+		v.add(msg)
+	}
+}
+
+// suggest returns the known key closest to k when it is close enough to be
+// a likely typo. Case and word separators are ignored, then one edit is
+// allowed, or two for longer names.
+func suggest(k string, known []string) (string, bool) {
+	fk := fold(k)
+	best, bestDist := "", 3
+	for _, want := range known {
+		fw := fold(want)
+		limit := 1
+		if len(fw) >= 6 {
+			limit = 2
+		}
+		if d := editDistance(fk, fw); d <= limit && d < bestDist {
+			best, bestDist = want, d
+		}
+	}
+	return best, best != ""
+}
+
+// fold normalizes a key for typo matching: case and word separators are ignored.
+func fold(s string) string {
+	s = strings.ToLower(s)
+	return strings.NewReplacer("_", "", "-", "").Replace(s)
+}
+
+// editDistance is the Levenshtein distance between two ASCII-ish strings.
+func editDistance(a, b string) int {
+	prev := make([]int, len(b)+1)
+	cur := make([]int, len(b)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(a); i++ {
+		cur[0] = i
+		for j := 1; j <= len(b); j++ {
+			cost := 1
+			if a[i-1] == b[j-1] {
+				cost = 0
+			}
+			cur[j] = min(prev[j]+1, cur[j-1]+1, prev[j-1]+cost)
+		}
+		prev, cur = cur, prev
+	}
+	return prev[len(b)]
+}
+
+var envRef = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
+
+// resolveRefs walks every string value in the tree, expanding ${ENV_VAR}
+// and then replacing a value that starts with file:// by the trimmed
+// contents of that file. Object keys are never resolved.
+func resolveRefs(node any, path string, r Resolver) error {
+	switch n := node.(type) {
+	case map[string]any:
+		for _, k := range sortedKeys(n) {
+			child := n[k]
+			childPath := k
+			if path != "" {
+				childPath = path + "." + k
+			}
+			if s, ok := child.(string); ok {
+				resolved, err := resolveString(s, childPath, r)
+				if err != nil {
+					return err
+				}
+				n[k] = resolved
+				continue
+			}
+			if err := resolveRefs(child, childPath, r); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for i, child := range n {
+			childPath := fmt.Sprintf("%s[%d]", path, i)
+			if s, ok := child.(string); ok {
+				resolved, err := resolveString(s, childPath, r)
+				if err != nil {
+					return err
+				}
+				n[i] = resolved
+				continue
+			}
+			if err := resolveRefs(child, childPath, r); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func resolveString(s, path string, r Resolver) (string, error) {
+	var missing string
+	s = envRef.ReplaceAllStringFunc(s, func(m string) string {
+		name := m[2 : len(m)-1]
+		v, ok := r.lookupEnv(name)
+		if !ok {
+			if missing == "" {
+				missing = name
+			}
+			return m
+		}
+		return v
+	})
+	if missing != "" {
+		return "", fmt.Errorf("%s: environment variable %s is not set", path, missing)
+	}
+	if name, ok := strings.CutPrefix(s, "file://"); ok {
+		if !filepath.IsAbs(name) && r.BaseDir != "" {
+			name = filepath.Join(r.BaseDir, name)
+		}
+		b, err := r.readFile(name)
+		if err != nil {
+			return "", fmt.Errorf("%s: %w", path, err)
+		}
+		return strings.TrimRight(string(b), " \t\r\n"), nil
+	}
+	return s, nil
+}
+
+func sortedKeys(m map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func contains(list []string, s string) bool {
+	for _, x := range list {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}

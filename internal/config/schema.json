@@ -1,0 +1,209 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Since configuration",
+  "description": "The since.json config file. The database connection is not here; it comes from SYNC_DB_* or DATABASE_URL in the environment. String values may contain ${ENV_VAR} references, and a value starting with file:// is replaced by the file's contents. Line comments (//) are allowed.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "auth",
+    "tables"
+  ],
+  "properties": {
+    "mode": {
+      "description": "Which direction changes flow. \"pull\" delivers changes and rejects every push; \"pull-push\" also accepts client writes on writable tables.",
+      "type": "string",
+      "enum": [
+        "pull",
+        "pull-push"
+      ],
+      "default": "pull"
+    },
+    "auth": {
+      "description": "How client JWTs are verified and where their scopes are read from.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "issuer",
+        "jwks"
+      ],
+      "properties": {
+        "issuer": {
+          "description": "Expected \"iss\" claim; an http(s) URL.",
+          "type": "string",
+          "format": "uri"
+        },
+        "jwks": {
+          "description": "URL of the issuer's JSON Web Key Set, or the key set itself as a JSON document (typically via a file:// reference).",
+          "type": "string"
+        },
+        "scopeClaim": {
+          "description": "Claim carrying the flat scope array, e.g. [\"tenant:42\", \"site:7\"]. At most one value per dimension.",
+          "type": "string",
+          "minLength": 1,
+          "default": "scope"
+        }
+      }
+    },
+    "tables": {
+      "description": "Every synced table, by name. Each declares either scope columns or a one-hop foreign key to a table that does.",
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "minLength": 1
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/table"
+      }
+    },
+    "journal": {
+      "description": "Bounds on the server's change journal.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "retentionHours": {
+          "description": "How long journal entries are kept. Must exceed the longest bootstrap.",
+          "type": "integer",
+          "minimum": 1,
+          "default": 72
+        }
+      }
+    }
+  },
+  "$defs": {
+    "table": {
+      "type": "object",
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "required": [
+            "scopes"
+          ]
+        },
+        {
+          "required": [
+            "scopeFk"
+          ]
+        }
+      ],
+      "properties": {
+        "scopes": {
+          "description": "Columns that count as scope for this table. A row is delivered only when every listed column matches the token.",
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+            "minLength": 1
+          },
+          "additionalProperties": {
+            "const": true
+          }
+        },
+        "scopeFk": {
+          "description": "Reach scope through one foreign key, stated in full: the column on this table mapped to the configured table it points at, e.g. {\"employee_id\": \"employees\"}. That table must declare scopes itself (one hop at most).",
+          "type": "object",
+          "minProperties": 1,
+          "maxProperties": 1,
+          "propertyNames": {
+            "minLength": 1
+          },
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "exclude": {
+          "description": "Columns never delivered to clients. Scope columns, the scopeFk column, and the primary key cannot be excluded.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "conflict": {
+          "description": "How a push that collides with a newer server change is resolved, field by field. Fields only the client changed are always written. An object, or the shorthand \"reject\" (every colliding field rejects) or \"last-write-wins\" (every colliding field is client-wins).",
+          "oneOf": [
+            {
+              "type": "string",
+              "enum": [
+                "reject",
+                "last-write-wins"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "default": {
+                  "description": "Rule for any colliding field without an entry in fields.",
+                  "$ref": "#/$defs/rule",
+                  "default": "server-wins"
+                },
+                "fields": {
+                  "description": "Rule per column.",
+                  "type": "object",
+                  "propertyNames": {
+                    "minLength": 1
+                  },
+                  "additionalProperties": {
+                    "$ref": "#/$defs/fieldRule"
+                  }
+                },
+                "onDelete": {
+                  "description": "A delete against a row that changed since the client saw it: delete-wins deletes anyway; update-wins keeps the row and returns a conflict.",
+                  "type": "string",
+                  "enum": [
+                    "delete-wins",
+                    "update-wins"
+                  ],
+                  "default": "delete-wins"
+                }
+              }
+            }
+          ]
+        },
+        "writable": {
+          "description": "Set false for reference tables that must never accept client writes.",
+          "type": "boolean",
+          "default": true
+        }
+      }
+    },
+    "rule": {
+      "type": "string",
+      "enum": [
+        "server-wins",
+        "client-wins",
+        "append",
+        "max",
+        "min",
+        "sum",
+        "reject"
+      ],
+      "description": "server-wins: keep the current value and report the client's. client-wins: write the client's. append: current + separator + client (strings). max/min: keep the greater/lesser (numbers, timestamps). sum: current + the client's delta from its base (numbers). reject: write nothing from the push and return a conflict."
+    },
+    "fieldRule": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/rule"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "maxProperties": 1,
+          "properties": {
+            "append": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "sep": {
+                  "type": "string",
+                  "description": "Separator between the current and the client's value. Default newline."
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}
