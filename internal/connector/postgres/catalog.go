@@ -79,6 +79,9 @@ func Open(ctx context.Context, d *config.Database, cfg *config.Config) (*Catalog
 // Close releases the connection.
 func (c *Catalog) Close() error { return c.db.Close() }
 
+// Tables returns every introspected table, for the engine.
+func (c *Catalog) Tables() map[string]config.TableInfo { return c.tables }
+
 // Table implements config.Catalog.
 func (c *Catalog) Table(name string) (config.TableInfo, bool) {
 	t, ok := c.tables[name]

@@ -3,16 +3,26 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"log/slog"
+	"net/http"
 	"os"
+	"os/signal"
 	"runtime"
 	"sort"
 	"strings"
+	"syscall"
+	"time"
 
+	"github.com/since-sync/since/internal/api"
+	"github.com/since-sync/since/internal/auth"
 	"github.com/since-sync/since/internal/config"
 	"github.com/since-sync/since/internal/connector/mongodb"
 	"github.com/since-sync/since/internal/connector/postgres"
+	"github.com/since-sync/since/internal/engine"
+	"github.com/since-sync/since/internal/journal"
 )
 
 // Set at build time via -ldflags "-X main.version=...".
@@ -71,9 +81,97 @@ func serve(args []string) {
 	if _, ok := validateCatalog(cfg, db, true); !ok {
 		os.Exit(1)
 	}
-	fmt.Fprintf(os.Stderr, "since: serve is not implemented yet (mode=%s tables=%d db=%s listen=%s)\n",
-		cfg.Mode, len(cfg.Tables), db.Type, *listen)
-	os.Exit(1)
+	if err := run(cfg, db, *listen); err != nil {
+		fmt.Fprintf(os.Stderr, "since: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+// run serves check, pull and push. The change feed consumer is not wired
+// yet: bootstrap and push work end to end, and incremental pull delivers
+// whatever the journal holds.
+func run(cfg *config.Config, db *config.Database, listen string) error {
+	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if db.Type != config.Postgres {
+		return fmt.Errorf("serve supports postgres today; %s is catalog-only", db.Type)
+	}
+	cat, err := postgres.Open(ctx, db, cfg)
+	if err != nil {
+		return err
+	}
+	defer cat.Close()
+	reader := postgres.NewReader(cat, cfg)
+
+	store, err := journal.OpenSQLite(cfg.Journal.Path)
+	if err != nil {
+		return fmt.Errorf("journal: %w", err)
+	}
+	defer store.Close()
+
+	keys, err := auth.KeysFromConfig(cfg.Auth.JWKS)
+	if err != nil {
+		return err
+	}
+	if remote, ok := keys.(*auth.Remote); ok {
+		if err := remote.Prime(ctx); err != nil {
+			return err
+		}
+	}
+	var cipherKey []byte
+	if cfg.Auth.ScopeCipher != nil {
+		if cipherKey, err = cfg.Auth.ScopeCipher.KeyBytes(); err != nil {
+			return err
+		}
+	}
+	verifier, err := auth.New(cfg.Auth.Issuer, cfg.Auth.ScopeClaim, keys, cipherKey)
+	if err != nil {
+		return err
+	}
+
+	puller := engine.NewPuller(cfg, cat.Tables(), reader, store)
+	var pusher *engine.Pusher
+	if cfg.PushEnabled() {
+		pusher = engine.NewPusher(cfg, cat.Tables(), reader, reader, store)
+	}
+	srv := &http.Server{
+		Addr:              listen,
+		Handler:           api.New(cfg, verifier, puller, pusher, log).Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	// Retention.
+	go func() {
+		t := time.NewTicker(10 * time.Minute)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if n, err := store.Prune(ctx, time.Now().Add(-cfg.Journal.Retention())); err != nil {
+					log.Warn("prune failed", "err", err)
+				} else if n > 0 {
+					log.Info("pruned journal", "entries", n)
+				}
+			}
+		}
+	}()
+
+	go func() {
+		<-ctx.Done()
+		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		srv.Shutdown(shutdown)
+	}()
+	log.Info("since listening", "addr", listen, "mode", cfg.Mode, "tables", len(cfg.Tables), "journal", cfg.Journal.Path, "db", db.String())
+	log.Warn("change feed consumer is not wired yet; incremental pull delivers only what the journal holds")
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
 }
 
 func checkConfig(args []string) {

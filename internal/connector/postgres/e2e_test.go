@@ -1,0 +1,239 @@
+package postgres
+
+import (
+	"bytes"
+	"context"
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/since-sync/since/internal/api"
+	"github.com/since-sync/since/internal/auth"
+	"github.com/since-sync/since/internal/engine"
+	"github.com/since-sync/since/internal/journal"
+)
+
+// End to end over HTTP: tokens, bootstrap, incremental pull from journal
+// entries, and a push round-trip, against the real database.
+
+type e2e struct {
+	t      *testing.T
+	srv    *httptest.Server
+	key    *rsa.PrivateKey
+	store  *journal.SQLite
+	reader *Reader
+}
+
+func newE2E(t *testing.T) *e2e {
+	t.Helper()
+	dbc := testDB(t)
+	cfg := testConfig(t, pushCfg)
+	cat, err := Open(context.Background(), dbc, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cat.Close() })
+	store, err := journal.OpenSQLite(filepath.Join(t.TempDir(), "j.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+
+	key, _ := rsa.GenerateKey(rand.Reader, 2048)
+	enc := func(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
+	jwks, _ := json.Marshal(map[string]any{"keys": []any{map[string]any{
+		"kty": "RSA", "kid": "k1", "use": "sig", "n": enc(key.N.Bytes()), "e": enc(big.NewInt(int64(key.E)).Bytes())}}})
+	keys, _ := auth.ParseJWKS(jwks)
+	verifier, _ := auth.New("https://auth.example.com", "scope", keys, nil)
+
+	r := NewReader(cat, cfg)
+	puller := engine.NewPuller(cfg, cat.tables, r, store)
+	pusher := engine.NewPusher(cfg, cat.tables, r, r, store)
+	s := api.New(cfg, verifier, puller, pusher, nil)
+	srv := httptest.NewServer(s.Handler())
+	t.Cleanup(srv.Close)
+	return &e2e{t: t, srv: srv, key: key, store: store, reader: r}
+}
+
+func (e *e2e) token(scopes ...string) string {
+	h, _ := json.Marshal(map[string]string{"alg": "RS256", "kid": "k1"})
+	p, _ := json.Marshal(map[string]any{"iss": "https://auth.example.com", "sub": "ana", "exp": time.Now().Add(time.Hour).Unix(), "scope": scopes})
+	enc := base64.RawURLEncoding.EncodeToString
+	signed := enc(h) + "." + enc(p)
+	d := sha256.Sum256([]byte(signed))
+	sig, _ := rsa.SignPKCS1v15(rand.Reader, e.key, crypto.SHA256, d[:])
+	return signed + "." + enc(sig)
+}
+
+func (e *e2e) do(method, path, token string, body any) (int, map[string]any) {
+	e.t.Helper()
+	var buf bytes.Buffer
+	if body != nil {
+		json.NewEncoder(&buf).Encode(body)
+	}
+	req, _ := http.NewRequest(method, e.srv.URL+path, &buf)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out map[string]any
+	dec := json.NewDecoder(resp.Body)
+	dec.UseNumber()
+	dec.Decode(&out)
+	return resp.StatusCode, out
+}
+
+func TestE2EAuth(t *testing.T) {
+	e := newE2E(t)
+	if code, _ := e.do("GET", "/v1/sync/check", "", nil); code != 401 {
+		t.Errorf("no token: %d", code)
+	}
+	if code, _ := e.do("GET", "/v1/sync/check", "not.a.token", nil); code != 401 {
+		t.Errorf("bad token: %d", code)
+	}
+	if code, body := e.do("GET", "/v1/sync/check", e.token("site_id:7", "site_id:8", "tenant_id:42"), nil); code != 401 {
+		t.Errorf("two sites in one token: %d %v", code, body)
+	}
+	if code, _ := e.do("GET", "/v1/sync/check", e.token("tenant_id:42", "site_id:7"), nil); code != 200 {
+		t.Errorf("good token: %d", code)
+	}
+}
+
+func TestE2EBootstrapThenIncremental(t *testing.T) {
+	e := newE2E(t)
+	tok := e.token("tenant_id:42", "site_id:7")
+
+	// Bootstrap in pages of 2 until the cursor goes steady.
+	cursor := ""
+	var all []map[string]any
+	pages := 0
+	for {
+		code, body := e.do("GET", "/v1/sync/pull?limit=2&cursor="+cursor, tok, nil)
+		if code != 200 {
+			t.Fatalf("pull: %d %v", code, body)
+		}
+		pages++
+		for _, c := range body["changes"].([]any) {
+			all = append(all, c.(map[string]any))
+		}
+		cursor = body["cursor"].(string)
+		if body["more"] != true {
+			if body["bootstrap"] != true {
+				t.Errorf("last bootstrap page should still say bootstrap=true: %v", body)
+			}
+			break
+		}
+	}
+	// Site 7 of tenant 42: employees 1,2; their training records 1,2; shift types 1,2.
+	if len(all) != 6 || pages < 3 {
+		t.Fatalf("bootstrap delivered %d rows in %d pages", len(all), pages)
+	}
+	tables := map[string]int{}
+	for _, c := range all {
+		tables[c["table"].(string)]++
+		if c["op"] != "upsert" || c["version"] == nil || c["row"] == nil {
+			t.Errorf("bad change %v", c)
+		}
+		if row := c["row"].(map[string]any); row["password_hash"] != nil {
+			t.Error("excluded column delivered")
+		}
+	}
+	if tables["employees"] != 2 || tables["training_records"] != 2 || tables["shift_types"] != 2 {
+		t.Errorf("tables = %v", tables)
+	}
+	if cursor != "c:0" {
+		t.Errorf("steady cursor after bootstrap on an empty journal = %q", cursor)
+	}
+
+	// Nothing has changed: check says no, pull is empty.
+	if _, body := e.do("GET", "/v1/sync/check?cursor="+cursor, tok, nil); body["hasChanges"] != false {
+		t.Errorf("check on quiet journal = %v", body)
+	}
+
+	// Simulate the feed: two changes, one at site 7, one at site 8.
+	e.store.Append(context.Background(), []journal.Entry{
+		{Table: "employees", Key: "1", Op: journal.Update, Scopes: []string{"site_id:7", "tenant_id:42"}, Version: "h:x"},
+		{Table: "employees", Key: "3", Op: journal.Update, Scopes: []string{"site_id:8", "tenant_id:42"}, Version: "h:y"},
+		{Table: "employees", Key: "2", Op: journal.Delete, Scopes: []string{"site_id:7", "tenant_id:42"}},
+	}, journal.Position{Connector: "test", Pos: "p1"})
+
+	if _, body := e.do("GET", "/v1/sync/check?cursor="+cursor, tok, nil); body["hasChanges"] != true {
+		t.Errorf("check after append = %v", body)
+	}
+	code, body := e.do("GET", "/v1/sync/pull?cursor="+cursor, tok, nil)
+	if code != 200 {
+		t.Fatalf("incremental pull: %d %v", code, body)
+	}
+	changes := body["changes"].([]any)
+	if len(changes) != 2 {
+		t.Fatalf("site 7 should see 2 changes, got %v", changes)
+	}
+	up := changes[0].(map[string]any)
+	del := changes[1].(map[string]any)
+	if up["op"] != "upsert" || up["key"].(map[string]any)["id"] != "1" || up["row"].(map[string]any)["first_name"] != "Ana" {
+		t.Errorf("upsert = %v", up)
+	}
+	if del["op"] != "delete" || del["key"].(map[string]any)["id"] != "2" {
+		t.Errorf("delete = %v", del)
+	}
+	if body["cursor"] != "c:3" || body["more"] != false {
+		t.Errorf("cursor/more = %v %v", body["cursor"], body["more"])
+	}
+
+	// A bad cursor is 400; a cursor from another server too.
+	if code, _ := e.do("GET", "/v1/sync/pull?cursor=zzz", tok, nil); code != 400 {
+		t.Errorf("bad cursor: %d", code)
+	}
+}
+
+func TestE2EPushRoundTrip(t *testing.T) {
+	e := newE2E(t)
+	tok := e.token("tenant_id:42", "site_id:7")
+	rows, _ := e.reader.Fetch(context.Background(), "employees", []string{"1"})
+	base := rows[0].Version
+	origTitle := rows[0].Values["title"]
+
+	code, body := e.do("POST", "/v1/sync/push", tok, map[string]any{
+		"cursor": "c:0",
+		"mutations": []any{map[string]any{
+			"id": "e2e-1", "table": "employees", "op": "update", "key": map[string]any{"id": 1},
+			"base": base, "set": map[string]any{"title": "Supervisor"}, "prev": map[string]any{"title": origTitle},
+		}},
+	})
+	defer e.reader.db.Exec(`UPDATE employees SET title = $1 WHERE id = 1`, origTitle)
+	if code != 200 {
+		t.Fatalf("push: %d %v", code, body)
+	}
+	results := body["results"].([]any)
+	r0 := results[0].(map[string]any)
+	if r0["status"] != "applied" || r0["version"] == base {
+		t.Errorf("result = %v", r0)
+	}
+	// Wrong site: rejected, no existence leak.
+	code, body = e.do("POST", "/v1/sync/push", e.token("tenant_id:42", "site_id:8"), map[string]any{
+		"cursor": "c:0",
+		"mutations": []any{map[string]any{"id": "e2e-2", "table": "employees", "op": "update", "key": map[string]any{"id": 1},
+			"base": base, "set": map[string]any{"title": "X"}}},
+	})
+	r0 = body["results"].([]any)[0].(map[string]any)
+	if code != 200 || r0["status"] != "rejected" || r0["reason"] != "scope" || r0["current"] != nil {
+		t.Errorf("cross-site push = %d %v", code, r0)
+	}
+	// Malformed body and missing mutations.
+	if code, _ := e.do("POST", "/v1/sync/push", tok, map[string]any{"cursor": "c:0"}); code != 400 {
+		t.Errorf("missing mutations: %d", code)
+	}
+}

@@ -1,0 +1,185 @@
+// Package api serves the public HTTP surface: check, pull, and push.
+// Anything the SDK can do must be possible through these three calls.
+package api
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/since-sync/since/internal/auth"
+	"github.com/since-sync/since/internal/config"
+	"github.com/since-sync/since/internal/engine"
+	"github.com/since-sync/since/internal/journal"
+)
+
+// Server is the HTTP handler.
+type Server struct {
+	cfg      *config.Config
+	verifier *auth.Verifier
+	puller   *engine.Puller
+	pusher   *engine.Pusher
+	log      *slog.Logger
+	// MaxBodyBytes caps a push body. Default 4 MiB.
+	MaxBodyBytes int64
+}
+
+// New builds the handler. pusher may be nil in pull mode.
+func New(cfg *config.Config, v *auth.Verifier, puller *engine.Puller, pusher *engine.Pusher, log *slog.Logger) *Server {
+	if log == nil {
+		log = slog.Default()
+	}
+	return &Server{cfg: cfg, verifier: v, puller: puller, pusher: pusher, log: log, MaxBodyBytes: 4 << 20}
+}
+
+// Handler returns the routed handler.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/sync/check", s.auth(s.check))
+	mux.HandleFunc("GET /v1/sync/pull", s.auth(s.pull))
+	mux.HandleFunc("POST /v1/sync/push", s.auth(s.push))
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	return mux
+}
+
+type ctxClaims struct{}
+
+func (s *Server) auth(next func(http.ResponseWriter, *http.Request, *auth.Claims)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		h := r.Header.Get("Authorization")
+		if !strings.HasPrefix(h, "Bearer ") {
+			fail(w, http.StatusUnauthorized, "unauthorized", "a bearer token is required")
+			return
+		}
+		claims, err := s.verifier.Verify(strings.TrimSpace(h[len("Bearer "):]))
+		if err != nil {
+			s.log.Debug("token rejected", "err", err)
+			fail(w, http.StatusUnauthorized, "unauthorized", "token is invalid")
+			return
+		}
+		next(w, r, claims)
+	}
+}
+
+type checkResponse struct {
+	HasChanges bool   `json:"hasChanges"`
+	Cursor     string `json:"cursor"`
+}
+
+func (s *Server) check(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
+	has, head, err := s.puller.Check(r.Context(), c.Scope, r.URL.Query().Get("cursor"))
+	if err != nil {
+		s.engineError(w, err)
+		return
+	}
+	ok(w, checkResponse{HasChanges: has, Cursor: head})
+}
+
+func (s *Server) pull(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
+	q := r.URL.Query()
+	limit := 0
+	if l := q.Get("limit"); l != "" {
+		n, err := strconv.Atoi(l)
+		if err != nil || n < 1 {
+			fail(w, http.StatusBadRequest, "bad-request", "limit must be a positive integer")
+			return
+		}
+		limit = n
+	}
+	res, err := s.puller.Pull(r.Context(), c.Scope, q.Get("cursor"), limit)
+	if err != nil {
+		s.engineError(w, err)
+		return
+	}
+	ok(w, res)
+}
+
+type pushRequest struct {
+	Cursor    string            `json:"cursor"`
+	Mutations []engine.Mutation `json:"mutations"`
+}
+
+type pushResponse struct {
+	Results []engine.Result `json:"results"`
+	Cursor  string          `json:"cursor"`
+}
+
+func (s *Server) push(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
+	if s.pusher == nil || !s.cfg.PushEnabled() {
+		fail(w, http.StatusForbidden, "pull-only", "this server runs in pull mode")
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, s.MaxBodyBytes))
+	if err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			fail(w, http.StatusRequestEntityTooLarge, "too-large", fmt.Sprintf("body over %d bytes", s.MaxBodyBytes))
+			return
+		}
+		fail(w, http.StatusBadRequest, "bad-request", "could not read body")
+		return
+	}
+	var req pushRequest
+	dec := json.NewDecoder(strings.NewReader(string(body)))
+	dec.UseNumber()
+	if err := dec.Decode(&req); err != nil {
+		fail(w, http.StatusBadRequest, "bad-request", "body is not valid JSON: "+err.Error())
+		return
+	}
+	if req.Mutations == nil {
+		fail(w, http.StatusBadRequest, "bad-request", "mutations is required")
+		return
+	}
+	// A client whose cursor fell off retention must bootstrap before
+	// pushing, since it cannot know what it missed.
+	if req.Cursor != "" {
+		seq := engine.SeqOf(req.Cursor)
+		if _, _, _, err := s.puller.CheckCursor(r.Context(), seq); errors.Is(err, journal.ErrCursorTooOld) {
+			fail(w, http.StatusConflict, "cursor-too-old", "cursor predates the journal's retention window; bootstrap before pushing")
+			return
+		}
+	}
+	client := c.Subject
+	if dev := r.Header.Get("X-Since-Client"); dev != "" {
+		client += "/" + dev
+	}
+	results := s.pusher.Push(r.Context(), client, c.Scope, engine.SeqOf(req.Cursor), req.Mutations)
+	ok(w, pushResponse{Results: results, Cursor: req.Cursor})
+}
+
+func (s *Server) engineError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, journal.ErrCursorTooOld):
+		fail(w, http.StatusConflict, "cursor-too-old", "cursor predates the journal's retention window; pull with no cursor to bootstrap")
+	case errors.Is(err, engine.ErrBadCursor):
+		fail(w, http.StatusBadRequest, "bad-cursor", "cursor is not one this server issued")
+	default:
+		s.log.Error("request failed", "err", err)
+		fail(w, http.StatusServiceUnavailable, "unavailable", "the source database is unavailable; retry")
+	}
+}
+
+type errorBody struct {
+	Error  string `json:"error"`
+	Detail string `json:"detail,omitempty"`
+}
+
+func fail(w http.ResponseWriter, status int, code, detail string) {
+	w.Header().Set("Content-Type", "application/json")
+	if status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable {
+		w.Header().Set("Retry-After", "5")
+	}
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(errorBody{Error: code, Detail: detail})
+}
+
+func ok(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	json.NewEncoder(w).Encode(v)
+}

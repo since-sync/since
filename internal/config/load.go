@@ -156,7 +156,7 @@ var (
 	rootKeys     = []string{"mode", "auth", "tables", "journal"}
 	authKeys     = []string{"issuer", "jwks", "scopeClaim", "scopeCipher"}
 	cipherKeys   = []string{"alg", "key"}
-	journalKeys  = []string{"retentionHours"}
+	journalKeys  = []string{"retentionHours", "path"}
 	tableKeys    = []string{"scopes", "scopeFk", "exclude", "conflict", "writable"}
 	conflictKeys = []string{"default", "fields", "onDelete"}
 )

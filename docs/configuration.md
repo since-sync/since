@@ -81,7 +81,7 @@ This works with Kubernetes secrets, Vault Agent, Infisical, and AWS Secrets Mana
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `issuer` | http(s) URL | required | The expected `iss` claim. |
-| `jwks` | http(s) URL or JSON | required | Where to fetch the issuer's signing keys. A value that starts with `{` is taken as the key set itself, which is how a `file://` reference to a JWKS document is used. |
+| `jwks` | http(s) URL, JSON, or `secret:…` | required | Where to fetch the issuer's signing keys. A value that starts with `{` is taken as the key set itself, which is how a `file://` reference to a JWKS document is used. `secret:<at least 32 bytes>` verifies HS256 tokens with a shared secret, for internal issuers; use a `${ENV}` reference for the value. |
 | `scopeClaim` | string | `"scope"` | The claim carrying the scope array, for example `["tenant:42", "site:7"]`. At most one value per dimension. A single string is accepted as a one-entry array. |
 | `scopeCipher` | object | none | Optional. `{ "alg": "aes-256-gcm", "key": "${SCOPE_KEY}" }`. When set, the scope claim is ciphertext and is decrypted with this key; see [Scope claim encryption](#scope-claim-encryption). |
 

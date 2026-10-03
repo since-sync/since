@@ -87,6 +87,12 @@
           "type": "integer",
           "minimum": 1,
           "default": 72
+        },
+        "path": {
+          "description": "SQLite file the journal lives in. Default since.db in the working directory.",
+          "type": "string",
+          "minLength": 1,
+          "default": "since.db"
         }
       }
     }

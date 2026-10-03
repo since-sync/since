@@ -60,6 +60,7 @@ const (
 	DefaultDeleteRule     = DeleteWins
 	DefaultAppendSep      = "\n"
 	DefaultRetentionHours = 72
+	DefaultJournalPath    = "since.db"
 )
 
 // Config is the content of the JSON config file after defaults are applied.
@@ -143,6 +144,9 @@ type FieldRule struct {
 type Journal struct {
 	// RetentionHours is how long journal entries are kept. Default 72.
 	RetentionHours int `json:"retentionHours"`
+	// Path is the SQLite file the journal lives in. Default "since.db",
+	// relative to the working directory.
+	Path string `json:"path,omitempty"`
 }
 
 //go:embed schema.json
@@ -283,6 +287,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Journal.RetentionHours == 0 {
 		c.Journal.RetentionHours = DefaultRetentionHours
+	}
+	if c.Journal.Path == "" {
+		c.Journal.Path = DefaultJournalPath
 	}
 	for name, t := range c.Tables {
 		if t.Conflict.Default == "" {

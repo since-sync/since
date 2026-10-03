@@ -75,6 +75,10 @@ func (c *Config) validateAuth(v *ValidationError) {
 	case strings.HasPrefix(jwks, "{"):
 		// Inline key set, typically from file://. Its content is checked
 		// by the auth package when keys are loaded.
+	case strings.HasPrefix(jwks, "secret:"):
+		if len(strings.TrimPrefix(jwks, "secret:")) < 32 {
+			v.add("auth.jwks: a shared secret must be at least 32 bytes")
+		}
 	default:
 		if err := checkHTTPURL(jwks); err != nil {
 			v.addf("auth.jwks: %v", err)
