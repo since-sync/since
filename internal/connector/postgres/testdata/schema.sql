@@ -51,7 +51,8 @@ CREATE TABLE public.training_records (
     course text,
     score integer,
     comment text,
-    taken_at timestamp with time zone
+    taken_at timestamp with time zone,
+    CONSTRAINT score_range CHECK (score BETWEEN 0 AND 100)
 );
 
 ALTER TABLE ONLY public.employees ALTER COLUMN id SET DEFAULT nextval('public.employees_id_seq'::regclass);

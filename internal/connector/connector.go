@@ -49,3 +49,35 @@ type Reader interface {
 	// Used to stamp scopeFk children and to check scope on push.
 	ParentScope(table, key string) (map[string]string, bool, error)
 }
+
+// ConstraintError is a write the database refused: unique, foreign key,
+// check, or not-null. Detail is the database's message with values
+// redacted where the connector can.
+type ConstraintError struct {
+	Constraint string
+	Detail     string
+}
+
+func (e *ConstraintError) Error() string { return "constraint " + e.Constraint + ": " + e.Detail }
+
+// Writer is the write side of a connector: everything push needs.
+type Writer interface {
+	// Begin opens a transaction for one mutation.
+	Begin(ctx context.Context) (Tx, error)
+}
+
+// Tx is one mutation's transaction. Get locks the row for the rest of the
+// transaction so the compare-and-set and the write are atomic.
+type Tx interface {
+	// Get returns the current row, locked, or false when it does not exist.
+	Get(ctx context.Context, table, key string) (Row, bool, error)
+	// Insert writes a new row from the given column values and returns it
+	// as stored (defaults applied), with its version.
+	Insert(ctx context.Context, table string, values map[string]any) (Row, error)
+	// Update sets the given columns on the row and returns it as stored.
+	Update(ctx context.Context, table, key string, set map[string]any) (Row, error)
+	// Delete removes the row.
+	Delete(ctx context.Context, table, key string) error
+	Commit() error
+	Rollback() error
+}
