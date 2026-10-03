@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"strings"
+
+	"github.com/since-sync/since/internal/config"
 )
 
 // Set at build time via -ldflags "-X main.version=...".
@@ -22,6 +25,8 @@ func main() {
 		serve(os.Args[2:])
 	case "check-config":
 		checkConfig(os.Args[2:])
+	case "schema":
+		os.Stdout.Write(config.Schema())
 	case "version":
 		fmt.Printf("since %s %s/%s\n", version, runtime.GOOS, runtime.GOARCH)
 	case "help", "-h", "--help":
@@ -39,6 +44,7 @@ func usage() {
 Commands:
   serve          Start the sync server
   check-config   Validate configuration and database setup, then exit
+  schema         Print the JSON Schema for the config file
   version        Print version
 
 Database connection is read from the environment:
@@ -54,7 +60,12 @@ func serve(args []string) {
 	listen := fs.String("listen", ":8080", "address to listen on")
 	_ = fs.Parse(args)
 
-	fmt.Fprintf(os.Stderr, "since: serve is not implemented yet (config=%s listen=%s)\n", *configPath, *listen)
+	cfg, db, ok := load(*configPath)
+	if !ok {
+		os.Exit(1)
+	}
+	fmt.Fprintf(os.Stderr, "since: serve is not implemented yet (mode=%s tables=%d db=%s listen=%s)\n",
+		cfg.Mode, len(cfg.Tables), db.Type, *listen)
 	os.Exit(1)
 }
 
@@ -63,6 +74,58 @@ func checkConfig(args []string) {
 	configPath := fs.String("config", "since.json", "path to the JSON config file")
 	_ = fs.Parse(args)
 
-	fmt.Fprintf(os.Stderr, "since: check-config is not implemented yet (config=%s)\n", *configPath)
-	os.Exit(1)
+	cfg, db, ok := load(*configPath)
+	if !ok {
+		os.Exit(1)
+	}
+
+	fmt.Printf("config %s: ok\n", *configPath)
+	fmt.Printf("  mode: %s\n", cfg.Mode)
+	fmt.Printf("  auth: issuer %s, scope claim %q\n", cfg.Auth.Issuer, cfg.Auth.ScopeClaim)
+	fmt.Printf("  journal: retention %dh\n", cfg.Journal.RetentionHours)
+	fmt.Printf("  tables (%d):\n", len(cfg.Tables))
+	for _, name := range cfg.TableNames() {
+		t := cfg.Tables[name]
+		var scope string
+		if col, target, ok := t.Via(); ok {
+			scope = fmt.Sprintf("scope via %s -> %s", col, target)
+		} else {
+			scope = "scopes " + strings.Join(t.ScopeColumns(), ", ")
+		}
+		var notes []string
+		if len(t.Exclude) > 0 {
+			notes = append(notes, fmt.Sprintf("excludes %s", strings.Join(t.Exclude, ", ")))
+		}
+		if cfg.PushEnabled() {
+			if t.IsWritable() {
+				notes = append(notes, "conflict "+string(t.Conflict))
+			} else {
+				notes = append(notes, "read-only")
+			}
+		}
+		line := "    " + name + ": " + scope
+		if len(notes) > 0 {
+			line += " (" + strings.Join(notes, "; ") + ")"
+		}
+		fmt.Println(line)
+	}
+	fmt.Printf("database: %s\n", db)
+	fmt.Println("database checks (tables, keys, indexes, change feed) are not implemented yet")
+}
+
+// load reads the config file and the database environment, reporting every
+// problem it finds before returning ok=false.
+func load(configPath string) (*config.Config, *config.Database, bool) {
+	ok := true
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "since: %v\n", err)
+		ok = false
+	}
+	db, err := config.DatabaseFromEnv(nil)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "since: %v\n", err)
+		ok = false
+	}
+	return cfg, db, ok
 }
