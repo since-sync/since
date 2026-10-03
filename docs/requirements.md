@@ -83,7 +83,7 @@ Authorization is a short list in the token and a short list of column names per 
 }
 ```
 
-**Grants are in the JWT.** The developer registers their issuer and signing keys and names one mandatory claim carrying a flat array of scope values, one value per dimension:
+**Grants are in the JWT.** The JWT is the developer's own: Since registers their issuer and signing keys, reads one claim, and never issues tokens of its own (server-to-server exchange and sync-side sessions were considered and rejected: a second token with its own expiry is a burden on every developer). The claim carries a flat array of scope values, one value per dimension. **Encrypting the claim's value with `scopeCipher` is strongly recommended** so scope identifiers are never readable from the token.
 
 ```json
 "scope": ["tenant:42", "site:7"]
@@ -255,7 +255,7 @@ Everything is bounded by config: retention window, journal size cap, concurrent 
 - Never log a connection string.
 - TLS to the database and from clients by default.
 - Least-privilege database role, with the `CREATE ROLE` snippet per database in the docs.
-- JWT verification against the registered issuer and JWKS; identity comes only from the token.
+- JWT verification against the registered issuer and JWKS; identity comes only from the token. The scope claim should be encrypted with `scopeCipher` (AES-256-GCM, shared key) so scope identifiers are never readable from a token at rest on a device or in a log.
 - Tokens with more than one value per scope dimension are rejected.
 - Request size limits, rate limits on `push`, a cap on concurrent bootstraps.
 - A row outside the token's scope is indistinguishable from a row that doesn't exist.

@@ -18,7 +18,7 @@ Your database ──native change feed──▶ since ──check / pull / push�
 Postgres · MongoDB · MySQL · SQL Server                             SQLite · Room · IndexedDB · yours
 ```
 
-**Scoping is a column, not a rule.** Tell Since which columns are your tenant and site. Grants arrive in the JWT you already issue. A row is delivered only when every declared scope column matches the token.
+**Scoping is a column, not a rule.** Tell Since which columns are your tenant and site. Grants arrive in the JWT you already issue — Since never mints a token of its own — and we recommend encrypting that claim with `scopeCipher`. A row is delivered only when every declared scope column matches the token.
 
 **Writes go back to your database.** Every push is a compare-and-set against the version the client last saw. The server detects stale writes from its own journal before touching the database, then verifies against the row inside the transaction. Nothing is written blind.
 

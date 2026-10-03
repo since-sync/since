@@ -87,9 +87,7 @@ This works with Kubernetes secrets, Vault Agent, Infisical, and AWS Secrets Mana
 
 ### Scope claim encryption
 
-Not needed for security, and off by default. A JWT is signed, not secret: anyone holding one can read its claims, and the signature is what stops them changing the scope. Reading `["tenant:42", "site:7"]` out of your own token tells you nothing you didn't know. Every major identity provider issues readable signed tokens for this reason. Keep scope values opaque IDs rather than customer names, keep tokens short-lived, and Since never logs them.
-
-Some deployments encrypt claim values anyway, as policy. `scopeCipher` supports that without any change to verification order: signature → issuer → expiry → decrypt the claim → parse the array. The issuer encrypts the JSON array with AES-256-GCM under a shared 32-byte key and sets the claim to `base64url(nonce || ciphertext || tag)` with a 12-byte random nonce. A decryption failure rejects the token exactly like a bad signature, and a plain array is rejected when a cipher is configured, so there is no partial trust.
+The JWT is yours: Since reads only the claims it is told to and never issues tokens of its own. A JWT is signed, not secret — anyone holding one can read its claims, and the signature is what stops them changing the scope. **We strongly recommend encrypting the scope claim's value** so that scope identifiers are never exposed in transit or in client storage; `scopeCipher` does this with no change to verification order: signature → issuer → expiry → decrypt the claim → parse the array. The plain array is accepted for teams that cannot change their issuer yet. The issuer encrypts the JSON array with AES-256-GCM under a shared 32-byte key and sets the claim to `base64url(nonce || ciphertext || tag)` with a 12-byte random nonce. A decryption failure rejects the token exactly like a bad signature, and a plain array is rejected when a cipher is configured, so there is no partial trust.
 
 ```jsonc
 "auth": {
