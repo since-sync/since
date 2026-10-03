@@ -9,7 +9,7 @@ Since is an open-source synchronization server for existing applications. It rea
 - No SDK you have to rebuild your app around.
 - One static binary, one SQLite file, one JSON config.
 
-> Status: pre-release. The design is settled; the code is not. See [docs/requirements.md](docs/requirements.md) for the requirements and scope and [docs/roadmap.md](docs/roadmap.md) for milestones.
+> Status: pre-release. Bootstrap, incremental pull, and push with field-level merge run end to end against PostgreSQL; the logical-replication consumer that feeds the journal is the next piece. See [docs/requirements.md](docs/requirements.md), [docs/roadmap.md](docs/roadmap.md), and the protocol under [docs/protocol](docs/protocol).
 
 ## How it works
 
@@ -70,13 +70,17 @@ A client with a token carrying `["tenant:42", "site:7"]` then calls `check`, `pu
 
 Postgres ships first.
 
-## Building
+## Building and running
 
 ```sh
 go build ./cmd/since
+since check-config --config since.json   # file + catalog validation
+since serve --config since.json --listen :8080
 ```
 
-Requires Go 1.24 or later. Produces a single static binary.
+Requires Go 1.24 or later. The SQLite journal currently uses a cgo driver; the switch to a pure-Go driver for a fully static binary is tracked in the roadmap.
+
+For local development, `docker compose up -d --wait` starts PostgreSQL (logical WAL, test schema and seed rows loaded) and MongoDB (single-node replica set), and `make test-integration` runs the connector tests against them.
 
 ## Contributing
 
