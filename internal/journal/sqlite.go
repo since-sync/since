@@ -264,7 +264,8 @@ func (s *SQLite) Epoch(ctx context.Context) (string, error) {
 // RotateEpoch implements Store.
 func (s *SQLite) RotateEpoch(ctx context.Context) (string, error) {
 	e := newEpoch()
-	_, err := s.db.ExecContext(ctx, `UPDATE meta SET value = ? WHERE key = 'epoch'`, e)
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO meta (key, value) VALUES ('epoch', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, e)
 	return e, err
 }
 
