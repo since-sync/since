@@ -37,6 +37,11 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, "building since:", err)
 		os.Exit(1)
 	}
+	// The instrumented binary warns on stderr when GOCOVERDIR is unset;
+	// give it somewhere to write so its output stays the real output.
+	if os.Getenv("GOCOVERDIR") == "" {
+		os.Setenv("GOCOVERDIR", dir)
+	}
 	code := m.Run()
 	os.RemoveAll(dir)
 	os.Exit(code)

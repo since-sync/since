@@ -175,6 +175,7 @@ func run(cfg *config.Config, db *config.Database, listen string, warnings []conf
 	if err != nil {
 		return err
 	}
+	verifier.DeviceClaim = cfg.Auth.DeviceClaim
 
 	puller := engine.NewPuller(cfg, cat.Tables(), reader, store)
 	var pusher *engine.Pusher

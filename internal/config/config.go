@@ -108,6 +108,11 @@ type Auth struct {
 	// standard practice and secure: a JWT is signed, not secret, and the
 	// signature is what stops the scope being changed.
 	ScopeCipher *ScopeCipher `json:"scopeCipher,omitempty"`
+	// DeviceClaim names a token claim that identifies the device, for
+	// attribution in logs and alert reports. When set and present it is
+	// trusted over the Since-Device header. It never affects what a token
+	// may read or write.
+	DeviceClaim string `json:"deviceClaim,omitempty"`
 }
 
 // ScopeCipher configures decryption of the scope claim.

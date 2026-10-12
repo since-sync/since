@@ -307,3 +307,31 @@ func TestKeysFromConfig(t *testing.T) {
 		t.Error("unknown form should be refused")
 	}
 }
+
+func TestDeviceClaim(t *testing.T) {
+	i := newIssuer(t)
+	v := newVerifier(t, i)
+	withDevice := baseClaims([]string{"tenant:42"})
+	withDevice["did"] = "tablet-7"
+
+	// Not configured: the claim is ignored.
+	c, err := v.Verify(i.sign(t, "RS256", "rsa1", withDevice))
+	if err != nil || c.Device != "" {
+		t.Fatalf("unconfigured device claim = %q %v", c.Device, err)
+	}
+
+	v.DeviceClaim = "did"
+	if c, _ := v.Verify(i.sign(t, "RS256", "rsa1", withDevice)); c.Device != "tablet-7" {
+		t.Errorf("string device claim = %q", c.Device)
+	}
+	numeric := baseClaims([]string{"tenant:42"})
+	numeric["did"] = 4021
+	if c, _ := v.Verify(i.sign(t, "RS256", "rsa1", numeric)); c.Device != "4021" {
+		t.Errorf("numeric device claim = %q", c.Device)
+	}
+	// Absent from the token: empty, and the token is still valid. The
+	// device claim labels; it never decides access.
+	if c, err := v.Verify(i.sign(t, "RS256", "rsa1", baseClaims([]string{"tenant:42"}))); err != nil || c.Device != "" {
+		t.Errorf("token without the device claim = %q %v", c.Device, err)
+	}
+}

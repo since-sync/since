@@ -68,6 +68,11 @@
               "minLength": 1
             }
           }
+        },
+        "deviceClaim": {
+          "description": "A token claim that identifies the device, for attribution in logs and alert reports. Trusted over the Since-Device header when present. Never affects authorization.",
+          "type": "string",
+          "minLength": 1
         }
       }
     },

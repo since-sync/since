@@ -157,7 +157,7 @@ var (
 	alertsKeys   = []string{"email"}
 	emailKeys    = []string{"smtp", "from", "to", "digestMinutes"}
 	defaultsKeys = []string{"scopes", "exclude", "conflictResolution", "writable"}
-	authKeys     = []string{"issuer", "jwks", "scopeClaim", "scopeCipher"}
+	authKeys     = []string{"issuer", "jwks", "scopeClaim", "scopeCipher", "deviceClaim"}
 	cipherKeys   = []string{"alg", "key"}
 	journalKeys  = []string{"retentionHours", "path"}
 	feedKeys     = []string{"publication", "slot"}

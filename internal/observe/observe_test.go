@@ -351,3 +351,37 @@ func waitFor(t *testing.T, cond func() bool) {
 	}
 	t.Fatal("condition not met in time")
 }
+
+func TestCleanDevice(t *testing.T) {
+	for in, want := range map[string]string{
+		"tablet-7":                             "tablet-7",
+		"3f2a9c1e-77b0-4d2e-9a51-2c6d0f8b4e13": "3f2a9c1e-77b0-4d2e-9a51-2c6d0f8b4e13",
+		"site:7/tab.1_a":                       "site:7tab.1_a",
+		"evil\n{\"level\":\"ERROR\"}":          "evillevel:ERROR",
+		"":                                     "",
+		strings.Repeat("a", 100):               strings.Repeat("a", 64),
+	} {
+		if got := CleanDevice(in); got != want {
+			t.Errorf("CleanDevice(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestProblemDevicesGaugeIsOneSeries(t *testing.T) {
+	var buf bytes.Buffer
+	o := New(slog.New(slog.NewJSONHandler(&buf, nil)), nil)
+	for i := 0; i < 50; i++ {
+		o.Push(PushOutcome{Table: "t", Key: "k", Status: "rejected", Reason: "scope", Subject: "u", Device: "dev-" + itoa(i%5), DeviceSource: "header"})
+	}
+	o.Push(PushOutcome{Table: "t", Key: "k", Status: "applied", Device: "dev-clean"})
+	m := o.Metrics()
+	if got := m.Value("since_push_problem_devices"); got != 5 {
+		t.Errorf("distinct problem devices = %v, want 5", got)
+	}
+	if strings.Contains(m.Render(), "dev-") {
+		t.Error("device ids must never become metric labels")
+	}
+	if !strings.Contains(buf.String(), `"device_source":"header"`) {
+		t.Errorf("log must say where the device id came from:\n%s", buf.String())
+	}
+}

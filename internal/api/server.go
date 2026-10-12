@@ -178,10 +178,19 @@ func (s *Server) push(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	}
 	results := s.pusher.Push(r.Context(), c.Scope, seq, req.Changes)
 	if s.Observe != nil {
-		device := r.Header.Get("Since-Device")
+		// The device is the signed claim when the token carries one, else
+		// what the app reported. Either way it only labels; it never
+		// decides access.
+		device, source := observe.CleanDevice(c.Device), "token"
+		if device == "" {
+			device, source = observe.CleanDevice(r.Header.Get("Since-Device")), "header"
+		}
+		if device == "" {
+			source = ""
+		}
 		for _, res := range results {
 			o := observe.PushOutcome{Table: res.Table, Status: string(res.Status), Reason: string(res.Reason),
-				Detail: res.Detail, Subject: c.Subject, Device: device}
+				Detail: res.Detail, Subject: c.Subject, Device: device, DeviceSource: source}
 			for _, v := range res.Key {
 				o.Key = fmt.Sprint(v)
 			}

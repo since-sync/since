@@ -44,9 +44,12 @@ type PushOutcome struct {
 	Status string
 	Reason string
 	Detail string
-	// Subject is the token's sub claim; Device the Since-Device header.
-	Subject string
-	Device  string
+	// Subject is the token's sub claim. Device identifies the device;
+	// DeviceSource says where it came from: "token" (the configured
+	// deviceClaim, signed) or "header" (Since-Device, as the app reported).
+	Subject      string
+	Device       string
+	DeviceSource string
 	// Overridden names the columns where the device's value lost.
 	Overridden []string
 }
@@ -70,14 +73,24 @@ type Observer struct {
 	metrics *Metrics
 	mail    *Mailer
 	stats   *Stats
+
+	devMu     sync.Mutex
+	devSeen   map[string]time.Time // devices with push problems, last seen
+	devPruned time.Time
 }
+
+// problemWindow is how far back since_push_problem_devices looks.
+const problemWindow = time.Hour
+
+// maxProblemDevices bounds the devices tracked for the gauge.
+const maxProblemDevices = 10000
 
 // New builds an Observer. mail may be nil when no email is configured.
 func New(log *slog.Logger, mail *Mailer) *Observer {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Observer{log: log, metrics: NewMetrics(), mail: mail}
+	return &Observer{log: log, metrics: NewMetrics(), mail: mail, devSeen: map[string]time.Time{}}
 }
 
 // TrackStats samples CPU, memory, the journal and its disk while the
@@ -128,7 +141,8 @@ func (o *Observer) Push(p PushOutcome) {
 	}
 	attrs = append(attrs, "subject", p.Subject)
 	if p.Device != "" {
-		attrs = append(attrs, "device", p.Device)
+		attrs = append(attrs, "device", p.Device, "device_source", p.DeviceSource)
+		o.problemDevice(p.Device)
 	}
 	if p.Status == "rejected" {
 		o.log.Warn("push "+p.Status, attrs...)
@@ -138,6 +152,44 @@ func (o *Observer) Push(p PushOutcome) {
 	if o.mail != nil {
 		o.mail.digest.push(p)
 	}
+}
+
+// problemDevice keeps the since_push_problem_devices gauge: how many
+// distinct devices had a push problem in the last hour. One series, however
+// many devices there are.
+func (o *Observer) problemDevice(id string) {
+	now := time.Now()
+	o.devMu.Lock()
+	defer o.devMu.Unlock()
+	if _, known := o.devSeen[id]; known || len(o.devSeen) < maxProblemDevices {
+		o.devSeen[id] = now
+	}
+	if now.Sub(o.devPruned) > time.Minute {
+		for d, at := range o.devSeen {
+			if now.Sub(at) > problemWindow {
+				delete(o.devSeen, d)
+			}
+		}
+		o.devPruned = now
+	}
+	o.metrics.Set("since_push_problem_devices", float64(len(o.devSeen)))
+}
+
+// CleanDevice makes a device id safe to log and mail: at most 64
+// characters of letters, digits, and - _ . : (anything else is dropped), so
+// a hostile header cannot forge log lines or bloat reports.
+func CleanDevice(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if b.Len() >= 64 {
+			break
+		}
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_', r == '.', r == ':':
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // Critical records an event that affects every device: logged as an error,

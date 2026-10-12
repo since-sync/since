@@ -106,6 +106,9 @@ func (c *Config) validateAuth(v *ValidationError) {
 	if strings.TrimSpace(c.Auth.ScopeClaim) == "" {
 		v.add("auth.scopeClaim: must name a claim")
 	}
+	if d := c.Auth.DeviceClaim; d != strings.TrimSpace(d) || (d != "" && d == c.Auth.ScopeClaim) {
+		v.add("auth.deviceClaim: must name a claim other than scopeClaim, without surrounding spaces")
+	}
 
 	if sc := c.Auth.ScopeCipher; sc != nil {
 		if sc.Alg != "aes-256-gcm" {

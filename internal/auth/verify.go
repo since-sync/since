@@ -31,6 +31,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"strconv"
 	"strings"
 	"time"
 
@@ -58,6 +59,9 @@ type Claims struct {
 	Issuer    string
 	ExpiresAt time.Time
 	Scope     scope.Set
+	// Device is the DeviceClaim's value, when the verifier has one
+	// configured and the token carries it. Signed, so trusted.
+	Device string
 	// Raw holds every claim for callers that need more (logging the sub,
 	// a tenant name for metrics). Never written to the database.
 	Raw map[string]any
@@ -69,6 +73,8 @@ type Verifier struct {
 	keys       KeySource
 	scopeClaim string
 	cipher     cipher.AEAD
+	// DeviceClaim, when set, names the claim read into Claims.Device.
+	DeviceClaim string
 	// Leeway tolerates clock skew on exp and nbf. Default 60s.
 	Leeway time.Duration
 	// Now is overridable for tests.
@@ -143,6 +149,14 @@ func (v *Verifier) Verify(token string) (*Claims, error) {
 	c := &Claims{Raw: raw}
 	c.Issuer, _ = raw["iss"].(string)
 	c.Subject, _ = raw["sub"].(string)
+	if v.DeviceClaim != "" {
+		switch d := raw[v.DeviceClaim].(type) {
+		case string:
+			c.Device = d
+		case float64:
+			c.Device = strconv.FormatFloat(d, 'f', -1, 64)
+		}
+	}
 	if c.Issuer != v.issuer {
 		return nil, fmt.Errorf("%w: got %q", ErrIssuer, c.Issuer)
 	}

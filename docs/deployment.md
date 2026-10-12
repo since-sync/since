@@ -22,13 +22,14 @@ The journal records which rows changed, never what they contain: table, primary 
 
 Devices learn what happened to their pushes from the response, but a response can be lost or ignored. Operators get the same facts three ways, all from the same events and none carrying row values:
 
-- **Logs.** JSON lines on stderr when it is not a terminal (readable text when it is). Every push change that was rejected, came back `conflict`, or lost a column to a conflict rule is one line with table, key, status, reason, the token's `sub`, and the `Since-Device` header if the app sends one. Events that affect every device are logged at error level with an `event` field.
+- **Logs.** JSON lines on stderr when it is not a terminal (readable text when it is). Every push change that was rejected, came back `conflict`, or lost a column to a conflict rule is one line with table, key, status, reason, the token's `sub`, and the device (from the token's `deviceClaim` when configured, else the `Since-Device` header, with `device_source` saying which). Events that affect every device are logged at error level with an `event` field.
 - **Metrics.** `GET /metrics` in the Prometheus text format, on the same port as the API:
 
 | Series | Meaning |
 | --- | --- |
 | `since_push_changes_total{table,status,reason}` | Every pushed change by outcome. |
 | `since_push_overridden_columns_total{table}` | Device values that lost to a conflict rule. |
+| `since_push_problem_devices` | Distinct devices with a push problem in the last hour. One series; which devices they are is in the log and the report. |
 | `since_http_requests_total{route,code}` | `check`, `pull`, `push` responses. |
 | `since_feed_up` | 1 while the change feed is streaming. |
 | `since_feed_entries_total` | Journal entries appended by the feed. |
@@ -39,6 +40,8 @@ Devices learn what happened to their pushes from the response, but a response ca
 | `since_process_memory_bytes` | Resident memory. |
 | `since_journal_bytes` | Journal size on disk, including its WAL. |
 | `since_disk_free_bytes`, `since_disk_total_bytes` | Space on the journal's disk. |
+
+  Device ids are never metric labels: a label per device would turn thousands of devices into thousands of series and burden whatever scrapes them. Counts live on `/metrics`; names live in the log and the email report.
 
   `/metrics` needs no token. It exposes table names and counts, never keys or values; if that is too much for your network, keep the port private and let the load balancer route only `/sync/*` and `/healthz`.
 

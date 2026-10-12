@@ -18,6 +18,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -36,6 +37,8 @@ type e2e struct {
 	srv    *httptest.Server
 	key    *rsa.PrivateKey
 	store  *journal.SQLite
+	logs   *syncBuffer
+	obs    *observe.Observer
 	reader *Reader
 }
 
@@ -95,19 +98,29 @@ func newE2EWith(t *testing.T, src string) *e2e {
 		"kty": "RSA", "kid": "k1", "use": "sig", "n": enc(key.N.Bytes()), "e": enc(big.NewInt(int64(key.E)).Bytes())}}})
 	keys, _ := auth.ParseJWKS(jwks)
 	verifier, _ := auth.New("https://auth.example.com", "scope", keys, nil)
+	verifier.DeviceClaim = "did"
 
 	puller := engine.NewPuller(cfg, cat.tables, r, store)
 	pusher := engine.NewPusher(cfg, cat.tables, r, r, store)
 	s := api.New(cfg, verifier, puller, pusher, nil)
-	s.Observe = observe.New(slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+	logs := &syncBuffer{}
+	s.Observe = observe.New(slog.New(slog.NewJSONHandler(logs, nil)), nil)
 	srv := httptest.NewServer(s.Handler())
 	t.Cleanup(srv.Close)
-	return &e2e{t: t, srv: srv, key: key, store: store, reader: r}
+	return &e2e{t: t, srv: srv, key: key, store: store, reader: r, logs: logs, obs: s.Observe}
 }
 
-func (e *e2e) token(scopes ...string) string {
+func (e *e2e) token(scopes ...string) string { return e.tokenWith(nil, scopes...) }
+
+// tokenWith signs a token carrying extra claims besides iss, sub, exp and
+// scope.
+func (e *e2e) tokenWith(extra map[string]any, scopes ...string) string {
 	h, _ := json.Marshal(map[string]string{"alg": "RS256", "kid": "k1"})
-	p, _ := json.Marshal(map[string]any{"iss": "https://auth.example.com", "sub": "ana", "exp": time.Now().Add(time.Hour).Unix(), "scope": scopes})
+	claims := map[string]any{"iss": "https://auth.example.com", "sub": "ana", "exp": time.Now().Add(time.Hour).Unix(), "scope": scopes}
+	for k, v := range extra {
+		claims[k] = v
+	}
+	p, _ := json.Marshal(claims)
 	enc := base64.RawURLEncoding.EncodeToString
 	signed := enc(h) + "." + enc(p)
 	d := sha256.Sum256([]byte(signed))
@@ -117,11 +130,19 @@ func (e *e2e) token(scopes ...string) string {
 
 func (e *e2e) do(method, path, token string, body any) (int, map[string]any) {
 	e.t.Helper()
+	return e.doWith(method, path, token, body, nil)
+}
+
+func (e *e2e) doWith(method, path, token string, body any, headers map[string]string) (int, map[string]any) {
+	e.t.Helper()
 	var buf bytes.Buffer
 	if body != nil {
 		json.NewEncoder(&buf).Encode(body)
 	}
 	req, _ := http.NewRequest(method, e.srv.URL+path, &buf)
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -568,6 +589,41 @@ func TestE2EPushOutcomesReachMetrics(t *testing.T) {
 	}
 }
 
+// A device is named by the signed claim when the token carries one, and by
+// the Since-Device header otherwise; logs say which. A forged header never
+// overrides the claim.
+func TestE2EDeviceAttribution(t *testing.T) {
+	e := newE2E(t)
+	rows, _ := e.reader.Fetch(context.Background(), "employees", []string{uid(1)})
+	outOfScope := map[string]any{"cursor": "", "changes": []any{map[string]any{
+		"table": "employees", "key": map[string]any{"id": uid(1)}, "base": rows[0].Version, "values": map[string]any{"title": "X"}}}}
+
+	// No claim: the header, cleaned of anything that could confuse a log
+	// reader. (Go's client refuses CR and LF in headers outright; other
+	// clients may not, and CleanDevice drops them too.)
+	e.doWith("POST", "/sync/push", e.token("tenant_id:42", "site_id:8"), outOfScope,
+		map[string]string{"Since-Device": `tablet-7 {"level":"ERROR"}`})
+	// A claim: trusted, and the header is ignored.
+	e.doWith("POST", "/sync/push", e.tokenWith(map[string]any{"did": "phone-1"}, "tenant_id:42", "site_id:8"), outOfScope,
+		map[string]string{"Since-Device": "spoofed"})
+
+	logs := e.logs.String()
+	for _, want := range []string{
+		`"device":"tablet-7level:ERROR","device_source":"header"`,
+		`"device":"phone-1","device_source":"token"`,
+	} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("logs missing %s:\n%s", want, logs)
+		}
+	}
+	if strings.Contains(logs, "spoofed") {
+		t.Error("a header must not override the signed device claim")
+	}
+	if got := e.obs.Metrics().Value("since_push_problem_devices"); got != 2 {
+		t.Errorf("problem devices = %v", got)
+	}
+}
+
 func TestE2ECursorFromAnotherEpochIs409(t *testing.T) {
 	e := newE2E(t)
 	tok := e.token("tenant_id:42", "site_id:7")
@@ -589,4 +645,23 @@ func TestE2ECursorFromAnotherEpochIs409(t *testing.T) {
 	if code, _ := e.do("GET", "/sync/pull?cursor=", tok, nil); code != 200 {
 		t.Errorf("bootstrap after rotation: %d", code)
 	}
+}
+
+// syncBuffer is a bytes.Buffer safe for the server's log writes and the
+// test's reads.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
 }
