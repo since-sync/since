@@ -2,7 +2,9 @@ package journal
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -36,6 +38,10 @@ CREATE TABLE IF NOT EXISTS positions (
   pos       TEXT NOT NULL,
   seq       INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS meta (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
 `
 
 // OpenSQLite opens or creates the journal at path.
@@ -58,6 +64,10 @@ func OpenSQLite(path string) (*SQLite, error) {
 	if _, err := db.Exec(schema); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("journal schema: %w", err)
+	}
+	if _, err := db.Exec(`INSERT OR IGNORE INTO meta (key, value) VALUES ('epoch', ?)`, newEpoch()); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("journal epoch: %w", err)
 	}
 	return &SQLite{db: db}, nil
 }
@@ -242,6 +252,30 @@ func (s *SQLite) Prune(ctx context.Context, cutoff time.Time) (int64, error) {
 		return 0, err
 	}
 	return res.RowsAffected()
+}
+
+// Epoch implements Store.
+func (s *SQLite) Epoch(ctx context.Context) (string, error) {
+	var e string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = 'epoch'`).Scan(&e)
+	return e, err
+}
+
+// RotateEpoch implements Store.
+func (s *SQLite) RotateEpoch(ctx context.Context) (string, error) {
+	e := newEpoch()
+	_, err := s.db.ExecContext(ctx, `UPDATE meta SET value = ? WHERE key = 'epoch'`, e)
+	return e, err
+}
+
+// newEpoch returns 8 random hex characters: unique enough that two
+// journals, or two rotations, never collide in practice.
+func newEpoch() string {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic("journal: crypto/rand failed: " + err.Error())
+	}
+	return hex.EncodeToString(b[:])
 }
 
 func scanEntry(rows *sql.Rows, table, key string) (Entry, error) {

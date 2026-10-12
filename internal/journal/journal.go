@@ -115,5 +115,15 @@ type Store interface {
 	// It never deletes the newest entry, so Head is stable across prunes.
 	Prune(ctx context.Context, cutoff time.Time) (int64, error)
 
+	// Epoch returns the journal's epoch: a short random string fixed when
+	// the store is created and changed only by RotateEpoch. Cursors carry
+	// it, so a cursor from a different epoch is recognized as unusable.
+	Epoch(ctx context.Context) (string, error)
+
+	// RotateEpoch replaces the epoch and returns the new value. Every
+	// cursor issued under the old epoch becomes too old; entries are kept.
+	// The feed rotates when it cannot resume exactly where it left off.
+	RotateEpoch(ctx context.Context) (string, error)
+
 	Close() error
 }

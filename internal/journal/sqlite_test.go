@@ -206,6 +206,41 @@ func TestScopeKeysFor(t *testing.T) {
 	}
 }
 
+func TestEpochIsStableAndRotates(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "journal.db")
+	ctx := context.Background()
+	s, err := OpenSQLite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e1, err := s.Epoch(ctx)
+	if err != nil || len(e1) != 8 {
+		t.Fatalf("epoch = %q %v", e1, err)
+	}
+	s.Close()
+	s, _ = OpenSQLite(path)
+	defer s.Close()
+	if e2, _ := s.Epoch(ctx); e2 != e1 {
+		t.Errorf("epoch changed across reopen: %s then %s", e1, e2)
+	}
+	s.Append(ctx, []Entry{e("employees", "1", Insert, site7, "h:a")}, Position{Connector: "pg", Pos: "0/1"})
+	e3, err := s.RotateEpoch(ctx)
+	if err != nil || e3 == e1 || len(e3) != 8 {
+		t.Fatalf("rotate = %q %v", e3, err)
+	}
+	if got, _ := s.Epoch(ctx); got != e3 {
+		t.Errorf("epoch after rotate = %s, want %s", got, e3)
+	}
+	if h, _ := s.Head(ctx); h != 1 {
+		t.Errorf("rotation must keep entries; head = %d", h)
+	}
+	other, _ := OpenSQLite(filepath.Join(t.TempDir(), "other.db"))
+	defer other.Close()
+	if e4, _ := other.Epoch(ctx); e4 == e3 {
+		t.Error("two journals should not share an epoch")
+	}
+}
+
 func render(cs []Change) string {
 	parts := make([]string, len(cs))
 	for i, c := range cs {
