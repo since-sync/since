@@ -25,7 +25,8 @@ const pushCfg = `{
                                  "fields": { "notes": "append", "title": "client-wins", "pay_rate": "max", "active": "reject" } } },
     "training_records": { "scopeFk": { "employee_id": "employees" },
                           "conflict": { "fields": { "score": "sum" }, "onDelete": "update-wins" } },
-    "shift_types": { "scopes": { "tenant_id": true }, "writable": false }
+    "shift_types": { "scopes": { "tenant_id": true }, "writable": false },
+    "assets": { "scopes": { "team._id": true } }
   }
 }`
 
@@ -325,3 +326,42 @@ func TestPushIdempotentRetryMap(t *testing.T) {
 }
 
 var _ = config.RuleSum
+
+func TestPushScopeByPath(t *testing.T) {
+	h := newHarness(t)
+	t1, _ := scope.Parse([]string{"team._id:t1"})
+	t2, _ := scope.Parse([]string{"team._id:t2"})
+	defer h.exec(`DELETE FROM assets WHERE id IN (300, 301)`)
+
+	res := h.push(t1, engine.Mutation{Table: "assets", Op: "insert", Key: map[string]any{"id": 300},
+		Set: map[string]any{"id": 300, "team": map[string]any{"_id": "t1", "name": "Team One"}, "name": "Pump"}})
+	if res.Status != engine.Applied {
+		t.Fatalf("insert in scope = %+v", res)
+	}
+	res = h.push(t1, engine.Mutation{Table: "assets", Op: "insert", Key: map[string]any{"id": 301},
+		Set: map[string]any{"id": 301, "team": map[string]any{"_id": "t2"}, "name": "Pump"}})
+	if res.Status != engine.Rejected || res.Reason != engine.ReasonScope {
+		t.Errorf("insert for another team = %+v", res)
+	}
+	res = h.push(t1, engine.Mutation{Table: "assets", Op: "insert", Key: map[string]any{"id": 301},
+		Set: map[string]any{"id": 301, "team": map[string]any{"name": "no id"}, "name": "Pump"}})
+	if res.Status != engine.Rejected || res.Reason != engine.ReasonScope {
+		t.Errorf("insert without the key = %+v", res)
+	}
+	_, base := h.row("assets", "300")
+	res = h.push(t1, engine.Mutation{Table: "assets", Op: "update", Key: map[string]any{"id": 300}, Base: str(base),
+		Set: map[string]any{"team": map[string]any{"_id": "t2"}}})
+	if res.Status != engine.Rejected || res.Reason != engine.ReasonScope {
+		t.Errorf("changing the scope column = %+v", res)
+	}
+	res = h.push(t2, engine.Mutation{Table: "assets", Op: "update", Key: map[string]any{"id": 300}, Base: str(base),
+		Set: map[string]any{"name": "X"}, Prev: map[string]any{"name": "Pump"}})
+	if res.Status != engine.Rejected || res.Reason != engine.ReasonScope || res.Current != nil {
+		t.Errorf("cross-team update = %+v", res)
+	}
+	res = h.push(t1, engine.Mutation{Table: "assets", Op: "update", Key: map[string]any{"id": 300}, Base: str(base),
+		Set: map[string]any{"name": "Pump 2"}, Prev: map[string]any{"name": "Pump"}})
+	if res.Status != engine.Applied {
+		t.Errorf("in-scope update = %+v", res)
+	}
+}

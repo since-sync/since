@@ -169,8 +169,8 @@ func (p *Pusher) one(ctx context.Context, client string, set scope.Set, cursor u
 			return reject(res, ReasonScope, err.Error())
 		}
 	} else {
-		for _, col := range t.ScopeColumns() {
-			if _, touched := m.Set[col]; touched {
+		for col := range m.Set {
+			if t.UsesScopeColumn(col) {
 				return reject(res, ReasonScope, fmt.Sprintf("scope column %q cannot be changed by a client", col))
 			}
 		}
@@ -379,12 +379,13 @@ func (p *Pusher) insertScope(t config.Table, set scope.Set, values map[string]an
 		}
 		return nil
 	}
+	sr := scope.RowFrom(t, values)
 	for _, col := range t.ScopeColumns() {
-		v, ok := values[col]
-		if !ok || v == nil {
+		v, ok := sr[col]
+		if !ok {
 			return fmt.Errorf("scope column %q is required on insert", col)
 		}
-		if asString(v) != set[col] {
+		if v != set[col] {
 			return fmt.Errorf("%s=%v is outside the token's scope", col, v)
 		}
 	}
@@ -399,13 +400,7 @@ func (p *Pusher) rowInScope(t config.Table, set scope.Set, row connector.Row) (b
 		}
 		return scope.Matches(p.cfg.Tables[parent], set, scope.Row(ps)), nil
 	}
-	sr := scope.Row{}
-	for _, col := range t.ScopeColumns() {
-		if v := row.Values[col]; v != nil {
-			sr[col] = asString(v)
-		}
-	}
-	return scope.Matches(t, set, sr), nil
+	return scope.Matches(t, set, scope.RowFrom(t, map[string]any(row.Values))), nil
 }
 
 func (p *Pusher) recall(client, id string) (Result, bool) {
