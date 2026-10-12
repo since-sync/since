@@ -68,11 +68,16 @@ func newE2E(t *testing.T) *e2e {
 			time.Sleep(100 * time.Millisecond)
 		}
 	})
+	live := false
 	for i := 0; i < 300; i++ {
 		if _, ok, _ := store.Position(context.Background(), connectorName); ok {
+			live = true
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+	if !live {
+		t.Fatal("feed did not persist a start position in time")
 	}
 
 	key, _ := rsa.GenerateKey(rand.Reader, 2048)
@@ -202,11 +207,16 @@ func TestE2EBootstrapThenIncremental(t *testing.T) {
 	defer exec(`UPDATE employees SET title = 'Tech' WHERE id = 3`)
 	exec(`INSERT INTO employees (id, tenant_id, site_id, first_name) VALUES (61, 42, 7, 'Zed')`)
 	exec(`DELETE FROM employees WHERE id = 61`)
+	caught := false
 	for i := 0; i < 300; i++ {
 		if h, _ := e.store.Head(context.Background()); h >= 4 {
+			caught = true
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+	if !caught {
+		t.Fatal("feed did not catch up to the expected journal head in time")
 	}
 
 	if _, body := e.do("GET", "/v1/sync/check?cursor="+cursor, tok, nil); body["hasChanges"] != true {

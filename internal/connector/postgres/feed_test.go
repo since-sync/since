@@ -46,7 +46,7 @@ func newFeedRun(t *testing.T) *feedRun {
 			}
 			time.Sleep(100 * time.Millisecond)
 		}
-		t.Logf("slot %s was not dropped", slot)
+		t.Errorf("slot %s was not dropped", slot)
 	})
 	return f
 }

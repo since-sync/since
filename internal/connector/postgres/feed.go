@@ -67,7 +67,8 @@ func (f *Feed) Run(ctx context.Context) error {
 	first := true
 	backoff := f.MinBackoff
 	for {
-		err := f.session(ctx, first)
+		start := time.Now()
+		err := f.session(ctx)
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -75,6 +76,14 @@ func (f *Feed) Run(ctx context.Context) error {
 		var setup *setupError
 		if errors.As(err, &fatal) || (first && errors.As(err, &setup)) {
 			return err
+		}
+		// A session that ran at least as long as the maximum backoff
+		// streamed for a while before it failed, so the outage it is
+		// reconnecting from is a fresh one: start the next reconnect
+		// at MinBackoff instead of carrying forward a delay grown
+		// during an earlier, unrelated run of failures.
+		if time.Since(start) >= f.MaxBackoff {
+			backoff = f.MinBackoff
 		}
 		f.log.Error("feed disconnected; reconnecting", "err", redact(err), "in", backoff)
 		select {
@@ -87,7 +96,7 @@ func (f *Feed) Run(ctx context.Context) error {
 	}
 }
 
-func (f *Feed) session(ctx context.Context, first bool) error {
+func (f *Feed) session(ctx context.Context) error {
 	conn, err := pgconn.Connect(ctx, DSN(f.db)+"&replication=database")
 	if err != nil {
 		return redact(err)
