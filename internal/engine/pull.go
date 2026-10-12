@@ -16,10 +16,13 @@ import (
 
 // Cursor encoding. Opaque to clients; documented in protocol/pull.md.
 //
-//	c:<seq>                      steady state: the journal position reached
-//	b:<P>:<table index>:<lastKey> bootstrap in progress: snapshot pinned at
-//	                              journal position P, resuming table i after
-//	                              lastKey (base64url, empty for the start)
+//	c:<epoch>:<seq>                      steady state: the journal epoch and
+//	                                      the journal position reached
+//	b:<epoch>:<P>:<table index>:<lastKey> bootstrap in progress: snapshot
+//	                                      pinned at journal position P of
+//	                                      that epoch, resuming table i after
+//	                                      lastKey (base64url, empty for the
+//	                                      start)
 const (
 	cursorSteady    = "c:"
 	cursorBootstrap = "b:"
@@ -61,12 +64,19 @@ func NewPuller(cfg *config.Config, tables map[string]config.TableInfo, r connect
 }
 
 // Check reports whether the journal holds anything after the cursor for
-// the scope set. A bootstrap-in-progress cursor always has changes.
+// the scope set. An empty or bootstrap-in-progress cursor always has
+// changes; a cursor from another epoch is too old.
 func (p *Puller) Check(ctx context.Context, set scope.Set, cursor string) (bool, string, error) {
-	if cursor == "" || strings.HasPrefix(cursor, cursorBootstrap) {
+	if cursor == "" {
 		return true, cursor, nil
 	}
-	seq, err := parseSteady(cursor)
+	if err := p.checkEpoch(ctx, cursor); err != nil {
+		return false, "", err
+	}
+	if strings.HasPrefix(cursor, cursorBootstrap) {
+		return true, cursor, nil
+	}
+	epoch, seq, err := parseSteady(cursor)
 	if err != nil {
 		return false, "", err
 	}
@@ -75,13 +85,13 @@ func (p *Puller) Check(ctx context.Context, set scope.Set, cursor string) (bool,
 		return false, "", err
 	}
 	if head <= seq {
-		return false, cursorSteady + strconv.FormatUint(head, 10), nil
+		return false, encodeSteady(epoch, head), nil
 	}
 	changes, _, _, err := p.journal.After(ctx, seq, journal.ScopeKeysFor(p.cfg, set), 1)
 	if err != nil {
 		return false, "", err
 	}
-	return len(changes) > 0, cursorSteady + strconv.FormatUint(head, 10), nil
+	return len(changes) > 0, encodeSteady(epoch, head), nil
 }
 
 // Pull returns the next page for the cursor. An empty cursor starts a
@@ -95,23 +105,33 @@ func (p *Puller) Pull(ctx context.Context, set scope.Set, cursor string, limit i
 	}
 	switch {
 	case cursor == "":
+		epoch, err := p.journal.Epoch(ctx)
+		if err != nil {
+			return nil, err
+		}
 		head, err := p.journal.Head(ctx)
 		if err != nil {
 			return nil, err
 		}
-		return p.bootstrap(ctx, set, head, 0, "", limit)
+		return p.bootstrap(ctx, set, epoch, head, 0, "", limit)
 	case strings.HasPrefix(cursor, cursorBootstrap):
-		pin, idx, lastKey, err := parseBootstrap(cursor)
+		if err := p.checkEpoch(ctx, cursor); err != nil {
+			return nil, err
+		}
+		epoch, pin, idx, lastKey, err := parseBootstrap(cursor)
 		if err != nil {
 			return nil, err
 		}
-		return p.bootstrap(ctx, set, pin, idx, lastKey, limit)
+		return p.bootstrap(ctx, set, epoch, pin, idx, lastKey, limit)
 	default:
-		seq, err := parseSteady(cursor)
+		if err := p.checkEpoch(ctx, cursor); err != nil {
+			return nil, err
+		}
+		epoch, seq, err := parseSteady(cursor)
 		if err != nil {
 			return nil, err
 		}
-		return p.incremental(ctx, set, seq, limit)
+		return p.incremental(ctx, set, epoch, seq, limit)
 	}
 }
 
@@ -139,7 +159,7 @@ type snapshotPlan struct {
 	cols, vals []string
 }
 
-func (p *Puller) bootstrap(ctx context.Context, set scope.Set, pin uint64, idx int, lastKey string, limit int) (*PullResult, error) {
+func (p *Puller) bootstrap(ctx context.Context, set scope.Set, epoch string, pin uint64, idx int, lastKey string, limit int) (*PullResult, error) {
 	plans := p.scopedTables(set)
 	res := &PullResult{Bootstrap: true, Changes: []Change{}}
 	for idx < len(plans) && len(res.Changes) < limit {
@@ -152,7 +172,7 @@ func (p *Puller) bootstrap(ctx context.Context, set scope.Set, pin uint64, idx i
 			res.Changes = append(res.Changes, p.change(r))
 		}
 		if more {
-			res.Cursor = encodeBootstrap(pin, idx, last)
+			res.Cursor = encodeBootstrap(epoch, pin, idx, last)
 			res.More = true
 			return res, nil
 		}
@@ -160,23 +180,23 @@ func (p *Puller) bootstrap(ctx context.Context, set scope.Set, pin uint64, idx i
 		lastKey = ""
 	}
 	if idx < len(plans) {
-		res.Cursor = encodeBootstrap(pin, idx, "")
+		res.Cursor = encodeBootstrap(epoch, pin, idx, "")
 		res.More = true
 		return res, nil
 	}
 	// Snapshot complete: hand over the pinned position. The client's next
 	// pull is incremental from P and picks up everything that moved.
-	res.Cursor = cursorSteady + strconv.FormatUint(pin, 10)
+	res.Cursor = encodeSteady(epoch, pin)
 	res.More = false
 	return res, nil
 }
 
-func (p *Puller) incremental(ctx context.Context, set scope.Set, seq uint64, limit int) (*PullResult, error) {
+func (p *Puller) incremental(ctx context.Context, set scope.Set, epoch string, seq uint64, limit int) (*PullResult, error) {
 	changes, next, more, err := p.journal.After(ctx, seq, journal.ScopeKeysFor(p.cfg, set), limit)
 	if err != nil {
 		return nil, err
 	}
-	res := &PullResult{Cursor: cursorSteady + strconv.FormatUint(next, 10), More: more, Changes: []Change{}}
+	res := &PullResult{Cursor: encodeSteady(epoch, next), More: more, Changes: []Change{}}
 
 	// Group live rows to fetch by table; deletes need no fetch.
 	byTable := map[string][]string{}
@@ -236,61 +256,103 @@ func (p *Puller) keyMap(table, key string) map[string]any {
 
 // ---- cursor codec ----
 
-func parseSteady(c string) (uint64, error) {
+func encodeSteady(epoch string, seq uint64) string {
+	return cursorSteady + epoch + ":" + strconv.FormatUint(seq, 10)
+}
+
+func parseSteady(c string) (epoch string, seq uint64, err error) {
 	if !strings.HasPrefix(c, cursorSteady) {
-		return 0, ErrBadCursor
+		return "", 0, ErrBadCursor
 	}
-	n, err := strconv.ParseUint(c[len(cursorSteady):], 10, 64)
+	epoch, n, ok := strings.Cut(c[len(cursorSteady):], ":")
+	if !ok || epoch == "" {
+		return "", 0, ErrBadCursor
+	}
+	seq, err = strconv.ParseUint(n, 10, 64)
 	if err != nil {
-		return 0, ErrBadCursor
+		return "", 0, ErrBadCursor
 	}
-	return n, nil
+	return epoch, seq, nil
 }
 
-func encodeBootstrap(pin uint64, idx int, lastKey string) string {
-	return fmt.Sprintf("%s%d:%d:%s", cursorBootstrap, pin, idx, base64.RawURLEncoding.EncodeToString([]byte(lastKey)))
+func encodeBootstrap(epoch string, pin uint64, idx int, lastKey string) string {
+	return fmt.Sprintf("%s%s:%d:%d:%s", cursorBootstrap, epoch, pin, idx, base64.RawURLEncoding.EncodeToString([]byte(lastKey)))
 }
 
-func parseBootstrap(c string) (pin uint64, idx int, lastKey string, err error) {
-	parts := strings.SplitN(c[len(cursorBootstrap):], ":", 3)
-	if len(parts) != 3 {
-		return 0, 0, "", ErrBadCursor
+func parseBootstrap(c string) (epoch string, pin uint64, idx int, lastKey string, err error) {
+	parts := strings.SplitN(c[len(cursorBootstrap):], ":", 4)
+	if len(parts) != 4 || parts[0] == "" {
+		return "", 0, 0, "", ErrBadCursor
 	}
-	if pin, err = strconv.ParseUint(parts[0], 10, 64); err != nil {
-		return 0, 0, "", ErrBadCursor
+	epoch = parts[0]
+	if pin, err = strconv.ParseUint(parts[1], 10, 64); err != nil {
+		return "", 0, 0, "", ErrBadCursor
 	}
-	if idx, err = strconv.Atoi(parts[1]); err != nil || idx < 0 {
-		return 0, 0, "", ErrBadCursor
+	if idx, err = strconv.Atoi(parts[2]); err != nil || idx < 0 {
+		return "", 0, 0, "", ErrBadCursor
 	}
-	b, err := base64.RawURLEncoding.DecodeString(parts[2])
+	b, err := base64.RawURLEncoding.DecodeString(parts[3])
 	if err != nil {
-		return 0, 0, "", ErrBadCursor
+		return "", 0, 0, "", ErrBadCursor
 	}
-	return pin, idx, string(b), nil
+	return epoch, pin, idx, string(b), nil
 }
 
-// SeqOf extracts the journal position from a steady cursor, for push's
-// staleness check. A bootstrap cursor or an empty one is position 0.
-func SeqOf(cursor string) uint64 {
-	if n, err := parseSteady(cursor); err == nil {
-		return n
+// epochOf extracts the epoch from either cursor shape.
+func epochOf(c string) (string, error) {
+	switch {
+	case strings.HasPrefix(c, cursorSteady):
+		e, _, err := parseSteady(c)
+		return e, err
+	case strings.HasPrefix(c, cursorBootstrap):
+		e, _, _, _, err := parseBootstrap(c)
+		return e, err
 	}
-	return 0
+	return "", ErrBadCursor
 }
 
-// CheckCursor reports whether a steady cursor is still within retention.
-// It returns journal.ErrCursorTooOld when it is not.
-func (p *Puller) CheckCursor(ctx context.Context, seq uint64) (oldest uint64, head uint64, ok bool, err error) {
-	oldest, err = p.journal.Oldest(ctx)
+// checkEpoch rejects a cursor issued under another epoch: the journal was
+// replaced or the feed could not resume exactly, and the client must
+// bootstrap.
+func (p *Puller) checkEpoch(ctx context.Context, cursor string) error {
+	got, err := epochOf(cursor)
 	if err != nil {
-		return 0, 0, false, err
+		return err
 	}
-	head, err = p.journal.Head(ctx)
+	want, err := p.journal.Epoch(ctx)
 	if err != nil {
-		return 0, 0, false, err
+		return err
+	}
+	if got != want {
+		return journal.ErrCursorTooOld
+	}
+	return nil
+}
+
+// CheckCursor validates a cursor for push: it returns the journal position
+// the client has reached, 0 for an empty or bootstrap cursor. A malformed
+// cursor is ErrBadCursor; one from another epoch or below retention is
+// journal.ErrCursorTooOld.
+func (p *Puller) CheckCursor(ctx context.Context, cursor string) (uint64, error) {
+	if cursor == "" {
+		return 0, nil
+	}
+	if err := p.checkEpoch(ctx, cursor); err != nil {
+		return 0, err
+	}
+	if strings.HasPrefix(cursor, cursorBootstrap) {
+		return 0, nil
+	}
+	_, seq, err := parseSteady(cursor)
+	if err != nil {
+		return 0, err
+	}
+	oldest, err := p.journal.Oldest(ctx)
+	if err != nil {
+		return 0, err
 	}
 	if oldest > 0 && seq+1 < oldest {
-		return oldest, head, false, journal.ErrCursorTooOld
+		return 0, journal.ErrCursorTooOld
 	}
-	return oldest, head, true, nil
+	return seq, nil
 }

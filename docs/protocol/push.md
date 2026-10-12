@@ -8,7 +8,7 @@ The contract in one paragraph: every mutation says which version of the row the 
 
 ```json
 {
-  "cursor": "c:000000000001f4a2",
+  "cursor": "c:9f3c1a07:128034",
   "mutations": [
     {
       "id": "m-7f3a9c",
@@ -77,7 +77,7 @@ Always `200` when the request itself was valid. Per-mutation outcomes are in the
     { "id": "m-7f3a9d", "status": "applied", "version": "h:0a8f…" },
     { "id": "m-7f3a9e", "status": "applied" }
   ],
-  "cursor": "c:000000000001f4a2"
+  "cursor": "c:9f3c1a07:128034"
 }
 ```
 
@@ -200,10 +200,10 @@ Mutations in one request are applied one at a time, each in its own database tra
 
 | Status | When |
 | --- | --- |
-| `400` | Body is not valid JSON or lacks `cursor` / `mutations`. |
+| `400` | Body is not valid JSON, lacks `cursor` / `mutations`, or carries a `cursor` this server never issued. |
 | `401` | Token missing, expired, bad signature, or carries more than one value per scope dimension. |
 | `403` | Server runs in `pull` mode. |
-| `409` | `cursor` is older than the journal's retention window. The client must bootstrap before pushing. |
+| `409` | `cursor` is older than the journal's retention window. The client must bootstrap before pushing. A cursor from another journal epoch is answered the same way; see [pull.md](pull.md) for what an epoch is. |
 | `413` | Body over `push.maxBodyBytes` (default 4 MB). |
 | `429` | Rate limit. `Retry-After` is set. |
 | `503` | Source database unreachable. Safe to retry. |

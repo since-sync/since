@@ -135,20 +135,23 @@ func (s *Server) push(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 		fail(w, http.StatusBadRequest, "bad-request", "mutations is required")
 		return
 	}
-	// A client whose cursor fell off retention must bootstrap before
-	// pushing, since it cannot know what it missed.
-	if req.Cursor != "" {
-		seq := engine.SeqOf(req.Cursor)
-		if _, _, _, err := s.puller.CheckCursor(r.Context(), seq); errors.Is(err, journal.ErrCursorTooOld) {
-			fail(w, http.StatusConflict, "cursor-too-old", "cursor predates the journal's retention window; bootstrap before pushing")
-			return
-		}
+	// A client whose cursor fell off retention, or whose cursor belongs to
+	// another epoch, must bootstrap before pushing: it cannot know what it
+	// missed.
+	seq, err := s.puller.CheckCursor(r.Context(), req.Cursor)
+	switch {
+	case errors.Is(err, journal.ErrCursorTooOld):
+		fail(w, http.StatusConflict, "cursor-too-old", "cursor predates the journal's retention window or epoch; bootstrap before pushing")
+		return
+	case err != nil:
+		s.engineError(w, err)
+		return
 	}
 	client := c.Subject
 	if dev := r.Header.Get("X-Since-Client"); dev != "" {
 		client += "/" + dev
 	}
-	results := s.pusher.Push(r.Context(), client, c.Scope, engine.SeqOf(req.Cursor), req.Mutations)
+	results := s.pusher.Push(r.Context(), client, c.Scope, seq, req.Mutations)
 	ok(w, pushResponse{Results: results, Cursor: req.Cursor})
 }
 

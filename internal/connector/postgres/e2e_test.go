@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -154,7 +155,7 @@ func TestE2EBootstrapThenIncremental(t *testing.T) {
 	if tables["employees"] != 2 || tables["training_records"] != 2 || tables["shift_types"] != 2 {
 		t.Errorf("tables = %v", tables)
 	}
-	if cursor != "c:0" {
+	if !strings.HasPrefix(cursor, "c:") || !strings.HasSuffix(cursor, ":0") {
 		t.Errorf("steady cursor after bootstrap on an empty journal = %q", cursor)
 	}
 
@@ -189,7 +190,7 @@ func TestE2EBootstrapThenIncremental(t *testing.T) {
 	if del["op"] != "delete" || del["key"].(map[string]any)["id"] != "2" {
 		t.Errorf("delete = %v", del)
 	}
-	if body["cursor"] != "c:3" || body["more"] != false {
+	if c, _ := body["cursor"].(string); !strings.HasSuffix(c, ":3") || body["more"] != false {
 		t.Errorf("cursor/more = %v %v", body["cursor"], body["more"])
 	}
 
@@ -207,7 +208,7 @@ func TestE2EPushRoundTrip(t *testing.T) {
 	origTitle := rows[0].Values["title"]
 
 	code, body := e.do("POST", "/v1/sync/push", tok, map[string]any{
-		"cursor": "c:0",
+		"cursor": "",
 		"mutations": []any{map[string]any{
 			"id": "e2e-1", "table": "employees", "op": "update", "key": map[string]any{"id": 1},
 			"base": base, "set": map[string]any{"title": "Supervisor"}, "prev": map[string]any{"title": origTitle},
@@ -224,7 +225,7 @@ func TestE2EPushRoundTrip(t *testing.T) {
 	}
 	// Wrong site: rejected, no existence leak.
 	code, body = e.do("POST", "/v1/sync/push", e.token("tenant_id:42", "site_id:8"), map[string]any{
-		"cursor": "c:0",
+		"cursor": "",
 		"mutations": []any{map[string]any{"id": "e2e-2", "table": "employees", "op": "update", "key": map[string]any{"id": 1},
 			"base": base, "set": map[string]any{"title": "X"}}},
 	})
@@ -233,7 +234,30 @@ func TestE2EPushRoundTrip(t *testing.T) {
 		t.Errorf("cross-site push = %d %v", code, r0)
 	}
 	// Malformed body and missing mutations.
-	if code, _ := e.do("POST", "/v1/sync/push", tok, map[string]any{"cursor": "c:0"}); code != 400 {
+	if code, _ := e.do("POST", "/v1/sync/push", tok, map[string]any{"cursor": ""}); code != 400 {
 		t.Errorf("missing mutations: %d", code)
+	}
+}
+
+func TestE2ECursorFromAnotherEpochIs409(t *testing.T) {
+	e := newE2E(t)
+	tok := e.token("tenant_id:42", "site_id:7")
+	_, body := e.do("GET", "/v1/sync/pull?limit=100", tok, nil)
+	cursor := body["cursor"].(string)
+	if _, err := e.store.RotateEpoch(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := e.do("GET", "/v1/sync/check?cursor="+cursor, tok, nil); code != 409 || body["error"] != "cursor-too-old" {
+		t.Errorf("check with old epoch: %d %v", code, body)
+	}
+	if code, _ := e.do("GET", "/v1/sync/pull?cursor="+cursor, tok, nil); code != 409 {
+		t.Errorf("pull with old epoch: %d", code)
+	}
+	code, body := e.do("POST", "/v1/sync/push", tok, map[string]any{"cursor": cursor, "mutations": []any{}})
+	if code != 409 || body["error"] != "cursor-too-old" {
+		t.Errorf("push with old epoch: %d %v", code, body)
+	}
+	if code, _ := e.do("GET", "/v1/sync/pull?cursor=", tok, nil); code != 200 {
+		t.Errorf("bootstrap after rotation: %d", code)
 	}
 }
