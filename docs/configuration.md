@@ -12,7 +12,7 @@ Since reads its configuration from two places: the database connection from the 
 | `SYNC_DB_USER` | yes | none | A least-privilege role |
 | `SYNC_DB_PASSWORD` | yes | none | |
 | `SYNC_DB_PORT` | no | 5432 / 27017 / 3306 / 1433 | By type |
-| `SYNC_DB_SCHEMA` | no | `public` / `dbo` | Postgres and SQL Server only; ignored elsewhere |
+| `SYNC_DB_SCHEMA` | no | `public` / `dbo` | Default namespace for every table; a table overrides it with its own `schema` field. Postgres and SQL Server only; ignored elsewhere |
 | `SYNC_DB_TLS` | no | `true` | `true` or `false` |
 | `DATABASE_URL` | alternative | none | One connection URL instead of the above |
 
@@ -111,6 +111,7 @@ Each table reaches scope one of two ways: it has scope columns of its own (`scop
 | `exclude` | array of column names | `[]` | Columns never delivered. All other columns sync. Scope columns, the `scopeFk` column, and the primary key cannot be excluded. |
 | `conflict` | policy object or shorthand | `"server-wins"` | How a push that collides with a newer server change is resolved, field by field. See [Conflict policy](#conflict-policy). Only consulted in `pull-push` mode. |
 | `writable` | boolean | `true` | `false` marks reference data that never accepts client writes, whatever the mode. |
+| `schema` | string | connection default | The namespace the table lives in: a Postgres schema or a SQL Server schema. Omitted means the connection's default (`public` on Postgres, `dbo` on SQL Server, or `SYNC_DB_SCHEMA`). MongoDB ignores it. The key stays the table's plain name, and that name is what clients see; where the table lives is a server-side detail, like the host. Two tables with the same name in different schemas cannot both be synced. |
 | `largeRows` | boolean | `false` | Mark a table whose rows carry heavy columns (long text, JSON documents, blobs). The server pages it separately with fewer rows per page. The client loop is unchanged. Planned; `check-config` rejects it as unknown until it ships. |
 
 The `scopeFk` column carries the row's scope, so clients cannot change it on update; moving a child row to a parent in another site is a server-side operation.

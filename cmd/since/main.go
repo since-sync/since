@@ -274,7 +274,7 @@ func validateCatalog(cfg *config.Config, db *config.Database, logWarnings bool) 
 			fmt.Fprintf(os.Stderr, "since: database: %v\n", err)
 			return nil, false
 		}
-		cat, dialect, closeFn = pg, postgres.IndexStatement, pg.Close
+		cat, dialect, closeFn = pg, pg.IndexStatement, pg.Close
 	case config.MongoDB:
 		mg, closer, err := mongodb.Open(ctx, db, cfg)
 		if err != nil {

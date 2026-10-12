@@ -21,7 +21,8 @@ import (
 // scope path, and it never issues a query the catalog has not validated.
 type Reader struct {
 	db     *sql.DB
-	schema string
+	schema  string
+	schemas map[string]string
 	cfg    *config.Config
 	tables map[string]config.TableInfo
 
@@ -38,7 +39,7 @@ type parentEntry struct {
 
 // NewReader builds a Reader over the catalog's connection.
 func NewReader(cat *Catalog, cfg *config.Config) *Reader {
-	return &Reader{db: cat.db, schema: cat.schema, cfg: cfg, tables: cat.tables,
+	return &Reader{db: cat.db, schema: cat.schema, schemas: cat.schemas, cfg: cfg, tables: cat.tables,
 		parentCache: map[string]parentEntry{}, ParentTTL: 5 * time.Minute}
 }
 
@@ -59,7 +60,11 @@ func (r *Reader) Columns(table string) []string {
 }
 
 func (r *Reader) qualified(table string) string {
-	return pq.QuoteIdentifier(r.schema) + "." + pq.QuoteIdentifier(table)
+	schema := r.schema
+	if s, ok := r.schemas[table]; ok {
+		schema = s
+	}
+	return pq.QuoteIdentifier(schema) + "." + pq.QuoteIdentifier(table)
 }
 
 func quoteAll(cols []string, prefix string) []string {

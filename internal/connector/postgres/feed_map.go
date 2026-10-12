@@ -38,7 +38,7 @@ const (
 // to no socket, so it is tested with messages built by hand.
 type mapper struct {
 	cfg     *config.Config
-	schema  string
+	schemas map[string]string
 	tables  map[string]config.TableInfo
 	src     feedSource
 	log     *slog.Logger
@@ -49,11 +49,11 @@ type mapper struct {
 	warned  map[string]bool
 }
 
-func newMapper(cfg *config.Config, schema string, tables map[string]config.TableInfo, src feedSource, log *slog.Logger) *mapper {
+func newMapper(cfg *config.Config, schemas map[string]string, tables map[string]config.TableInfo, src feedSource, log *slog.Logger) *mapper {
 	if log == nil {
 		log = slog.Default()
 	}
-	m := &mapper{cfg: cfg, schema: schema, tables: tables, src: src, log: log,
+	m := &mapper{cfg: cfg, schemas: schemas, tables: tables, src: src, log: log,
 		rels: map[uint32]*pglogrepl.RelationMessage{}, parents: map[string]bool{}, warned: map[string]bool{}}
 	for _, t := range cfg.Tables {
 		if _, parent, ok := t.Fk(); ok {
@@ -127,11 +127,10 @@ func (m *mapper) keepalive(serverWALEnd pglogrepl.LSN) (pglogrepl.LSN, action) {
 }
 
 func (m *mapper) configured(r *pglogrepl.RelationMessage) bool {
-	if r.Namespace != m.schema {
+	if _, ok := m.cfg.Tables[r.RelationName]; !ok {
 		return false
 	}
-	_, ok := m.cfg.Tables[r.RelationName]
-	return ok
+	return r.Namespace == m.schemas[r.RelationName]
 }
 
 // checkSchema logs once per table when a RelationMessage's columns no

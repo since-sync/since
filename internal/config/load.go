@@ -158,7 +158,7 @@ var (
 	cipherKeys   = []string{"alg", "key"}
 	journalKeys  = []string{"retentionHours", "path"}
 	feedKeys     = []string{"publication", "slot"}
-	tableKeys    = []string{"scopes", "scopeFk", "exclude", "conflict", "writable"}
+	tableKeys    = []string{"scopes", "scopeFk", "exclude", "conflict", "writable", "schema"}
 	conflictKeys = []string{"default", "fields", "onDelete"}
 )
 

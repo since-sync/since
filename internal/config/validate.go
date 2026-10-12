@@ -118,6 +118,10 @@ func (c *Config) validateTable(v *ValidationError, name string, t Table) {
 		v.addf("tables: table name %q must not be empty or padded with whitespace", name)
 	}
 
+	if t.Schema != strings.TrimSpace(t.Schema) || (t.Schema != "" && strings.TrimSpace(t.Schema) == "") {
+		v.addf("%s.schema: must not be empty or padded with whitespace; omit it to use the connection's default", p)
+	}
+
 	hasScopes, hasFk := len(t.Scopes) > 0, len(t.ScopeFk) > 0
 	switch {
 	case hasScopes && hasFk:

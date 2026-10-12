@@ -30,8 +30,9 @@ func TestIndexColumnName(t *testing.T) {
 }
 
 func TestIndexStatementPath(t *testing.T) {
-	want := `CREATE INDEX CONCURRENTLY "assets_team__id_idx" ON "assets" (("team" ->> '_id'));`
-	if got := IndexStatement("assets", []string{"team._id"}); got != want {
+	want := `CREATE INDEX CONCURRENTLY "assets_team__id_idx" ON "public"."assets" (("team" ->> '_id'));`
+	c := &Catalog{schema: "public", schemas: map[string]string{}}
+	if got := c.IndexStatement("assets", []string{"team._id"}); got != want {
 		t.Errorf("got %s", got)
 	}
 }

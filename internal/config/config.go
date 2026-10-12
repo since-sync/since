@@ -105,6 +105,10 @@ type ScopeCipher struct {
 
 // Table configures one synced table. Exactly one of Scopes and ScopeFk is set.
 type Table struct {
+	// Schema is the namespace the table lives in, for databases that have
+	// one. Empty means the connection's default (public on Postgres, dbo on
+	// SQL Server). MongoDB ignores it.
+	Schema string `json:"schema,omitempty"`
 	// Scopes names the columns that count as scope for this table. Every
 	// value is true; the map is a set.
 	Scopes map[string]bool `json:"scopes,omitempty"`
@@ -191,6 +195,15 @@ func (c *Config) TableNames() []string {
 // IsWritable reports whether the table accepts client writes when the
 // server runs in pull-push mode.
 func (t Table) IsWritable() bool { return t.Writable == nil || *t.Writable }
+
+// SchemaOr returns the table's schema, or def when the table does not set
+// one. Connectors pass the connection's default.
+func (t Table) SchemaOr(def string) string {
+	if t.Schema != "" {
+		return t.Schema
+	}
+	return def
+}
 
 // ScopeColumns returns the declared scope columns in sorted order. It is
 // empty for tables that reach scope through ScopeFk.

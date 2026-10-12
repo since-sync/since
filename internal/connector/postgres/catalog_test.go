@@ -84,7 +84,7 @@ func TestCatalogAgainstPostgres(t *testing.T) {
 		t.Errorf("training_records = %+v", tr)
 	}
 
-	warnings, err := cfg.ValidateCatalog(cat, IndexStatement)
+	warnings, err := cfg.ValidateCatalog(cat, cat.IndexStatement)
 	if err != nil {
 		t.Fatalf("expected a clean validation, got: %v", err)
 	}
@@ -93,7 +93,7 @@ func TestCatalogAgainstPostgres(t *testing.T) {
 		fixes = append(fixes, w.Fix)
 	}
 	joined := strings.Join(fixes, "\n")
-	if !strings.Contains(joined, `ON "training_records" ("employee_id")`) || !strings.Contains(joined, `ON "shift_types" ("tenant_id")`) {
+	if !strings.Contains(joined, `ON "public"."training_records" ("employee_id")`) || !strings.Contains(joined, `ON "public"."shift_types" ("tenant_id")`) {
 		t.Errorf("expected index warnings for training_records.employee_id and shift_types.tenant_id, got:\n%s", joined)
 	}
 	if strings.Contains(joined, `"employees"`) {
@@ -138,7 +138,7 @@ func TestCatalogFailuresAgainstPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cat.Close()
-	_, err = cfg.ValidateCatalog(cat, IndexStatement)
+	_, err = cfg.ValidateCatalog(cat, cat.IndexStatement)
 	if err == nil {
 		t.Fatal("expected problems")
 	}
@@ -210,7 +210,7 @@ func TestChangeFeedChecksPublicationAndIdentity(t *testing.T) {
 	// A publication that does not exist names the CREATE statement.
 	cat.Publication = "nope"
 	err = cat.ChangeFeed()
-	if err == nil || !strings.Contains(err.Error(), `CREATE PUBLICATION nope FOR TABLE "assets", "employees", "shift_types", "training_records"`) {
+	if err == nil || !strings.Contains(err.Error(), `CREATE PUBLICATION nope FOR TABLE "public"."assets", "public"."employees", "public"."shift_types", "public"."training_records"`) {
 		t.Errorf("missing publication: %v", err)
 	}
 	cat.Publication = "since_pub"
@@ -221,7 +221,7 @@ func TestChangeFeedChecksPublicationAndIdentity(t *testing.T) {
 	}
 	defer cat.db.Exec(`ALTER TABLE shift_types REPLICA IDENTITY FULL`)
 	err = cat.ChangeFeed()
-	if err == nil || !strings.Contains(err.Error(), `ALTER TABLE "shift_types" REPLICA IDENTITY FULL;`) {
+	if err == nil || !strings.Contains(err.Error(), `ALTER TABLE "public"."shift_types" REPLICA IDENTITY FULL;`) {
 		t.Errorf("replica identity: %v", err)
 	}
 }
@@ -302,7 +302,7 @@ func TestChangeFeedRequiresTableInPublication(t *testing.T) {
 	su := superDB(t, db)
 	cat.Publication = tempPublication(t, su, `FOR TABLE employees, training_records, assets WITH (publish = 'insert, update, delete')`)
 	err = cat.ChangeFeed()
-	if err == nil || !strings.Contains(err.Error(), `does not include "shift_types"`) || !strings.Contains(err.Error(), "ADD TABLE") {
+	if err == nil || !strings.Contains(err.Error(), `does not include "public"."shift_types"`) || !strings.Contains(err.Error(), "ADD TABLE") {
 		t.Errorf("expected a missing-table error naming shift_types and ADD TABLE, got %v", err)
 	}
 }
@@ -424,7 +424,7 @@ func TestExcludeGeneratedColumnGetsAClearerMessage(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cat.Close()
-	_, err = cfg.ValidateCatalog(cat, IndexStatement)
+	_, err = cfg.ValidateCatalog(cat, cat.IndexStatement)
 	if err == nil || !strings.Contains(err.Error(), `tables.gadgets.exclude: column "twice" is generated and never synced; remove it from exclude`) {
 		t.Errorf("expected a clearer generated-column message, got %v", err)
 	}

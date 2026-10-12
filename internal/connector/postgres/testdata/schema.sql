@@ -89,6 +89,19 @@ ALTER TABLE ONLY public.sites
 ALTER TABLE ONLY public.training_records
     ADD CONSTRAINT training_records_employee_id_fkey FOREIGN KEY (employee_id) REFERENCES public.employees(id);
 
+-- A second schema: badges live outside public and are configured with
+-- "schema": "hr". The client-facing name stays "badges".
+CREATE SCHEMA hr;
+CREATE TABLE hr.badges (
+    id integer NOT NULL,
+    tenant_id integer NOT NULL,
+    site_id integer NOT NULL,
+    employee_id integer,
+    label text,
+    PRIMARY KEY (id)
+);
+ALTER TABLE hr.badges REPLICA IDENTITY FULL;
+
 CREATE PUBLICATION since_pub FOR ALL TABLES WITH (publish = 'insert, update, delete, truncate');
 
 CREATE TABLE public.assets (
@@ -135,6 +148,8 @@ ALTER TABLE public.assets REPLICA IDENTITY FULL;
 CREATE ROLE since_ro LOGIN PASSWORD 'x';
 CREATE ROLE since_rw LOGIN PASSWORD 'x' REPLICATION;
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO since_ro, since_rw;
-GRANT INSERT, UPDATE, DELETE ON employees, training_records, assets TO since_rw;
+GRANT USAGE ON SCHEMA hr TO since_ro, since_rw;
+GRANT SELECT ON ALL TABLES IN SCHEMA hr TO since_ro, since_rw;
+GRANT INSERT, UPDATE, DELETE ON employees, training_records, assets, hr.badges TO since_rw;
 
 ALTER TABLE shift_types OWNER TO since_rw;

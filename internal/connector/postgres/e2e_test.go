@@ -37,10 +37,16 @@ type e2e struct {
 }
 
 func newE2E(t *testing.T) *e2e {
+	return newE2EWith(t, pushCfg)
+}
+
+// newE2EWith builds the harness from the given config source, with the
+// feed slot injected.
+func newE2EWith(t *testing.T, src string) *e2e {
 	t.Helper()
 	dbc := testDB(t)
 	slot := fmt.Sprintf("since_e2e_%d", mathrand.Int63())
-	cfg := testConfig(t, strings.Replace(pushCfg, `"mode": "pull-push",`, fmt.Sprintf(`"mode": "pull-push", "feed": { "slot": %q },`, slot), 1))
+	cfg := testConfig(t, strings.Replace(src, `"mode": "pull-push",`, fmt.Sprintf(`"mode": "pull-push", "feed": { "slot": %q },`, slot), 1))
 	cat, err := Open(context.Background(), dbc, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -430,6 +436,100 @@ func TestE2EPushEchoAndStaleBase(t *testing.T) {
 	changes := body["changes"].([]any)
 	if len(changes) != 1 || changes[0].(map[string]any)["version"] != rows[0].Version {
 		t.Errorf("two journal entries for one row should coalesce into one change at the merged version: %v", changes)
+	}
+}
+
+// A table outside the default schema is configured with "schema" and keeps
+// its plain name on the wire. The client never learns where it lives.
+func TestE2ETableInAnotherSchema(t *testing.T) {
+	src := strings.Replace(pushCfg, `"assets":`, `"badges": { "schema": "hr", "scopes": { "tenant_id": true, "site_id": true } },
+    "assets":`, 1)
+	e := newE2EWith(t, src)
+	tok := e.token("tenant_id:42", "site_id:7")
+	ctx := context.Background()
+
+	// Bootstrap delivers hr.badges as "badges", scoped like any other table.
+	cursor := ""
+	var badges []map[string]any
+	for {
+		code, body := e.do("GET", "/v1/sync/pull?cursor="+cursor, tok, nil)
+		if code != 200 {
+			t.Fatalf("bootstrap: %d %v", code, body)
+		}
+		for _, c := range body["changes"].([]any) {
+			ch := c.(map[string]any)
+			if ch["table"] == "badges" {
+				badges = append(badges, ch)
+			}
+		}
+		cursor = body["cursor"].(string)
+		if body["more"] != true {
+			break
+		}
+	}
+	if len(badges) != 1 || badges[0]["row"].(map[string]any)["label"] != "forklift" {
+		t.Fatalf("site 7 should see exactly its forklift badge, got %v", badges)
+	}
+	base := badges[0]["version"].(string)
+
+	// The feed journals a change in hr, and pull fetches it from hr.
+	if _, err := e.reader.db.Exec(`UPDATE hr.badges SET label = 'forklift-2' WHERE id = 1`); err != nil {
+		t.Fatal(err)
+	}
+	defer e.reader.db.Exec(`UPDATE hr.badges SET label = 'forklift' WHERE id = 1`)
+	for i := 0; i < 300; i++ {
+		if h, _ := e.store.Head(ctx); h >= 1 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	code, body := e.do("GET", "/v1/sync/pull?cursor="+cursor, tok, nil)
+	changes, _ := body["changes"].([]any)
+	if code != 200 || len(changes) != 1 || changes[0].(map[string]any)["table"] != "badges" ||
+		changes[0].(map[string]any)["row"].(map[string]any)["label"] != "forklift-2" {
+		t.Fatalf("incremental pull from hr: %d %v", code, body)
+	}
+	cursor = body["cursor"].(string)
+	newBase := changes[0].(map[string]any)["version"].(string)
+	if newBase == base {
+		t.Fatal("version did not change after the update")
+	}
+
+	// Push writes to hr.badges by its client-facing name.
+	code, body = e.do("POST", "/v1/sync/push", tok, map[string]any{
+		"cursor": cursor,
+		"mutations": []any{map[string]any{
+			"id": "hr-1", "table": "badges", "op": "update", "key": map[string]any{"id": 1},
+			"base": newBase, "set": map[string]any{"label": "forklift-3"}, "prev": map[string]any{"label": "forklift-2"},
+		}},
+	})
+	r := body["results"].([]any)[0].(map[string]any)
+	if code != 200 || r["status"] != "applied" {
+		t.Fatalf("push to hr table: %d %v", code, r)
+	}
+	var label string
+	if err := e.reader.db.QueryRow(`SELECT label FROM hr.badges WHERE id = 1`).Scan(&label); err != nil || label != "forklift-3" {
+		t.Errorf("hr.badges after push: %q %v", label, err)
+	}
+}
+
+// The same name in the wrong schema is not the configured table: a
+// public.badges would be ignored by the feed and invisible to the catalog.
+func TestCatalogSchemaMismatchIsMissingTable(t *testing.T) {
+	dbc := testDB(t)
+	cfg := testConfig(t, strings.Replace(pushCfg, `"assets":`, `"badges": { "schema": "public", "scopes": { "tenant_id": true, "site_id": true } },
+    "assets":`, 1))
+	cat, err := Open(context.Background(), dbc, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+	if _, ok := cat.Table("badges"); ok {
+		t.Fatal("badges resolved in public, but it lives in hr")
+	}
+	_, err = cfg.ValidateCatalog(cat, cat.IndexStatement)
+	if err == nil || !strings.Contains(err.Error(), "badges") {
+		t.Errorf("catalog validation should report badges missing from public, got %v", err)
 	}
 }
 

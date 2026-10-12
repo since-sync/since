@@ -23,3 +23,7 @@ INSERT INTO assets (id, team, name, weight, tags, created, blob, flag) VALUES
  (4,NULL,'Orphan',1,NULL,NULL,NULL,false),
  (5,'{"name":"no id"}','Nameless',2,NULL,NULL,NULL,false)
 ON CONFLICT DO NOTHING;
+
+INSERT INTO hr.badges (id, tenant_id, site_id, employee_id, label) VALUES
+ (1,42,7,1,'forklift'),
+ (2,42,8,3,'crane');

@@ -202,6 +202,11 @@
           "description": "Set false for reference tables that must never accept client writes.",
           "type": "boolean",
           "default": true
+        },
+        "schema": {
+          "description": "Namespace the table lives in (Postgres schema, SQL Server schema). Omitted means the connection's default: public on Postgres, dbo on SQL Server. Ignored by MongoDB.",
+          "type": "string",
+          "minLength": 1
         }
       }
     },
