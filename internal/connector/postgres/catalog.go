@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -107,9 +108,10 @@ func (c *Catalog) CanWrite(table string) bool {
 
 // ChangeFeed implements config.Catalog. It checks wal_level, the role's
 // REPLICATION attribute, that the configured publication exists and
-// publishes insert, update and delete, that it includes every configured
-// table, and that every configured table has REPLICA IDENTITY FULL. Each
-// failure names the statement that fixes it.
+// publishes insert, update and delete, that no configured table is
+// partitioned, that the publication includes every configured table with
+// every column and no row filter, and that every configured table has
+// REPLICA IDENTITY FULL. Each failure names the statement that fixes it.
 func (c *Catalog) ChangeFeed() error {
 	var walLevel string
 	if err := c.db.QueryRow(`SHOW wal_level`).Scan(&walLevel); err != nil {
@@ -149,19 +151,94 @@ func (c *Catalog) ChangeFeed() error {
 		return fmt.Errorf("publication %q must publish insert, update and delete; run ALTER PUBLICATION %s SET (publish = 'insert, update, delete')", c.Publication, c.Publication)
 	}
 
-	var missing []string
+	// A partitioned table is checked before publication membership: by
+	// default pgoutput (and so pg_publication_tables) names the leaf
+	// partitions, not the partitioned table itself, so looking the
+	// configured name up in the publication first would misreport this
+	// as the table simply missing from the publication.
+	var partitioned []string
 	for _, name := range names {
-		var in bool
-		if err := c.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM pg_publication_tables WHERE pubname = $1 AND schemaname = $2 AND tablename = $3)`,
-			c.Publication, c.schema, name).Scan(&in); err != nil {
+		var relkind string
+		if err := c.db.QueryRow(`SELECT c.relkind FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2`,
+			c.schema, name).Scan(&relkind); err != nil {
 			return redact(err)
 		}
-		if !in {
+		if relkind == "p" {
+			partitioned = append(partitioned, pq.QuoteIdentifier(name))
+		}
+	}
+	if len(partitioned) > 0 {
+		return fmt.Errorf("partitioned table(s) %s are not supported by the feed yet: pgoutput reports changes under the partitions' own names, not the partitioned table's; configure the partitions individually in the publication instead, or wait for partitioned-table support",
+			strings.Join(partitioned, ", "))
+	}
+
+	// pg_publication_tables.attnames and .rowfilter exist only from
+	// Postgres 15 on; guard the reference so the extra checks below run
+	// on 16 and 17 (what Since is tested against) and are skipped,
+	// rather than failing, against an older server.
+	var serverVersion int
+	if err := c.db.QueryRow(`SELECT current_setting('server_version_num')::int`).Scan(&serverVersion); err != nil {
+		return redact(err)
+	}
+	checkMembership := serverVersion >= 150000
+
+	var missing, filtered []string
+	var incomplete []string
+	for _, name := range names {
+		var in bool
+		if !checkMembership {
+			if err := c.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM pg_publication_tables WHERE pubname = $1 AND schemaname = $2 AND tablename = $3)`,
+				c.Publication, c.schema, name).Scan(&in); err != nil {
+				return redact(err)
+			}
+			if !in {
+				missing = append(missing, pq.QuoteIdentifier(name))
+			}
+			continue
+		}
+		var attnames []string
+		var rowfilter sql.NullString
+		err := c.db.QueryRow(`SELECT attnames, rowfilter FROM pg_publication_tables WHERE pubname = $1 AND schemaname = $2 AND tablename = $3`,
+			c.Publication, c.schema, name).Scan(pq.Array(&attnames), &rowfilter)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
 			missing = append(missing, pq.QuoteIdentifier(name))
+			continue
+		case err != nil:
+			return redact(err)
+		}
+		if rowfilter.Valid {
+			filtered = append(filtered, name)
+		}
+		have := make(map[string]bool, len(attnames))
+		for _, a := range attnames {
+			have[a] = true
+		}
+		var missingCols []string
+		for col := range c.tables[name].Columns {
+			if !have[col] {
+				missingCols = append(missingCols, col)
+			}
+		}
+		if len(missingCols) > 0 {
+			sort.Strings(missingCols)
+			incomplete = append(incomplete, fmt.Sprintf("%s (missing %s)", pq.QuoteIdentifier(name), strings.Join(missingCols, ", ")))
 		}
 	}
 	if len(missing) > 0 {
 		return fmt.Errorf("publication %q does not include %s; run ALTER PUBLICATION %s ADD TABLE %s", c.Publication, strings.Join(missing, ", "), c.Publication, strings.Join(missing, ", "))
+	}
+	if len(filtered) > 0 {
+		quoted := make([]string, len(filtered))
+		for i, n := range filtered {
+			quoted[i] = pq.QuoteIdentifier(n)
+		}
+		return fmt.Errorf("publication %q filters rows of %s; Since needs every row, not a filtered subset; run ALTER PUBLICATION %s SET TABLE %s without a WHERE clause for each",
+			c.Publication, strings.Join(quoted, ", "), c.Publication, strings.Join(quoted, ", "))
+	}
+	if len(incomplete) > 0 {
+		return fmt.Errorf("publication %q does not publish every column of %s; run ALTER PUBLICATION %s SET TABLE \"<table>\" for each, with no column list, so every column is published",
+			c.Publication, strings.Join(incomplete, ", "), c.Publication)
 	}
 
 	var notFull []string
@@ -320,7 +397,14 @@ func kindOf(category, typ string) config.Kind {
 	return config.KindUnknown
 }
 
-// redact strips anything that could carry a password from a driver error.
+// pgURLPassword matches the userinfo password in a postgres:// or
+// postgresql:// connection URL, so redact can strip it the same way it
+// strips a keyword/value "password=" pair.
+var pgURLPassword = regexp.MustCompile(`(postgres(?:ql)?://[^:/?#@]*:)[^@]*(@)`)
+
+// redact strips anything that could carry a password from a driver error,
+// in either connection-string form: keyword/value ("password=...") and
+// the postgres://user:password@host URL form.
 func redact(err error) error {
 	if err == nil {
 		return nil
@@ -329,5 +413,6 @@ func redact(err error) error {
 	if i := strings.Index(msg, "password="); i >= 0 {
 		msg = msg[:i] + "password=<redacted>"
 	}
+	msg = pgURLPassword.ReplaceAllString(msg, "${1}<redacted>${2}")
 	return errors.New(msg)
 }

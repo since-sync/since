@@ -2,9 +2,15 @@ package postgres
 
 import (
 	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"math/rand"
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/lib/pq"
 
 	"github.com/since-sync/since/internal/config"
 )
@@ -217,5 +223,166 @@ func TestChangeFeedChecksPublicationAndIdentity(t *testing.T) {
 	err = cat.ChangeFeed()
 	if err == nil || !strings.Contains(err.Error(), `ALTER TABLE "shift_types" REPLICA IDENTITY FULL;`) {
 		t.Errorf("replica identity: %v", err)
+	}
+}
+
+// superDB opens a superuser connection to the test database, for setup
+// the since_rw role cannot do itself: since_rw lacks the database-level
+// CREATE privilege CREATE PUBLICATION needs, and since_pub in the test
+// schema is FOR ALL TABLES, which rejects ALTER PUBLICATION ... SET/ADD
+// TABLE outright. The compose file sets the postgres superuser's
+// password to "postgres".
+func superDB(t *testing.T, base *config.Database) *sql.DB {
+	t.Helper()
+	su := *base
+	su.User, su.Password = "postgres", "postgres"
+	conn, err := sql.Open("postgres", DSN(&su))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	if err := conn.Ping(); err != nil {
+		t.Fatal(err)
+	}
+	return conn
+}
+
+// tempPublication creates a publication with a unique name and body for
+// one test, dropping it on cleanup. Tests use this instead of since_pub
+// because since_pub is FOR ALL TABLES and so cannot carry a row filter or
+// a restricted column list.
+func tempPublication(t *testing.T, su *sql.DB, body string) string {
+	t.Helper()
+	name := fmt.Sprintf("since_test_pub_%d", rand.Int63())
+	if _, err := su.Exec("CREATE PUBLICATION " + pq.QuoteIdentifier(name) + " " + body); err != nil {
+		t.Fatalf("create publication: %v", err)
+	}
+	t.Cleanup(func() {
+		if _, err := su.Exec("DROP PUBLICATION " + pq.QuoteIdentifier(name)); err != nil {
+			t.Errorf("drop publication %s: %v", name, err)
+		}
+	})
+	return name
+}
+
+// shiftTypesOnly configures just shift_types, so a test publication can
+// cover exactly the table it needs to without tripping the "does not
+// include" check on the rest of the good config's tables.
+const shiftTypesOnly = `{
+  "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
+  "tables": { "shift_types": { "scopes": { "tenant_id": true } } }
+}`
+
+func TestChangeFeedRequiresUpdateAndDelete(t *testing.T) {
+	db := testDB(t)
+	cfg := testConfig(t, good)
+	cat, err := Open(context.Background(), db, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+
+	su := superDB(t, db)
+	cat.Publication = tempPublication(t, su, "FOR ALL TABLES WITH (publish = 'insert')")
+	err = cat.ChangeFeed()
+	if err == nil || !strings.Contains(err.Error(), "must publish insert, update and delete") {
+		t.Errorf("expected a publish-ops error, got %v", err)
+	}
+}
+
+func TestChangeFeedRequiresTableInPublication(t *testing.T) {
+	db := testDB(t)
+	cfg := testConfig(t, good)
+	cat, err := Open(context.Background(), db, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+
+	su := superDB(t, db)
+	cat.Publication = tempPublication(t, su, `FOR TABLE employees, training_records, assets WITH (publish = 'insert, update, delete')`)
+	err = cat.ChangeFeed()
+	if err == nil || !strings.Contains(err.Error(), `does not include "shift_types"`) || !strings.Contains(err.Error(), "ADD TABLE") {
+		t.Errorf("expected a missing-table error naming shift_types and ADD TABLE, got %v", err)
+	}
+}
+
+func TestChangeFeedRejectsRowFilter(t *testing.T) {
+	db := testDB(t)
+	cfg := testConfig(t, shiftTypesOnly)
+	cat, err := Open(context.Background(), db, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+
+	su := superDB(t, db)
+	cat.Publication = tempPublication(t, su, `FOR TABLE shift_types WHERE (tenant_id > 0) WITH (publish = 'insert, update, delete')`)
+	err = cat.ChangeFeed()
+	if err == nil || !strings.Contains(err.Error(), "filters rows") || !strings.Contains(err.Error(), "shift_types") || !strings.Contains(err.Error(), "WHERE") {
+		t.Errorf("expected a row-filter error naming shift_types and a WHERE-clause fix, got %v", err)
+	}
+}
+
+func TestChangeFeedRejectsPartialColumnList(t *testing.T) {
+	db := testDB(t)
+	cfg := testConfig(t, shiftTypesOnly)
+	cat, err := Open(context.Background(), db, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+
+	su := superDB(t, db)
+	cat.Publication = tempPublication(t, su, `FOR TABLE shift_types (id, tenant_id) WITH (publish = 'insert, update, delete')`)
+	err = cat.ChangeFeed()
+	if err == nil || !strings.Contains(err.Error(), "does not publish every column") || !strings.Contains(err.Error(), "name") {
+		t.Errorf("expected a missing-column error naming the \"name\" column, got %v", err)
+	}
+}
+
+func TestChangeFeedRejectsPartitionedTable(t *testing.T) {
+	db := testDB(t)
+	su := superDB(t, db)
+	if _, err := su.Exec(`CREATE TABLE evts (id bigint NOT NULL, tenant_id integer NOT NULL, val text) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := su.Exec(`DROP TABLE IF EXISTS evts CASCADE`); err != nil {
+			t.Errorf("drop table evts: %v", err)
+		}
+	})
+	if _, err := su.Exec(`CREATE TABLE evts_p1 PARTITION OF evts FOR VALUES FROM (0) TO (1000000)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := su.Exec(`ALTER TABLE evts REPLICA IDENTITY FULL`); err != nil {
+		t.Fatal(err)
+	}
+	pub := tempPublication(t, su, `FOR TABLE evts WITH (publish = 'insert, update, delete')`)
+
+	cfg := testConfig(t, `{
+  "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
+  "tables": { "evts": { "scopes": { "tenant_id": true } } }
+}`)
+	cat, err := Open(context.Background(), db, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+	cat.Publication = pub
+	err = cat.ChangeFeed()
+	if err == nil || !strings.Contains(err.Error(), "partitioned") || !strings.Contains(err.Error(), "evts") {
+		t.Errorf("expected a partitioned-table error naming evts, got %v", err)
+	}
+}
+
+func TestRedactPostgresURL(t *testing.T) {
+	err := errors.New("dial tcp: postgres://since_rw:correct-horse-battery@localhost:54329/app?sslmode=disable: connection refused")
+	got := redact(err).Error()
+	if strings.Contains(got, "correct-horse-battery") {
+		t.Errorf("password leaked in redacted error: %s", got)
+	}
+	if !strings.Contains(got, "<redacted>") || !strings.Contains(got, "since_rw") {
+		t.Errorf("redaction should keep the user and mark the password, got %s", got)
 	}
 }
