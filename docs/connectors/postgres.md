@@ -12,12 +12,13 @@ REPLICA IDENTITY FULL makes Postgres write the whole old row to the WAL on updat
 
 Since creates the slot named in `feed.slot` on first start and resumes from the journal's persisted LSN on every later start. Postgres keeps WAL from the slot's confirmed position until Since acknowledges it, and Since acknowledges only what the journal has committed. A stopped server therefore holds WAL; drop the slot if a server is decommissioned.
 
-On start, four situations are handled:
+On start, five situations are handled:
 
 | Journal position | Slot | Behavior |
 | --- | --- | --- |
 | none | missing | First run: create the slot, start there. |
-| present | present | Resume at the persisted LSN. |
+| present | present, at or behind the journal | Resume at the persisted LSN. |
+| present | present, ahead of the journal | The persisted position is behind the slot's confirmed position (WAL for the gap is gone): rotate the epoch, start at the slot's position. Clients bootstrap. |
 | none | present | The journal is new: rotate the epoch, start at the slot's position. Clients bootstrap. |
 | present | missing | The slot was dropped and WAL is gone: rotate the epoch, recreate the slot. Clients bootstrap. |
 
@@ -31,4 +32,4 @@ The entry's version is computed from the WAL row with the same canonical form th
 
 ## Failure behavior
 
-Connection loss reconnects with backoff from one to thirty seconds while HTTP keeps serving from the journal. A journal write failure stops the server. A slot that cannot be created or a publication that is missing stops the server at startup and is retried with backoff if it happens later.
+Connection loss reconnects with backoff from one to thirty seconds while HTTP keeps serving from the journal. The backoff resets to one second once a session has streamed for at least the maximum backoff before failing again, so a brief outage after a long healthy run reconnects quickly rather than inheriting the delay from an earlier, unrelated run of failures. A journal write failure stops the server. A slot that cannot be created or a publication that is missing stops the server at startup and is retried with backoff if it happens later.

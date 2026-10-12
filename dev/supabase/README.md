@@ -13,7 +13,9 @@ This sets `REPLICA IDENTITY FULL` on the three tables (so a delete and an
 update carry every column into the WAL, not just the primary key) and
 creates the `since_pub` publication. Both are safe to leave in place; they
 do not touch `supabase_realtime` or the `cainophile_*` slot Supabase's own
-realtime service owns.
+realtime service owns. `REPLICA IDENTITY FULL` does increase WAL volume
+for every consumer of this database, including Supabase realtime, not
+just Since, since it is a property of the table, not of one subscriber.
 
 ## Start
 
