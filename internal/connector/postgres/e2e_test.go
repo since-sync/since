@@ -207,12 +207,12 @@ func TestE2EBootstrapThenIncremental(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	exec(`UPDATE employees SET title = 'Tech II' WHERE id = 1`)
-	defer exec(`UPDATE employees SET title = 'Tech' WHERE id = 1`)
-	exec(`UPDATE employees SET title = 'Tech II' WHERE id = 3`)
-	defer exec(`UPDATE employees SET title = 'Tech' WHERE id = 3`)
-	exec(`INSERT INTO employees (id, tenant_id, site_id, first_name) VALUES (61, 42, 7, 'Zed')`)
-	exec(`DELETE FROM employees WHERE id = 61`)
+	exec(`UPDATE employees SET title = 'Tech II' WHERE id = u(1)`)
+	defer exec(`UPDATE employees SET title = 'Tech' WHERE id = u(1)`)
+	exec(`UPDATE employees SET title = 'Tech II' WHERE id = u(3)`)
+	defer exec(`UPDATE employees SET title = 'Tech' WHERE id = u(3)`)
+	exec(`INSERT INTO employees (id, tenant_id, site_id, first_name) VALUES (u(61), 42, 7, 'Zed')`)
+	exec(`DELETE FROM employees WHERE id = u(61)`)
 	caught := false
 	for i := 0; i < 300; i++ {
 		if h, _ := e.store.Head(context.Background()); h >= 4 {
@@ -238,10 +238,10 @@ func TestE2EBootstrapThenIncremental(t *testing.T) {
 	}
 	up := changes[0].(map[string]any)
 	del := changes[1].(map[string]any)
-	if up["op"] != "upsert" || up["key"].(map[string]any)["id"] != "1" || up["row"].(map[string]any)["first_name"] != "Ana" {
+	if up["op"] != "upsert" || up["key"].(map[string]any)["id"] != uid(1) || up["row"].(map[string]any)["first_name"] != "Ana" {
 		t.Errorf("upsert = %v", up)
 	}
-	if del["op"] != "delete" || del["key"].(map[string]any)["id"] != "61" {
+	if del["op"] != "delete" || del["key"].(map[string]any)["id"] != uid(61) {
 		t.Errorf("delete = %v", del)
 	}
 	if c, _ := body["cursor"].(string); !strings.HasSuffix(c, ":4") || body["more"] != false {
@@ -257,18 +257,18 @@ func TestE2EBootstrapThenIncremental(t *testing.T) {
 func TestE2EPushRoundTrip(t *testing.T) {
 	e := newE2E(t)
 	tok := e.token("tenant_id:42", "site_id:7")
-	rows, _ := e.reader.Fetch(context.Background(), "employees", []string{"1"})
+	rows, _ := e.reader.Fetch(context.Background(), "employees", []string{uid(1)})
 	base := rows[0].Version
 	origTitle := rows[0].Values["title"]
 
 	code, body := e.do("POST", "/v1/sync/push", tok, map[string]any{
 		"cursor": "",
 		"mutations": []any{map[string]any{
-			"id": "e2e-1", "table": "employees", "op": "update", "key": map[string]any{"id": 1},
+			"id": "e2e-1", "table": "employees", "op": "update", "key": map[string]any{"id": uid(1)},
 			"base": base, "set": map[string]any{"title": "Supervisor"}, "prev": map[string]any{"title": origTitle},
 		}},
 	})
-	defer e.reader.db.Exec(`UPDATE employees SET title = $1 WHERE id = 1`, origTitle)
+	defer e.reader.db.Exec(`UPDATE employees SET title = $1 WHERE id = u(1)`, origTitle)
 	if code != 200 {
 		t.Fatalf("push: %d %v", code, body)
 	}
@@ -280,7 +280,7 @@ func TestE2EPushRoundTrip(t *testing.T) {
 	// Wrong site: rejected, no existence leak.
 	code, body = e.do("POST", "/v1/sync/push", e.token("tenant_id:42", "site_id:8"), map[string]any{
 		"cursor": "",
-		"mutations": []any{map[string]any{"id": "e2e-2", "table": "employees", "op": "update", "key": map[string]any{"id": 1},
+		"mutations": []any{map[string]any{"id": "e2e-2", "table": "employees", "op": "update", "key": map[string]any{"id": uid(1)},
 			"base": base, "set": map[string]any{"title": "X"}}},
 	})
 	r0 = body["results"].([]any)[0].(map[string]any)
@@ -308,7 +308,7 @@ func TestE2EPushEchoAndStaleBase(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	defer exec(`UPDATE employees SET title = 'Tech', notes = '', pay_rate = 31.50 WHERE id = 1`)
+	defer exec(`UPDATE employees SET title = 'Tech', notes = '', pay_rate = 31.50 WHERE id = u(1)`)
 	waitHead := func(n uint64) {
 		t.Helper()
 		for i := 0; i < 300; i++ {
@@ -336,7 +336,7 @@ func TestE2EPushEchoAndStaleBase(t *testing.T) {
 		code, body := e.do("POST", "/v1/sync/push", tok, map[string]any{
 			"cursor": cursor,
 			"mutations": []any{map[string]any{
-				"id": id, "table": "employees", "op": "update", "key": map[string]any{"id": 1},
+				"id": id, "table": "employees", "op": "update", "key": map[string]any{"id": uid(1)},
 				"base": base, "set": set, "prev": prev,
 			}},
 		})
@@ -356,7 +356,7 @@ func TestE2EPushEchoAndStaleBase(t *testing.T) {
 		}
 		for _, c := range body["changes"].([]any) {
 			ch := c.(map[string]any)
-			if ch["table"] == "employees" && ch["key"].(map[string]any)["id"] == "1" {
+			if ch["table"] == "employees" && ch["key"].(map[string]any)["id"] == uid(1) {
 				base = ch["version"].(string)
 			}
 		}
@@ -395,7 +395,7 @@ func TestE2EPushEchoAndStaleBase(t *testing.T) {
 	}
 
 	// 3. The server changes the row behind the client's back.
-	exec(`UPDATE employees SET title = 'Lead', notes = 'server note', pay_rate = 35.00 WHERE id = 1`)
+	exec(`UPDATE employees SET title = 'Lead', notes = 'server note', pay_rate = 35.00 WHERE id = u(1)`)
 	waitHead(2)
 
 	// The client, still holding the version from its push and the cursor
@@ -411,7 +411,7 @@ func TestE2EPushEchoAndStaleBase(t *testing.T) {
 	if missed, _ := r["missed"].([]any); len(missed) != 1 || missed[0].(json.Number) != "2" {
 		t.Errorf("missed = %v, want [2]", r["missed"])
 	}
-	rows, _ := e.reader.Fetch(ctx, "employees", []string{"1"})
+	rows, _ := e.reader.Fetch(ctx, "employees", []string{uid(1)})
 	got := rows[0].Values
 	if got["title"] != "Foreman" || got["notes"] != "server note\nclient note" {
 		t.Errorf("merged row = %v", got)
@@ -467,10 +467,10 @@ func TestE2ETableInAnotherSchema(t *testing.T) {
 	cursor := body["cursor"].(string)
 
 	// The feed journals a change in hr, and pull fetches it from hr.
-	if _, err := e.reader.db.Exec(`UPDATE hr.badges SET label = 'forklift-2' WHERE id = 1`); err != nil {
+	if _, err := e.reader.db.Exec(`UPDATE hr.badges SET label = 'forklift-2' WHERE id = u(1)`); err != nil {
 		t.Fatal(err)
 	}
-	defer e.reader.db.Exec(`UPDATE hr.badges SET label = 'forklift' WHERE id = 1`)
+	defer e.reader.db.Exec(`UPDATE hr.badges SET label = 'forklift' WHERE id = u(1)`)
 	for i := 0; i < 300; i++ {
 		if h, _ := e.store.Head(ctx); h >= 1 {
 			break
@@ -489,7 +489,7 @@ func TestE2ETableInAnotherSchema(t *testing.T) {
 	code, body = e.do("POST", "/v1/sync/push", tok, map[string]any{
 		"cursor": cursor,
 		"mutations": []any{map[string]any{
-			"id": "hr-1", "table": "badges", "op": "update", "key": map[string]any{"id": 1},
+			"id": "hr-1", "table": "badges", "op": "update", "key": map[string]any{"id": uid(1)},
 			"base": base, "set": map[string]any{"label": "forklift-3"}, "prev": map[string]any{"label": "forklift-2"},
 		}},
 	})
@@ -498,7 +498,7 @@ func TestE2ETableInAnotherSchema(t *testing.T) {
 		t.Fatalf("push to hr table: %d %v", code, r)
 	}
 	var label string
-	if err := e.reader.db.QueryRow(`SELECT label FROM hr.badges WHERE id = 1`).Scan(&label); err != nil || label != "forklift-3" {
+	if err := e.reader.db.QueryRow(`SELECT label FROM hr.badges WHERE id = u(1)`).Scan(&label); err != nil || label != "forklift-3" {
 		t.Errorf("hr.badges after push: %q %v", label, err)
 	}
 }

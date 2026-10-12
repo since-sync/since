@@ -185,7 +185,7 @@ func TestKindOf(t *testing.T) {
 	cases := map[[2]string]config.Kind{
 		{"N", "integer"}: config.KindNumber, {"N", "numeric(10,2)"}: config.KindNumber,
 		{"S", "text"}: config.KindString, {"D", "timestamp with time zone"}: config.KindTime,
-		{"B", "boolean"}: config.KindBool, {"U", "uuid"}: config.KindUnknown,
+		{"B", "boolean"}: config.KindBool, {"U", "uuid"}: config.KindUUID,
 		{"U", "jsonb"}: config.KindJSON, {"U", "bytea"}: config.KindBinary,
 	}
 	for in, want := range cases {
@@ -438,5 +438,30 @@ func TestRedactPostgresURL(t *testing.T) {
 	}
 	if !strings.Contains(got, "<redacted>") || !strings.Contains(got, "since_rw") {
 		t.Errorf("redaction should keep the user and mark the password, got %s", got)
+	}
+}
+
+// uid spells the fixed test UUIDs the schema's u(n) function produces:
+// uid(1) is "00000000-0000-0000-0000-000000000001".
+func uid(n int64) string {
+	h := fmt.Sprintf("%032x", n)
+	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
+}
+
+// tenants has an integer key. Configuring it must fail catalog validation
+// with the requirement stated, not surface later as a push problem.
+func TestIntegerKeyTableIsRefused(t *testing.T) {
+	cfg := testConfig(t, `{
+  "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
+  "tables": { "tenants": { "scopes": { "id": true } } }
+}`)
+	cat, err := Open(context.Background(), testDB(t), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+	_, err = cfg.ValidateCatalog(cat, cat.IndexStatement)
+	if err == nil || !strings.Contains(err.Error(), `tables.tenants: primary key "id" is integer; Since requires a single-column UUID primary key`) {
+		t.Errorf("an integer key must be refused: %v", err)
 	}
 }

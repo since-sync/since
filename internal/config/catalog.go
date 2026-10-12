@@ -50,12 +50,15 @@ type Column struct {
 type Kind string
 
 const (
-	KindString  Kind = "string"
-	KindNumber  Kind = "number"
-	KindTime    Kind = "time"
-	KindBool    Kind = "bool"
-	KindBinary  Kind = "binary"
-	KindJSON    Kind = "json"
+	KindString Kind = "string"
+	KindNumber Kind = "number"
+	KindTime   Kind = "time"
+	KindBool   Kind = "bool"
+	KindBinary Kind = "binary"
+	KindJSON   Kind = "json"
+	// KindUUID is a globally unique identifier a client can mint offline:
+	// a Postgres uuid, a SQL Server uniqueidentifier, a MongoDB ObjectId.
+	KindUUID    Kind = "uuid"
 	KindUnknown Kind = "unknown"
 )
 
@@ -128,8 +131,8 @@ func (c *Config) ValidateCatalog(cat Catalog, dialect IndexDialect) ([]Warning, 
 			v.addf("%s: table does not exist in the configured schema", p)
 			continue
 		}
-		if len(info.PrimaryKey) == 0 {
-			v.addf("%s: table has no primary key; sync needs one to address rows", p)
+		if msg := keyProblem(info); msg != "" {
+			v.addf("%s: %s", p, msg)
 		}
 
 		// Columns the file names must exist, when the database can say.
@@ -238,6 +241,32 @@ func (c *Config) ValidateCatalog(cat Catalog, dialect IndexDialect) ([]Warning, 
 	}
 
 	return warnings, v.orNil()
+}
+
+// keyProblem enforces Since's one hard requirement on a table: a
+// single-column UUID primary key. Devices create rows offline and must be
+// able to mint their keys without asking the server, and a UUID key means
+// a row has one identity everywhere, so nothing is ever renumbered.
+func keyProblem(info TableInfo) string {
+	const fix = "Since requires a single-column UUID primary key on every synced table"
+	switch {
+	case len(info.PrimaryKey) == 0:
+		return "table has no primary key; " + fix
+	case len(info.PrimaryKey) > 1:
+		return fmt.Sprintf("primary key is composite (%s); %s", strings.Join(info.PrimaryKey, ", "), fix)
+	}
+	col := info.PrimaryKey[0]
+	c, known := info.Columns[col]
+	if !known {
+		if info.ColumnsUnknown {
+			return ""
+		}
+		return fmt.Sprintf("primary key column %q is not readable; %s", col, fix)
+	}
+	if c.Kind != KindUUID {
+		return fmt.Sprintf("primary key %q is %s; %s", col, c.Type, fix)
+	}
+	return ""
 }
 
 func ruleFits(r Rule, c Column) string {

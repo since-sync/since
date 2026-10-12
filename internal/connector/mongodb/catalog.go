@@ -84,7 +84,7 @@ func Load(ctx context.Context, src Source, dbName, user string, cfg *config.Conf
 		info := config.TableInfo{PrimaryKey: []string{"_id"}}
 		if col.Schema == nil {
 			info.ColumnsUnknown = true
-			info.Columns = map[string]config.Column{"_id": {Kind: config.KindUnknown, Type: "objectId"}}
+			info.Columns = map[string]config.Column{"_id": {Kind: config.KindUUID, Type: "objectId"}}
 			c.noValidator = append(c.noValidator, name)
 		} else {
 			info.Columns = columnsFromSchema(col.Schema)
@@ -189,12 +189,25 @@ func (c *Catalog) hasOn(collection, action string) bool {
 // columnsFromSchema reads top-level properties and their bsonType. A
 // property with no bsonType, or a union, is KindUnknown.
 func columnsFromSchema(schema map[string]any) map[string]config.Column {
-	cols := map[string]config.Column{"_id": {Kind: config.KindUnknown, Type: "objectId"}}
+	cols := map[string]config.Column{"_id": {Kind: config.KindUUID, Type: "objectId"}}
 	props, _ := schema["properties"].(map[string]any)
 	for name, raw := range props {
 		spec, _ := raw.(map[string]any)
 		typ := bsonType(spec)
-		cols[name] = config.Column{Kind: kindOf(typ), Type: typ}
+		k := kindOf(typ)
+		if name == "_id" {
+			// An ObjectId or a binary UUID can be minted by a client; a
+			// string or a number assigned by the application cannot be
+			// assumed to be.
+			switch typ {
+			case "objectId", "binData", "":
+				k = config.KindUUID
+				if typ == "" {
+					typ = "objectId"
+				}
+			}
+		}
+		cols[name] = config.Column{Kind: k, Type: typ}
 	}
 	return cols
 }

@@ -196,7 +196,7 @@ Validation has two layers, and a configuration is valid only when both pass. The
 
 **Layer 2: the file against the catalog.** Connects with the configured role and reads metadata only; it never reads rows.
 
-- every configured table exists in the schema and has a primary key;
+- every configured table exists in the schema and has a single-column UUID primary key (Postgres `uuid`, SQL Server `uniqueidentifier`, MongoDB `_id` as ObjectId or binary UUID); an integer, sequence, composite, or text key is an error;
 - every `scopes` column and every `exclude` column exists (a misspelled exclusion would otherwise leak the column forever);
 - every `scopeFk` column exists and, where the database declares foreign keys, its constraint points at the configured target table (a mismatch is an error; a schema with no declared foreign keys passes on the file's word);
 - conflict rules match the column's actual type (`append` on an integer is an error);

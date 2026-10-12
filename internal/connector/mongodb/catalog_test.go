@@ -93,7 +93,7 @@ func TestKindsFromValidator(t *testing.T) {
 		t.Fatalf("employees = %+v ok=%v", emp, ok)
 	}
 	want := map[string]config.Kind{
-		"_id": config.KindUnknown, "tenant_id": config.KindNumber, "notes": config.KindString,
+		"_id": config.KindUUID, "tenant_id": config.KindNumber, "notes": config.KindString,
 		"pay_rate": config.KindNumber, "hired_on": config.KindTime, "active": config.KindBool,
 		"tags": config.KindJSON, "nickname": config.KindUnknown,
 	}
@@ -257,5 +257,17 @@ func TestOpenWithoutDriver(t *testing.T) {
 	_, _, err := Open(context.Background(), &config.Database{}, &config.Config{})
 	if !errors.Is(err, ErrNotBuilt) {
 		t.Errorf("got %v", err)
+	}
+}
+
+func TestIDMustBeMintableByClients(t *testing.T) {
+	for typ, want := range map[string]config.Kind{
+		"objectId": config.KindUUID, "binData": config.KindUUID,
+		"string": config.KindString, "int": config.KindNumber,
+	} {
+		cols := columnsFromSchema(map[string]any{"properties": map[string]any{"_id": map[string]any{"bsonType": typ}}})
+		if got := cols["_id"].Kind; got != want {
+			t.Errorf("_id %s: kind %q, want %q", typ, got, want)
+		}
 	}
 }

@@ -1,4 +1,9 @@
 
+-- Readable fixed UUIDs for tests: u(1) is 00000000-0000-0000-0000-000000000001.
+-- The Go helper uid(n) in the tests spells the same values.
+CREATE FUNCTION public.u(n bigint) RETURNS uuid LANGUAGE sql IMMUTABLE
+    AS $$ SELECT lpad(to_hex(n), 32, '0')::uuid $$;
+
 CREATE TABLE public.audit_log (
     at timestamp with time zone,
     who text,
@@ -6,7 +11,7 @@ CREATE TABLE public.audit_log (
 );
 
 CREATE TABLE public.employees (
-    id bigint NOT NULL,
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
     tenant_id integer NOT NULL,
     site_id integer NOT NULL,
     first_name text,
@@ -19,17 +24,8 @@ CREATE TABLE public.employees (
     active boolean DEFAULT true
 );
 
-CREATE SEQUENCE public.employees_id_seq
-    START WITH 1
-    INCREMENT BY 1
-    NO MINVALUE
-    NO MAXVALUE
-    CACHE 1;
-
-ALTER SEQUENCE public.employees_id_seq OWNED BY public.employees.id;
-
 CREATE TABLE public.shift_types (
-    id integer NOT NULL,
+    id uuid NOT NULL,
     tenant_id integer NOT NULL,
     name text
 );
@@ -47,7 +43,7 @@ CREATE TABLE public.tenants (
 
 CREATE TABLE public.training_records (
     id uuid DEFAULT gen_random_uuid() NOT NULL,
-    employee_id bigint NOT NULL,
+    employee_id uuid NOT NULL,
     course text,
     score integer,
     comment text,
@@ -55,7 +51,6 @@ CREATE TABLE public.training_records (
     CONSTRAINT score_range CHECK (score BETWEEN 0 AND 100)
 );
 
-ALTER TABLE ONLY public.employees ALTER COLUMN id SET DEFAULT nextval('public.employees_id_seq'::regclass);
 
 ALTER TABLE ONLY public.employees
     ADD CONSTRAINT employees_pkey PRIMARY KEY (id);
@@ -93,10 +88,10 @@ ALTER TABLE ONLY public.training_records
 -- "schema": "hr". The client-facing name stays "badges".
 CREATE SCHEMA hr;
 CREATE TABLE hr.badges (
-    id integer NOT NULL,
+    id uuid NOT NULL,
     tenant_id integer NOT NULL,
     site_id integer NOT NULL,
-    employee_id integer,
+    employee_id uuid,
     label text,
     PRIMARY KEY (id)
 );
@@ -105,7 +100,7 @@ ALTER TABLE hr.badges REPLICA IDENTITY FULL;
 -- Field work edited only from phones; resolution by the latest edit time,
 -- either a column or a key inside a json document.
 CREATE TABLE public.work_orders (
-    id integer NOT NULL,
+    id uuid NOT NULL,
     tenant_id integer NOT NULL,
     site_id integer NOT NULL,
     status text,
@@ -120,7 +115,7 @@ ALTER TABLE public.work_orders REPLICA IDENTITY FULL;
 CREATE PUBLICATION since_pub FOR ALL TABLES WITH (publish = 'insert, update, delete, truncate');
 
 CREATE TABLE public.assets (
-    id integer NOT NULL,
+    id uuid NOT NULL,
     team jsonb,
     name text,
     weight double precision,
@@ -139,7 +134,7 @@ CREATE INDEX assets_team_id ON public.assets USING btree ((team ->> '_id'));
 -- never listed in pg_publication_tables.attnames: the catalog must leave
 -- it out of Columns rather than expect the feed or publication to carry it.
 CREATE TABLE public.gadgets (
-    id integer NOT NULL,
+    id uuid NOT NULL,
     tenant_id integer NOT NULL,
     qty integer,
     twice integer GENERATED ALWAYS AS (qty * 2) STORED

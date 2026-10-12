@@ -39,10 +39,10 @@ func newLatestHarness(t *testing.T, resolution string) *harness {
 	s7, _ := scope.Parse([]string{"tenant_id:42", "site_id:7"})
 	h := &harness{t: t, ctx: context.Background(), db: cat.db, reader: r,
 		pusher: engine.NewPusher(cfg, cat.tables, r, r, nil), site7: s7}
-	h.exec(`DELETE FROM work_orders WHERE id = 1`)
+	h.exec(`DELETE FROM work_orders WHERE id = u(1)`)
 	h.exec(`INSERT INTO work_orders (id, tenant_id, site_id, status, notes, edited_at, meta)
-	        VALUES (1, 42, 7, 'open', '', '2026-10-12T08:00:00Z', '{"modifiedAt": "2026-10-12T08:00:00Z"}')`)
-	t.Cleanup(func() { h.db.Exec(`DELETE FROM work_orders WHERE id = 1`) })
+	        VALUES (u(1), 42, 7, 'open', '', '2026-10-12T08:00:00Z', '{"modifiedAt": "2026-10-12T08:00:00Z"}')`)
+	t.Cleanup(func() { h.db.Exec(`DELETE FROM work_orders WHERE id = u(1)`) })
 	return h
 }
 
@@ -51,7 +51,7 @@ func newLatestHarness(t *testing.T, resolution string) *harness {
 // returns phone B's result and the row as stored afterwards.
 func twoPhones(h *harness, aSet, bSet map[string]any) (engine.Result, map[string]any) {
 	h.t.Helper()
-	before, base := h.row("work_orders", "1")
+	before, base := h.row("work_orders", uid(1))
 	prev := func(set map[string]any) map[string]any {
 		p := map[string]any{}
 		for k := range set {
@@ -62,14 +62,14 @@ func twoPhones(h *harness, aSet, bSet map[string]any) (engine.Result, map[string
 		}
 		return p
 	}
-	a := h.push(h.site7, engine.Mutation{Table: "work_orders", Op: "update", Key: map[string]any{"id": 1},
+	a := h.push(h.site7, engine.Mutation{Table: "work_orders", Op: "update", Key: map[string]any{"id": uid(1)},
 		Base: str(base), Set: aSet, Prev: prev(aSet)})
 	if a.Status != engine.Applied {
 		h.t.Fatalf("phone A, first to sync, should apply cleanly: %+v", a)
 	}
-	b := h.push(h.site7, engine.Mutation{Table: "work_orders", Op: "update", Key: map[string]any{"id": 1},
+	b := h.push(h.site7, engine.Mutation{Table: "work_orders", Op: "update", Key: map[string]any{"id": uid(1)},
 		Base: str(base), Set: bSet, Prev: prev(bSet)})
-	after, _ := h.row("work_orders", "1")
+	after, _ := h.row("work_orders", uid(1))
 	return b, after
 }
 

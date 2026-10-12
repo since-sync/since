@@ -14,7 +14,7 @@ The contract in one paragraph: every mutation says which version of the row the 
       "id": "m-7f3a9c",
       "table": "work_orders",
       "op": "update",
-      "key": { "id": 41 },
+      "key": { "id": "9f2c41d0-6b1e-4a7c-9d3e-2b8f5a1c7e40" },
       "base": "h:9b1e…",
       "set":  { "status": "done", "notes": "replaced belt" },
       "prev": { "status": "open", "notes": "" }
@@ -23,15 +23,15 @@ The contract in one paragraph: every mutation says which version of the row the 
       "id": "m-7f3a9d",
       "table": "work_orders",
       "op": "insert",
-      "key": { "id": 1042 },
+      "key": { "id": "c71d5e02-8a4f-4b3e-9c1d-6e0f2a8b4d95" },
       "base": null,
-      "set": { "site_id": 7, "tenant_id": 42, "status": "open", "asset_id": 311 }
+      "set": { "id": "c71d5e02-8a4f-4b3e-9c1d-6e0f2a8b4d95", "site_id": 7, "tenant_id": 42, "status": "open", "asset_id": "5b0e9d24-7c3a-4f18-a6e2-9d1c0b8f3a57" }
     },
     {
       "id": "m-7f3a9e",
       "table": "work_orders",
       "op": "delete",
-      "key": { "id": 38 },
+      "key": { "id": "3e8a0c5f-1d7b-4e2a-8f6c-0b9d4a2e7c18" },
       "base": "h:44c0…"
     }
   ]
@@ -45,7 +45,7 @@ The contract in one paragraph: every mutation says which version of the row the 
 | `mutations[].id` | string | yes | Client-generated, unique per client. Used to recognize retries. |
 | `mutations[].table` | string | yes | A configured table. |
 | `mutations[].op` | `insert` \| `update` \| `delete` | yes | |
-| `mutations[].key` | object | yes | Primary key column(s) and values. |
+| `mutations[].key` | object | yes | The primary key column and its UUID. A new row's key is minted by the client. Any spelling is accepted (capitals, braces, no dashes) and the server compares the canonical lowercase form. |
 | `mutations[].base` | string \| null | yes | The row version the client last received: the `version` from pull, or `null` for an insert the client believes is new. |
 | `mutations[].set` | object | insert, update | Changed columns only. An update never sends unchanged columns. |
 | `mutations[].prev` | object | update | For each column in `set`, the value the client saw before its change. This is what makes field-level merge exact without the server holding row history: a column whose current value still equals `prev` was changed only by the client. A column in `set` with no `prev` entry is treated as a collision. |
@@ -98,7 +98,7 @@ A `conflict` result in full:
   "id": "m-7f3a9c",
   "status": "conflict",
   "version": "h:5e22…",
-  "current": { "id": 41, "status": "blocked", "notes": "", "quantity": 12 },
+  "current": { "id": "9f2c41d0-6b1e-4a7c-9d3e-2b8f5a1c7e40", "status": "blocked", "notes": "", "quantity": 12 },
   "diff": [
     { "field": "status", "yours": "done", "current": "blocked" }
   ]

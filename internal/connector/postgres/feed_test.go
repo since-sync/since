@@ -124,21 +124,21 @@ func TestFeedDeliversChanges(t *testing.T) {
 	store := openStore(t)
 	f.start(store)
 	ctx := context.Background()
-	defer f.exec(`DELETE FROM assets WHERE id = 900`)
+	defer f.exec(`DELETE FROM assets WHERE id = u(900)`)
 
-	f.exec(`INSERT INTO assets (id, team, name) VALUES (900, '{"_id":"t1"}', 'Pump')`)
+	f.exec(`INSERT INTO assets (id, team, name) VALUES (u(900), '{"_id":"t1"}', 'Pump')`)
 	f.waitHead(store, 1)
-	rows, _ := f.reader.Fetch(ctx, "assets", []string{"900"})
-	entries, _ := store.Since(ctx, "assets", "900", 0)
+	rows, _ := f.reader.Fetch(ctx, "assets", []string{uid(900)})
+	entries, _ := store.Since(ctx, "assets", uid(900), 0)
 	if len(entries) != 1 || entries[0].Op != journal.Insert || entries[0].Scopes[0] != "team._id:t1" || entries[0].Version != rows[0].Version {
 		t.Fatalf("insert entry = %+v (reader version %s)", entries, rows[0].Version)
 	}
 
-	f.exec(`UPDATE assets SET name = 'Pump 2' WHERE id = 900`)
-	f.exec(`UPDATE employees SET title = title WHERE id = 1`)
-	f.exec(`DELETE FROM assets WHERE id = 900`)
+	f.exec(`UPDATE assets SET name = 'Pump 2' WHERE id = u(900)`)
+	f.exec(`UPDATE employees SET title = title WHERE id = u(1)`)
+	f.exec(`DELETE FROM assets WHERE id = u(900)`)
 	f.waitHead(store, 4)
-	entries, _ = store.Since(ctx, "assets", "900", 0)
+	entries, _ = store.Since(ctx, "assets", uid(900), 0)
 	ops := []string{}
 	for _, e := range entries {
 		ops = append(ops, string(e.Op))
@@ -146,7 +146,7 @@ func TestFeedDeliversChanges(t *testing.T) {
 	if strings.Join(ops, ",") != "insert,update,delete" || entries[2].Version != "" {
 		t.Errorf("asset entries = %+v", entries)
 	}
-	emp, _ := store.Since(ctx, "employees", "1", 0)
+	emp, _ := store.Since(ctx, "employees", uid(1), 0)
 	if len(emp) != 1 || strings.Join(emp[0].Scopes, ",") != "site_id:7,tenant_id:42" {
 		t.Errorf("employee entry = %+v", emp)
 	}
@@ -161,10 +161,10 @@ func TestFeedScopeMove(t *testing.T) {
 	store := openStore(t)
 	f.start(store)
 	ctx := context.Background()
-	f.exec(`UPDATE employees SET site_id = 8 WHERE id = 1`)
-	defer f.exec(`UPDATE employees SET site_id = 7 WHERE id = 1`)
+	f.exec(`UPDATE employees SET site_id = 8 WHERE id = u(1)`)
+	defer f.exec(`UPDATE employees SET site_id = 7 WHERE id = u(1)`)
 	f.waitHead(store, 2)
-	entries, _ := store.Since(ctx, "employees", "1", 0)
+	entries, _ := store.Since(ctx, "employees", uid(1), 0)
 	if len(entries) != 2 || entries[0].Op != journal.Delete || strings.Join(entries[0].Scopes, ",") != "site_id:7,tenant_id:42" ||
 		entries[1].Op != journal.Update || strings.Join(entries[1].Scopes, ",") != "site_id:8,tenant_id:42" {
 		t.Errorf("scope move = %+v", entries)
@@ -175,24 +175,24 @@ func TestFeedResumesAfterRestart(t *testing.T) {
 	f := newFeedRun(t)
 	store := openStore(t)
 	ctx := context.Background()
-	defer f.exec(`DELETE FROM assets WHERE id IN (901, 902)`)
+	defer f.exec(`DELETE FROM assets WHERE id IN (u(901), u(902))`)
 
 	f.start(store)
-	f.exec(`INSERT INTO assets (id, team, name) VALUES (901, '{"_id":"t1"}', 'A')`)
+	f.exec(`INSERT INTO assets (id, team, name) VALUES (u(901), '{"_id":"t1"}', 'A')`)
 	f.waitHead(store, 1)
 	epoch, _ := store.Epoch(ctx)
 	f.stop()
 
-	f.exec(`INSERT INTO assets (id, team, name) VALUES (902, '{"_id":"t1"}', 'B')`)
-	f.exec(`UPDATE assets SET name = 'A2' WHERE id = 901`)
+	f.exec(`INSERT INTO assets (id, team, name) VALUES (u(902), '{"_id":"t1"}', 'B')`)
+	f.exec(`UPDATE assets SET name = 'A2' WHERE id = u(901)`)
 	f.start(store)
 	f.waitHead(store, 3)
 	time.Sleep(500 * time.Millisecond) // give a duplicate time to show up
 	if h, _ := store.Head(ctx); h != 3 {
 		t.Errorf("head = %d, want exactly 3 (no replay)", h)
 	}
-	a, _ := store.Since(ctx, "assets", "901", 0)
-	b, _ := store.Since(ctx, "assets", "902", 0)
+	a, _ := store.Since(ctx, "assets", uid(901), 0)
+	b, _ := store.Since(ctx, "assets", uid(902), 0)
 	if len(a) != 2 || a[0].Op != journal.Insert || a[1].Op != journal.Update || len(b) != 1 {
 		t.Errorf("after restart: 901=%+v 902=%+v", a, b)
 	}

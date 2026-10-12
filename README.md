@@ -50,6 +50,12 @@ since serve --config since.json
 
 A client with a token carrying `["tenant:42", "site:7"]` then calls `check`, `pull`, and `push`. That's the whole public surface. Every field is documented in [docs/configuration.md](docs/configuration.md); `since check-config` validates the file against itself and against your database's catalog, and `since schema` prints the JSON Schema.
 
+## Requirements
+
+- **Every synced table has a single-column UUID primary key.** Postgres `uuid`, SQL Server `uniqueidentifier`, or a MongoDB `_id` that is an ObjectId or a binary UUID. Devices create rows offline and mint their keys themselves, so a row has one identity everywhere and nothing is ever renumbered. Integer, sequence, composite, and text keys are refused by `check-config`.
+- The database's native change feed is enabled: logical replication on Postgres, a replica set on MongoDB.
+- Persistent local or block storage for the journal (see [docs/deployment.md](docs/deployment.md)).
+
 ## Integration levels
 
 - **Level 1: the API.** Three HTTP calls, an opaque cursor, a JSON change format. You own local persistence and change capture. Works with any storage engine in any language.

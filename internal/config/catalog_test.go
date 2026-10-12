@@ -30,12 +30,12 @@ func cols(kv ...string) map[string]Column {
 func goodCatalog() fakeCatalog {
 	return fakeCatalog{tables: map[string]TableInfo{
 		"employees": {
-			Columns:    cols("id", "number", "tenant_id", "number", "site_id", "number", "name", "string", "notes", "string", "password_hash", "string"),
+			Columns:    cols("id", "uuid", "tenant_id", "number", "site_id", "number", "name", "string", "notes", "string", "password_hash", "string"),
 			PrimaryKey: []string{"id"},
 			Indexes:    [][]string{{"id"}, {"tenant_id", "site_id"}},
 		},
 		"training_records": {
-			Columns:     cols("id", "number", "employee_id", "number", "score", "number", "comment", "string", "taken_at", "time"),
+			Columns:     cols("id", "uuid", "employee_id", "number", "score", "number", "comment", "string", "taken_at", "time"),
 			PrimaryKey:  []string{"id"},
 			ForeignKeys: []ForeignKey{{Columns: []string{"employee_id"}, TargetTable: "employees", TargetColumns: []string{"id"}}},
 			Indexes:     [][]string{{"id"}, {"employee_id"}},
@@ -208,5 +208,41 @@ func TestCatalogFeedAndGrants(t *testing.T) {
 	_, problems = catalogProblems(t, pull, cat)
 	if len(problems) > 0 {
 		t.Errorf("pull mode should not require write grants: %v", problems)
+	}
+}
+
+func TestCatalogRequiresUUIDKey(t *testing.T) {
+	cfg := mustParse(t, twoTables)
+	cases := []struct {
+		name string
+		info TableInfo
+		want string
+	}{
+		{"integer key", TableInfo{Columns: cols("id", "number"), PrimaryKey: []string{"id"}},
+			`tables.employees: primary key "id" is number; Since requires a single-column UUID primary key on every synced table`},
+		{"composite key", TableInfo{Columns: cols("site", "uuid", "badge", "uuid"), PrimaryKey: []string{"site", "badge"}},
+			"tables.employees: primary key is composite (site, badge)"},
+		{"no key", TableInfo{Columns: cols("id", "uuid")},
+			"tables.employees: table has no primary key"},
+		{"text key", TableInfo{Columns: map[string]Column{"id": {Kind: KindString, Type: "character varying(36)"}}, PrimaryKey: []string{"id"}},
+			`primary key "id" is character varying(36)`},
+	}
+	for _, c := range cases {
+		cat := goodCatalog()
+		emp := cat.tables["employees"]
+		info := c.info
+		for col, ci := range emp.Columns {
+			if col != "id" {
+				if info.Columns == nil {
+					info.Columns = map[string]Column{}
+				}
+				info.Columns[col] = ci
+			}
+		}
+		cat.tables["employees"] = info
+		_, problems := catalogProblems(t, cfg, cat)
+		if !strings.Contains(strings.Join(problems, "\n"), c.want) {
+			t.Errorf("%s: want %q in\n%s", c.name, c.want, strings.Join(problems, "\n"))
+		}
 	}
 }

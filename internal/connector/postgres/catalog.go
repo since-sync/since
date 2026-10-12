@@ -434,6 +434,8 @@ func kindOf(category, typ string) config.Kind {
 		return config.KindBool
 	}
 	switch {
+	case typ == "uuid":
+		return config.KindUUID
 	case typ == "bytea":
 		return config.KindBinary
 	case typ == "json", typ == "jsonb":

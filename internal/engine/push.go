@@ -487,9 +487,47 @@ func keyString(info config.TableInfo, key map[string]any) (string, error) {
 		if !ok || v == nil {
 			return "", fmt.Errorf("key is missing primary key column %q", col)
 		}
-		parts[i] = asString(v)
+		s := asString(v)
+		if c, ok := info.Columns[col]; ok && c.Kind == config.KindUUID {
+			canon, err := canonicalID(c.Type, s)
+			if err != nil {
+				return "", fmt.Errorf("primary key %q: %w", col, err)
+			}
+			s = canon
+		}
+		parts[i] = s
 	}
 	return connector.JoinKey(parts), nil
+}
+
+// canonicalID writes a client's identifier the way the database returns
+// it, so the same row is the same key however the client spelled it: a
+// UUID as lowercase 8-4-4-4-12 (braces, missing dashes and capitals
+// accepted), an ObjectId as 24 lowercase hex digits.
+func canonicalID(typ, s string) (string, error) {
+	t := strings.ToLower(strings.TrimSpace(s))
+	if typ == "objectId" {
+		if len(t) != 24 || !isHex(t) {
+			return "", fmt.Errorf("%q is not an ObjectId", s)
+		}
+		return t, nil
+	}
+	t = strings.TrimSuffix(strings.TrimPrefix(t, "{"), "}")
+	t = strings.ReplaceAll(t, "-", "")
+	if len(t) != 32 || !isHex(t) {
+		return "", fmt.Errorf("%q is not a UUID", s)
+	}
+	return t[0:8] + "-" + t[8:12] + "-" + t[12:16] + "-" + t[16:20] + "-" + t[20:32], nil
+}
+
+func isHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func reject(r Result, reason Reason, detail string) Result {

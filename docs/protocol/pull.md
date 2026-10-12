@@ -43,9 +43,9 @@ Authorization: Bearer …
   "more": false,
   "bootstrap": false,
   "changes": [
-    { "table": "employees", "key": { "id": "41" }, "op": "upsert",
-      "version": "h:9b1e…", "row": { "id": 41, "tenant_id": 42, "site_id": 7, "status": "open", "notes": "" } },
-    { "table": "employees", "key": { "id": "38" }, "op": "delete" }
+    { "table": "employees", "key": { "id": "9f2c41d0-6b1e-4a7c-9d3e-2b8f5a1c7e40" }, "op": "upsert",
+      "version": "h:9b1e…", "row": { "id": "9f2c41d0-6b1e-4a7c-9d3e-2b8f5a1c7e40", "tenant_id": 42, "site_id": 7, "status": "open", "notes": "" } },
+    { "table": "employees", "key": { "id": "3e8a0c5f-1d7b-4e2a-8f6c-0b9d4a2e7c18" }, "op": "delete" }
   ]
 }
 ```
@@ -56,7 +56,7 @@ Authorization: Bearer …
 | `more` | True when another page is waiting; call again immediately. |
 | `bootstrap` | True while the server is delivering a snapshot rather than changes. |
 | `changes[].op` | `upsert` (the row as it stands now) or `delete`. |
-| `changes[].key` | Primary key column(s) and values, as strings. |
+| `changes[].key` | The primary key column and its UUID, lowercase and dashed. |
 | `changes[].version` | The row's [version](version.md). Store it with the row; push sends it back as `base`. |
 | `changes[].row` | Every synced column. Excluded columns never appear. |
 
