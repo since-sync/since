@@ -1,0 +1,359 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"math/rand"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// These tests run the built binary the way an operator does: commands,
+// flags, exit codes and output. The binary is built once, with coverage
+// instrumentation, so GOCOVERDIR collects coverage of main when set.
+
+var binary string
+
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "since-bin")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	binary = filepath.Join(dir, "since")
+	build := exec.Command("go", "build", "-cover", "-o", binary, ".")
+	build.Stderr = os.Stderr
+	if err := build.Run(); err != nil {
+		fmt.Fprintln(os.Stderr, "building since:", err)
+		os.Exit(1)
+	}
+	code := m.Run()
+	os.RemoveAll(dir)
+	os.Exit(code)
+}
+
+// since runs the binary with the given environment additions and returns
+// stdout, stderr and the exit code.
+func since(t *testing.T, env []string, args ...string) (string, string, int) {
+	t.Helper()
+	cmd := exec.Command(binary, args...)
+	cmd.Env = append(os.Environ(), env...)
+	var out, errb bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	err := cmd.Run()
+	code := 0
+	if ee, ok := err.(*exec.ExitError); ok {
+		code = ee.ExitCode()
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	return out.String(), errb.String(), code
+}
+
+// dbEnv points the binary at SINCE_TEST_PG, or at an unreachable host for
+// commands that never connect.
+func dbEnv() []string {
+	host, port := "127.0.0.1", "1"
+	if hp := os.Getenv("SINCE_TEST_PG"); hp != "" {
+		host, port, _ = strings.Cut(hp, ":")
+		if port == "" {
+			port = "5432"
+		}
+	}
+	return []string{"SYNC_DB_TYPE=postgres", "SYNC_DB_HOST=" + host, "SYNC_DB_PORT=" + port, "SYNC_DB_NAME=app",
+		"SYNC_DB_USER=since_rw", "SYNC_DB_PASSWORD=x", "SYNC_DB_TLS=false"}
+}
+
+func writeConfig(t *testing.T, body string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "since.json")
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+const baseConfig = `{
+  "mode": "pull",
+  "auth": { "issuer": "https://auth.example.com", "jwks": "secret:0123456789abcdef0123456789abcdef" },
+  "defaults": { "scopes": { "tenant_id": true, "site_id": true } },
+  "tables": { "employees": { "exclude": ["password_hash"] } }%s
+}`
+
+func TestVersionSchemaAndUsage(t *testing.T) {
+	out, _, code := since(t, nil, "version")
+	if code != 0 || !strings.HasPrefix(out, "since ") {
+		t.Errorf("version = %q %d", out, code)
+	}
+	out, _, code = since(t, nil, "schema")
+	var schema map[string]any
+	if code != 0 || json.Unmarshal([]byte(out), &schema) != nil || schema["properties"] == nil {
+		t.Errorf("schema is not JSON Schema: %d %.80s", code, out)
+	}
+	_, errOut, code := since(t, nil, "frobnicate")
+	if code != 2 || !strings.Contains(errOut, `unknown command "frobnicate"`) || !strings.Contains(errOut, "alert-test") {
+		t.Errorf("unknown command = %d %s", code, errOut)
+	}
+}
+
+func TestCheckConfigOffline(t *testing.T) {
+	cfg := writeConfig(t, fmt.Sprintf(baseConfig, `,
+  "alerts": { "email": { "smtp": "smtp://127.0.0.1:2525", "from": "since@example.com", "to": ["ops@example.com"] } }`))
+	out, errOut, code := since(t, dbEnv(), "check-config", "--offline", "--config", cfg)
+	if code != 0 {
+		t.Fatalf("check-config exit %d: %s", code, errOut)
+	}
+	for _, want := range []string{"config " + cfg + ": ok", "employees: scopes site_id, tenant_id (excludes password_hash)",
+		"alerts: email to ops@example.com, digest every 60 minutes", "catalog checks skipped (--offline)"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestCheckConfigReportsEveryProblem(t *testing.T) {
+	cfg := writeConfig(t, `{
+  "mode": "pull-pull",
+  "auth": { "issuer": "https://auth.example.com", "jwks": "secret:short" },
+  "tables": { "employees": { "scopse": { "tenant_id": true } } }
+}`)
+	_, errOut, code := since(t, dbEnv(), "check-config", "--offline", "--config", cfg)
+	if code != 1 {
+		t.Fatalf("a bad config must exit 1, got %d", code)
+	}
+	if !strings.Contains(errOut, `unknown field "scopse" (did you mean "scopes"?)`) {
+		t.Errorf("problems not reported:\n%s", errOut)
+	}
+}
+
+func TestAlertTestSendsASampleReport(t *testing.T) {
+	smtp := startSMTP(t)
+	cfg := writeConfig(t, fmt.Sprintf(baseConfig, `,
+  "journal": { "path": "`+filepath.Join(t.TempDir(), "since.db")+`" },
+  "alerts": { "email": { "smtp": "smtp://`+smtp.addr+`", "from": "Since <since@example.com>", "to": ["ops@example.com"], "digestMinutes": 1440 } }`))
+	out, errOut, code := since(t, dbEnv(), "alert-test", "--config", cfg)
+	if code != 0 {
+		t.Fatalf("alert-test exit %d: %s", code, errOut)
+	}
+	if !strings.Contains(out, "test email sent to ops@example.com") {
+		t.Errorf("output = %q", out)
+	}
+	msgs := smtp.messages()
+	if len(msgs) != 1 || !strings.Contains(msgs[0], "/app] alert test") ||
+		!strings.Contains(msgs[0], "Every 1440 minutes") || !strings.Contains(msgs[0], "Journal: ") {
+		t.Errorf("message = %v", msgs)
+	}
+
+	// Without an email block it says so and fails.
+	cfg = writeConfig(t, fmt.Sprintf(baseConfig, ""))
+	_, errOut, code = since(t, dbEnv(), "alert-test", "--config", cfg)
+	if code != 1 || !strings.Contains(errOut, "alerts.email is not configured") {
+		t.Errorf("no email block = %d %s", code, errOut)
+	}
+}
+
+func TestServeLifecycle(t *testing.T) {
+	if os.Getenv("SINCE_TEST_PG") == "" {
+		t.Skip("SINCE_TEST_PG not set")
+	}
+	slot := fmt.Sprintf("since_bin_%d", rand.Int63())
+	dir := t.TempDir()
+	cfg := writeConfig(t, fmt.Sprintf(baseConfig, `,
+  "journal": { "path": "`+filepath.Join(dir, "data", "since.db")+`" },
+  "feed": { "slot": "`+slot+`" }`))
+	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	addr := ln.Addr().String()
+	ln.Close()
+
+	cmd := exec.Command(binary, "serve", "--config", cfg, "--listen", addr)
+	cmd.Env = append(os.Environ(), dbEnv()...)
+	var logs bytes.Buffer
+	cmd.Stderr = &logs
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cmd.Process.Kill()
+		dropSlot(t, slot)
+	})
+
+	waitHTTP(t, "http://"+addr+"/healthz", 204)
+	// The feed comes up and says so on /metrics.
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		body := get(t, "http://"+addr+"/metrics")
+		if strings.Contains(body, "since_feed_up 1") {
+			if !strings.Contains(body, "since_journal_bytes") {
+				t.Errorf("stats gauges missing:\n%s", body)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("feed never came up:\n%s\nlogs:\n%s", body, logs.String())
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	resp, err := http.Get("http://" + addr + "/sync/check")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 401 || resp.Header.Get("Since-Version") == "" {
+		t.Errorf("unauthenticated check = %d, Since-Version %q", resp.StatusCode, resp.Header.Get("Since-Version"))
+	}
+	// Journal files are private.
+	if fi, err := os.Stat(filepath.Join(dir, "data", "since.db")); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Errorf("journal mode = %v %v", fi.Mode(), err)
+	}
+
+	// SIGTERM is a clean shutdown: exit 0.
+	cmd.Process.Signal(syscall.SIGTERM)
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	select {
+	case err := <-exited:
+		if err != nil {
+			t.Errorf("serve exited with %v\n%s", err, logs.String())
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatalf("serve did not stop on SIGTERM\n%s", logs.String())
+	}
+	// Logs are JSON when stderr is not a terminal.
+	first, _, _ := strings.Cut(logs.String(), "\n")
+	var line map[string]any
+	if json.Unmarshal([]byte(first), &line) != nil || line["msg"] == nil {
+		t.Errorf("first log line is not JSON: %s", first)
+	}
+}
+
+func dropSlot(t *testing.T, slot string) {
+	psql, err := exec.LookPath("psql")
+	if err != nil {
+		for _, p := range []string{"/usr/lib/postgresql/16/bin/psql", "/usr/lib/postgresql/17/bin/psql"} {
+			if _, err := os.Stat(p); err == nil {
+				psql = p
+			}
+		}
+	}
+	if psql == "" {
+		return
+	}
+	hp := os.Getenv("SINCE_TEST_PG")
+	host, port, _ := strings.Cut(hp, ":")
+	for i := 0; i < 20; i++ {
+		c := exec.Command(psql, "-h", host, "-p", port, "-U", "postgres", "-d", "app", "-qtc",
+			"SELECT pg_drop_replication_slot('"+slot+"') FROM pg_replication_slots WHERE slot_name = '"+slot+"' AND NOT active")
+		c.Run()
+		out, _ := exec.Command(psql, "-h", host, "-p", port, "-U", "postgres", "-d", "app", "-qtAc",
+			"SELECT count(*) FROM pg_replication_slots WHERE slot_name = '"+slot+"'").Output()
+		if strings.TrimSpace(string(out)) == "0" {
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+func waitHTTP(t *testing.T, url string, want int) {
+	t.Helper()
+	for i := 0; i < 200; i++ {
+		if resp, err := http.Get(url); err == nil {
+			resp.Body.Close()
+			if resp.StatusCode == want {
+				return
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("%s never returned %d", url, want)
+}
+
+func get(t *testing.T, url string) string {
+	t.Helper()
+	resp, err := http.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var b bytes.Buffer
+	b.ReadFrom(resp.Body)
+	return b.String()
+}
+
+// fakeSMTP receives messages without TLS or AUTH, like a local relay.
+type fakeSMTP struct {
+	addr string
+	mu   sync.Mutex
+	got  []string
+}
+
+func startSMTP(t *testing.T) *fakeSMTP {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	f := &fakeSMTP{addr: ln.Addr().String()}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				r := bufio.NewReader(c)
+				say := func(s string) { c.Write([]byte(s + "\r\n")) }
+				say("220 fake")
+				var data strings.Builder
+				inData := false
+				for {
+					line, err := r.ReadString('\n')
+					if err != nil {
+						return
+					}
+					if inData {
+						if line == ".\r\n" {
+							inData = false
+							f.mu.Lock()
+							f.got = append(f.got, data.String())
+							f.mu.Unlock()
+							data.Reset()
+							say("250 ok")
+						} else {
+							data.WriteString(line)
+						}
+						continue
+					}
+					switch cmd := strings.ToUpper(strings.TrimSpace(line)); {
+					case strings.HasPrefix(cmd, "DATA"):
+						inData = true
+						say("354 go")
+					case strings.HasPrefix(cmd, "QUIT"):
+						say("221 bye")
+						return
+					default:
+						say("250 ok")
+					}
+				}
+			}(c)
+		}
+	}()
+	return f
+}
+
+func (f *fakeSMTP) messages() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.got...)
+}

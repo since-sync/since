@@ -146,7 +146,7 @@ The `scopeFk` column carries the row's scope, so clients cannot change it on upd
 | --- | --- | --- |
 | `server` | The row as the server has it: the first sync to land. **Default**, because it never moves data the server already accepted. | nothing |
 | `client` | The push: the last sync to land. | nothing |
-| `latest` | Whichever side's `timestamp` is later, compared as instants (time zones respected) or as numbers. Equal, missing, or unreadable on the push side keeps the server's row. | a timestamp column |
+| `latest` | Whichever side's `timestamp` is later, compared as instants (time zones respected) or as numbers. RFC 3339 with or without a zone, a space instead of the `T`, and bare dates are all read; a time without a zone is UTC. Equal, missing, or unreadable on the push side keeps the server's row. | a timestamp column |
 
 None of the three knows which edit a person meant. Two phones offline with the same work order: `server` keeps whichever synced first, `client` whichever synced last, and `latest` whichever clock said later, which is only as good as the phones' clocks. A phone a day behind loses under `latest` even if its edit was newer, and the push result says so (`"rule": "latest (server updated_at is later)"`). Pick the strategy for the columns where any answer is acceptable, and give the columns that matter a rule that keeps both edits or asks the person.
 
@@ -154,7 +154,7 @@ None of the three knows which edit a person meant. Two phones offline with the s
 | --- | --- | --- |
 | `append` | Current value, a separator, then the client's. Both edits survive. `{ "append": { "sep": " | " } }` sets the separator; default newline. | string |
 | `max` / `min` | Keep the greater / lesser. | number, timestamp |
-| `sum` | Current plus the client's change from what it last saw: server 10, client saw 10 and wrote 7, server meanwhile 20, result 17. | number |
+| `sum` | Current plus the client's change from what it last saw: server 10, client saw 10 and wrote 7, server meanwhile 20, result 17. Exact decimal arithmetic, so money and quantities add up to the cent. | number |
 | `reject` | Write nothing from this push; return the current row and the differing columns so the app can ask the person. | any |
 | `server` / `client` | Pin one column to a side whatever the strategy. | any |
 

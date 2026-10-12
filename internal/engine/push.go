@@ -8,7 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -566,10 +568,14 @@ func latest(column string, current, set map[string]any) (clientNewer bool, note 
 // laterThan reports whether a is later than b, reading both as RFC 3339
 // times or as numbers. Equal values are not later: the server keeps the row.
 func laterThan(a, b string) (after bool, ok bool) {
-	ta, errA := time.Parse(time.RFC3339Nano, a)
-	tb, errB := time.Parse(time.RFC3339Nano, b)
-	if errA == nil && errB == nil {
+	ta, okA := parseTime(a)
+	tb, okB := parseTime(b)
+	if okA && okB {
 		return ta.After(tb), true
+	}
+	if okA || okB {
+		// One side is a time and the other is not: not comparable.
+		return false, false
 	}
 	fa, okA := toFloat(a)
 	fb, okB := toFloat(b)
@@ -577,6 +583,27 @@ func laterThan(a, b string) (after bool, ok bool) {
 		return fa > fb, true
 	}
 	return false, false
+}
+
+// timeLayouts are the spellings of a moment that brownfield columns and
+// devices use: RFC 3339 with or without a zone, with a space instead of the
+// T, and a bare date. A time without a zone is read as UTC.
+var timeLayouts = []string{
+	time.RFC3339Nano,
+	"2006-01-02T15:04:05.999999999",
+	"2006-01-02 15:04:05.999999999Z07:00",
+	"2006-01-02 15:04:05.999999999",
+	"2006-01-02",
+}
+
+func parseTime(s string) (time.Time, bool) {
+	s = strings.TrimSpace(s)
+	for _, l := range timeLayouts {
+		if t, err := time.Parse(l, s); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
 }
 
 func (p *Pusher) insertScope(t config.Table, set scope.Set, values map[string]any) error {
@@ -738,8 +765,7 @@ func toFloat(v any) (float64, bool) {
 		f, err := x.Float64()
 		return f, err == nil
 	case string:
-		var f float64
-		_, err := fmt.Sscan(x, &f)
+		f, err := strconv.ParseFloat(strings.TrimSpace(x), 64)
 		return f, err == nil
 	}
 	return 0, false
@@ -747,8 +773,8 @@ func toFloat(v any) (float64, bool) {
 
 func pick(cur, yours any, max bool) (any, bool) {
 	if tc, ok := cur.(time.Time); ok {
-		ty, err := time.Parse(time.RFC3339Nano, asString(yours))
-		if err != nil {
+		ty, ok := parseTime(asString(yours))
+		if !ok {
 			return nil, false
 		}
 		if (max && ty.After(tc)) || (!max && ty.Before(tc)) {
@@ -767,18 +793,31 @@ func pick(cur, yours any, max bool) (any, bool) {
 	return cur, true
 }
 
+// addDelta returns cur + (yours - prev) in exact decimal arithmetic, with
+// as many decimal places as the most precise input, so quantities and
+// money add up to the cent.
 func addDelta(cur, yours, prev any) (any, bool) {
-	fc, ok1 := toFloat(cur)
-	fy, ok2 := toFloat(yours)
-	fp, ok3 := toFloat(prev)
-	if !ok1 || !ok2 || !ok3 {
-		return nil, false
+	var parts [3]*big.Rat
+	scale := 0
+	for i, v := range []any{cur, yours, prev} {
+		if _, ok := toFloat(v); !ok {
+			return nil, false
+		}
+		s := strings.TrimSpace(asString(v))
+		r, ok := new(big.Rat).SetString(s)
+		if !ok {
+			return nil, false
+		}
+		parts[i] = r
+		if dot := strings.IndexByte(s, '.'); dot >= 0 && !strings.ContainsAny(s, "eE") {
+			if d := len(s) - dot - 1; d > scale {
+				scale = d
+			}
+		}
 	}
-	sum := fc + (fy - fp)
-	if sum == float64(int64(sum)) {
-		return json.Number(fmt.Sprintf("%d", int64(sum))), true
-	}
-	return json.Number(fmt.Sprint(sum)), true
+	sum := new(big.Rat).Sub(parts[1], parts[2])
+	sum.Add(sum, parts[0])
+	return json.Number(sum.FloatString(scale)), true
 }
 
 func sortedKeys(m map[string]any) []string {
