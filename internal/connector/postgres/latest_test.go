@@ -62,13 +62,13 @@ func twoPhones(h *harness, aSet, bSet map[string]any) (engine.Result, map[string
 		}
 		return p
 	}
-	a := h.push(h.site7, engine.Mutation{Table: "work_orders", Op: "update", Key: map[string]any{"id": uid(1)},
-		Base: str(base), Set: aSet, Prev: prev(aSet)})
+	a := h.push(h.site7, engine.PushChange{Table: "work_orders", Key: map[string]any{"id": uid(1)},
+		Base: str(base), Values: aSet, Prev: prev(aSet)})
 	if a.Status != engine.Applied {
 		h.t.Fatalf("phone A, first to sync, should apply cleanly: %+v", a)
 	}
-	b := h.push(h.site7, engine.Mutation{Table: "work_orders", Op: "update", Key: map[string]any{"id": uid(1)},
-		Base: str(base), Set: bSet, Prev: prev(bSet)})
+	b := h.push(h.site7, engine.PushChange{Table: "work_orders", Key: map[string]any{"id": uid(1)},
+		Base: str(base), Values: bSet, Prev: prev(bSet)})
 	after, _ := h.row("work_orders", uid(1))
 	return b, after
 }

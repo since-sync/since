@@ -114,17 +114,6 @@ func (t *pgTx) Update(ctx context.Context, table, key string, set map[string]any
 	return t.returning(ctx, q, args, table, cols, info)
 }
 
-// Delete implements connector.Tx.
-func (t *pgTx) Delete(ctx context.Context, table, key string) error {
-	info := t.r.tables[table]
-	where, args, err := t.keyWhere(info, key, 0)
-	if err != nil {
-		return err
-	}
-	_, err = t.tx.ExecContext(ctx, "DELETE FROM "+t.r.qualified(table)+" WHERE "+where, args...)
-	return classify(err)
-}
-
 func (t *pgTx) returning(ctx context.Context, q string, args []any, table string, cols []string, info config.TableInfo) (connector.Row, error) {
 	rows, err := t.tx.QueryContext(ctx, q, args...)
 	if err != nil {

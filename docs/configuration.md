@@ -105,7 +105,7 @@ Most schemas use the same scope columns on every table and the same audit column
 | --- | --- | --- |
 | `scopes` | the table declares neither `scopes` nor `scopeFk` | Replaced, never merged: a table that names its own scopes names all of them. |
 | `exclude` | always | Union. A default exclusion naming a column the table does not have is skipped, so `updated_by` can be excluded project-wide even if only half the tables carry it. A default exclusion that is a scope or foreign-key column on some table is an error naming that table. |
-| `conflictResolution.strategy`, `.timestamp`, `.onDelete` | the table does not set them | Filled in. A table can change only the timestamp, for example when its edit time lives in `meta.modifiedAt`. |
+| `conflictResolution.strategy`, `.timestamp` | the table does not set them | Filled in. A table can change only the timestamp, for example when its edit time lives in `meta.modifiedAt`. |
 | `conflictResolution.columns` | per column, when the table has no rule for it | Merged, table wins. An inherited rule for a column the table lacks is dropped; one that lands on a scope, foreign-key or excluded column is ignored for that table. |
 | `writable` | the table does not set it | Filled in. |
 
@@ -136,7 +136,6 @@ The `scopeFk` column carries the row's scope, so clients cannot change it on upd
 "conflictResolution": {
   "strategy": "latest",               // server | client | latest
   "timestamp": "updated_at",          // required for latest; a column or column.key
-  "onDelete": "delete-wins",          // delete-wins | update-wins
   "columns": { "notes": "append", "quantity": "sum", "approved": "reject" }
 }
 ```
@@ -159,7 +158,7 @@ None of the three knows which edit a person meant. Two phones offline with the s
 | `reject` | Write nothing from this push; return the current row and the differing columns so the app can ask the person. | any |
 | `server` / `client` | Pin one column to a side whatever the strategy. | any |
 
-Column rules apply under every strategy. `onDelete` is `delete-wins` (default: a delete against a changed row still deletes) or `update-wins` (the row survives and the client gets a conflict).
+Column rules apply under every strategy.
 
 `check-config` verifies that a rule fits its column's type, and that the timestamp column exists, holds a timestamp or a number (or is a key in a json column), and is not a scope, foreign-key, or excluded column. The timestamp column cannot also have a column rule.
 

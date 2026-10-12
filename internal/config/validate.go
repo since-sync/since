@@ -151,11 +151,6 @@ func (c *Config) validateDefaults(v *ValidationError) {
 	if r.Timestamp != strings.TrimSpace(r.Timestamp) || (r.Timestamp != "" && strings.TrimSpace(r.Timestamp) == "") {
 		v.add("defaults.conflictResolution.timestamp: must not be empty or padded with whitespace")
 	}
-	switch r.OnDelete {
-	case "", DeleteWins, UpdateWins:
-	default:
-		v.addf("defaults.conflictResolution.onDelete: %q is not valid; use %q or %q", r.OnDelete, DeleteWins, UpdateWins)
-	}
 	for _, col := range sortedFieldRules(r.Columns) {
 		fr := r.Columns[col]
 		switch {
@@ -282,11 +277,6 @@ func (c *Config) validateConflict(v *ValidationError, p string, t Table) {
 		if _, has := res.Columns[ts]; has {
 			v.addf("%s: the timestamp column decides the strategy and cannot also have a column rule", tp)
 		}
-	}
-	switch res.OnDelete {
-	case DeleteWins, UpdateWins:
-	default:
-		v.addf("%s.conflictResolution.onDelete: %q is not valid; use %q or %q", p, res.OnDelete, DeleteWins, UpdateWins)
 	}
 	for _, col := range sortedFieldRules(res.Columns) {
 		r := res.Columns[col]

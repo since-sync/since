@@ -24,7 +24,9 @@ type Server struct {
 	verifier *auth.Verifier
 	puller   *engine.Puller
 	pusher   *engine.Pusher
-	log      *slog.Logger
+	// Version is the server build, sent as Since-Version on every response.
+	Version string
+	log     *slog.Logger
 	// MaxBodyBytes caps a push body. Default 4 MiB.
 	MaxBodyBytes int64
 }
@@ -34,17 +36,23 @@ func New(cfg *config.Config, v *auth.Verifier, puller *engine.Puller, pusher *en
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Server{cfg: cfg, verifier: v, puller: puller, pusher: pusher, log: log, MaxBodyBytes: 4 << 20}
+	return &Server{cfg: cfg, verifier: v, puller: puller, pusher: pusher, log: log, MaxBodyBytes: 4 << 20, Version: "dev"}
 }
 
 // Handler returns the routed handler.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/sync/check", s.auth(s.check))
-	mux.HandleFunc("GET /v1/sync/pull", s.auth(s.pull))
-	mux.HandleFunc("POST /v1/sync/push", s.auth(s.push))
+	mux.HandleFunc("GET /sync/check", s.auth(s.check))
+	mux.HandleFunc("GET /sync/pull", s.auth(s.pull))
+	mux.HandleFunc("POST /sync/push", s.auth(s.push))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
-	return mux
+	// The protocol has no version in its paths; it only grows. Every
+	// response names the server build so a client, or a fix aimed at old
+	// clients, can tell who it is talking to.
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Since-Version", s.Version)
+		mux.ServeHTTP(w, r)
+	})
 }
 
 type ctxClaims struct{}
@@ -100,8 +108,8 @@ func (s *Server) pull(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 }
 
 type pushRequest struct {
-	Cursor    string            `json:"cursor"`
-	Mutations []engine.Mutation `json:"mutations"`
+	Cursor  string              `json:"cursor"`
+	Changes []engine.PushChange `json:"changes"`
 }
 
 type pushResponse struct {
@@ -131,8 +139,8 @@ func (s *Server) push(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 		fail(w, http.StatusBadRequest, "bad-request", "body is not valid JSON: "+err.Error())
 		return
 	}
-	if req.Mutations == nil {
-		fail(w, http.StatusBadRequest, "bad-request", "mutations is required")
+	if req.Changes == nil {
+		fail(w, http.StatusBadRequest, "bad-request", "changes is required")
 		return
 	}
 	// A client whose cursor fell off retention, or whose cursor belongs to
@@ -147,11 +155,7 @@ func (s *Server) push(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 		s.engineError(w, err)
 		return
 	}
-	client := c.Subject
-	if dev := r.Header.Get("X-Since-Client"); dev != "" {
-		client += "/" + dev
-	}
-	results := s.pusher.Push(r.Context(), client, c.Scope, seq, req.Mutations)
+	results := s.pusher.Push(r.Context(), c.Scope, seq, req.Changes)
 	ok(w, pushResponse{Results: results, Cursor: req.Cursor})
 }
 

@@ -6,11 +6,13 @@ Pull-only on Postgres is a legitimate product on its own, and it is the first mi
 | --- | --- | --- |
 | 0: Spike | One real Postgres schema, two scope columns, one `scopeFk` hop, bootstrap and incremental pull, scope change and revoke | Config stays at a list of column names; no rules written. If it doesn't, stop and rethink. **Done against the test schema: config is a column list; catalog validation caught every planted fault.** |
 | 1: Pull-only | Postgres connector, JWT auth, scope matching, metadata-only journal, bootstrap at pinned position, `check`/`pull`, two-layer config validation (`check-config`), index warnings, retention, metrics, Level 1 docs | A team adopts it in an afternoon with writes still going through their existing API. |
-| 2: Push | `push` with scope check, journal staleness check, compare-and-set, field-level merge with per-field rules, in-memory idempotency, echo confirmation | One Postgres table with constraints round-trips a change both ways with correct conflict behavior. **Done: a push re-enters through logical replication and echoes at the version the push returned; a stale push after a server-side write is caught from the journal and merged field by field.** |
+| 2: Push | `push` of rows rather than operations (insert or edit inferred, server deletes reported `gone`), scope check, journal staleness check, compare-and-set, column-level merge with strategies and column rules, retries made safe by content, echo confirmation | One Postgres table with constraints round-trips a change both ways with correct conflict behavior. **Done: a push re-enters through logical replication and echoes at the version the push returned; a stale push after a server-side write is caught from the journal and merged field by field.** |
 | 3: Level 2 SDK | TypeScript SDK core plus the first adapter: apply, capture, echo suppression, outbox, conflict events | Round-trip from a real client app with near-zero developer mapping code. |
 | 4: MongoDB | Second connector, change streams, resume tokens | Same test suite passes on Mongo. |
 | 5: MySQL, SQL Server | Tier 2 connectors; on-demand polling for Change Tracking | Same test suite passes. |
 | Later | Row cache per table, per-role precedence rules, SSE hint, revocation endpoint, shared journal for multi-node, cloud identity auth, JS scope hook, more adapters, pure-Go SQLite driver for a static binary, JWE tokens | Driven by a user's numbers, not speculation. |
+
+**Backlog, to discuss.** Capturing warnings, rejections, and logging for operators: what is logged, what is counted, and where rejected pushes and validation warnings can be seen after the fact.
 
 **Decided, not built.** `largeRows` per-table paging and `pull?encoding=zstd` (requirements, Pull section). Multi-node: a load balancer in front, the journal moved into Postgres, one leader-elected feed consumer.
 

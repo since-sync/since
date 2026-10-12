@@ -58,7 +58,7 @@ The test for any new feature: *would a small, tired team still get this running 
 
 Two audiences, not a maturity ladder.
 
-**Level 1: the API.** The server gives you changes and accepts mutations. Local persistence, local change capture, outbox, and conflict handling in the UI are the developer's. Any client in any language can implement it.
+**Level 1: the API.** The server gives you changes and accepts rows back. Local persistence, local change capture, outbox, and conflict handling in the UI are the developer's. Any client in any language can implement it.
 
 **Level 2: the SDK with a supported engine.** The SDK brings no database. The developer hands it their database handle, and an adapter does four things: apply a pull batch atomically into the existing schema, capture local changes, suppress echoes of applied pulls, and keep an outbox of pending pushes. Level 2 always ships with an explicit supported-engine list; an engine not on the list is Level 1, not a gap.
 
@@ -171,7 +171,7 @@ The journal holds metadata about what changed, never the rows. Rows are read fro
 | --- | --- | --- |
 | `check` | cursor | `hasChanges`, latest sequence |
 | `pull` | cursor, batch limit | changes (rows fetched by id), deletes, next cursor |
-| `push` | cursor, mutations | per-mutation result: accepted, rejected (reason), conflict (current row + diff) |
+| `push` | cursor, changed rows | per-row result: applied, merged, conflict (current row + diff), rejected (reason), gone |
 
 Cursors are opaque, resumable, and idempotent to repeat.
 
@@ -200,36 +200,36 @@ Bootstrap bypasses the journal entirely. Retention must exceed bootstrap duratio
 
 The server owns compare-and-set, versioning, and field-level merge. The full contract is in `protocol/push.md`.
 
-**A mutation** carries `id`, `table`, `op`, `key`, the changed fields only (`set`), and `base`: the version of the row as the client last received it. Inserts carry `base: null`.
+**A change** is a row, not an operation: `table`, `key`, `values` (edited columns or the whole row), and, for a row the device pulled, `base` (the version it last received) and optionally `prev` (the values it last received). No operation field, no client id, no deletes. A row removed on the device is local eviction; a row meant to go away everywhere is soft-deleted, which is an edit. Server-side deletes reach devices through pull.
 
-**Order of checks**
+**How the server decides**
 
-1. **Shape and writability.** Table configured, mode is `pull-push`, table is writable.
-2. **Scope.** Incoming scope columns match the token; on update the client may not change scope columns or the `scopeFk` column; the existing row's scope must match too.
-3. **Retry.** A recently seen `id` returns its stored result.
-4. **Journal staleness check.** Entries for this key after the client's cursor mean the row moved; the server knows before touching the database and can say what was missed.
-5. **Compare-and-set in the transaction.** Hash the current row and compare to `base`. Equal → write. For inserts, an existing row with the same hash as `set` is this client's own retry; a different one is a conflict.
-6. **Merge when the base does not match.** Fields only the client changed are written. Fields both sides changed are resolved by the table's rule per field. No client value is dropped without being returned.
+1. **Shape and writability.** Table configured, key a UUID, columns exist and are not excluded, mode is `pull-push`, table is writable.
+2. **Journal staleness check.** Entries for this key after the device's cursor are reported as `missed`, before the database is touched.
+3. **Read the row, locked.** Missing and the journal's newest entry for it is a delete: `gone`, never resurrected. Missing otherwise: a new row, inserted if its scope matches the token. Present: its scope must match the token, and scope columns may be sent but never changed.
+4. **Already there.** Columns that hold the device's value are no-ops. A change with nothing left is `applied` and writes nothing, which is what makes retries safe without an id.
+5. **Compare-and-set.** No `base` on an existing row that differs: `conflict`, nothing written blind. `base` equal to the row's version: write.
+6. **Merge when the base is older.** Columns only the device changed (current equals `prev`) are written. Columns both sides changed are resolved by the column's rule or the table's strategy. No device value is dropped without being returned.
 
 **Version without touching the schema.** The hash of the row's synced columns is its version. No `updated_at`, no `version` column, no clocks.
 
-**Conflict resolution**, per table, usually set once in `defaults`. A strategy decides colliding columns without a rule: `server` (default, first sync to land), `client` (last sync to land), or `latest` (a timestamp column the developer names, including a `column.key` path into json). Column rules override it per column: `append`, `max`, `min`, `sum`, `reject`, or `server`/`client` to pin a side. `onDelete` is `delete-wins` or `update-wins`. Detection never uses a clock; only `latest` reads one, and only to decide. Rules that don't fit the column type, and a `latest` strategy without a usable timestamp column, fail validation.
+**Conflict resolution**, per table, usually set once in `defaults`. A strategy decides colliding columns without a rule: `server` (default, first sync to land), `client` (last sync to land), or `latest` (a timestamp column the developer names, including a `column.key` path into json). Column rules override it per column: `append`, `max`, `min`, `sum`, `reject`, or `server`/`client` to pin a side. Detection never uses a clock; only `latest` reads one, and only to decide. Rules that don't fit the column type, and a `latest` strategy without a usable timestamp column, fail validation.
 
 | Outcome | Meaning |
 | --- | --- |
-| `applied` | Base matched; everything written |
+| `applied` | Inserted, updated, or already there; the row holds the device's values |
 | `merged` | Base did not match; non-colliding fields written, colliding ones resolved; `overridden` lists what the server chose instead |
 | `conflict` | A colliding field has rule `reject`; nothing written; current row and diff returned |
 | `rejected` | Can never apply: scope, read-only, constraint, excluded column, malformed |
-| `gone` | Row no longer exists |
+| `gone` | The row was deleted on the server |
 
-**Why this and not what others do.** a document database keeps both versions and picks a winner by edit count; an embedded document database picks by edit count or, since 4.0, by timestamp; another engine replaces the whole object by server arrival order; another product merges per field with CRDTs but only because it owns the whole data model. None merge by default except another product, and none can do it on a brownfield SQL table. Since can, because the schema names the fields and clients send only the ones they changed. The one idea borrowed from a document database is that a losing value is never silently lost; the one rejected is storing conflict branches, which would make the journal a dataset.
+**Why this and not what others do.** a document database keeps both versions and picks a winner by edit count; an embedded document database picks by edit count or, since 4.0, by timestamp; another engine replaces the whole object by server arrival order; another product merges per field with CRDTs but only because it owns the whole data model. None merge by default except another product, and none can do it on a brownfield SQL table. Since can, because the schema names the fields and `prev` says which ones the device changed. The one idea borrowed from a document database is that a losing value is never silently lost; the one rejected is storing conflict branches, which would make the journal a dataset.
 
-**Idempotency.** `id` lives in a short-TTL in-memory map. Lost on restart, compare-and-set answers retries. No durable mutation table.
+**Idempotency.** No client ids and no retry table. A retried change finds the row already holding its values and is `applied` without a write, before or after a restart.
 
 **Echo.** Every accepted write re-enters through the change feed; the originating client sees its own `version` arrive and skips the apply.
 
-**Batching.** Push is capped (default 500 mutations) well below pull, since a mutation is a transaction and a pull row is a read. A client with more sends requests in order and waits for each result before the next.
+**Batching.** Push is capped at 500 changes per request, well below pull, since a pushed row is a transaction and a pulled row is a read. A client with more sends requests in order and waits for each result before the next.
 
 ## Database support
 

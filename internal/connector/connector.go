@@ -76,8 +76,6 @@ type Tx interface {
 	Insert(ctx context.Context, table string, values map[string]any) (Row, error)
 	// Update sets the given columns on the row and returns it as stored.
 	Update(ctx context.Context, table, key string, set map[string]any) (Row, error)
-	// Delete removes the row.
-	Delete(ctx context.Context, table, key string) error
 	Commit() error
 	Rollback() error
 }

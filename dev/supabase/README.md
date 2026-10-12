@@ -41,11 +41,11 @@ Pick a team id:
 ## Pull
 
     TOKEN=$(go run ./dev/mint -dir dev/supabase -scope team._id:TEAM_ID)
-    curl -s -H "Authorization: Bearer $TOKEN" 'localhost:8080/v1/sync/pull?limit=500' | head -c 600
+    curl -s -H "Authorization: Bearer $TOKEN" 'localhost:8080/sync/pull?limit=500' | head -c 600
 
 Repeat with the returned `cursor` until `more` is false; the last page's cursor starts with `c:`. Then:
 
-    curl -s -H "Authorization: Bearer $TOKEN" "localhost:8080/v1/sync/check?cursor=$CURSOR"
+    curl -s -H "Authorization: Bearer $TOKEN" "localhost:8080/sync/check?cursor=$CURSOR"
 
 returns `"hasChanges": false`.
 

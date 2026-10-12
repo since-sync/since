@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/since-sync/since/internal/config"
@@ -19,31 +18,47 @@ import (
 	"github.com/since-sync/since/internal/version"
 )
 
-// Mutation is one client change, as the push contract defines it.
-type Mutation struct {
-	ID    string         `json:"id"`
+// PushChange is one row a device sends: the row's key and its values as the
+// device has them, plus what the device last pulled. There is no
+// operation and no client-made id. The server decides from the row and the
+// journal whether this is a new row, an edit, a retry, or a row deleted on
+// the server. Devices never delete through push: a row removed locally is
+// local eviction, and a row meant to go away everywhere is soft-deleted,
+// which syncs as an edit.
+type PushChange struct {
 	Table string         `json:"table"`
-	Op    string         `json:"op"`
 	Key   map[string]any `json:"key"`
-	Base  *string        `json:"base"`
-	// Set holds the changed columns and their new values.
-	Set map[string]any `json:"set,omitempty"`
-	// Prev holds, for each column in Set, the value the client saw before
-	// its change. It is what makes field-level merge exact: a column whose
-	// current value still equals Prev was changed only by the client.
-	// A column in Set without a Prev entry is treated as a collision.
+	// Values holds the columns the device sends, often the whole row.
+	// Columns whose value already equals the server's are no-ops.
+	Values map[string]any `json:"values"`
+	// Base is the version the device last pulled for this row. Absent for
+	// a row the device created.
+	Base *string `json:"base,omitempty"`
+	// Prev holds the values the device last pulled, per column. It makes
+	// column-level merge exact: a column whose current value still equals
+	// Prev was changed only by the device. Without it, every column that
+	// differs counts as changed on both sides.
 	Prev map[string]any `json:"prev,omitempty"`
 }
 
-// Status is a per-mutation outcome.
+// Status is a per-change outcome.
 type Status string
 
 const (
-	Applied  Status = "applied"
-	Merged   Status = "merged"
+	// Applied: the row now holds the device's values. Also returned when
+	// nothing needed writing because the row already matched, which makes
+	// a retried push harmless.
+	Applied Status = "applied"
+	// Merged: the row had moved; some of the device's values were written
+	// and some resolved to the server's, listed in Overridden.
+	Merged Status = "merged"
+	// Conflict: nothing was written. Current and Diff say what the row
+	// holds; the device rebases onto Version and decides.
 	Conflict Status = "conflict"
+	// Rejected: the change is not allowed; Reason says why.
 	Rejected Status = "rejected"
-	Gone     Status = "gone"
+	// Gone: the row was deleted on the server. The device drops its copy.
+	Gone Status = "gone"
 )
 
 // Reason explains a rejection.
@@ -58,7 +73,7 @@ const (
 	ReasonTooMany    Reason = "too-many"
 )
 
-// FieldOutcome reports what happened to one colliding field.
+// FieldOutcome reports what happened to one colliding column.
 type FieldOutcome struct {
 	Field   string `json:"field"`
 	Yours   any    `json:"yours"`
@@ -66,9 +81,11 @@ type FieldOutcome struct {
 	Rule    string `json:"rule,omitempty"`
 }
 
-// Result is a per-mutation result.
+// Result is the outcome of one change. Results come back in the order the
+// changes were sent, and carry the table and key so they read on their own.
 type Result struct {
-	ID         string         `json:"id"`
+	Table      string         `json:"table"`
+	Key        map[string]any `json:"key"`
 	Status     Status         `json:"status"`
 	Version    string         `json:"version,omitempty"`
 	Applied    []string       `json:"applied,omitempty"`
@@ -82,80 +99,72 @@ type Result struct {
 	Missed []uint64 `json:"missed,omitempty"`
 }
 
-// Pusher applies mutations.
+// Pusher applies changes.
 type Pusher struct {
 	cfg     *config.Config
 	tables  map[string]config.TableInfo
 	writer  connector.Writer
 	reader  connector.Reader
 	journal journal.Store
-	// MaxMutations caps one request. Default 500.
-	MaxMutations int
-
-	retryMu sync.Mutex
-	retries map[string]retryEntry
-	// RetryTTL bounds how long a mutation's result is remembered. Default 10m.
-	RetryTTL time.Duration
-}
-
-type retryEntry struct {
-	result Result
-	at     time.Time
+	// MaxChanges caps one request. Default 500.
+	MaxChanges int
 }
 
 // NewPusher builds a Pusher. tables is the catalog's view, for primary keys
 // and column types.
 func NewPusher(cfg *config.Config, tables map[string]config.TableInfo, w connector.Writer, r connector.Reader, j journal.Store) *Pusher {
-	return &Pusher{cfg: cfg, tables: tables, writer: w, reader: r, journal: j,
-		MaxMutations: 500, retries: map[string]retryEntry{}, RetryTTL: 10 * time.Minute}
+	return &Pusher{cfg: cfg, tables: tables, writer: w, reader: r, journal: j, MaxChanges: 500}
 }
 
-// Push applies the mutations in order, each in its own transaction, and
-// returns one Result per mutation. client identifies the caller for retry
-// detection (the token subject plus a device id, say); cursor is the
-// client's pull cursor.
-func (p *Pusher) Push(ctx context.Context, client string, set scope.Set, cursor uint64, muts []Mutation) []Result {
-	out := make([]Result, 0, len(muts))
-	for i, m := range muts {
-		if i >= p.MaxMutations {
-			out = append(out, Result{ID: m.ID, Status: Rejected, Reason: ReasonTooMany,
-				Detail: fmt.Sprintf("over the limit of %d mutations per request", p.MaxMutations)})
+// Push applies the changes in order, each in its own transaction, and
+// returns one Result per change. cursor is the client's pull cursor.
+func (p *Pusher) Push(ctx context.Context, set scope.Set, cursor uint64, changes []PushChange) []Result {
+	out := make([]Result, 0, len(changes))
+	for i, c := range changes {
+		if i >= p.MaxChanges {
+			out = append(out, Result{Table: c.Table, Key: c.Key, Status: Rejected, Reason: ReasonTooMany,
+				Detail: fmt.Sprintf("over the limit of %d changes per request", p.MaxChanges)})
 			continue
 		}
-		out = append(out, p.one(ctx, client, set, cursor, m))
+		out = append(out, p.one(ctx, set, cursor, c))
 	}
 	return out
 }
 
-func (p *Pusher) one(ctx context.Context, client string, set scope.Set, cursor uint64, m Mutation) Result {
-	res := Result{ID: m.ID}
+func (p *Pusher) one(ctx context.Context, set scope.Set, cursor uint64, c PushChange) Result {
+	res := Result{Table: c.Table, Key: c.Key}
 
 	// 1. Shape.
-	t, ok := p.cfg.Tables[m.Table]
+	t, ok := p.cfg.Tables[c.Table]
 	if !ok {
-		return reject(res, ReasonMalformed, fmt.Sprintf("table %q is not configured", m.Table))
+		return reject(res, ReasonMalformed, fmt.Sprintf("table %q is not configured", c.Table))
 	}
-	info := p.tables[m.Table]
-	if m.Op != "insert" && m.Op != "update" && m.Op != "delete" {
-		return reject(res, ReasonMalformed, fmt.Sprintf("op %q is not insert, update or delete", m.Op))
-	}
-	key, err := keyString(info, m.Key)
+	info := p.tables[c.Table]
+	key, err := keyString(info, c.Key)
 	if err != nil {
 		return reject(res, ReasonMalformed, err.Error())
 	}
-	if m.Op != "delete" && len(m.Set) == 0 {
-		return reject(res, ReasonMalformed, "set is required and must not be empty")
+	pk := info.PrimaryKey[0]
+	res.Key = map[string]any{pk: key}
+	if len(c.Values) == 0 {
+		return reject(res, ReasonMalformed, "values is required and must not be empty")
 	}
-	if m.Base == nil && m.Op != "insert" {
-		return reject(res, ReasonMalformed, "base is required; pull the row again if it was lost")
-	}
-	for col := range m.Set {
+	values := make(map[string]any, len(c.Values))
+	for col, v := range c.Values {
 		if _, exists := info.Columns[col]; !exists && !info.ColumnsUnknown {
 			return reject(res, ReasonMalformed, fmt.Sprintf("column %q does not exist", col))
 		}
 		if t.Excluded(col) {
 			return reject(res, ReasonExcluded, fmt.Sprintf("column %q is excluded from sync", col))
 		}
+		if col == pk {
+			// The key in values, if sent, must be the same row.
+			if k, err := keyString(info, map[string]any{pk: v}); err != nil || k != key {
+				return reject(res, ReasonMalformed, fmt.Sprintf("values.%s does not match key", pk))
+			}
+			continue
+		}
+		values[col] = v
 	}
 
 	// 2. Writable.
@@ -163,114 +172,105 @@ func (p *Pusher) one(ctx context.Context, client string, set scope.Set, cursor u
 		return reject(res, ReasonReadOnly, "table does not accept client writes")
 	}
 
-	// 3. Scope on the request.
-	if m.Op == "insert" {
-		if err := p.insertScope(t, set, m.Set); err != nil {
-			return reject(res, ReasonScope, err.Error())
-		}
-	} else {
-		for col := range m.Set {
-			if t.UsesScopeColumn(col) {
-				return reject(res, ReasonScope, fmt.Sprintf("scope column %q cannot be changed by a client", col))
-			}
-		}
-		if fkCol, _, isFk := t.Fk(); isFk {
-			if _, touched := m.Set[fkCol]; touched {
-				return reject(res, ReasonScope, fmt.Sprintf("%q carries this row's scope and cannot be changed by a client", fkCol))
-			}
-		}
-	}
-
-	// 4. Retry.
-	if r, ok := p.recall(client, m.ID); ok {
-		return r
-	}
-
-	// 5. Journal staleness: what did this client miss on this row?
+	// 3. What the device missed on this row, from the journal alone.
 	if p.journal != nil {
-		if entries, err := p.journal.Since(ctx, m.Table, key, cursor); err == nil {
+		if entries, err := p.journal.Since(ctx, c.Table, key, cursor); err == nil {
 			for _, e := range entries {
 				res.Missed = append(res.Missed, e.Seq)
 			}
 		}
 	}
 
-	// 6–8. Transaction.
-	result := p.apply(ctx, t, info, set, m, key, res)
-	p.remember(client, m.ID, result)
-	return result
+	// 4. Transaction.
+	return p.apply(ctx, t, set, c, key, values, res)
 }
 
-func (p *Pusher) apply(ctx context.Context, t config.Table, info config.TableInfo, set scope.Set, m Mutation, key string, res Result) Result {
+func (p *Pusher) apply(ctx context.Context, t config.Table, set scope.Set, c PushChange, key string, values map[string]any, res Result) Result {
+	info := p.tables[c.Table]
+	pk := info.PrimaryKey[0]
 	tx, err := p.writer.Begin(ctx)
 	if err != nil {
 		return reject(res, ReasonConstraint, "database unavailable: "+err.Error())
 	}
 	defer tx.Rollback()
 
-	current, exists, err := tx.Get(ctx, m.Table, key)
+	current, exists, err := tx.Get(ctx, c.Table, key)
 	if err != nil {
 		return reject(res, ReasonConstraint, err.Error())
 	}
 
-	// The existing row's scope must match the token too; outside its scope
-	// a row is indistinguishable from one that does not exist.
-	if exists {
-		inScope, err := p.rowInScope(t, set, current)
-		if err != nil {
-			return reject(res, ReasonConstraint, err.Error())
-		}
-		if !inScope {
-			return reject(res, ReasonScope, "row is outside the token's scope")
-		}
-	}
-
-	switch m.Op {
-	case "insert":
-		if exists {
-			// The client's own earlier insert landed if the stored row has
-			// the same content; anything else is someone else's row.
-			if sameContent(current.Values, m.Set) {
-				res.Status, res.Version = Applied, current.Version
-				return res
-			}
-			return conflictResult(res, current, m, diffFields(current.Values, m.Set))
-		}
-		row, err := tx.Insert(ctx, m.Table, m.Set)
-		if err != nil {
-			return writeError(res, err)
-		}
-		if err := tx.Commit(); err != nil {
-			return writeError(res, err)
-		}
-		res.Status, res.Version = Applied, row.Version
-		return res
-
-	case "delete":
-		if !exists {
+	if !exists {
+		// Deleted on the server since the device saw it, or a new row?
+		// The journal remembers deletes for the retention window; a row
+		// it saw deleted is never brought back by a device's edit.
+		if p.deletedOnServer(ctx, c.Table, key) {
 			res.Status = Gone
 			return res
 		}
-		if !version.Equal(current.Version, *m.Base) && t.Resolution.OnDelete == config.UpdateWins {
-			return conflictResult(res, current, m, nil)
+		if err := p.insertScope(t, set, values); err != nil {
+			return reject(res, ReasonScope, err.Error())
 		}
-		if err := tx.Delete(ctx, m.Table, key); err != nil {
+		row := make(map[string]any, len(values)+1)
+		for col, v := range values {
+			row[col] = v
+		}
+		row[pk] = key
+		inserted, err := tx.Insert(ctx, c.Table, row)
+		if err != nil {
 			return writeError(res, err)
 		}
 		if err := tx.Commit(); err != nil {
 			return writeError(res, err)
 		}
-		res.Status = Applied
+		res.Status, res.Version = Applied, inserted.Version
+		res.Applied = sortedKeys(values)
 		return res
 	}
 
-	// update
-	if !exists {
-		res.Status = Gone
+	// The row exists. Outside the token's scope it is indistinguishable
+	// from a row the device may not touch.
+	inScope, err := p.rowInScope(t, set, current)
+	if err != nil {
+		return reject(res, ReasonConstraint, err.Error())
+	}
+	if !inScope {
+		return reject(res, ReasonScope, "row is outside the token's scope")
+	}
+
+	// Columns that already hold the device's value need nothing. What
+	// remains is what the device would change.
+	changed := map[string]any{}
+	for col, v := range values {
+		if !sameValue(current.Values[col], v) {
+			changed[col] = v
+		}
+	}
+	// Scope is the server's: a device may send the scope columns (it often
+	// sends the whole row) but never change them.
+	for col := range changed {
+		if t.UsesScopeColumn(col) {
+			return reject(res, ReasonScope, fmt.Sprintf("scope column %q cannot be changed by a client", col))
+		}
+		if fkCol, _, isFk := t.Fk(); isFk && col == fkCol {
+			return reject(res, ReasonScope, fmt.Sprintf("%q carries this row's scope and cannot be changed by a client", fkCol))
+		}
+	}
+	if len(changed) == 0 {
+		// Already there: a retry of a push that landed, or a device
+		// sending a row it never edited.
+		res.Status, res.Version = Applied, current.Version
 		return res
 	}
-	if version.Equal(current.Version, *m.Base) {
-		row, err := tx.Update(ctx, m.Table, key, m.Set)
+
+	switch {
+	case c.Base == nil:
+		// The device never pulled this row, yet it exists and differs: the
+		// device's own insert that has since moved, or a device that lost
+		// its base. Nothing is written blind; it rebases on Current.
+		return conflictResult(res, current, diffFields(current.Values, changed))
+
+	case version.Equal(current.Version, *c.Base):
+		row, err := tx.Update(ctx, c.Table, key, changed)
 		if err != nil {
 			return writeError(res, err)
 		}
@@ -278,26 +278,31 @@ func (p *Pusher) apply(ctx context.Context, t config.Table, info config.TableInf
 			return writeError(res, err)
 		}
 		res.Status, res.Version = Applied, row.Version
-		res.Applied = sortedKeys(m.Set)
+		res.Applied = sortedKeys(changed)
 		return res
 	}
 
-	// The row moved. Merge column by column. Under the latest strategy the
-	// side whose timestamp is later takes every column without a rule of
-	// its own; the comparison happens once, here.
+	return p.merge(ctx, tx, t, c, key, current, changed, res)
+}
+
+// merge resolves a change against a row that moved since the device's
+// base, column by column.
+func (p *Pusher) merge(ctx context.Context, tx connector.Tx, t config.Table, c PushChange, key string, current connector.Row, changed map[string]any, res Result) Result {
+	// Under the latest strategy the side whose timestamp is later takes
+	// every column without a rule of its own; the comparison happens once.
 	clientNewer, strategyNote := false, ""
 	if t.Resolution.Strategy == config.StrategyLatest {
-		clientNewer, strategyNote = latest(t.Resolution.Timestamp, current.Values, m.Set)
+		clientNewer, strategyNote = latest(t.Resolution.Timestamp, current.Values, c.Values)
 	}
 	write := map[string]any{}
 	var applied []string
 	var overridden, rejected []FieldOutcome
-	for _, col := range sortedKeys(m.Set) {
-		yours := m.Set[col]
+	for _, col := range sortedKeys(changed) {
+		yours := changed[col]
 		cur := current.Values[col]
-		prev, hasPrev := m.Prev[col]
+		prev, hasPrev := c.Prev[col]
 		if hasPrev && sameValue(cur, prev) {
-			// Only the client changed this column.
+			// Only the device changed this column.
 			write[col] = yours
 			applied = append(applied, col)
 			continue
@@ -326,16 +331,12 @@ func (p *Pusher) apply(ctx context.Context, t config.Table, info config.TableInf
 			applied = append(applied, col)
 		case config.RuleMax, config.RuleMin:
 			winner, ok := pick(cur, yours, rule.Rule == config.RuleMax)
-			if !ok {
+			if !ok || sameValue(winner, cur) {
 				overridden = append(overridden, FieldOutcome{Field: col, Yours: yours, Current: cur, Rule: string(rule.Rule)})
 				continue
 			}
-			if sameValue(winner, cur) {
-				overridden = append(overridden, FieldOutcome{Field: col, Yours: yours, Current: cur, Rule: string(rule.Rule)})
-			} else {
-				write[col] = winner
-				applied = append(applied, col)
-			}
+			write[col] = winner
+			applied = append(applied, col)
 		case config.RuleSum:
 			if !hasPrev {
 				overridden = append(overridden, FieldOutcome{Field: col, Yours: yours, Current: cur, Rule: "sum (no prev)"})
@@ -353,15 +354,15 @@ func (p *Pusher) apply(ctx context.Context, t config.Table, info config.TableInf
 		}
 	}
 	if len(rejected) > 0 {
-		return conflictResult(res, current, m, rejected)
+		return conflictResult(res, current, rejected)
 	}
 	if len(write) == 0 {
-		// Every field went to the server; nothing to write, but the client
-		// learns the current version and what it lost.
+		// Every column went to the server; nothing to write, but the
+		// device learns the current version and what it lost.
 		res.Status, res.Version, res.Overridden = Merged, current.Version, overridden
 		return res
 	}
-	row, err := tx.Update(ctx, m.Table, key, write)
+	row, err := tx.Update(ctx, c.Table, key, write)
 	if err != nil {
 		return writeError(res, err)
 	}
@@ -370,6 +371,20 @@ func (p *Pusher) apply(ctx context.Context, t config.Table, info config.TableInf
 	}
 	res.Status, res.Version, res.Applied, res.Overridden = Merged, row.Version, applied, overridden
 	return res
+}
+
+// deletedOnServer reports whether the journal's newest entry for the row
+// is a delete. Beyond the retention window the journal no longer knows;
+// a device that old was already sent to bootstrap by its cursor.
+func (p *Pusher) deletedOnServer(ctx context.Context, table, key string) bool {
+	if p.journal == nil {
+		return false
+	}
+	entries, err := p.journal.Since(ctx, table, key, 0)
+	if err != nil || len(entries) == 0 {
+		return false
+	}
+	return entries[len(entries)-1].Op == journal.Delete
 }
 
 // ---- helpers ----
@@ -453,30 +468,6 @@ func (p *Pusher) rowInScope(t config.Table, set scope.Set, row connector.Row) (b
 	return scope.Matches(t, set, scope.RowFrom(t, map[string]any(row.Values))), nil
 }
 
-func (p *Pusher) recall(client, id string) (Result, bool) {
-	p.retryMu.Lock()
-	defer p.retryMu.Unlock()
-	e, ok := p.retries[client+"\x00"+id]
-	if !ok || time.Since(e.at) > p.RetryTTL {
-		return Result{}, false
-	}
-	return e.result, true
-}
-
-func (p *Pusher) remember(client, id string, r Result) {
-	p.retryMu.Lock()
-	defer p.retryMu.Unlock()
-	now := time.Now()
-	if len(p.retries) > 10000 {
-		for k, e := range p.retries {
-			if now.Sub(e.at) > p.RetryTTL {
-				delete(p.retries, k)
-			}
-		}
-	}
-	p.retries[client+"\x00"+id] = retryEntry{result: r, at: now}
-}
-
 func keyString(info config.TableInfo, key map[string]any) (string, error) {
 	if len(info.PrimaryKey) == 0 {
 		return "", errors.New("table has no primary key")
@@ -543,7 +534,7 @@ func writeError(r Result, err error) Result {
 	return reject(r, ReasonConstraint, err.Error())
 }
 
-func conflictResult(r Result, current connector.Row, m Mutation, diff []FieldOutcome) Result {
+func conflictResult(r Result, current connector.Row, diff []FieldOutcome) Result {
 	r.Status, r.Version, r.Current, r.Diff = Conflict, current.Version, map[string]any(current.Values), diff
 	return r
 }
@@ -556,15 +547,6 @@ func diffFields(current version.Row, set map[string]any) []FieldOutcome {
 		}
 	}
 	return out
-}
-
-func sameContent(current version.Row, set map[string]any) bool {
-	for col, v := range set {
-		if !sameValue(current[col], v) {
-			return false
-		}
-	}
-	return true
 }
 
 func sameValue(a, b any) bool {

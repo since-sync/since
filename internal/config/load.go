@@ -160,7 +160,7 @@ var (
 	journalKeys  = []string{"retentionHours", "path"}
 	feedKeys     = []string{"publication", "slot"}
 	tableKeys    = []string{"scopes", "scopeFk", "exclude", "conflictResolution", "writable"}
-	conflictKeys = []string{"strategy", "timestamp", "onDelete", "columns"}
+	conflictKeys = []string{"strategy", "timestamp", "columns"}
 )
 
 func checkShape(root map[string]any) error {

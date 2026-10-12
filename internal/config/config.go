@@ -61,22 +61,11 @@ const (
 // Rules lists every valid Rule.
 var Rules = []Rule{RuleServer, RuleClient, RuleAppend, RuleMax, RuleMin, RuleSum, RuleReject}
 
-// DeleteRule resolves a delete against a row that changed since the client saw it.
-type DeleteRule string
-
-const (
-	// DeleteWins deletes anyway. Default.
-	DeleteWins DeleteRule = "delete-wins"
-	// UpdateWins keeps the row and returns a conflict.
-	UpdateWins DeleteRule = "update-wins"
-)
-
 // Defaults applied by Load when a field is omitted.
 const (
 	DefaultMode           = ModePull
 	DefaultScopeClaim     = "scope"
 	DefaultStrategy       = StrategyServer
-	DefaultDeleteRule     = DeleteWins
 	DefaultAppendSep      = "\n"
 	DefaultRetentionHours = 72
 	DefaultJournalPath    = "since.db"
@@ -132,7 +121,7 @@ type ScopeCipher struct {
 // declares neither scopes nor scopeFk takes the default scopes; exclude is
 // the union, and a default exclusion naming a column the table lacks is
 // skipped; column rules merge with the table winning per column; the
-// strategy, timestamp, onDelete and writable fill in where the table is
+// strategy, timestamp and writable fill in where the table is
 // silent.
 type Defaults struct {
 	Scopes     map[string]bool `json:"scopes,omitempty"`
@@ -181,8 +170,6 @@ type Resolution struct {
 	// Timestamp names the column, or column.key path, that carries the
 	// edit time. Required for StrategyLatest; validated whenever set.
 	Timestamp string `json:"timestamp,omitempty"`
-	// OnDelete resolves a delete against a changed row.
-	OnDelete DeleteRule `json:"onDelete"`
 	// Columns overrides the rule per column.
 	Columns map[string]FieldRule `json:"columns,omitempty"`
 }
@@ -424,12 +411,6 @@ func (c *Config) applyDefaults() {
 		if t.Resolution.Timestamp == "" && d.Resolution.Timestamp != "" {
 			t.Resolution.Timestamp = d.Resolution.Timestamp
 			t.inheritedTimestamp = true
-		}
-		if t.Resolution.OnDelete == "" {
-			t.Resolution.OnDelete = d.Resolution.OnDelete
-		}
-		if t.Resolution.OnDelete == "" {
-			t.Resolution.OnDelete = DefaultDeleteRule
 		}
 		t.inheritedRules = nil
 		for col, r := range d.Resolution.Columns {

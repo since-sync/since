@@ -16,7 +16,7 @@ const withDefaults = `{
   "defaults": {
     "scopes": { "tenant_id": true, "site_id": true },
     "exclude": ["password_hash", "updated_by"],
-    "conflictResolution": { "strategy": "client", "onDelete": "update-wins",
+    "conflictResolution": { "strategy": "client",
                   "columns": { "notes": "append", "score": "max", "comment": "append" } },
     "writable": false
   },
@@ -42,8 +42,8 @@ func TestDefaultsInherit(t *testing.T) {
 	if len(emp.Exclude) != 0 {
 		t.Errorf("inherited exclusions must not appear as the table's own list: %v", emp.Exclude)
 	}
-	if emp.Resolution.Strategy != StrategyClient || emp.Resolution.OnDelete != UpdateWins {
-		t.Errorf("employees should inherit default and onDelete, got %+v", emp.Resolution)
+	if emp.Resolution.Strategy != StrategyClient {
+		t.Errorf("employees should inherit the default strategy, got %+v", emp.Resolution)
 	}
 	if r := emp.RuleFor("notes"); r.Rule != RuleServer || emp.Inherited("notes") {
 		t.Errorf("table's own notes rule must win: %+v inherited=%v", r, emp.Inherited("notes"))

@@ -95,7 +95,7 @@ func TestDefaults(t *testing.T) {
 		t.Errorf("retentionHours = %d", cfg.Journal.RetentionHours)
 	}
 	emp := cfg.Tables["employees"]
-	if emp.Resolution.Strategy != DefaultStrategy || emp.Resolution.OnDelete != DefaultDeleteRule || !emp.IsWritable() {
+	if emp.Resolution.Strategy != DefaultStrategy || !emp.IsWritable() {
 		t.Errorf("conflict=%+v writable=%v", emp.Resolution, emp.IsWritable())
 	}
 	if _, _, ok := emp.Fk(); ok {
@@ -248,8 +248,6 @@ func TestValidation(t *testing.T) {
 			[]string{`tables.t.conflictResolution.columns.x: column "x" is excluded`}},
 		{"sep on non-append", `{` + auth + `,"tables":{"t":{"scopes":{"a":true},"conflictResolution":{"columns":{"n":{"max":{"sep":","}}}}}}}`,
 			[]string{`tables.t.conflictResolution.columns.n: sep applies only to "append"`}},
-		{"bad onDelete", `{` + auth + `,"tables":{"t":{"scopes":{"a":true},"conflictResolution":{"onDelete":"newest"}}}}`,
-			[]string{`tables.t.conflictResolution.onDelete: "newest" is not valid`}},
 		{"unknown conflict key", `{` + auth + `,"tables":{"t":{"scopes":{"a":true},"conflictResolution":{"stratgy":"client"}}}}`,
 			[]string{`tables.t.conflictResolution: unknown field "stratgy" (did you mean "strategy"?)`}},
 		{"duplicate exclude", `{` + auth + `,"tables":{"t":{"scopes":{"a":true},"exclude":["x","x"]}}}`,
@@ -306,7 +304,7 @@ func TestConflictShorthands(t *testing.T) {
 	cfg := mustParse(t, `{`+auth+`,"tables":{
 	  "c":{"scopes":{"a":true},"conflictResolution":"client"},
 	  "t":{"scopes":{"a":true},"conflictResolution":{"strategy":"latest","timestamp":"updated_at"}},
-	  "o":{"scopes":{"a":true},"conflictResolution":{"columns":{"notes":{"append":{"sep":" | "}},"qty":"sum"},"onDelete":"update-wins"}}
+	  "o":{"scopes":{"a":true},"conflictResolution":{"columns":{"notes":{"append":{"sep":" | "}},"qty":"sum"}}}
 	}}`)
 	if cfg.Tables["c"].Resolution.Strategy != StrategyClient {
 		t.Errorf("client shorthand = %+v", cfg.Tables["c"].Resolution)
@@ -315,7 +313,7 @@ func TestConflictShorthands(t *testing.T) {
 		t.Errorf("latest = %+v", lt)
 	}
 	o := cfg.Tables["o"]
-	if o.Resolution.Strategy != StrategyServer || o.Resolution.OnDelete != UpdateWins {
+	if o.Resolution.Strategy != StrategyServer {
 		t.Errorf("object policy = %+v", o.Resolution)
 	}
 	if r := o.RuleFor("notes"); r.Rule != RuleAppend || r.Sep != " | " {
@@ -328,6 +326,9 @@ func TestConflictShorthands(t *testing.T) {
 		t.Errorf("unlisted column under the server strategy = %+v", r)
 	}
 
+	// Devices never delete through push, so there is no delete rule.
+	wantError(t, `{`+auth+`,"tables":{"r":{"scopes":{"a":true},"conflictResolution":{"onDelete":"update-wins"}}}}`, Resolver{},
+		`tables.r.conflictResolution: unknown field "onDelete"`)
 	// The old shorthands are gone; a strategy is server, client, or latest.
 	wantError(t, `{`+auth+`,"tables":{"r":{"scopes":{"a":true},"conflictResolution":"reject"}}}`, Resolver{},
 		`tables.r.conflictResolution.strategy: "reject" is not a strategy; use one of server, client, latest`)

@@ -1,6 +1,6 @@
 # Pull and check
 
-`GET /v1/sync/check` asks whether anything is waiting. `GET /v1/sync/pull` fetches it. Together with [push](push.md) they are the whole public surface.
+`GET /sync/check` asks whether anything is waiting. `GET /sync/pull` fetches it. Together with [push](push.md) they are the whole public surface.
 
 Both take a bearer token whose scope claim decides what the caller can receive. A row is delivered only when every scope column its table declares matches the token; a `scopeFk` table is filtered by its parent.
 
@@ -20,7 +20,7 @@ An empty cursor means "I have nothing": the next pull starts a bootstrap. A clie
 ## Check
 
 ```
-GET /v1/sync/check?cursor=c:9f3c1a07:128034
+GET /sync/check?cursor=c:9f3c1a07:128034
 Authorization: Bearer …
 ```
 
@@ -33,7 +33,7 @@ Authorization: Bearer …
 ## Pull
 
 ```
-GET /v1/sync/pull?cursor=c:9f3c1a07:128034&limit=500
+GET /sync/pull?cursor=c:9f3c1a07:128034&limit=500
 Authorization: Bearer …
 ```
 

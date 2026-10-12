@@ -282,15 +282,6 @@
               "type": "string",
               "minLength": 1
             },
-            "onDelete": {
-              "description": "A delete against a row that changed since the client saw it: delete-wins deletes anyway; update-wins keeps the row and returns a conflict.",
-              "type": "string",
-              "enum": [
-                "delete-wins",
-                "update-wins"
-              ],
-              "default": "delete-wins"
-            },
             "columns": {
               "description": "Rule per column, for columns both sides changed. Columns only the client changed are always written. A column rule applies whatever the strategy.",
               "type": "object",

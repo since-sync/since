@@ -148,9 +148,11 @@ func run(cfg *config.Config, db *config.Database, listen string) error {
 		pusher = engine.NewPusher(cfg, cat.Tables(), reader, reader, store)
 	}
 	feed := postgres.NewFeed(cat, cfg, db, reader, store, log)
+	apiServer := api.New(cfg, verifier, puller, pusher, log)
+	apiServer.Version = version
 	srv := &http.Server{
 		Addr:              listen,
-		Handler:           api.New(cfg, verifier, puller, pusher, log).Handler(),
+		Handler:           apiServer.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -329,9 +331,6 @@ func describeResolution(c config.Resolution) string {
 			parts[i] = col + "=" + string(c.Columns[col].Rule)
 		}
 		s += " [" + strings.Join(parts, " ") + "]"
-	}
-	if c.OnDelete != config.DefaultDeleteRule {
-		s += " " + string(c.OnDelete)
 	}
 	return s
 }

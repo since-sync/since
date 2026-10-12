@@ -135,17 +135,30 @@ func (e *e2e) do(method, path, token string, body any) (int, map[string]any) {
 
 func TestE2EAuth(t *testing.T) {
 	e := newE2E(t)
-	if code, _ := e.do("GET", "/v1/sync/check", "", nil); code != 401 {
+	if code, _ := e.do("GET", "/sync/check", "", nil); code != 401 {
 		t.Errorf("no token: %d", code)
 	}
-	if code, _ := e.do("GET", "/v1/sync/check", "not.a.token", nil); code != 401 {
+	if code, _ := e.do("GET", "/sync/check", "not.a.token", nil); code != 401 {
 		t.Errorf("bad token: %d", code)
 	}
-	if code, body := e.do("GET", "/v1/sync/check", e.token("site_id:7", "site_id:8", "tenant_id:42"), nil); code != 401 {
+	if code, body := e.do("GET", "/sync/check", e.token("site_id:7", "site_id:8", "tenant_id:42"), nil); code != 401 {
 		t.Errorf("two sites in one token: %d %v", code, body)
 	}
-	if code, _ := e.do("GET", "/v1/sync/check", e.token("tenant_id:42", "site_id:7"), nil); code != 200 {
+	if code, _ := e.do("GET", "/sync/check", e.token("tenant_id:42", "site_id:7"), nil); code != 200 {
 		t.Errorf("good token: %d", code)
+	}
+	// No version in the path; the build version is a header on every
+	// response, errors included.
+	resp, err := http.Get(e.srv.URL + "/sync/check")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.Header.Get("Since-Version") == "" {
+		t.Error("Since-Version header missing")
+	}
+	if resp, _ := http.Get(e.srv.URL + "/v1/sync/check"); resp != nil && resp.StatusCode != http.StatusNotFound {
+		t.Errorf("/v1 paths are gone, got %d", resp.StatusCode)
 	}
 }
 
@@ -158,7 +171,7 @@ func TestE2EBootstrapThenIncremental(t *testing.T) {
 	var all []map[string]any
 	pages := 0
 	for {
-		code, body := e.do("GET", "/v1/sync/pull?limit=2&cursor="+cursor, tok, nil)
+		code, body := e.do("GET", "/sync/pull?limit=2&cursor="+cursor, tok, nil)
 		if code != 200 {
 			t.Fatalf("pull: %d %v", code, body)
 		}
@@ -196,7 +209,7 @@ func TestE2EBootstrapThenIncremental(t *testing.T) {
 	}
 
 	// Nothing has changed: check says no, pull is empty.
-	if _, body := e.do("GET", "/v1/sync/check?cursor="+cursor, tok, nil); body["hasChanges"] != false {
+	if _, body := e.do("GET", "/sync/check?cursor="+cursor, tok, nil); body["hasChanges"] != false {
 		t.Errorf("check on quiet journal = %v", body)
 	}
 
@@ -225,10 +238,10 @@ func TestE2EBootstrapThenIncremental(t *testing.T) {
 		t.Fatal("feed did not catch up to the expected journal head in time")
 	}
 
-	if _, body := e.do("GET", "/v1/sync/check?cursor="+cursor, tok, nil); body["hasChanges"] != true {
+	if _, body := e.do("GET", "/sync/check?cursor="+cursor, tok, nil); body["hasChanges"] != true {
 		t.Errorf("check after append = %v", body)
 	}
-	code, body := e.do("GET", "/v1/sync/pull?cursor="+cursor, tok, nil)
+	code, body := e.do("GET", "/sync/pull?cursor="+cursor, tok, nil)
 	if code != 200 {
 		t.Fatalf("incremental pull: %d %v", code, body)
 	}
@@ -249,7 +262,7 @@ func TestE2EBootstrapThenIncremental(t *testing.T) {
 	}
 
 	// A bad cursor is 400; a cursor from another server too.
-	if code, _ := e.do("GET", "/v1/sync/pull?cursor=zzz", tok, nil); code != 400 {
+	if code, _ := e.do("GET", "/sync/pull?cursor=zzz", tok, nil); code != 400 {
 		t.Errorf("bad cursor: %d", code)
 	}
 }
@@ -261,11 +274,11 @@ func TestE2EPushRoundTrip(t *testing.T) {
 	base := rows[0].Version
 	origTitle := rows[0].Values["title"]
 
-	code, body := e.do("POST", "/v1/sync/push", tok, map[string]any{
+	code, body := e.do("POST", "/sync/push", tok, map[string]any{
 		"cursor": "",
-		"mutations": []any{map[string]any{
-			"id": "e2e-1", "table": "employees", "op": "update", "key": map[string]any{"id": uid(1)},
-			"base": base, "set": map[string]any{"title": "Supervisor"}, "prev": map[string]any{"title": origTitle},
+		"changes": []any{map[string]any{
+			"table": "employees", "key": map[string]any{"id": uid(1)},
+			"base": base, "values": map[string]any{"title": "Supervisor"}, "prev": map[string]any{"title": origTitle},
 		}},
 	})
 	defer e.reader.db.Exec(`UPDATE employees SET title = $1 WHERE id = u(1)`, origTitle)
@@ -278,18 +291,18 @@ func TestE2EPushRoundTrip(t *testing.T) {
 		t.Errorf("result = %v", r0)
 	}
 	// Wrong site: rejected, no existence leak.
-	code, body = e.do("POST", "/v1/sync/push", e.token("tenant_id:42", "site_id:8"), map[string]any{
+	code, body = e.do("POST", "/sync/push", e.token("tenant_id:42", "site_id:8"), map[string]any{
 		"cursor": "",
-		"mutations": []any{map[string]any{"id": "e2e-2", "table": "employees", "op": "update", "key": map[string]any{"id": uid(1)},
-			"base": base, "set": map[string]any{"title": "X"}}},
+		"changes": []any{map[string]any{"table": "employees", "key": map[string]any{"id": uid(1)},
+			"base": base, "values": map[string]any{"title": "X"}}},
 	})
 	r0 = body["results"].([]any)[0].(map[string]any)
 	if code != 200 || r0["status"] != "rejected" || r0["reason"] != "scope" || r0["current"] != nil {
 		t.Errorf("cross-site push = %d %v", code, r0)
 	}
-	// Malformed body and missing mutations.
-	if code, _ := e.do("POST", "/v1/sync/push", tok, map[string]any{"cursor": ""}); code != 400 {
-		t.Errorf("missing mutations: %d", code)
+	// Malformed body and missing changes.
+	if code, _ := e.do("POST", "/sync/push", tok, map[string]any{"cursor": ""}); code != 400 {
+		t.Errorf("missing changes: %d", code)
 	}
 }
 
@@ -321,7 +334,7 @@ func TestE2EPushEchoAndStaleBase(t *testing.T) {
 	}
 	pullOne := func(cursor string) (map[string]any, string) {
 		t.Helper()
-		code, body := e.do("GET", "/v1/sync/pull?cursor="+cursor, tok, nil)
+		code, body := e.do("GET", "/sync/pull?cursor="+cursor, tok, nil)
 		if code != 200 {
 			t.Fatalf("pull: %d %v", code, body)
 		}
@@ -333,11 +346,11 @@ func TestE2EPushEchoAndStaleBase(t *testing.T) {
 	}
 	push := func(id string, base string, set, prev map[string]any, cursor string) map[string]any {
 		t.Helper()
-		code, body := e.do("POST", "/v1/sync/push", tok, map[string]any{
+		code, body := e.do("POST", "/sync/push", tok, map[string]any{
 			"cursor": cursor,
-			"mutations": []any{map[string]any{
-				"id": id, "table": "employees", "op": "update", "key": map[string]any{"id": uid(1)},
-				"base": base, "set": set, "prev": prev,
+			"changes": []any{map[string]any{
+				"table": "employees", "key": map[string]any{"id": uid(1)},
+				"base": base, "values": set, "prev": prev,
 			}},
 		})
 		if code != 200 {
@@ -350,7 +363,7 @@ func TestE2EPushEchoAndStaleBase(t *testing.T) {
 	cursor := ""
 	var base string
 	for {
-		code, body := e.do("GET", "/v1/sync/pull?cursor="+cursor, tok, nil)
+		code, body := e.do("GET", "/sync/pull?cursor="+cursor, tok, nil)
 		if code != 200 {
 			t.Fatalf("bootstrap: %d %v", code, body)
 		}
@@ -380,11 +393,11 @@ func TestE2EPushEchoAndStaleBase(t *testing.T) {
 	if echo["op"] != "upsert" || echo["version"] != pushed || echo["row"].(map[string]any)["title"] != "Supervisor" {
 		t.Fatalf("echo = %v, want version %s", echo, pushed)
 	}
-	if _, body := e.do("GET", "/v1/sync/check?cursor="+cursor, tok, nil); body["hasChanges"] != false {
+	if _, body := e.do("GET", "/sync/check?cursor="+cursor, tok, nil); body["hasChanges"] != false {
 		t.Errorf("check after consuming the echo = %v", body)
 	}
 
-	// 2. A retry of the same mutation id returns the identical result and
+	// 2. The same change sent again returns the identical result and
 	// writes nothing: the journal head does not move.
 	if again := push("m-1", base, map[string]any{"title": "Supervisor"}, map[string]any{"title": "Tech"}, cursor); again["version"] != pushed || again["status"] != "applied" {
 		t.Errorf("retry = %v", again)
@@ -429,7 +442,7 @@ func TestE2EPushEchoAndStaleBase(t *testing.T) {
 
 	// 4. The merge echoes too, and the client's next pull is clean after it.
 	waitHead(3)
-	code, body := e.do("GET", "/v1/sync/pull?cursor="+cursor, tok, nil)
+	code, body := e.do("GET", "/sync/pull?cursor="+cursor, tok, nil)
 	if code != 200 {
 		t.Fatalf("pull after merge: %d %v", code, body)
 	}
@@ -455,7 +468,7 @@ func TestE2ETableInAnotherSchema(t *testing.T) {
 	ctx := context.Background()
 
 	// Bootstrap delivers hr.badges as "badges", scoped by the default scopes.
-	code, body := e.do("GET", "/v1/sync/pull?cursor=", tok, nil)
+	code, body := e.do("GET", "/sync/pull?cursor=", tok, nil)
 	if code != 200 {
 		t.Fatalf("bootstrap: %d %v", code, body)
 	}
@@ -477,7 +490,7 @@ func TestE2ETableInAnotherSchema(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	code, body = e.do("GET", "/v1/sync/pull?cursor="+cursor, tok, nil)
+	code, body = e.do("GET", "/sync/pull?cursor="+cursor, tok, nil)
 	changes, _ = body["changes"].([]any)
 	if code != 200 || len(changes) != 1 || changes[0].(map[string]any)["row"].(map[string]any)["label"] != "forklift-2" {
 		t.Fatalf("incremental pull from hr: %d %v", code, body)
@@ -486,11 +499,11 @@ func TestE2ETableInAnotherSchema(t *testing.T) {
 	base := changes[0].(map[string]any)["version"].(string)
 
 	// Push writes to hr.badges by its client-facing name.
-	code, body = e.do("POST", "/v1/sync/push", tok, map[string]any{
+	code, body = e.do("POST", "/sync/push", tok, map[string]any{
 		"cursor": cursor,
-		"mutations": []any{map[string]any{
-			"id": "hr-1", "table": "badges", "op": "update", "key": map[string]any{"id": uid(1)},
-			"base": base, "set": map[string]any{"label": "forklift-3"}, "prev": map[string]any{"label": "forklift-2"},
+		"changes": []any{map[string]any{
+			"table": "badges", "key": map[string]any{"id": uid(1)},
+			"base": base, "values": map[string]any{"label": "forklift-3"}, "prev": map[string]any{"label": "forklift-2"},
 		}},
 	})
 	r := body["results"].([]any)[0].(map[string]any)
@@ -525,22 +538,22 @@ func TestCatalogSchemaMismatchIsMissingTable(t *testing.T) {
 func TestE2ECursorFromAnotherEpochIs409(t *testing.T) {
 	e := newE2E(t)
 	tok := e.token("tenant_id:42", "site_id:7")
-	_, body := e.do("GET", "/v1/sync/pull?limit=100", tok, nil)
+	_, body := e.do("GET", "/sync/pull?limit=100", tok, nil)
 	cursor := body["cursor"].(string)
 	if _, err := e.store.RotateEpoch(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if code, body := e.do("GET", "/v1/sync/check?cursor="+cursor, tok, nil); code != 409 || body["error"] != "cursor-too-old" {
+	if code, body := e.do("GET", "/sync/check?cursor="+cursor, tok, nil); code != 409 || body["error"] != "cursor-too-old" {
 		t.Errorf("check with old epoch: %d %v", code, body)
 	}
-	if code, _ := e.do("GET", "/v1/sync/pull?cursor="+cursor, tok, nil); code != 409 {
+	if code, _ := e.do("GET", "/sync/pull?cursor="+cursor, tok, nil); code != 409 {
 		t.Errorf("pull with old epoch: %d", code)
 	}
-	code, body := e.do("POST", "/v1/sync/push", tok, map[string]any{"cursor": cursor, "mutations": []any{}})
+	code, body := e.do("POST", "/sync/push", tok, map[string]any{"cursor": cursor, "changes": []any{}})
 	if code != 409 || body["error"] != "cursor-too-old" {
 		t.Errorf("push with old epoch: %d %v", code, body)
 	}
-	if code, _ := e.do("GET", "/v1/sync/pull?cursor=", tok, nil); code != 200 {
+	if code, _ := e.do("GET", "/sync/pull?cursor=", tok, nil); code != 200 {
 		t.Errorf("bootstrap after rotation: %d", code)
 	}
 }

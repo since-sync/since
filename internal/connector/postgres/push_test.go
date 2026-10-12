@@ -4,12 +4,13 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/since-sync/since/internal/config"
 	"github.com/since-sync/since/internal/engine"
+	"github.com/since-sync/since/internal/journal"
 	"github.com/since-sync/since/internal/scope"
 )
 
@@ -24,7 +25,7 @@ const pushCfg = `{
                    "conflictResolution": { "strategy": "server",
                                  "columns": { "notes": "append", "title": "client", "pay_rate": "max", "active": "reject" } } },
     "training_records": { "scopeFk": { "employee_id": "employees" },
-                          "conflictResolution": { "columns": { "score": "sum" }, "onDelete": "update-wins" } },
+                          "conflictResolution": { "columns": { "score": "sum" } } },
     "shift_types": { "scopes": { "tenant_id": true }, "writable": false },
     "assets": { "scopes": { "team._id": true } }
   }
@@ -72,16 +73,9 @@ func (h *harness) row(table, key string) (map[string]any, string) {
 	return rows[0].Values, rows[0].Version
 }
 
-var mutationSeq int
-
-func (h *harness) push(set scope.Set, m engine.Mutation) engine.Result {
+func (h *harness) push(set scope.Set, c engine.PushChange) engine.Result {
 	h.t.Helper()
-	if m.ID == "" {
-		mutationSeq++
-		m.ID = fmt.Sprintf("m-%d", mutationSeq)
-	}
-	res := h.pusher.Push(h.ctx, "client-a", set, 0, []engine.Mutation{m})
-	return res[0]
+	return h.pusher.Push(h.ctx, set, 0, []engine.PushChange{c})[0]
 }
 
 func str(p string) *string { return &p }
@@ -92,8 +86,8 @@ func TestPushAppliedWhenBaseMatches(t *testing.T) {
 	defer h.exec(`DELETE FROM employees WHERE id = u(201)`)
 
 	_, v := h.row("employees", uid(201))
-	res := h.push(h.site7, engine.Mutation{Table: "employees", Op: "update", Key: map[string]any{"id": uid(201)},
-		Base: str(v), Set: map[string]any{"title": "Lead"}, Prev: map[string]any{"title": "Tech"}})
+	res := h.push(h.site7, engine.PushChange{Table: "employees", Key: map[string]any{"id": uid(201)},
+		Base: str(v), Values: map[string]any{"title": "Lead"}, Prev: map[string]any{"title": "Tech"}})
 	if res.Status != engine.Applied || res.Version == v || strings.Join(res.Applied, ",") != "title" {
 		t.Fatalf("result = %+v", res)
 	}
@@ -114,8 +108,8 @@ func TestPushMergesDisjointFields(t *testing.T) {
 
 	// Ana pushes a change to first_name against the old base. first_name
 	// is untouched on the server → written, no collision.
-	res := h.push(h.site7, engine.Mutation{Table: "employees", Op: "update", Key: map[string]any{"id": uid(202)},
-		Base: str(base), Set: map[string]any{"first_name": "Ana"}, Prev: map[string]any{"first_name": "A"}})
+	res := h.push(h.site7, engine.PushChange{Table: "employees", Key: map[string]any{"id": uid(202)},
+		Base: str(base), Values: map[string]any{"first_name": "Ana"}, Prev: map[string]any{"first_name": "A"}})
 	if res.Status != engine.Merged || strings.Join(res.Applied, ",") != "first_name" || len(res.Overridden) != 0 {
 		t.Fatalf("result = %+v", res)
 	}
@@ -134,9 +128,9 @@ func TestPushRulesOnCollision(t *testing.T) {
 	// Server moves every field Ana is about to touch.
 	h.exec(`UPDATE employees SET first_name = 'Bee', title = 'Lead', notes = 'second', pay_rate = 15 WHERE id = u(203)`)
 
-	res := h.push(h.site7, engine.Mutation{Table: "employees", Op: "update", Key: map[string]any{"id": uid(203)}, Base: str(base),
-		Set:  map[string]any{"first_name": "Ben", "title": "Senior", "notes": "third", "pay_rate": 12},
-		Prev: map[string]any{"first_name": "B", "title": "Tech", "notes": "first", "pay_rate": 10}})
+	res := h.push(h.site7, engine.PushChange{Table: "employees", Key: map[string]any{"id": uid(203)}, Base: str(base),
+		Values: map[string]any{"first_name": "Ben", "title": "Senior", "notes": "third", "pay_rate": 12},
+		Prev:   map[string]any{"first_name": "B", "title": "Tech", "notes": "first", "pay_rate": 10}})
 	if res.Status != engine.Merged {
 		t.Fatalf("result = %+v", res)
 	}
@@ -171,8 +165,8 @@ func TestPushRejectRuleReturnsConflict(t *testing.T) {
 	h.exec(`UPDATE employees SET active = false WHERE id = u(204)`)
 
 	// active collides and its rule is reject → nothing written, even title.
-	res := h.push(h.site7, engine.Mutation{Table: "employees", Op: "update", Key: map[string]any{"id": uid(204)}, Base: str(base),
-		Set: map[string]any{"active": true, "title": "Lead"}, Prev: map[string]any{"active": true, "title": "Tech"}})
+	res := h.push(h.site7, engine.PushChange{Table: "employees", Key: map[string]any{"id": uid(204)}, Base: str(base),
+		Values: map[string]any{"active": true, "title": "Lead"}, Prev: map[string]any{"active": true, "title": "Tech"}})
 	if res.Status != engine.Conflict || len(res.Diff) != 1 || res.Diff[0].Field != "active" || res.Current == nil {
 		t.Fatalf("result = %+v", res)
 	}
@@ -190,8 +184,8 @@ func TestPushMissingPrevIsACollision(t *testing.T) {
 	h.exec(`UPDATE employees SET title = 'moved' WHERE id = u(205)`)
 
 	// No prev for first_name and the row moved → conservative: collision → server strategy.
-	res := h.push(h.site7, engine.Mutation{Table: "employees", Op: "update", Key: map[string]any{"id": uid(205)}, Base: str(base),
-		Set: map[string]any{"first_name": "Dee"}})
+	res := h.push(h.site7, engine.PushChange{Table: "employees", Key: map[string]any{"id": uid(205)}, Base: str(base),
+		Values: map[string]any{"first_name": "Dee"}})
 	if res.Status != engine.Merged || len(res.Overridden) != 1 || len(res.Applied) != 0 {
 		t.Fatalf("result = %+v", res)
 	}
@@ -200,25 +194,25 @@ func TestPushMissingPrevIsACollision(t *testing.T) {
 func TestPushInsertAndRetry(t *testing.T) {
 	h := newHarness(t)
 	defer h.exec(`DELETE FROM employees WHERE id = u(206)`)
-	m := engine.Mutation{ID: "ins-1", Table: "employees", Op: "insert", Key: map[string]any{"id": uid(206)},
-		Set: map[string]any{"id": uid(206), "tenant_id": 42, "site_id": 7, "first_name": "E", "title": "Tech"}}
+	m := engine.PushChange{Table: "employees", Key: map[string]any{"id": uid(206)},
+		Values: map[string]any{"id": uid(206), "tenant_id": 42, "site_id": 7, "first_name": "E", "title": "Tech"}}
 	res := h.push(h.site7, m)
 	if res.Status != engine.Applied || res.Version == "" {
 		t.Fatalf("insert = %+v", res)
 	}
-	// Same mutation again, different client (so the retry map does not
-	// answer): the row exists with the same content → applied, same version.
-	again := h.pusher.Push(h.ctx, "client-b", h.site7, 0, []engine.Mutation{m})[0]
+	// The same push again, as after a lost response: the row already holds
+	// these values, so nothing is written and the result is the same.
+	again := h.push(h.site7, m)
 	if again.Status != engine.Applied || again.Version != res.Version {
 		t.Errorf("retried insert = %+v", again)
 	}
-	// Someone else created a different row with that key → conflict.
+	// A device with no base sending different values for a row that
+	// exists: nothing is written blind; it gets the current row to rebase.
 	other := m
-	other.ID = "ins-2"
-	other.Set = map[string]any{"id": uid(206), "tenant_id": 42, "site_id": 7, "first_name": "Someone", "title": "Tech"}
-	res = h.pusher.Push(h.ctx, "client-c", h.site7, 0, []engine.Mutation{other})[0]
-	if res.Status != engine.Conflict || res.Current["first_name"] != "E" {
-		t.Errorf("colliding insert = %+v", res)
+	other.Values = map[string]any{"id": uid(206), "tenant_id": 42, "site_id": 7, "first_name": "Someone", "title": "Tech"}
+	res = h.push(h.site7, other)
+	if res.Status != engine.Conflict || res.Current["first_name"] != "E" || len(res.Diff) != 1 || res.Diff[0].Field != "first_name" {
+		t.Errorf("no-base change to an existing row = %+v", res)
 	}
 }
 
@@ -229,35 +223,35 @@ func TestPushScopeEnforcement(t *testing.T) {
 	_, base := h.row("employees", uid(207))
 
 	// Site 8's token cannot touch site 7's row, and cannot learn it exists.
-	res := h.push(h.site8, engine.Mutation{Table: "employees", Op: "update", Key: map[string]any{"id": uid(207)}, Base: str(base),
-		Set: map[string]any{"first_name": "X"}, Prev: map[string]any{"first_name": "F"}})
+	res := h.push(h.site8, engine.PushChange{Table: "employees", Key: map[string]any{"id": uid(207)}, Base: str(base),
+		Values: map[string]any{"first_name": "X"}, Prev: map[string]any{"first_name": "F"}})
 	if res.Status != engine.Rejected || res.Reason != engine.ReasonScope || res.Current != nil {
 		t.Errorf("cross-site update = %+v", res)
 	}
 	// Nobody moves a row to another site.
-	res = h.push(h.site7, engine.Mutation{Table: "employees", Op: "update", Key: map[string]any{"id": uid(207)}, Base: str(base),
-		Set: map[string]any{"site_id": 8}})
+	res = h.push(h.site7, engine.PushChange{Table: "employees", Key: map[string]any{"id": uid(207)}, Base: str(base),
+		Values: map[string]any{"site_id": 8}})
 	if res.Status != engine.Rejected || res.Reason != engine.ReasonScope {
 		t.Errorf("scope column change = %+v", res)
 	}
 	// Inserting into another site is refused before the database is touched.
-	res = h.push(h.site7, engine.Mutation{Table: "employees", Op: "insert", Key: map[string]any{"id": uid(208)},
-		Set: map[string]any{"id": uid(208), "tenant_id": 42, "site_id": 8, "first_name": "G"}})
+	res = h.push(h.site7, engine.PushChange{Table: "employees", Key: map[string]any{"id": uid(208)},
+		Values: map[string]any{"id": uid(208), "tenant_id": 42, "site_id": 8, "first_name": "G"}})
 	if res.Status != engine.Rejected || res.Reason != engine.ReasonScope {
 		t.Errorf("cross-site insert = %+v", res)
 	}
 	// A scopeFk child: the parent decides. Employee 3 is at site 8.
-	res = h.push(h.site7, engine.Mutation{Table: "training_records", Op: "insert", Key: map[string]any{"id": "00000000-0000-0000-0000-000000000099"},
-		Set: map[string]any{"id": "00000000-0000-0000-0000-000000000099", "employee_id": uid(3), "course": "x", "score": 1}})
+	res = h.push(h.site7, engine.PushChange{Table: "training_records", Key: map[string]any{"id": "00000000-0000-0000-0000-000000000099"},
+		Values: map[string]any{"id": "00000000-0000-0000-0000-000000000099", "employee_id": uid(3), "course": "x", "score": 1}})
 	if res.Status != engine.Rejected || res.Reason != engine.ReasonScope {
 		t.Errorf("child insert under another site's parent = %+v", res)
 	}
 	// Read-only table and excluded column.
-	res = h.push(h.site7, engine.Mutation{Table: "shift_types", Op: "update", Key: map[string]any{"id": uid(1)}, Base: str("h:x"), Set: map[string]any{"name": "y"}})
+	res = h.push(h.site7, engine.PushChange{Table: "shift_types", Key: map[string]any{"id": uid(1)}, Base: str("h:x"), Values: map[string]any{"name": "y"}})
 	if res.Reason != engine.ReasonReadOnly {
 		t.Errorf("read-only = %+v", res)
 	}
-	res = h.push(h.site7, engine.Mutation{Table: "employees", Op: "update", Key: map[string]any{"id": uid(207)}, Base: str(base), Set: map[string]any{"password_hash": "y"}})
+	res = h.push(h.site7, engine.PushChange{Table: "employees", Key: map[string]any{"id": uid(207)}, Base: str(base), Values: map[string]any{"password_hash": "y"}})
 	if res.Reason != engine.ReasonExcluded {
 		t.Errorf("excluded = %+v", res)
 	}
@@ -268,14 +262,14 @@ func TestPushConstraintFailure(t *testing.T) {
 	// The schema has CHECK (score BETWEEN 0 AND 100). A scope-valid insert
 	// that violates it must come back as a constraint rejection naming it.
 	defer h.exec(`DELETE FROM training_records WHERE id = '00000000-0000-0000-0000-000000000098'`)
-	res := h.push(h.site7, engine.Mutation{Table: "training_records", Op: "insert", Key: map[string]any{"id": "00000000-0000-0000-0000-000000000098"},
-		Set: map[string]any{"id": "00000000-0000-0000-0000-000000000098", "employee_id": uid(1), "course": "x", "score": 250}})
+	res := h.push(h.site7, engine.PushChange{Table: "training_records", Key: map[string]any{"id": "00000000-0000-0000-0000-000000000098"},
+		Values: map[string]any{"id": "00000000-0000-0000-0000-000000000098", "employee_id": uid(1), "course": "x", "score": 250}})
 	if res.Status != engine.Rejected || res.Reason != engine.ReasonConstraint || !strings.Contains(res.Detail, "score_range") {
 		t.Errorf("check violation = %+v", res)
 	}
 }
 
-func TestPushSumAndDeleteRules(t *testing.T) {
+func TestPushSumRule(t *testing.T) {
 	h := newHarness(t)
 	id := "00000000-0000-0000-0000-000000000097"
 	h.exec(`INSERT INTO training_records (id, employee_id, course, score) VALUES ($1, u(1), 'sum', 10) ON CONFLICT (id) DO UPDATE SET score = 10`, id)
@@ -284,44 +278,106 @@ func TestPushSumAndDeleteRules(t *testing.T) {
 	h.exec(`UPDATE training_records SET score = 13 WHERE id = $1`, id) // +3 on the server
 
 	// Client adds +5 (10 → 15) against the old base: sum → 13 + 5 = 18.
-	res := h.push(h.site7, engine.Mutation{Table: "training_records", Op: "update", Key: map[string]any{"id": id}, Base: str(base),
-		Set: map[string]any{"score": 15}, Prev: map[string]any{"score": 10}})
+	res := h.push(h.site7, engine.PushChange{Table: "training_records", Key: map[string]any{"id": id}, Base: str(base),
+		Values: map[string]any{"score": 15}, Prev: map[string]any{"score": 10}})
 	if res.Status != engine.Merged {
 		t.Fatalf("sum = %+v", res)
 	}
-	vals, v := h.row("training_records", id)
+	vals, _ := h.row("training_records", id)
 	if vals["score"] != int64(18) {
 		t.Errorf("score = %v, want 18", vals["score"])
 	}
-
-	// update-wins: a delete against a changed row is a conflict.
-	h.exec(`UPDATE training_records SET course = 'changed' WHERE id = $1`, id)
-	res = h.push(h.site7, engine.Mutation{Table: "training_records", Op: "delete", Key: map[string]any{"id": id}, Base: str(v)})
-	if res.Status != engine.Conflict {
-		t.Errorf("delete against changed row with update-wins = %+v", res)
-	}
-	_, v = h.row("training_records", id)
-	res = h.push(h.site7, engine.Mutation{Table: "training_records", Op: "delete", Key: map[string]any{"id": id}, Base: str(v)})
-	if res.Status != engine.Applied {
-		t.Errorf("delete with matching base = %+v", res)
-	}
-	res = h.push(h.site7, engine.Mutation{Table: "training_records", Op: "delete", Key: map[string]any{"id": id}, Base: str(v)})
-	if res.Status != engine.Gone {
-		t.Errorf("second delete = %+v", res)
-	}
 }
 
-func TestPushIdempotentRetryMap(t *testing.T) {
+func TestPushRetryIsHarmless(t *testing.T) {
 	h := newHarness(t)
 	h.exec(`INSERT INTO employees (id, tenant_id, site_id, first_name) VALUES (u(209), 42, 7, 'H') ON CONFLICT (id) DO UPDATE SET first_name='H'`)
 	defer h.exec(`DELETE FROM employees WHERE id = u(209)`)
 	_, base := h.row("employees", uid(209))
-	m := engine.Mutation{ID: "retry-1", Table: "employees", Op: "update", Key: map[string]any{"id": uid(209)}, Base: str(base),
-		Set: map[string]any{"first_name": "Hal"}, Prev: map[string]any{"first_name": "H"}}
-	first := h.pusher.Push(h.ctx, "client-r", h.site7, 0, []engine.Mutation{m})[0]
-	second := h.pusher.Push(h.ctx, "client-r", h.site7, 0, []engine.Mutation{m})[0]
+	c := engine.PushChange{Table: "employees", Key: map[string]any{"id": uid(209)}, Base: str(base),
+		Values: map[string]any{"first_name": "Hal"}, Prev: map[string]any{"first_name": "H"}}
+	first := h.push(h.site7, c)
+	// The response was lost; the device sends the same change, still
+	// carrying its old base. The row already holds its values.
+	second := h.push(h.site7, c)
 	if first.Status != engine.Applied || second.Status != engine.Applied || first.Version != second.Version {
 		t.Errorf("retry: first=%+v second=%+v", first, second)
+	}
+	if len(second.Applied) != 0 {
+		t.Errorf("a retry writes nothing: %+v", second)
+	}
+}
+
+func TestPushWholeRowWritesOnlyWhatChanged(t *testing.T) {
+	h := newHarness(t)
+	h.exec(`INSERT INTO employees (id, tenant_id, site_id, first_name, title, notes) VALUES (u(211), 42, 7, 'W', 'Tech', '') ON CONFLICT (id) DO UPDATE SET title='Tech', notes=''`)
+	defer h.exec(`DELETE FROM employees WHERE id = u(211)`)
+	row, base := h.row("employees", uid(211))
+	// Devices often send the whole row, scope columns and all. Only the
+	// edited column is written, and unchanged scope columns are fine.
+	values := map[string]any{}
+	for k, v := range row {
+		if k != "password_hash" {
+			values[k] = v
+		}
+	}
+	values["title"] = "Lead"
+	res := h.push(h.site7, engine.PushChange{Table: "employees", Key: map[string]any{"id": uid(211)}, Base: str(base), Values: values})
+	if res.Status != engine.Applied || strings.Join(res.Applied, ",") != "title" {
+		t.Errorf("whole-row push = %+v", res)
+	}
+	// Changing a scope column in a whole row is still refused.
+	_, base = h.row("employees", uid(211))
+	values["site_id"] = 8
+	res = h.push(h.site7, engine.PushChange{Table: "employees", Key: map[string]any{"id": uid(211)}, Base: str(base), Values: values})
+	if res.Status != engine.Rejected || res.Reason != engine.ReasonScope {
+		t.Errorf("scope move in a whole row = %+v", res)
+	}
+}
+
+func TestPushRowDeletedOnServerIsGone(t *testing.T) {
+	h := newHarness(t)
+	store, err := journal.OpenSQLite(filepath.Join(t.TempDir(), "j.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	cfg := testConfig(t, pushCfg)
+	cat, err := Open(context.Background(), testDB(t), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+	r := NewReader(cat, cfg)
+	p := engine.NewPusher(cfg, cat.tables, r, r, store)
+
+	// The office deleted the row; the feed journaled the delete.
+	if _, err := store.Append(h.ctx, []journal.Entry{{Table: "employees", Key: uid(212), Op: journal.Delete, Scopes: []string{"site_id:7", "tenant_id:42"}}},
+		journal.Position{Connector: "test", Pos: "1"}); err != nil {
+		t.Fatal(err)
+	}
+	// A device that edited its copy offline pushes. The edit does not
+	// bring the row back.
+	res := p.Push(h.ctx, h.site7, 0, []engine.PushChange{{Table: "employees", Key: map[string]any{"id": uid(212)}, Base: str("h:old"),
+		Values: map[string]any{"tenant_id": 42, "site_id": 7, "first_name": "Ghost"}, Prev: map[string]any{"first_name": "G"}}})[0]
+	if res.Status != engine.Gone {
+		t.Fatalf("an edit to a row deleted on the server = %+v", res)
+	}
+	var n int
+	h.db.QueryRow(`SELECT count(*) FROM employees WHERE id = u(212)`).Scan(&n)
+	if n != 0 {
+		t.Error("the deleted row was resurrected")
+	}
+
+	// A key the journal never saw deleted is a new row.
+	defer h.exec(`DELETE FROM employees WHERE id = u(213)`)
+	res = p.Push(h.ctx, h.site7, 0, []engine.PushChange{{Table: "employees", Key: map[string]any{"id": uid(213)},
+		Values: map[string]any{"tenant_id": 42, "site_id": 7, "first_name": "New"}}})[0]
+	if res.Status != engine.Applied {
+		t.Fatalf("a new row = %+v", res)
+	}
+	if vals, _ := h.row("employees", uid(213)); vals["first_name"] != "New" {
+		t.Errorf("inserted row = %v", vals)
 	}
 }
 
@@ -333,34 +389,34 @@ func TestPushScopeByPath(t *testing.T) {
 	t2, _ := scope.Parse([]string{"team._id:t2"})
 	defer h.exec(`DELETE FROM assets WHERE id IN (u(300), u(301))`)
 
-	res := h.push(t1, engine.Mutation{Table: "assets", Op: "insert", Key: map[string]any{"id": uid(300)},
-		Set: map[string]any{"id": uid(300), "team": map[string]any{"_id": "t1", "name": "Team One"}, "name": "Pump"}})
+	res := h.push(t1, engine.PushChange{Table: "assets", Key: map[string]any{"id": uid(300)},
+		Values: map[string]any{"id": uid(300), "team": map[string]any{"_id": "t1", "name": "Team One"}, "name": "Pump"}})
 	if res.Status != engine.Applied {
 		t.Fatalf("insert in scope = %+v", res)
 	}
-	res = h.push(t1, engine.Mutation{Table: "assets", Op: "insert", Key: map[string]any{"id": uid(301)},
-		Set: map[string]any{"id": uid(301), "team": map[string]any{"_id": "t2"}, "name": "Pump"}})
+	res = h.push(t1, engine.PushChange{Table: "assets", Key: map[string]any{"id": uid(301)},
+		Values: map[string]any{"id": uid(301), "team": map[string]any{"_id": "t2"}, "name": "Pump"}})
 	if res.Status != engine.Rejected || res.Reason != engine.ReasonScope {
 		t.Errorf("insert for another team = %+v", res)
 	}
-	res = h.push(t1, engine.Mutation{Table: "assets", Op: "insert", Key: map[string]any{"id": uid(301)},
-		Set: map[string]any{"id": uid(301), "team": map[string]any{"name": "no id"}, "name": "Pump"}})
+	res = h.push(t1, engine.PushChange{Table: "assets", Key: map[string]any{"id": uid(301)},
+		Values: map[string]any{"id": uid(301), "team": map[string]any{"name": "no id"}, "name": "Pump"}})
 	if res.Status != engine.Rejected || res.Reason != engine.ReasonScope {
 		t.Errorf("insert without the key = %+v", res)
 	}
 	_, base := h.row("assets", uid(300))
-	res = h.push(t1, engine.Mutation{Table: "assets", Op: "update", Key: map[string]any{"id": uid(300)}, Base: str(base),
-		Set: map[string]any{"team": map[string]any{"_id": "t2"}}})
+	res = h.push(t1, engine.PushChange{Table: "assets", Key: map[string]any{"id": uid(300)}, Base: str(base),
+		Values: map[string]any{"team": map[string]any{"_id": "t2"}}})
 	if res.Status != engine.Rejected || res.Reason != engine.ReasonScope {
 		t.Errorf("changing the scope column = %+v", res)
 	}
-	res = h.push(t2, engine.Mutation{Table: "assets", Op: "update", Key: map[string]any{"id": uid(300)}, Base: str(base),
-		Set: map[string]any{"name": "X"}, Prev: map[string]any{"name": "Pump"}})
+	res = h.push(t2, engine.PushChange{Table: "assets", Key: map[string]any{"id": uid(300)}, Base: str(base),
+		Values: map[string]any{"name": "X"}, Prev: map[string]any{"name": "Pump"}})
 	if res.Status != engine.Rejected || res.Reason != engine.ReasonScope || res.Current != nil {
 		t.Errorf("cross-team update = %+v", res)
 	}
-	res = h.push(t1, engine.Mutation{Table: "assets", Op: "update", Key: map[string]any{"id": uid(300)}, Base: str(base),
-		Set: map[string]any{"name": "Pump 2"}, Prev: map[string]any{"name": "Pump"}})
+	res = h.push(t1, engine.PushChange{Table: "assets", Key: map[string]any{"id": uid(300)}, Base: str(base),
+		Values: map[string]any{"name": "Pump 2"}, Prev: map[string]any{"name": "Pump"}})
 	if res.Status != engine.Applied {
 		t.Errorf("in-scope update = %+v", res)
 	}
@@ -372,16 +428,16 @@ func TestPushKeySpellingDoesNotMatter(t *testing.T) {
 	defer h.exec(`DELETE FROM employees WHERE id = u(210)`)
 	_, base := h.row("employees", uid(210))
 	upper := strings.ToUpper(uid(210))
-	res := h.push(h.site7, engine.Mutation{Table: "employees", Op: "update", Key: map[string]any{"id": upper},
-		Base: str(base), Set: map[string]any{"title": "Lead"}, Prev: map[string]any{"title": "Tech"}})
+	res := h.push(h.site7, engine.PushChange{Table: "employees", Key: map[string]any{"id": upper},
+		Base: str(base), Values: map[string]any{"title": "Lead"}, Prev: map[string]any{"title": "Tech"}})
 	if res.Status != engine.Applied {
 		t.Fatalf("an uppercase key must address the same row: %+v", res)
 	}
 	if vals, _ := h.row("employees", uid(210)); vals["title"] != "Lead" {
 		t.Errorf("row = %v", vals)
 	}
-	res = h.push(h.site7, engine.Mutation{Table: "employees", Op: "update", Key: map[string]any{"id": 210},
-		Base: str(base), Set: map[string]any{"title": "x"}})
+	res = h.push(h.site7, engine.PushChange{Table: "employees", Key: map[string]any{"id": 210},
+		Base: str(base), Values: map[string]any{"title": "x"}})
 	if res.Status != engine.Rejected || res.Reason != engine.ReasonMalformed {
 		t.Errorf("an integer key on a UUID table is malformed: %+v", res)
 	}
