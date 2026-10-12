@@ -141,7 +141,7 @@ func (f *Feed) session(ctx context.Context) (streamed bool, err error) {
 	streamed = true
 	f.log.Info("feed streaming", "slot", slot, "publication", pub, "from", start.String())
 
-	m := newMapper(f.cfg, f.cat.schemas, f.cat.tables, f.reader, f.log)
+	m := newMapper(f.cfg, f.cat.schema, f.cat.tables, f.reader, f.log)
 	acked := start
 	ack := func(reply bool) error {
 		return pglogrepl.SendStandbyStatusUpdate(ctx, conn, pglogrepl.StandbyStatusUpdate{

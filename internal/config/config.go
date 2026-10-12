@@ -67,8 +67,14 @@ const (
 type Config struct {
 	// Mode is "pull" or "pull-push".
 	Mode Mode `json:"mode"`
+	// Schema is the namespace every table lives in, for databases that
+	// have one. Empty means SYNC_DB_SCHEMA, then the engine's default
+	// (public on Postgres, dbo on SQL Server). MongoDB ignores it.
+	Schema string `json:"schema,omitempty"`
 	// Auth describes the token issuer clients authenticate with.
 	Auth Auth `json:"auth"`
+	// Defaults applies to every table that does not say otherwise.
+	Defaults Defaults `json:"defaults"`
 	// Tables lists every synced table by name.
 	Tables map[string]Table `json:"tables"`
 	// Journal bounds the server's change journal.
@@ -103,12 +109,20 @@ type ScopeCipher struct {
 	Key string `json:"key"`
 }
 
+// Defaults is applied to every table before validation. A table that
+// declares neither scopes nor scopeFk takes the default scopes; exclude is
+// the union, and a default exclusion naming a column the table lacks is
+// skipped; conflict fields merge with the table winning per column; the
+// default rule, onDelete and writable fill in where the table is silent.
+type Defaults struct {
+	Scopes   map[string]bool `json:"scopes,omitempty"`
+	Exclude  []string        `json:"exclude,omitempty"`
+	Conflict Conflict        `json:"conflict"`
+	Writable *bool           `json:"writable,omitempty"`
+}
+
 // Table configures one synced table. Exactly one of Scopes and ScopeFk is set.
 type Table struct {
-	// Schema is the namespace the table lives in, for databases that have
-	// one. Empty means the connection's default (public on Postgres, dbo on
-	// SQL Server). MongoDB ignores it.
-	Schema string `json:"schema,omitempty"`
 	// Scopes names the columns that count as scope for this table. Every
 	// value is true; the map is a set.
 	Scopes map[string]bool `json:"scopes,omitempty"`
@@ -124,6 +138,13 @@ type Table struct {
 	// Writable is false for tables that never accept client writes. Omitted
 	// means true; use IsWritable.
 	Writable *bool `json:"writable,omitempty"`
+
+	// inheritedExclude holds default exclusions the table did not state
+	// itself. They are dropped for columns the table lacks (see
+	// ResolveInherited) and never reported as the table's own mistake.
+	inheritedExclude []string
+	// inheritedRules marks conflict fields that came from defaults.
+	inheritedRules map[string]bool
 }
 
 // Conflict is a table's resolution policy, applied per field to fields both
@@ -196,11 +217,11 @@ func (c *Config) TableNames() []string {
 // server runs in pull-push mode.
 func (t Table) IsWritable() bool { return t.Writable == nil || *t.Writable }
 
-// SchemaOr returns the table's schema, or def when the table does not set
-// one. Connectors pass the connection's default.
-func (t Table) SchemaOr(def string) string {
-	if t.Schema != "" {
-		return t.Schema
+// SchemaOr returns the configured schema, or def when the file does not
+// set one. Connectors pass the connection's default.
+func (c *Config) SchemaOr(def string) string {
+	if c.Schema != "" {
+		return c.Schema
 	}
 	return def
 }
@@ -225,15 +246,24 @@ func (t Table) Fk() (column, table string, ok bool) {
 	return "", "", false
 }
 
-// Excluded reports whether the column is excluded from delivery.
+// Excluded reports whether the column is excluded from delivery, by the
+// table's own list or by defaults.
 func (t Table) Excluded(column string) bool {
 	for _, e := range t.Exclude {
 		if e == column {
 			return true
 		}
 	}
+	for _, e := range t.inheritedExclude {
+		if e == column {
+			return true
+		}
+	}
 	return false
 }
+
+// Inherited reports whether a conflict field rule came from defaults.
+func (t Table) Inherited(column string) bool { return t.inheritedRules[column] }
 
 // RuleFor returns the rule that resolves a collision on the column.
 func (t Table) RuleFor(column string) FieldRule {
@@ -330,17 +360,84 @@ func (c *Config) applyDefaults() {
 	if c.Feed.Slot == "" {
 		c.Feed.Slot = DefaultSlot
 	}
+	d := c.Defaults
 	for name, t := range c.Tables {
+		if len(t.Scopes) == 0 && len(t.ScopeFk) == 0 && len(d.Scopes) > 0 {
+			t.Scopes = make(map[string]bool, len(d.Scopes))
+			for col, on := range d.Scopes {
+				t.Scopes[col] = on
+			}
+		}
+		t.inheritedExclude = nil
+		for _, col := range d.Exclude {
+			if !t.Excluded(col) {
+				t.inheritedExclude = append(t.inheritedExclude, col)
+			}
+		}
+		if t.Conflict.Default == "" {
+			t.Conflict.Default = d.Conflict.Default
+		}
 		if t.Conflict.Default == "" {
 			t.Conflict.Default = DefaultRule
 		}
 		if t.Conflict.OnDelete == "" {
+			t.Conflict.OnDelete = d.Conflict.OnDelete
+		}
+		if t.Conflict.OnDelete == "" {
 			t.Conflict.OnDelete = DefaultDeleteRule
+		}
+		t.inheritedRules = nil
+		for col, r := range d.Conflict.Fields {
+			if _, own := t.Conflict.Fields[col]; own {
+				continue
+			}
+			if _, isFk := t.ScopeFk[col]; isFk || t.Scopes[col] || t.Excluded(col) {
+				continue
+			}
+			if t.Conflict.Fields == nil {
+				t.Conflict.Fields = map[string]FieldRule{}
+			}
+			if t.inheritedRules == nil {
+				t.inheritedRules = map[string]bool{}
+			}
+			t.Conflict.Fields[col] = r
+			t.inheritedRules[col] = true
 		}
 		for col, r := range t.Conflict.Fields {
 			if r.Rule == RuleAppend && r.Sep == "" {
 				r.Sep = DefaultAppendSep
 				t.Conflict.Fields[col] = r
+			}
+		}
+		if t.Writable == nil && d.Writable != nil {
+			w := *d.Writable
+			t.Writable = &w
+		}
+		c.Tables[name] = t
+	}
+}
+
+// ResolveInherited drops default exclusions and default conflict rules that
+// name columns a table does not have, so a project-wide "exclude
+// updated_by" or "notes: append" costs nothing on tables without those
+// columns. ValidateCatalog calls it before checking anything else.
+func (c *Config) ResolveInherited(cat Catalog) {
+	for name, t := range c.Tables {
+		info, ok := cat.Table(name)
+		if !ok || info.ColumnsUnknown {
+			continue
+		}
+		kept := t.inheritedExclude[:0:0]
+		for _, col := range t.inheritedExclude {
+			if _, exists := info.Columns[col]; exists {
+				kept = append(kept, col)
+			}
+		}
+		t.inheritedExclude = kept
+		for col := range t.inheritedRules {
+			if _, exists := info.Columns[col]; !exists {
+				delete(t.Conflict.Fields, col)
+				delete(t.inheritedRules, col)
 			}
 		}
 		c.Tables[name] = t

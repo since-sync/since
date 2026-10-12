@@ -26,8 +26,7 @@ import (
 // reload always sees the live schema.
 type Catalog struct {
 	db     *sql.DB
-	schema  string
-	schemas map[string]string
+	schema string
 	// Publication is the logical-replication publication the feed reads,
 	// from the config's feed section.
 	Publication string
@@ -77,11 +76,7 @@ func Open(ctx context.Context, d *config.Database, cfg *config.Config) (*Catalog
 		db.Close()
 		return nil, redact(err)
 	}
-	c := &Catalog{db: db, schema: d.Schema, role: d.User, tables: map[string]config.TableInfo{}, generated: map[string]map[string]bool{},
-		schemas: map[string]string{}}
-	for name, t := range cfg.Tables {
-		c.schemas[name] = t.SchemaOr(d.Schema)
-	}
+	c := &Catalog{db: db, schema: cfg.SchemaOr(d.Schema), role: d.User, tables: map[string]config.TableInfo{}, generated: map[string]map[string]bool{}}
 	c.Publication = cfg.Feed.Publication
 	if err := c.load(ctx, cfg.TableNames()); err != nil {
 		db.Close()
@@ -90,21 +85,13 @@ func Open(ctx context.Context, d *config.Database, cfg *config.Config) (*Catalog
 	return c, nil
 }
 
-// schemaOf returns the namespace a configured table lives in: its own
-// schema setting, or the connection's default.
-func (c *Catalog) schemaOf(table string) string {
-	if s, ok := c.schemas[table]; ok {
-		return s
-	}
-	return c.schema
-}
+// Schema returns the namespace every configured table lives in.
+func (c *Catalog) Schema() string { return c.schema }
 
-// Schemas returns the table to namespace map, for the reader and the feed.
-func (c *Catalog) Schemas() map[string]string { return c.schemas }
-
-// qualified renders schema.table, both quoted.
+// qualified renders schema.table, both quoted, so a statement pastes
+// correctly whatever the operator's search_path.
 func (c *Catalog) qualified(table string) string {
-	return pq.QuoteIdentifier(c.schemaOf(table)) + "." + pq.QuoteIdentifier(table)
+	return pq.QuoteIdentifier(c.schema) + "." + pq.QuoteIdentifier(table)
 }
 
 // Close releases the connection.
@@ -195,7 +182,7 @@ func (c *Catalog) ChangeFeed() error {
 	for _, name := range names {
 		var relkind string
 		if err := c.db.QueryRow(`SELECT c.relkind FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2`,
-			c.schemaOf(name), name).Scan(&relkind); err != nil {
+			c.schema, name).Scan(&relkind); err != nil {
 			return redact(err)
 		}
 		if relkind == "p" {
@@ -223,7 +210,7 @@ func (c *Catalog) ChangeFeed() error {
 		var in bool
 		if !checkMembership {
 			if err := c.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM pg_publication_tables WHERE pubname = $1 AND schemaname = $2 AND tablename = $3)`,
-				c.Publication, c.schemaOf(name), name).Scan(&in); err != nil {
+				c.Publication, c.schema, name).Scan(&in); err != nil {
 				return redact(err)
 			}
 			if !in {
@@ -234,7 +221,7 @@ func (c *Catalog) ChangeFeed() error {
 		var attnames []string
 		var rowfilter sql.NullString
 		err := c.db.QueryRow(`SELECT attnames, rowfilter FROM pg_publication_tables WHERE pubname = $1 AND schemaname = $2 AND tablename = $3`,
-			c.Publication, c.schemaOf(name), name).Scan(pq.Array(&attnames), &rowfilter)
+			c.Publication, c.schema, name).Scan(pq.Array(&attnames), &rowfilter)
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
 			missing = append(missing, c.qualified(name))
@@ -280,7 +267,7 @@ func (c *Catalog) ChangeFeed() error {
 	for _, name := range names {
 		var ident string
 		if err := c.db.QueryRow(`SELECT c.relreplident FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2`,
-			c.schemaOf(name), name).Scan(&ident); err != nil {
+			c.schema, name).Scan(&ident); err != nil {
 			return redact(err)
 		}
 		if ident != "f" {
@@ -295,8 +282,7 @@ func (c *Catalog) ChangeFeed() error {
 
 // IndexStatement renders CREATE INDEX in Postgres syntax, CONCURRENTLY so
 // it can be pasted against a live database, with the table qualified by
-// the schema it is configured in. A path scope becomes an expression
-// column.
+// the configured schema. A path scope becomes an expression column.
 func (c *Catalog) IndexStatement(table string, cols []string) string {
 	exprs := make([]string, len(cols))
 	for i, col := range cols {
@@ -310,7 +296,7 @@ func (c *Catalog) load(ctx context.Context, names []string) error {
 	for _, name := range names {
 		info, ok, err := c.loadTable(ctx, name)
 		if err != nil {
-			return fmt.Errorf("introspecting %s.%s: %w", c.schemaOf(name), name, redact(err))
+			return fmt.Errorf("introspecting %s.%s: %w", c.schema, name, redact(err))
 		}
 		if ok {
 			c.tables[name] = info
@@ -325,7 +311,7 @@ func (c *Catalog) loadTable(ctx context.Context, name string) (config.TableInfo,
 	var oid uint32
 	err := c.db.QueryRowContext(ctx, `
 	    SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-	    WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r','p')`, c.schemaOf(name), name).Scan(&oid)
+	    WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r','p')`, c.schema, name).Scan(&oid)
 	if errors.Is(err, sql.ErrNoRows) {
 		return info, false, nil
 	}

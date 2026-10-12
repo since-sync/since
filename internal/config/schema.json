@@ -18,6 +18,11 @@
       ],
       "default": "pull"
     },
+    "schema": {
+      "description": "Namespace every table lives in: a Postgres schema or a SQL Server schema. Omitted means SYNC_DB_SCHEMA, then the engine's default (public on Postgres, dbo on SQL Server). Ignored by MongoDB. Clients never see it.",
+      "type": "string",
+      "minLength": 1
+    },
     "auth": {
       "description": "How client JWTs are verified and where their scopes are read from.",
       "type": "object",
@@ -66,8 +71,82 @@
         }
       }
     },
+    "defaults": {
+      "description": "Settings every table inherits unless it says otherwise. A table with neither scopes nor scopeFk takes the default scopes; exclude is the union and a default exclusion a table lacks is skipped; conflict fields merge with the table winning per column.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "scopes": {
+          "description": "Columns that count as scope for this table. A row is delivered only when every listed column matches the token.",
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+            "minLength": 1,
+            "pattern": "^[^.]+(\\.[^.]+)?$"
+          },
+          "additionalProperties": {
+            "const": true
+          }
+        },
+        "exclude": {
+          "description": "Columns never delivered to clients. Scope columns, the scopeFk column, and the primary key cannot be excluded.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "conflict": {
+          "description": "How a push that collides with a newer server change is resolved, field by field. Fields only the client changed are always written. An object, or the shorthand \"reject\" (every colliding field rejects) or \"last-write-wins\" (every colliding field is client-wins).",
+          "oneOf": [
+            {
+              "type": "string",
+              "enum": [
+                "reject",
+                "last-write-wins"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "default": {
+                  "description": "Rule for any colliding field without an entry in fields.",
+                  "$ref": "#/$defs/rule",
+                  "default": "server-wins"
+                },
+                "fields": {
+                  "description": "Rule per column.",
+                  "type": "object",
+                  "propertyNames": {
+                    "minLength": 1
+                  },
+                  "additionalProperties": {
+                    "$ref": "#/$defs/fieldRule"
+                  }
+                },
+                "onDelete": {
+                  "description": "A delete against a row that changed since the client saw it: delete-wins deletes anyway; update-wins keeps the row and returns a conflict.",
+                  "type": "string",
+                  "enum": [
+                    "delete-wins",
+                    "update-wins"
+                  ],
+                  "default": "delete-wins"
+                }
+              }
+            }
+          ]
+        },
+        "writable": {
+          "description": "Set false for reference tables that must never accept client writes.",
+          "type": "boolean",
+          "default": true
+        }
+      }
+    },
     "tables": {
-      "description": "Every synced table, by name. Each declares either scope columns or a one-hop foreign key to a table that does.",
+      "description": "Every synced table, by name. Each declares either scope columns or a one-hop foreign key to a table that does, or inherits defaults.scopes.",
       "type": "object",
       "minProperties": 1,
       "propertyNames": {
@@ -101,8 +180,16 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "publication": { "type": "string", "pattern": "^[a-z_][a-z0-9_]{0,62}$", "description": "Publication to read. Default since_pub." },
-        "slot": { "type": "string", "pattern": "^[a-z_][a-z0-9_]{0,62}$", "description": "Replication slot Since owns. Default since." }
+        "publication": {
+          "type": "string",
+          "pattern": "^[a-z_][a-z0-9_]{0,62}$",
+          "description": "Publication to read. Default since_pub."
+        },
+        "slot": {
+          "type": "string",
+          "pattern": "^[a-z_][a-z0-9_]{0,62}$",
+          "description": "Replication slot Since owns. Default since."
+        }
       }
     }
   },
@@ -202,11 +289,6 @@
           "description": "Set false for reference tables that must never accept client writes.",
           "type": "boolean",
           "default": true
-        },
-        "schema": {
-          "description": "Namespace the table lives in (Postgres schema, SQL Server schema). Omitted means the connection's default: public on Postgres, dbo on SQL Server. Ignored by MongoDB.",
-          "type": "string",
-          "minLength": 1
         }
       }
     },

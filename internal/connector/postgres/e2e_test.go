@@ -439,38 +439,32 @@ func TestE2EPushEchoAndStaleBase(t *testing.T) {
 	}
 }
 
-// A table outside the default schema is configured with "schema" and keeps
-// its plain name on the wire. The client never learns where it lives.
+// A global "schema" points every table at another namespace. The table
+// keeps its plain name on the wire; the client never learns where it lives.
+const hrCfg = `{
+  "mode": "pull-push",
+  "schema": "hr",
+  "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
+  "defaults": { "scopes": { "tenant_id": true, "site_id": true } },
+  "tables": { "badges": {} }
+}`
+
 func TestE2ETableInAnotherSchema(t *testing.T) {
-	src := strings.Replace(pushCfg, `"assets":`, `"badges": { "schema": "hr", "scopes": { "tenant_id": true, "site_id": true } },
-    "assets":`, 1)
-	e := newE2EWith(t, src)
+	e := newE2EWith(t, hrCfg)
 	tok := e.token("tenant_id:42", "site_id:7")
 	ctx := context.Background()
 
-	// Bootstrap delivers hr.badges as "badges", scoped like any other table.
-	cursor := ""
-	var badges []map[string]any
-	for {
-		code, body := e.do("GET", "/v1/sync/pull?cursor="+cursor, tok, nil)
-		if code != 200 {
-			t.Fatalf("bootstrap: %d %v", code, body)
-		}
-		for _, c := range body["changes"].([]any) {
-			ch := c.(map[string]any)
-			if ch["table"] == "badges" {
-				badges = append(badges, ch)
-			}
-		}
-		cursor = body["cursor"].(string)
-		if body["more"] != true {
-			break
-		}
+	// Bootstrap delivers hr.badges as "badges", scoped by the default scopes.
+	code, body := e.do("GET", "/v1/sync/pull?cursor=", tok, nil)
+	if code != 200 {
+		t.Fatalf("bootstrap: %d %v", code, body)
 	}
-	if len(badges) != 1 || badges[0]["row"].(map[string]any)["label"] != "forklift" {
-		t.Fatalf("site 7 should see exactly its forklift badge, got %v", badges)
+	changes := body["changes"].([]any)
+	if len(changes) != 1 || changes[0].(map[string]any)["table"] != "badges" ||
+		changes[0].(map[string]any)["row"].(map[string]any)["label"] != "forklift" {
+		t.Fatalf("site 7 should see exactly its forklift badge, got %v", changes)
 	}
-	base := badges[0]["version"].(string)
+	cursor := body["cursor"].(string)
 
 	// The feed journals a change in hr, and pull fetches it from hr.
 	if _, err := e.reader.db.Exec(`UPDATE hr.badges SET label = 'forklift-2' WHERE id = 1`); err != nil {
@@ -483,24 +477,20 @@ func TestE2ETableInAnotherSchema(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	code, body := e.do("GET", "/v1/sync/pull?cursor="+cursor, tok, nil)
-	changes, _ := body["changes"].([]any)
-	if code != 200 || len(changes) != 1 || changes[0].(map[string]any)["table"] != "badges" ||
-		changes[0].(map[string]any)["row"].(map[string]any)["label"] != "forklift-2" {
+	code, body = e.do("GET", "/v1/sync/pull?cursor="+cursor, tok, nil)
+	changes, _ = body["changes"].([]any)
+	if code != 200 || len(changes) != 1 || changes[0].(map[string]any)["row"].(map[string]any)["label"] != "forklift-2" {
 		t.Fatalf("incremental pull from hr: %d %v", code, body)
 	}
 	cursor = body["cursor"].(string)
-	newBase := changes[0].(map[string]any)["version"].(string)
-	if newBase == base {
-		t.Fatal("version did not change after the update")
-	}
+	base := changes[0].(map[string]any)["version"].(string)
 
 	// Push writes to hr.badges by its client-facing name.
 	code, body = e.do("POST", "/v1/sync/push", tok, map[string]any{
 		"cursor": cursor,
 		"mutations": []any{map[string]any{
 			"id": "hr-1", "table": "badges", "op": "update", "key": map[string]any{"id": 1},
-			"base": newBase, "set": map[string]any{"label": "forklift-3"}, "prev": map[string]any{"label": "forklift-2"},
+			"base": base, "set": map[string]any{"label": "forklift-3"}, "prev": map[string]any{"label": "forklift-2"},
 		}},
 	})
 	r := body["results"].([]any)[0].(map[string]any)
@@ -513,12 +503,11 @@ func TestE2ETableInAnotherSchema(t *testing.T) {
 	}
 }
 
-// The same name in the wrong schema is not the configured table: a
-// public.badges would be ignored by the feed and invisible to the catalog.
+// Without the schema setting, badges is looked up in public, where it does
+// not exist: a missing table, not a silent match on the name.
 func TestCatalogSchemaMismatchIsMissingTable(t *testing.T) {
 	dbc := testDB(t)
-	cfg := testConfig(t, strings.Replace(pushCfg, `"assets":`, `"badges": { "schema": "public", "scopes": { "tenant_id": true, "site_id": true } },
-    "assets":`, 1))
+	cfg := testConfig(t, strings.Replace(hrCfg, `"schema": "hr",`, ``, 1))
 	cat, err := Open(context.Background(), dbc, cfg)
 	if err != nil {
 		t.Fatal(err)

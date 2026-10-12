@@ -105,21 +105,11 @@ type mapHarness struct {
 	src *fakeSource
 }
 
-// publicSchemas places every configured table in public unless it sets
-// its own schema, as Open does with the connection default.
-func publicSchemas(cfg *config.Config) map[string]string {
-	schemas := map[string]string{}
-	for name, t := range cfg.Tables {
-		schemas[name] = t.SchemaOr("public")
-	}
-	return schemas
-}
-
 func newMapHarness(t *testing.T) *mapHarness {
 	t.Helper()
 	cfg := testConfig(t, mapCfg)
 	src := &fakeSource{parents: map[string]map[string]string{}, fetched: map[string]connector.Row{}}
-	m := newMapper(cfg, publicSchemas(cfg), mapTables, src, nil)
+	m := newMapper(cfg, "public", mapTables, src, nil)
 	h := &mapHarness{t: t, m: m, src: src}
 	for _, r := range []*pglogrepl.RelationMessage{
 		rel(1, "employees", "id", "tenant_id", "site_id", "first_name", "password_hash", "notes"),
@@ -331,7 +321,7 @@ func TestMapSchemaDriftLoggedOncePerTable(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(&buf, nil))
 	cfg := testConfig(t, mapCfg)
 	src := &fakeSource{parents: map[string]map[string]string{}, fetched: map[string]connector.Row{}}
-	m := newMapper(cfg, publicSchemas(cfg), mapTables, src, log)
+	m := newMapper(cfg, "public", mapTables, src, log)
 
 	drifted := rel(1, "employees", "id", "tenant_id", "site_id", "first_name", "password_hash", "notes", "extra_column")
 	if _, _, _, err := m.handle(context.Background(), drifted); err != nil {
@@ -367,7 +357,7 @@ func TestMapNoDriftFromGeneratedColumn(t *testing.T) {
 		}},
 	}
 	src := &fakeSource{parents: map[string]map[string]string{}, fetched: map[string]connector.Row{}}
-	m := newMapper(cfg, publicSchemas(cfg), tables, src, log)
+	m := newMapper(cfg, "public", tables, src, log)
 
 	// "twice" is the generated column; the relation message carries only
 	// what pgoutput actually sends, matching the catalog once it excludes

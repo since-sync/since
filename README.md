@@ -34,14 +34,10 @@ Postgres · MongoDB · MySQL · SQL Server                             SQLite ·
     "jwks": "https://auth.example.com/.well-known/jwks.json",
     "scopeClaim": "scope"
   },
+  "defaults": { "scopes": { "tenant_id": true, "site_id": true } },
   "tables": {
-    "employees": {
-      "scopes": { "tenant_id": true, "site_id": true },
-      "exclude": ["password_hash"]
-    },
-    "training_records": {
-      "scopeFk": { "employee_id": "employees" }
-    }
+    "employees": { "exclude": ["password_hash"] },
+    "training_records": { "scopeFk": { "employee_id": "employees" } }
   }
 }
 ```

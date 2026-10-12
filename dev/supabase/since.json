@@ -4,10 +4,11 @@
     "issuer": "https://since.dev",
     "jwks": "file://jwks.json"
   },
+  "defaults": { "scopes": { "team._id": true } },
   "tables": {
-    "employees": { "scopes": { "team._id": true }, "exclude": ["qrCodeImage"] },
-    "employee_certificates": { "scopes": { "team._id": true } },
-    "trainings": { "scopes": { "team._id": true } }
+    "employees": { "exclude": ["qrCodeImage"] },
+    "employee_certificates": {},
+    "trainings": {}
   },
   "journal": { "path": "dev/supabase/since.db", "retentionHours": 72 },
   "feed": { "publication": "since_pub", "slot": "since_dev" }

@@ -51,7 +51,12 @@ func (c *Config) Validate() error {
 		v.addf("mode: %q is not valid; use %q or %q", c.Mode, ModePull, ModePullPush)
 	}
 
+	if c.Schema != strings.TrimSpace(c.Schema) || (c.Schema != "" && strings.TrimSpace(c.Schema) == "") {
+		v.add("schema: must not be empty or padded with whitespace; omit it to use SYNC_DB_SCHEMA or the engine's default")
+	}
+
 	c.validateAuth(&v)
+	c.validateDefaults(&v)
 
 	if c.Journal.RetentionHours <= 0 {
 		v.addf("journal.retentionHours: must be a positive number of hours, got %d", c.Journal.RetentionHours)
@@ -112,22 +117,66 @@ func (c *Config) validateAuth(v *ValidationError) {
 	}
 }
 
+// validateDefaults checks the defaults block on its own terms. What it
+// contributes to each table is checked again there, after merging.
+func (c *Config) validateDefaults(v *ValidationError) {
+	d := c.Defaults
+	for col, on := range d.Scopes {
+		if col == "" {
+			v.add("defaults.scopes: column name must not be empty")
+		}
+		if !on {
+			v.addf("defaults.scopes.%s: false is not allowed; remove the column instead", col)
+		}
+	}
+	seen := map[string]bool{}
+	for _, ex := range d.Exclude {
+		switch {
+		case ex == "":
+			v.add("defaults.exclude: column name must not be empty")
+		case seen[ex]:
+			v.addf("defaults.exclude: %q is listed twice", ex)
+		case d.Scopes[ex]:
+			v.addf("defaults.exclude: default scope column %q cannot be excluded", ex)
+		}
+		seen[ex] = true
+	}
+	if d.Conflict.Default != "" && !knownRule(d.Conflict.Default) {
+		v.addf("defaults.conflict.default: %q is not a rule; use one of %s", d.Conflict.Default, joinRules())
+	}
+	switch d.Conflict.OnDelete {
+	case "", DeleteWins, UpdateWins:
+	default:
+		v.addf("defaults.conflict.onDelete: %q is not valid; use %q or %q", d.Conflict.OnDelete, DeleteWins, UpdateWins)
+	}
+	for _, col := range sortedFieldRules(d.Conflict.Fields) {
+		r := d.Conflict.Fields[col]
+		switch {
+		case col == "":
+			v.add("defaults.conflict.fields: column name must not be empty")
+		case !knownRule(r.Rule):
+			v.addf("defaults.conflict.fields.%s: %q is not a rule; use one of %s", col, r.Rule, joinRules())
+		case d.Scopes[col]:
+			v.addf("defaults.conflict.fields.%s: default scope column %q is never merged", col, col)
+		}
+		if r.Sep != "" && r.Rule != RuleAppend {
+			v.addf("defaults.conflict.fields.%s: sep applies only to %q", col, RuleAppend)
+		}
+	}
+}
+
 func (c *Config) validateTable(v *ValidationError, name string, t Table) {
 	p := "tables." + name
 	if strings.TrimSpace(name) == "" || name != strings.TrimSpace(name) {
 		v.addf("tables: table name %q must not be empty or padded with whitespace", name)
 	}
 
-	if t.Schema != strings.TrimSpace(t.Schema) || (t.Schema != "" && strings.TrimSpace(t.Schema) == "") {
-		v.addf("%s.schema: must not be empty or padded with whitespace; omit it to use the connection's default", p)
-	}
-
 	hasScopes, hasFk := len(t.Scopes) > 0, len(t.ScopeFk) > 0
 	switch {
 	case hasScopes && hasFk:
 		v.addf("%s: declare either scopes or scopeFk, not both", p)
-	case !hasScopes && !hasFk:
-		v.addf("%s: declare scope columns (scopes) or a one-hop foreign key to a scoped table (scopeFk)", p)
+	case !hasScopes && !hasFk && len(c.Defaults.Scopes) == 0:
+		v.addf("%s: declare scope columns (scopes) or a one-hop foreign key to a scoped table (scopeFk), or set defaults.scopes", p)
 	}
 
 	for _, col := range t.ScopeColumns() {
@@ -188,6 +237,15 @@ func (c *Config) validateTable(v *ValidationError, name string, t Table) {
 		seen[ex] = true
 	}
 
+	for _, ex := range t.inheritedExclude {
+		if t.Scopes[ex] {
+			v.addf("defaults.exclude: %q is a scope column of %s and cannot be excluded there; list that table's scopes explicitly or drop the default", ex, name)
+		}
+		if _, isFk := t.ScopeFk[ex]; isFk {
+			v.addf("defaults.exclude: %q carries the scope of %s and cannot be excluded there", ex, name)
+		}
+	}
+
 	c.validateConflict(v, p, t)
 }
 
@@ -202,6 +260,11 @@ func (c *Config) validateConflict(v *ValidationError, p string, t Table) {
 	}
 	for _, col := range sortedFieldRules(t.Conflict.Fields) {
 		r := t.Conflict.Fields[col]
+		if t.Inherited(col) {
+			// A project-wide rule may name a column that is scope, fk or
+			// excluded on this one table; it simply does not apply here.
+			continue
+		}
 		fp := p + ".conflict.fields." + col
 		switch {
 		case col == "":

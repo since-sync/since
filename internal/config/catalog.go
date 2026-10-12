@@ -111,6 +111,8 @@ func (c *Config) ValidateCatalog(cat Catalog, dialect IndexDialect) ([]Warning, 
 		dialect = genericIndex
 	}
 
+	c.ResolveInherited(cat)
+
 	if err := cat.ChangeFeed(); err != nil {
 		v.addf("change feed: %v", err)
 	}

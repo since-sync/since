@@ -12,7 +12,7 @@ Since reads its configuration from two places: the database connection from the 
 | `SYNC_DB_USER` | yes | none | A least-privilege role |
 | `SYNC_DB_PASSWORD` | yes | none | |
 | `SYNC_DB_PORT` | no | 5432 / 27017 / 3306 / 1433 | By type |
-| `SYNC_DB_SCHEMA` | no | `public` / `dbo` | Default namespace for every table; a table overrides it with its own `schema` field. Postgres and SQL Server only; ignored elsewhere |
+| `SYNC_DB_SCHEMA` | no | `public` / `dbo` | Default namespace for every table; the config file's top-level `schema` overrides it. Postgres and SQL Server only; ignored elsewhere |
 | `SYNC_DB_TLS` | no | `true` | `true` or `false` |
 | `DATABASE_URL` | alternative | none | One connection URL instead of the above |
 
@@ -34,27 +34,22 @@ The file is JSON with `//` line comments allowed. Unknown fields are errors, so 
     "jwks": "https://auth.example.com/.well-known/jwks.json",
     "scopeClaim": "scope"
   },
+  // Said once, inherited by every table below.
+  "defaults": {
+    "scopes": { "tenant_id": true, "site_id": true },
+    "exclude": ["created_by", "updated_by"],
+    "conflict": { "default": "server-wins", "fields": { "notes": "append" } }
+  },
   "tables": {
-    "employees": {
-      "scopes": { "tenant_id": true, "site_id": true },
-      "exclude": ["password_hash", "internal_notes"],
-      "conflict": {
-        "default": "server-wins",
-        "fields": { "notes": "append", "quantity": "max" }
-      }
-    },
-    "training_records": {
-      "scopeFk": { "employee_id": "employees" },
-      "conflict": "last-write-wins"
-    },
-    "shift_types": {
-      "scopes": { "tenant_id": true },
-      "writable": false
-    }
+    "employees": { "exclude": ["password_hash"] },
+    "training_records": { "scopeFk": { "employee_id": "employees" } },
+    "shift_types": { "scopes": { "tenant_id": true }, "writable": false }
   },
   "journal": { "retentionHours": 72 }
 }
 ```
+
+Three tables, three lines. `employees` takes the default scopes and merge rules and adds one exclusion; `training_records` reaches scope through its foreign key, so the default scopes do not apply; `shift_types` narrows its scope to tenant and refuses writes.
 
 ### Secret references
 
@@ -72,8 +67,10 @@ This works with Kubernetes secrets, Vault Agent, Infisical, and AWS Secrets Mana
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `mode` | `"pull"` or `"pull-push"` | `"pull"` | `pull` delivers changes and rejects every push. `pull-push` also accepts client writes on writable tables. |
+| `schema` | string | `SYNC_DB_SCHEMA`, then `public` / `dbo` | The namespace every table lives in: a Postgres schema or a SQL Server schema. MongoDB ignores it. A server-side detail like the host; clients see plain table names and never learn it. |
 | `auth` | object | required | How client tokens are verified. |
-| `tables` | object | required, at least one | The synced tables, by name. |
+| `defaults` | object | `{}` | Settings every table inherits unless it says otherwise. See [`defaults`](#defaults). |
+| `tables` | object | required, at least one | The synced tables, by name. An entry may be `{}` when the defaults say everything. |
 | `journal` | object | `{}` | Bounds on the change journal. |
 
 ### `auth`
@@ -100,6 +97,20 @@ The JWT is yours: Since reads only the claims it is told to and never issues tok
 
 `jwks` accepts three forms: an `https://` URL (fetched, cached for an hour, refreshed once on an unknown `kid`), an inline key set (typically `file://jwks.json`), or `secret:<value>` for HS256 tokens with a shared secret of at least 32 bytes. Shared secrets never verify RS/ES tokens and public keys never verify HS tokens.
 
+### `defaults`
+
+Most schemas use the same scope columns on every table and the same audit columns nobody wants synced. State them once:
+
+| Field | Inherited when | Merge |
+| --- | --- | --- |
+| `scopes` | the table declares neither `scopes` nor `scopeFk` | Replaced, never merged: a table that names its own scopes names all of them. |
+| `exclude` | always | Union. A default exclusion naming a column the table does not have is skipped, so `updated_by` can be excluded project-wide even if only half the tables carry it. A default exclusion that is a scope or foreign-key column on some table is an error naming that table. |
+| `conflict.default`, `conflict.onDelete` | the table does not set them | Filled in. |
+| `conflict.fields` | per column, when the table has no rule for it | Merged, table wins. An inherited rule for a column the table lacks is dropped; one that lands on a scope, foreign-key or excluded column is ignored for that table. |
+| `writable` | the table does not set it | Filled in. |
+
+`check-config` reports a mistake in `defaults` under `defaults.*`, and a mistake a table made itself under `tables.<name>.*`; an inherited setting is never reported as the table's error.
+
 ### `tables.<name>`
 
 Each table reaches scope one of two ways: it has scope columns of its own (`scopes`), or it points at a table that does through a foreign key (`scopeFk`). Exactly one is set.
@@ -111,7 +122,6 @@ Each table reaches scope one of two ways: it has scope columns of its own (`scop
 | `exclude` | array of column names | `[]` | Columns never delivered. All other columns sync. Scope columns, the `scopeFk` column, and the primary key cannot be excluded. |
 | `conflict` | policy object or shorthand | `"server-wins"` | How a push that collides with a newer server change is resolved, field by field. See [Conflict policy](#conflict-policy). Only consulted in `pull-push` mode. |
 | `writable` | boolean | `true` | `false` marks reference data that never accepts client writes, whatever the mode. |
-| `schema` | string | connection default | The namespace the table lives in: a Postgres schema or a SQL Server schema. Omitted means the connection's default (`public` on Postgres, `dbo` on SQL Server, or `SYNC_DB_SCHEMA`). MongoDB ignores it. The key stays the table's plain name, and that name is what clients see; where the table lives is a server-side detail, like the host. Two tables with the same name in different schemas cannot both be synced. |
 | `largeRows` | boolean | `false` | Mark a table whose rows carry heavy columns (long text, JSON documents, blobs). The server pages it separately with fewer rows per page. The client loop is unchanged. Planned; `check-config` rejects it as unknown until it ships. |
 
 The `scopeFk` column carries the row's scope, so clients cannot change it on update; moving a child row to a parent in another site is a server-side operation.
