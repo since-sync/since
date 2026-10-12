@@ -67,8 +67,7 @@ func (f *Feed) Run(ctx context.Context) error {
 	first := true
 	backoff := f.MinBackoff
 	for {
-		start := time.Now()
-		err := f.session(ctx)
+		streamed, err := f.session(ctx)
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -77,12 +76,14 @@ func (f *Feed) Run(ctx context.Context) error {
 		if errors.As(err, &fatal) || (first && errors.As(err, &setup)) {
 			return err
 		}
-		// A session that ran at least as long as the maximum backoff
-		// streamed for a while before it failed, so the outage it is
-		// reconnecting from is a fresh one: start the next reconnect
-		// at MinBackoff instead of carrying forward a delay grown
-		// during an earlier, unrelated run of failures.
-		if time.Since(start) >= f.MaxBackoff {
+		// A session that reached streaming ran long enough to matter, so
+		// the outage it is reconnecting from is a fresh one: start the
+		// next reconnect at MinBackoff instead of carrying forward a
+		// delay grown during an earlier, unrelated run of failures. A
+		// session that never got that far (it stalled or failed while
+		// still connecting) does not reset the delay, however long it
+		// took to fail.
+		if streamed {
 			backoff = f.MinBackoff
 		}
 		f.log.Error("feed disconnected; reconnecting", "err", redact(err), "in", backoff)
@@ -96,29 +97,36 @@ func (f *Feed) Run(ctx context.Context) error {
 	}
 }
 
-func (f *Feed) session(ctx context.Context) error {
+// session connects once and streams until it fails or ctx ends. streamed
+// is true once replication has started and the start position is
+// persisted; the caller uses it to decide whether a failure resets the
+// reconnect backoff.
+func (f *Feed) session(ctx context.Context) (streamed bool, err error) {
 	conn, err := pgconn.Connect(ctx, DSN(f.db)+"&replication=database")
 	if err != nil {
-		return redact(err)
+		return false, redact(err)
 	}
 	defer conn.Close(context.Background())
 
 	start, err := f.startPosition(ctx, conn)
 	if err != nil {
-		return err
+		return false, err
 	}
 	slot, pub := f.cfg.Feed.Slot, f.cfg.Feed.Publication
 	err = pglogrepl.StartReplication(ctx, conn, slot, start, pglogrepl.StartReplicationOptions{
 		PluginArgs: []string{"proto_version '1'", "publication_names " + pq.QuoteLiteral(pub)},
 	})
 	if err != nil {
-		return &setupError{fmt.Errorf("start replication on slot %q: %w", slot, redact(err))}
+		return false, &setupError{fmt.Errorf("start replication on slot %q: %w", slot, redact(err))}
 	}
 	// Persist the start so a fresh journal records where it began and so
 	// callers can tell the feed is live.
 	if _, err := f.store.Append(ctx, nil, journal.Position{Connector: connectorName, Pos: start.String()}); err != nil {
-		return &fatalError{fmt.Errorf("journal: %w", err)}
+		return false, &fatalError{fmt.Errorf("journal: %w", err)}
 	}
+	// Replication has started and the start position is durable: this
+	// session reached streaming, whatever happens to it from here on.
+	streamed = true
 	f.log.Info("feed streaming", "slot", slot, "publication", pub, "from", start.String())
 
 	m := newMapper(f.cfg, f.cat.schema, f.cat.tables, f.reader, f.log)
@@ -131,7 +139,7 @@ func (f *Feed) session(ctx context.Context) error {
 	for {
 		if !time.Now().Before(nextStatus) {
 			if err := ack(false); err != nil {
-				return err
+				return streamed, err
 			}
 			nextStatus = time.Now().Add(f.StatusInterval)
 		}
@@ -142,11 +150,11 @@ func (f *Feed) session(ctx context.Context) error {
 			if pgconn.Timeout(err) && ctx.Err() == nil {
 				continue
 			}
-			return err
+			return streamed, err
 		}
 		switch msg := raw.(type) {
 		case *pgproto3.ErrorResponse:
-			return fmt.Errorf("replication error %s: %s", msg.Code, msg.Message)
+			return streamed, fmt.Errorf("replication error %s: %s", msg.Code, msg.Message)
 		case *pgproto3.CopyData:
 			if len(msg.Data) == 0 {
 				continue
@@ -155,45 +163,45 @@ func (f *Feed) session(ctx context.Context) error {
 			case pglogrepl.PrimaryKeepaliveMessageByteID:
 				pk, err := pglogrepl.ParsePrimaryKeepaliveMessage(msg.Data[1:])
 				if err != nil {
-					return err
+					return streamed, err
 				}
 				if pos, act := m.keepalive(pk.ServerWALEnd); act == actAdvance && pos > acked {
 					if _, err := f.store.Append(ctx, nil, journal.Position{Connector: connectorName, Pos: pos.String()}); err != nil {
-						return &fatalError{fmt.Errorf("journal: %w", err)}
+						return streamed, &fatalError{fmt.Errorf("journal: %w", err)}
 					}
 					acked = pos
 				}
 				if pk.ReplyRequested {
 					if err := ack(false); err != nil {
-						return err
+						return streamed, err
 					}
 				}
 			case pglogrepl.XLogDataByteID:
 				xld, err := pglogrepl.ParseXLogData(msg.Data[1:])
 				if err != nil {
-					return err
+					return streamed, err
 				}
 				lm, err := pglogrepl.Parse(xld.WALData)
 				if err != nil {
-					return fmt.Errorf("pgoutput: %w", err)
+					return streamed, fmt.Errorf("pgoutput: %w", err)
 				}
 				entries, pos, act, err := m.handle(ctx, lm)
 				if err != nil {
-					return err
+					return streamed, err
 				}
 				switch act {
 				case actCommit:
 					if _, err := f.store.Append(ctx, entries, journal.Position{Connector: connectorName, Pos: pos.String()}); err != nil {
-						return &fatalError{fmt.Errorf("journal: %w", err)}
+						return streamed, &fatalError{fmt.Errorf("journal: %w", err)}
 					}
 					acked = pos
 					if err := ack(false); err != nil {
-						return err
+						return streamed, err
 					}
 				case actRotate:
 					epoch, err := f.store.RotateEpoch(ctx)
 					if err != nil {
-						return &fatalError{fmt.Errorf("journal: %w", err)}
+						return streamed, &fatalError{fmt.Errorf("journal: %w", err)}
 					}
 					f.log.Warn("journal epoch rotated after truncate", "epoch", epoch)
 				}
