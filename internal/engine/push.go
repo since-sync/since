@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -116,9 +117,13 @@ func NewPusher(cfg *config.Config, tables map[string]config.TableInfo, w connect
 	return &Pusher{cfg: cfg, tables: tables, writer: w, reader: r, journal: j, MaxChanges: 500}
 }
 
-// Push applies the changes in order, each in its own transaction, and
-// returns one Result per change. cursor is the client's pull cursor.
+// Push applies the changes in order and returns one Result per change.
+// cursor is the client's pull cursor. A connector that can batch gets the
+// whole push in one transaction; otherwise each change has its own.
 func (p *Pusher) Push(ctx context.Context, set scope.Set, cursor uint64, changes []PushChange) []Result {
+	if bw, ok := p.writer.(connector.BatchWriter); ok {
+		return p.pushBatch(ctx, bw, set, cursor, changes)
+	}
 	out := make([]Result, 0, len(changes))
 	for i, c := range changes {
 		if i >= p.MaxChanges {
@@ -131,36 +136,177 @@ func (p *Pusher) Push(ctx context.Context, set scope.Set, cursor uint64, changes
 	return out
 }
 
-func (p *Pusher) one(ctx context.Context, set scope.Set, cursor uint64, c PushChange) Result {
+// pushBatch applies a push in one transaction: every change is checked,
+// the rows it touches are read and locked with one query per table, each
+// change is decided in memory in order, and the writes go to the database
+// together. A change to a row an earlier change in the same push already
+// wrote is decided after that write lands, against the row it produced.
+func (p *Pusher) pushBatch(ctx context.Context, bw connector.BatchWriter, set scope.Set, cursor uint64, changes []PushChange) []Result {
+	out := make([]Result, len(changes))
+	var todo []prepared
+	for i, c := range changes {
+		if i >= p.MaxChanges {
+			out[i] = Result{Table: c.Table, Key: c.Key, Status: Rejected, Reason: ReasonTooMany,
+				Detail: fmt.Sprintf("over the limit of %d changes per request", p.MaxChanges)}
+			continue
+		}
+		pr, done := p.prepare(ctx, cursor, c)
+		if done != nil {
+			out[i] = *done
+			continue
+		}
+		pr.idx = i
+		todo = append(todo, pr)
+	}
+	if len(todo) == 0 {
+		return out
+	}
+	unavailable := func(err error) []Result {
+		for _, pr := range todo {
+			out[pr.idx] = reject(pr.res, ReasonConstraint, "database unavailable: "+err.Error())
+		}
+		return out
+	}
+
+	b, err := bw.BeginBatch(ctx)
+	if err != nil {
+		return unavailable(err)
+	}
+	defer b.Rollback(ctx)
+
+	// One locked read per table.
+	keys := map[string][]string{}
+	seen := map[string]bool{}
+	for _, pr := range todo {
+		if id := pr.c.Table + "\x00" + pr.key; !seen[id] {
+			seen[id] = true
+			keys[pr.c.Table] = append(keys[pr.c.Table], pr.key)
+		}
+	}
+	rows := map[string]map[string]connector.Row{}
+	for _, table := range sortedTableNames(keys) {
+		got, err := b.Lock(ctx, table, keys[table])
+		if err != nil {
+			return unavailable(err)
+		}
+		rows[table] = got
+	}
+
+	// Decide in order, queueing writes. A second change to a row with a
+	// queued write flushes the queue first, so it sees the written row.
+	type queued struct {
+		idx int
+		res Result
+	}
+	var writes []connector.Write
+	var pending []queued
+	dirty := map[string]bool{}
+	flush := func() error {
+		if len(writes) == 0 {
+			return nil
+		}
+		results, err := b.Apply(ctx, writes)
+		if err != nil {
+			return err
+		}
+		for i, q := range pending {
+			r := results[i]
+			if r.Err != nil {
+				out[q.idx] = writeError(q.res, r.Err)
+				continue
+			}
+			q.res.Version = r.Row.Version
+			out[q.idx] = q.res
+			rows[writes[i].Table][writes[i].Key] = r.Row
+		}
+		writes, pending, dirty = nil, nil, map[string]bool{}
+		return nil
+	}
+	for _, pr := range todo {
+		id := pr.c.Table + "\x00" + pr.key
+		if dirty[id] {
+			if err := flush(); err != nil {
+				return unavailable(err)
+			}
+		}
+		current, exists := rows[pr.c.Table][pr.key]
+		res, w := p.decide(ctx, set, pr, current, exists)
+		if w == nil {
+			out[pr.idx] = res
+			continue
+		}
+		writes = append(writes, *w)
+		pending = append(pending, queued{idx: pr.idx, res: res})
+		dirty[id] = true
+	}
+	if err := flush(); err != nil {
+		return unavailable(err)
+	}
+	if err := b.Commit(ctx); err != nil {
+		// Nothing written in this push stands. Results that wrote are
+		// reported as not applied; decisions that wrote nothing hold.
+		for _, pr := range todo {
+			if out[pr.idx].Status == Applied && len(out[pr.idx].Applied) > 0 || out[pr.idx].Status == Merged && len(out[pr.idx].Applied) > 0 {
+				out[pr.idx] = reject(pr.res, ReasonConstraint, "database unavailable: commit failed: "+err.Error())
+			}
+		}
+	}
+	return out
+}
+
+func sortedTableNames(m map[string][]string) []string {
+	names := make([]string, 0, len(m))
+	for n := range m {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// prepared is a change that passed the checks needing no row: shape and
+// writability. It carries what decide needs.
+type prepared struct {
+	idx    int
+	t      config.Table
+	c      PushChange
+	key    string
+	values map[string]any
+	res    Result
+}
+
+// prepare checks a change against the config and the catalog alone. It
+// returns the change ready to decide, or its final result.
+func (p *Pusher) prepare(ctx context.Context, cursor uint64, c PushChange) (prepared, *Result) {
 	res := Result{Table: c.Table, Key: c.Key}
+	fail := func(r Result) (prepared, *Result) { return prepared{}, &r }
 
 	// 1. Shape.
 	t, ok := p.cfg.Tables[c.Table]
 	if !ok {
-		return reject(res, ReasonMalformed, fmt.Sprintf("table %q is not configured", c.Table))
+		return fail(reject(res, ReasonMalformed, fmt.Sprintf("table %q is not configured", c.Table)))
 	}
 	info := p.tables[c.Table]
 	key, err := keyString(info, c.Key)
 	if err != nil {
-		return reject(res, ReasonMalformed, err.Error())
+		return fail(reject(res, ReasonMalformed, err.Error()))
 	}
 	pk := info.PrimaryKey[0]
 	res.Key = map[string]any{pk: key}
 	if len(c.Values) == 0 {
-		return reject(res, ReasonMalformed, "values is required and must not be empty")
+		return fail(reject(res, ReasonMalformed, "values is required and must not be empty"))
 	}
 	values := make(map[string]any, len(c.Values))
 	for col, v := range c.Values {
 		if _, exists := info.Columns[col]; !exists && !info.ColumnsUnknown {
-			return reject(res, ReasonMalformed, fmt.Sprintf("column %q does not exist", col))
+			return fail(reject(res, ReasonMalformed, fmt.Sprintf("column %q does not exist", col)))
 		}
 		if t.Excluded(col) {
-			return reject(res, ReasonExcluded, fmt.Sprintf("column %q is excluded from sync", col))
+			return fail(reject(res, ReasonExcluded, fmt.Sprintf("column %q is excluded from sync", col)))
 		}
 		if col == pk {
 			// The key in values, if sent, must be the same row.
 			if k, err := keyString(info, map[string]any{pk: v}); err != nil || k != key {
-				return reject(res, ReasonMalformed, fmt.Sprintf("values.%s does not match key", pk))
+				return fail(reject(res, ReasonMalformed, fmt.Sprintf("values.%s does not match key", pk)))
 			}
 			continue
 		}
@@ -169,7 +315,7 @@ func (p *Pusher) one(ctx context.Context, set scope.Set, cursor uint64, c PushCh
 
 	// 2. Writable.
 	if !p.cfg.PushEnabled() || !t.IsWritable() {
-		return reject(res, ReasonReadOnly, "table does not accept client writes")
+		return fail(reject(res, ReasonReadOnly, "table does not accept client writes"))
 	}
 
 	// 3. What the device missed on this row, from the journal alone.
@@ -180,24 +326,52 @@ func (p *Pusher) one(ctx context.Context, set scope.Set, cursor uint64, c PushCh
 			}
 		}
 	}
-
-	// 4. Transaction.
-	return p.apply(ctx, t, set, c, key, values, res)
+	return prepared{t: t, c: c, key: key, values: values, res: res}, nil
 }
 
-func (p *Pusher) apply(ctx context.Context, t config.Table, set scope.Set, c PushChange, key string, values map[string]any, res Result) Result {
-	info := p.tables[c.Table]
-	pk := info.PrimaryKey[0]
+// one applies a single change in its own transaction, for connectors that
+// cannot batch.
+func (p *Pusher) one(ctx context.Context, set scope.Set, cursor uint64, c PushChange) Result {
+	pr, done := p.prepare(ctx, cursor, c)
+	if done != nil {
+		return *done
+	}
 	tx, err := p.writer.Begin(ctx)
 	if err != nil {
-		return reject(res, ReasonConstraint, "database unavailable: "+err.Error())
+		return reject(pr.res, ReasonConstraint, "database unavailable: "+err.Error())
 	}
 	defer tx.Rollback()
-
-	current, exists, err := tx.Get(ctx, c.Table, key)
+	current, exists, err := tx.Get(ctx, c.Table, pr.key)
 	if err != nil {
-		return reject(res, ReasonConstraint, err.Error())
+		return reject(pr.res, ReasonConstraint, err.Error())
 	}
+	res, w := p.decide(ctx, set, pr, current, exists)
+	if w == nil {
+		return res
+	}
+	var row connector.Row
+	if w.Insert {
+		row, err = tx.Insert(ctx, w.Table, w.Values)
+	} else {
+		row, err = tx.Update(ctx, w.Table, w.Key, w.Values)
+	}
+	if err != nil {
+		return writeError(res, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return writeError(res, err)
+	}
+	res.Version = row.Version
+	return res
+}
+
+// decide makes every choice for one change from the row as it stands,
+// and returns either the final result or the write to perform with the
+// result it will have once written (its Version filled in then).
+func (p *Pusher) decide(ctx context.Context, set scope.Set, pr prepared, current connector.Row, exists bool) (Result, *connector.Write) {
+	t, c, key, values, res := pr.t, pr.c, pr.key, pr.values, pr.res
+	info := p.tables[c.Table]
+	pk := info.PrimaryKey[0]
 
 	if !exists {
 		// Deleted on the server since the device saw it, or a new row?
@@ -205,36 +379,28 @@ func (p *Pusher) apply(ctx context.Context, t config.Table, set scope.Set, c Pus
 		// it saw deleted is never brought back by a device's edit.
 		if p.deletedOnServer(ctx, c.Table, key) {
 			res.Status = Gone
-			return res
+			return res, nil
 		}
 		if err := p.insertScope(t, set, values); err != nil {
-			return reject(res, ReasonScope, err.Error())
+			return reject(res, ReasonScope, err.Error()), nil
 		}
 		row := make(map[string]any, len(values)+1)
 		for col, v := range values {
 			row[col] = v
 		}
 		row[pk] = key
-		inserted, err := tx.Insert(ctx, c.Table, row)
-		if err != nil {
-			return writeError(res, err)
-		}
-		if err := tx.Commit(); err != nil {
-			return writeError(res, err)
-		}
-		res.Status, res.Version = Applied, inserted.Version
-		res.Applied = sortedKeys(values)
-		return res
+		res.Status, res.Applied = Applied, sortedKeys(values)
+		return res, &connector.Write{Table: c.Table, Key: key, Insert: true, Values: row}
 	}
 
 	// The row exists. Outside the token's scope it is indistinguishable
 	// from a row the device may not touch.
 	inScope, err := p.rowInScope(t, set, current)
 	if err != nil {
-		return reject(res, ReasonConstraint, err.Error())
+		return reject(res, ReasonConstraint, err.Error()), nil
 	}
 	if !inScope {
-		return reject(res, ReasonScope, "row is outside the token's scope")
+		return reject(res, ReasonScope, "row is outside the token's scope"), nil
 	}
 
 	// Columns that already hold the device's value need nothing. What
@@ -249,17 +415,17 @@ func (p *Pusher) apply(ctx context.Context, t config.Table, set scope.Set, c Pus
 	// sends the whole row) but never change them.
 	for col := range changed {
 		if t.UsesScopeColumn(col) {
-			return reject(res, ReasonScope, fmt.Sprintf("scope column %q cannot be changed by a client", col))
+			return reject(res, ReasonScope, fmt.Sprintf("scope column %q cannot be changed by a client", col)), nil
 		}
 		if fkCol, _, isFk := t.Fk(); isFk && col == fkCol {
-			return reject(res, ReasonScope, fmt.Sprintf("%q carries this row's scope and cannot be changed by a client", fkCol))
+			return reject(res, ReasonScope, fmt.Sprintf("%q carries this row's scope and cannot be changed by a client", fkCol)), nil
 		}
 	}
 	if len(changed) == 0 {
 		// Already there: a retry of a push that landed, or a device
 		// sending a row it never edited.
 		res.Status, res.Version = Applied, current.Version
-		return res
+		return res, nil
 	}
 
 	switch {
@@ -267,27 +433,17 @@ func (p *Pusher) apply(ctx context.Context, t config.Table, set scope.Set, c Pus
 		// The device never pulled this row, yet it exists and differs: the
 		// device's own insert that has since moved, or a device that lost
 		// its base. Nothing is written blind; it rebases on Current.
-		return conflictResult(res, current, diffFields(current.Values, changed))
-
+		return conflictResult(res, current, diffFields(current.Values, changed)), nil
 	case version.Equal(current.Version, *c.Base):
-		row, err := tx.Update(ctx, c.Table, key, changed)
-		if err != nil {
-			return writeError(res, err)
-		}
-		if err := tx.Commit(); err != nil {
-			return writeError(res, err)
-		}
-		res.Status, res.Version = Applied, row.Version
-		res.Applied = sortedKeys(changed)
-		return res
+		res.Status, res.Applied = Applied, sortedKeys(changed)
+		return res, &connector.Write{Table: c.Table, Key: key, Values: changed}
 	}
-
-	return p.merge(ctx, tx, t, c, key, current, changed, res)
+	return p.merge(t, c, key, current, changed, res)
 }
 
 // merge resolves a change against a row that moved since the device's
 // base, column by column.
-func (p *Pusher) merge(ctx context.Context, tx connector.Tx, t config.Table, c PushChange, key string, current connector.Row, changed map[string]any, res Result) Result {
+func (p *Pusher) merge(t config.Table, c PushChange, key string, current connector.Row, changed map[string]any, res Result) (Result, *connector.Write) {
 	// Under the latest strategy the side whose timestamp is later takes
 	// every column without a rule of its own; the comparison happens once.
 	clientNewer, strategyNote := false, ""
@@ -354,23 +510,17 @@ func (p *Pusher) merge(ctx context.Context, tx connector.Tx, t config.Table, c P
 		}
 	}
 	if len(rejected) > 0 {
-		return conflictResult(res, current, rejected)
+		return conflictResult(res, current, rejected), nil
 	}
+	res.Status, res.Overridden = Merged, overridden
 	if len(write) == 0 {
 		// Every column went to the server; nothing to write, but the
 		// device learns the current version and what it lost.
-		res.Status, res.Version, res.Overridden = Merged, current.Version, overridden
-		return res
+		res.Version = current.Version
+		return res, nil
 	}
-	row, err := tx.Update(ctx, c.Table, key, write)
-	if err != nil {
-		return writeError(res, err)
-	}
-	if err := tx.Commit(); err != nil {
-		return writeError(res, err)
-	}
-	res.Status, res.Version, res.Applied, res.Overridden = Merged, row.Version, applied, overridden
-	return res
+	res.Applied = applied
+	return res, &connector.Write{Table: c.Table, Key: key, Values: write}
 }
 
 // deletedOnServer reports whether the journal's newest entry for the row

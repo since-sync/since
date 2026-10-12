@@ -14,8 +14,10 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/lib/pq"
 
 	"github.com/since-sync/since/internal/config"
@@ -38,6 +40,13 @@ type Catalog struct {
 	// they are tracked here so a misconfigured exclude naming one gets a
 	// clearer message than "does not exist".
 	generated map[string]map[string]bool
+
+	// dsn and push serve the push path: idle pgconn connections, opened
+	// on first use, so a push can pipeline its writes in one round trip.
+	// Pull-only servers never open one.
+	dsn  string
+	push chan *pgconn.PgConn
+	once sync.Once
 }
 
 // DSN builds a lib/pq connection string from the environment connection.
@@ -76,7 +85,7 @@ func Open(ctx context.Context, d *config.Database, cfg *config.Config) (*Catalog
 		db.Close()
 		return nil, redact(err)
 	}
-	c := &Catalog{db: db, schema: cfg.SchemaOr(d.Schema), role: d.User, tables: map[string]config.TableInfo{}, generated: map[string]map[string]bool{}}
+	c := &Catalog{db: db, schema: cfg.SchemaOr(d.Schema), role: d.User, tables: map[string]config.TableInfo{}, generated: map[string]map[string]bool{}, dsn: DSN(d)}
 	c.Publication = cfg.Feed.Publication
 	if err := c.load(ctx, cfg.TableNames()); err != nil {
 		db.Close()
@@ -95,7 +104,54 @@ func (c *Catalog) qualified(table string) string {
 }
 
 // Close releases the connection.
-func (c *Catalog) Close() error { return c.db.Close() }
+func (c *Catalog) Close() error {
+	c.once.Do(func() { c.push = make(chan *pgconn.PgConn, pushIdle) })
+	for {
+		select {
+		case pc := <-c.push:
+			pc.Close(context.Background())
+			continue
+		default:
+		}
+		break
+	}
+	return c.db.Close()
+}
+
+// pushIdle is how many idle push connections are kept.
+const pushIdle = 8
+
+// pushConn returns an idle push connection or opens one.
+func (c *Catalog) pushConn(ctx context.Context) (*pgconn.PgConn, error) {
+	c.once.Do(func() { c.push = make(chan *pgconn.PgConn, pushIdle) })
+	for {
+		select {
+		case pc := <-c.push:
+			if pc.IsClosed() {
+				continue
+			}
+			return pc, nil
+		default:
+		}
+		pc, err := pgconn.Connect(ctx, c.dsn)
+		if err != nil {
+			return nil, redact(err)
+		}
+		return pc, nil
+	}
+}
+
+// releasePush returns a healthy connection to the idle set, or closes it.
+func (c *Catalog) releasePush(pc *pgconn.PgConn, healthy bool) {
+	if healthy && !pc.IsClosed() {
+		select {
+		case c.push <- pc:
+			return
+		default:
+		}
+	}
+	pc.Close(context.Background())
+}
 
 // Tables returns every introspected table, for the engine.
 func (c *Catalog) Tables() map[string]config.TableInfo { return c.tables }

@@ -229,7 +229,7 @@ The server owns compare-and-set, versioning, and field-level merge. The full con
 
 **Echo.** Every accepted write re-enters through the change feed; the originating client sees its own `version` arrive and skips the apply.
 
-**Batching.** Push is capped at 500 changes per request, well below pull, since a pushed row is a transaction and a pulled row is a read. A client with more sends requests in order and waits for each result before the next.
+**Batching.** Push is capped at 500 changes per request. On PostgreSQL a push is one transaction with one locked read per table and its writes pipelined in one round trip, each in a savepoint so a refused write stands alone. With a database 10 ms away, a 100-row push takes about 70 ms batched against 6.7 s one transaction per change. A client with more sends requests in order and waits for each result before the next.
 
 ## Database support
 

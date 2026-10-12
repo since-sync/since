@@ -20,6 +20,7 @@ import (
 // loaded Catalog so it knows each table's columns, primary key, and the
 // scope path, and it never issues a query the catalog has not validated.
 type Reader struct {
+	cat    *Catalog
 	db     *sql.DB
 	schema string
 	cfg    *config.Config
@@ -38,7 +39,7 @@ type parentEntry struct {
 
 // NewReader builds a Reader over the catalog's connection.
 func NewReader(cat *Catalog, cfg *config.Config) *Reader {
-	return &Reader{db: cat.db, schema: cat.schema, cfg: cfg, tables: cat.tables,
+	return &Reader{cat: cat, db: cat.db, schema: cat.schema, cfg: cfg, tables: cat.tables,
 		parentCache: map[string]parentEntry{}, ParentTTL: 5 * time.Minute}
 }
 

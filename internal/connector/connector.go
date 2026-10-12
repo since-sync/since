@@ -79,3 +79,44 @@ type Tx interface {
 	Commit() error
 	Rollback() error
 }
+
+// BatchWriter is a Writer that can apply a whole push in one transaction:
+// one locked read per table and the writes sent together, each isolated so
+// one failure does not undo the others. A connector that implements it is
+// used for every push; one that does not gets a transaction per change.
+type BatchWriter interface {
+	BeginBatch(ctx context.Context) (Batch, error)
+}
+
+// Batch is one push's transaction.
+type Batch interface {
+	// Lock reads and locks the rows with the given keys and returns those
+	// that exist, by key. Keys are locked in sorted order, so two pushes
+	// touching the same rows cannot deadlock.
+	Lock(ctx context.Context, table string, keys []string) (map[string]Row, error)
+	// Apply executes the writes in order. Each runs in its own savepoint:
+	// a write the database refuses is rolled back alone and reported in
+	// its result, and the others stand. Results align with writes.
+	Apply(ctx context.Context, writes []Write) ([]WriteResult, error)
+	Commit(ctx context.Context) error
+	Rollback(ctx context.Context) error
+}
+
+// Write is one row to insert or update.
+type Write struct {
+	Table string
+	// Key is the row's key. For an insert, Values carries the key column
+	// too.
+	Key    string
+	Insert bool
+	// Values are the columns to write: every column of a new row, or the
+	// changed columns of an existing one.
+	Values map[string]any
+}
+
+// WriteResult is the row as stored after a write, or the error that
+// refused it (a *ConstraintError when the database refused the data).
+type WriteResult struct {
+	Row Row
+	Err error
+}

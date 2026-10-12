@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/since-sync/since/internal/config"
+	"github.com/since-sync/since/internal/connector"
 	"github.com/since-sync/since/internal/engine"
 	"github.com/since-sync/since/internal/journal"
 	"github.com/since-sync/since/internal/scope"
@@ -440,5 +441,109 @@ func TestPushKeySpellingDoesNotMatter(t *testing.T) {
 		Base: str(base), Values: map[string]any{"title": "x"}})
 	if res.Status != engine.Rejected || res.Reason != engine.ReasonMalformed {
 		t.Errorf("an integer key on a UUID table is malformed: %+v", res)
+	}
+}
+
+// sequentialOnly hides BatchWriter, forcing the transaction-per-change path
+// connectors without batching use.
+type sequentialOnly struct{ connector.Writer }
+
+func TestPushBatchIsolatesAFailedWrite(t *testing.T) {
+	h := newHarness(t)
+	for _, n := range []int{220, 221} {
+		h.exec(`INSERT INTO training_records (id, employee_id, course, score) VALUES (u($1), u(1), 'b', 10) ON CONFLICT (id) DO UPDATE SET score = 10`, n)
+	}
+	defer h.exec(`DELETE FROM training_records WHERE id IN (u(220), u(221), u(222))`)
+	_, b220 := h.row("training_records", uid(220))
+	_, b221 := h.row("training_records", uid(221))
+
+	// Three changes; the middle one breaks the score_range check.
+	res := h.pusher.Push(h.ctx, h.site7, 0, []engine.PushChange{
+		{Table: "training_records", Key: map[string]any{"id": uid(220)}, Base: str(b220), Values: map[string]any{"score": 50}},
+		{Table: "training_records", Key: map[string]any{"id": uid(221)}, Base: str(b221), Values: map[string]any{"score": 500}},
+		{Table: "training_records", Key: map[string]any{"id": uid(222)}, Values: map[string]any{"employee_id": uid(1), "course": "new", "score": 70}},
+	})
+	if res[0].Status != engine.Applied || res[2].Status != engine.Applied {
+		t.Fatalf("the writes around a refused one must stand: %+v", res)
+	}
+	if res[1].Status != engine.Rejected || res[1].Reason != engine.ReasonConstraint || !strings.Contains(res[1].Detail, "score_range") {
+		t.Errorf("refused write = %+v", res[1])
+	}
+	for n, want := range map[int]int64{220: 50, 221: 10, 222: 70} {
+		vals, v := h.row("training_records", uid(int64(n)))
+		if vals["score"] != want {
+			t.Errorf("record %d score = %v, want %d", n, vals["score"], want)
+		}
+		for _, r := range res {
+			if r.Key["id"] == uid(int64(n)) && r.Status == engine.Applied && r.Version != v {
+				t.Errorf("record %d: pushed version %s, pulled version %s", n, r.Version, v)
+			}
+		}
+	}
+}
+
+func TestPushBatchSameRowTwice(t *testing.T) {
+	h := newHarness(t)
+	defer h.exec(`DELETE FROM employees WHERE id = u(230)`)
+	// Created and edited offline, both sent in one push.
+	res := h.pusher.Push(h.ctx, h.site7, 0, []engine.PushChange{
+		{Table: "employees", Key: map[string]any{"id": uid(230)}, Values: map[string]any{"tenant_id": 42, "site_id": 7, "first_name": "Twice", "title": "Tech"}},
+		{Table: "employees", Key: map[string]any{"id": uid(230)}, Values: map[string]any{"title": "Lead"}},
+	})
+	if res[0].Status != engine.Applied {
+		t.Fatalf("insert = %+v", res[0])
+	}
+	// The second has no base but the row exists and differs: by the
+	// contract it must carry the first result's version. Without it, it is
+	// a conflict, and the row is untouched.
+	if res[1].Status != engine.Conflict || res[1].Version != res[0].Version {
+		t.Errorf("second change without base = %+v", res[1])
+	}
+	base := res[0].Version
+	res = h.pusher.Push(h.ctx, h.site7, 0, []engine.PushChange{
+		{Table: "employees", Key: map[string]any{"id": uid(230)}, Base: &base, Values: map[string]any{"title": "Lead"}},
+		{Table: "employees", Key: map[string]any{"id": uid(230)}, Base: &base, Values: map[string]any{"title": "Lead"}},
+	})
+	if res[0].Status != engine.Applied || res[1].Status != engine.Applied || res[0].Version != res[1].Version {
+		t.Errorf("an edit and its duplicate in one push = %+v", res)
+	}
+	if vals, v := h.row("employees", uid(230)); vals["title"] != "Lead" || v != res[0].Version {
+		t.Errorf("row = %v %s", vals, v)
+	}
+}
+
+func TestPushBatchVersionMatchesPullForEveryType(t *testing.T) {
+	h := newHarness(t)
+	t1, _ := scope.Parse([]string{"team._id:t1"})
+	defer h.exec(`DELETE FROM assets WHERE id = u(240)`)
+	res := h.push(t1, engine.PushChange{Table: "assets", Key: map[string]any{"id": uid(240)}, Values: map[string]any{
+		"team": map[string]any{"_id": "t1", "name": "Team One"}, "name": "Every Type", "weight": 12.75,
+		"tags": []any{"x", map[string]any{"k": json.Number("1")}}, "created": "2026-10-12T14:30:00.123456-07:00",
+		"blob": "\x00\x01binary", "flag": true}})
+	if res.Status != engine.Applied {
+		t.Fatalf("insert = %+v", res)
+	}
+	_, pulled := h.row("assets", uid(240))
+	if res.Version != pulled {
+		t.Errorf("batched write version %s differs from pull's %s", res.Version, pulled)
+	}
+}
+
+func TestPushSequentialPathStillWorks(t *testing.T) {
+	h := newHarness(t)
+	cfg := testConfig(t, pushCfg)
+	p := engine.NewPusher(cfg, h.reader.tables, sequentialOnly{h.reader}, h.reader, nil)
+	h.exec(`INSERT INTO employees (id, tenant_id, site_id, first_name, title) VALUES (u(250), 42, 7, 'S', 'Tech') ON CONFLICT (id) DO UPDATE SET title='Tech'`)
+	defer h.exec(`DELETE FROM employees WHERE id IN (u(250), u(251))`)
+	_, base := h.row("employees", uid(250))
+	res := p.Push(h.ctx, h.site7, 0, []engine.PushChange{
+		{Table: "employees", Key: map[string]any{"id": uid(250)}, Base: str(base), Values: map[string]any{"title": "Lead"}},
+		{Table: "employees", Key: map[string]any{"id": uid(251)}, Values: map[string]any{"tenant_id": 42, "site_id": 7, "first_name": "New"}},
+	})
+	if res[0].Status != engine.Applied || res[1].Status != engine.Applied {
+		t.Fatalf("sequential path = %+v", res)
+	}
+	if _, v := h.row("employees", uid(250)); v != res[0].Version {
+		t.Errorf("version mismatch on the sequential path")
 	}
 }

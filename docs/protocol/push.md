@@ -182,7 +182,9 @@ Every write the server makes re-enters through the change feed and appears in th
 
 ## Transactions and ordering
 
-Changes in one request are applied in the order sent, each in its own database transaction. A failure on change N does not undo 1 to N−1. A device that needs several changes to land together models them as one row, or reconciles from the per-change results.
+Changes in one request are decided in the order sent. On PostgreSQL the whole push is one transaction: the rows it touches are read and locked with one query per table (keys in sorted order, so concurrent pushes cannot deadlock), each change is decided against the locked row, and the writes go to the database in a single round trip, each in its own savepoint. A write the database refuses is rolled back alone and reported in its result; the changes before and after it stand. Two changes to the same row in one push are applied one after the other, the second against the row the first produced.
+
+A device that needs several changes to land together models them as one row, or reconciles from the per-change results. Connectors that cannot batch apply each change in its own transaction, with the same results.
 
 ## Errors (whole request)
 
