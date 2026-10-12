@@ -188,3 +188,34 @@ func TestKindOf(t *testing.T) {
 		}
 	}
 }
+
+func TestChangeFeedChecksPublicationAndIdentity(t *testing.T) {
+	db := testDB(t)
+	cfg := testConfig(t, good)
+	cat, err := Open(context.Background(), db, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+	if err := cat.ChangeFeed(); err != nil {
+		t.Fatalf("compose schema should pass: %v", err)
+	}
+
+	// A publication that does not exist names the CREATE statement.
+	cat.Publication = "nope"
+	err = cat.ChangeFeed()
+	if err == nil || !strings.Contains(err.Error(), `CREATE PUBLICATION nope FOR TABLE "assets", "employees", "shift_types", "training_records"`) {
+		t.Errorf("missing publication: %v", err)
+	}
+	cat.Publication = "since_pub"
+
+	// A table without REPLICA IDENTITY FULL names the ALTER statement.
+	if _, err := cat.db.Exec(`ALTER TABLE shift_types REPLICA IDENTITY DEFAULT`); err != nil {
+		t.Fatal(err)
+	}
+	defer cat.db.Exec(`ALTER TABLE shift_types REPLICA IDENTITY FULL`)
+	err = cat.ChangeFeed()
+	if err == nil || !strings.Contains(err.Error(), `ALTER TABLE "shift_types" REPLICA IDENTITY FULL;`) {
+		t.Errorf("replica identity: %v", err)
+	}
+}

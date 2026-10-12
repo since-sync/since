@@ -121,3 +121,5 @@ CREATE ROLE since_ro LOGIN PASSWORD 'x';
 CREATE ROLE since_rw LOGIN PASSWORD 'x' REPLICATION;
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO since_ro, since_rw;
 GRANT INSERT, UPDATE, DELETE ON employees, training_records, assets TO since_rw;
+
+ALTER TABLE shift_types OWNER TO since_rw;

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 
@@ -25,8 +26,8 @@ import (
 type Catalog struct {
 	db     *sql.DB
 	schema string
-	// Publication is the logical-replication publication the feed reads.
-	// Empty means "any publication that covers the configured tables".
+	// Publication is the logical-replication publication the feed reads,
+	// from the config's feed section.
 	Publication string
 	tables      map[string]config.TableInfo
 	role        string
@@ -69,6 +70,7 @@ func Open(ctx context.Context, d *config.Database, cfg *config.Config) (*Catalog
 		return nil, redact(err)
 	}
 	c := &Catalog{db: db, schema: d.Schema, role: d.User, tables: map[string]config.TableInfo{}}
+	c.Publication = cfg.Feed.Publication
 	if err := c.load(ctx, cfg.TableNames()); err != nil {
 		db.Close()
 		return nil, err
@@ -104,8 +106,10 @@ func (c *Catalog) CanWrite(table string) bool {
 }
 
 // ChangeFeed implements config.Catalog. It checks wal_level, the role's
-// REPLICATION attribute, and that a publication covers the configured
-// tables. Each failure names the statement that fixes it.
+// REPLICATION attribute, that the configured publication exists and
+// publishes insert, update and delete, that it includes every configured
+// table, and that every configured table has REPLICA IDENTITY FULL. Each
+// failure names the statement that fixes it.
 func (c *Catalog) ChangeFeed() error {
 	var walLevel string
 	if err := c.db.QueryRow(`SHOW wal_level`).Scan(&walLevel); err != nil {
@@ -123,30 +127,56 @@ func (c *Catalog) ChangeFeed() error {
 		return fmt.Errorf("role %q cannot open a replication connection; run ALTER ROLE %s REPLICATION", c.role, pq.QuoteIdentifier(c.role))
 	}
 
-	var pubs []string
-	rows, err := c.db.Query(`SELECT pubname FROM pg_publication WHERE puballtables OR pubname IN (
-	    SELECT pubname FROM pg_publication_tables WHERE schemaname = $1)`, c.schema)
-	if err != nil {
+	names := make([]string, 0, len(c.tables))
+	for name := range c.tables {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	quoted := make([]string, len(names))
+	for i, n := range names {
+		quoted[i] = pq.QuoteIdentifier(n)
+	}
+
+	var pubInsert, pubUpdate, pubDelete bool
+	err := c.db.QueryRow(`SELECT pubinsert, pubupdate, pubdelete FROM pg_publication WHERE pubname = $1`, c.Publication).
+		Scan(&pubInsert, &pubUpdate, &pubDelete)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return fmt.Errorf("publication %q does not exist; run CREATE PUBLICATION %s FOR TABLE %s", c.Publication, c.Publication, strings.Join(quoted, ", "))
+	case err != nil:
 		return redact(err)
+	case !pubInsert || !pubUpdate || !pubDelete:
+		return fmt.Errorf("publication %q must publish insert, update and delete; run ALTER PUBLICATION %s SET (publish = 'insert, update, delete')", c.Publication, c.Publication)
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var p string
-		if err := rows.Scan(&p); err != nil {
-			return err
+
+	var missing []string
+	for _, name := range names {
+		var in bool
+		if err := c.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM pg_publication_tables WHERE pubname = $1 AND schemaname = $2 AND tablename = $3)`,
+			c.Publication, c.schema, name).Scan(&in); err != nil {
+			return redact(err)
 		}
-		pubs = append(pubs, p)
-	}
-	if c.Publication != "" {
-		for _, p := range pubs {
-			if p == c.Publication {
-				return nil
-			}
+		if !in {
+			missing = append(missing, pq.QuoteIdentifier(name))
 		}
-		return fmt.Errorf("publication %q does not exist or covers no table in schema %q; run CREATE PUBLICATION %s FOR ALL TABLES", c.Publication, c.schema, pq.QuoteIdentifier(c.Publication))
 	}
-	if len(pubs) == 0 {
-		return fmt.Errorf("no publication covers schema %q; run CREATE PUBLICATION since_pub FOR ALL TABLES", c.schema)
+	if len(missing) > 0 {
+		return fmt.Errorf("publication %q does not include %s; run ALTER PUBLICATION %s ADD TABLE %s", c.Publication, strings.Join(missing, ", "), c.Publication, strings.Join(missing, ", "))
+	}
+
+	var notFull []string
+	for _, name := range names {
+		var ident string
+		if err := c.db.QueryRow(`SELECT c.relreplident FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2`,
+			c.schema, name).Scan(&ident); err != nil {
+			return redact(err)
+		}
+		if ident != "f" {
+			notFull = append(notFull, fmt.Sprintf("ALTER TABLE %s REPLICA IDENTITY FULL;", pq.QuoteIdentifier(name)))
+		}
+	}
+	if len(notFull) > 0 {
+		return fmt.Errorf("deletes and scope changes can only be stamped from the old row, which needs REPLICA IDENTITY FULL; run %s", strings.Join(notFull, " "))
 	}
 	return nil
 }
