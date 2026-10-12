@@ -72,6 +72,15 @@ type Warner interface {
 	Warnings() []Warning
 }
 
+// GeneratedColumn is implemented by catalogs that track database-generated
+// columns, which are never synced and so never appear in TableInfo.Columns.
+// ValidateCatalog consults it only to give a clearer message when such a
+// column is named in exclude, where "does not exist" would otherwise be
+// misleading.
+type GeneratedColumn interface {
+	IsGenerated(table, column string) bool
+}
+
 // Warning is a layer-2 finding that does not block startup.
 type Warning struct {
 	Table   string
@@ -146,7 +155,11 @@ func (c *Config) ValidateCatalog(cat Catalog, dialect IndexDialect) ([]Warning, 
 		}
 		for _, col := range t.Exclude {
 			if !exists(col) {
-				v.addf("%s.exclude: column %q does not exist; a misspelled exclusion would leak the column", p, col)
+				if g, ok := cat.(GeneratedColumn); ok && g.IsGenerated(name, col) {
+					v.addf("%s.exclude: column %q is generated and never synced; remove it from exclude", p, col)
+				} else {
+					v.addf("%s.exclude: column %q does not exist; a misspelled exclusion would leak the column", p, col)
+				}
 			}
 			if contains(info.PrimaryKey, col) {
 				v.addf("%s.exclude: primary key column %q cannot be excluded", p, col)

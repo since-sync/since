@@ -32,6 +32,12 @@ type Catalog struct {
 	Publication string
 	tables      map[string]config.TableInfo
 	role        string
+	// generated names the generated columns of each table, by table then
+	// column. They are never in tables[name].Columns (Postgres never puts
+	// them in the WAL before version 18, so Since never syncs them), but
+	// they are tracked here so a misconfigured exclude naming one gets a
+	// clearer message than "does not exist".
+	generated map[string]map[string]bool
 }
 
 // DSN builds a lib/pq connection string from the environment connection.
@@ -70,7 +76,7 @@ func Open(ctx context.Context, d *config.Database, cfg *config.Config) (*Catalog
 		db.Close()
 		return nil, redact(err)
 	}
-	c := &Catalog{db: db, schema: d.Schema, role: d.User, tables: map[string]config.TableInfo{}}
+	c := &Catalog{db: db, schema: d.Schema, role: d.User, tables: map[string]config.TableInfo{}, generated: map[string]map[string]bool{}}
 	c.Publication = cfg.Feed.Publication
 	if err := c.load(ctx, cfg.TableNames()); err != nil {
 		db.Close()
@@ -93,6 +99,13 @@ func (c *Catalog) Table(name string) (config.TableInfo, bool) {
 
 // DeclaresForeignKeys implements config.Catalog.
 func (c *Catalog) DeclaresForeignKeys() bool { return true }
+
+// IsGenerated implements config.GeneratedColumn: it reports whether a
+// column is a Postgres GENERATED ALWAYS ... STORED column, which is
+// absent from the table's Columns because it is never synced.
+func (c *Catalog) IsGenerated(table, column string) bool {
+	return c.generated[table][column]
+}
 
 // CanWrite implements config.Catalog.
 func (c *Catalog) CanWrite(table string) bool {
@@ -297,10 +310,14 @@ func (c *Catalog) loadTable(ctx context.Context, name string) (config.TableInfo,
 		return info, false, err
 	}
 
+	// GENERATED ALWAYS ... STORED columns are excluded here (attgenerated
+	// <> ''): before Postgres 18, pgoutput never sends them and
+	// pg_publication_tables.attnames never lists them, so Since cannot
+	// sync them and must not expect them in the WAL or the publication.
 	rows, err := c.db.QueryContext(ctx, `
 	    SELECT a.attname, format_type(a.atttypid, a.atttypmod), t.typcategory
 	    FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid
-	    WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped
+	    WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = ''
 	    ORDER BY a.attnum`, oid)
 	if err != nil {
 		return info, false, err
@@ -314,6 +331,27 @@ func (c *Catalog) loadTable(ctx context.Context, name string) (config.TableInfo,
 		info.Columns[col] = config.Column{Kind: kindOf(cat, typ), Type: typ}
 	}
 	rows.Close()
+
+	// Generated column names, tracked separately (not in info.Columns,
+	// since they are never synced) so a misconfigured exclude naming one
+	// can be given a clearer message than "does not exist".
+	genRows, err := c.db.QueryContext(ctx, `
+	    SELECT a.attname FROM pg_attribute a
+	    WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated <> ''`, oid)
+	if err != nil {
+		return info, false, err
+	}
+	gen := map[string]bool{}
+	for genRows.Next() {
+		var col string
+		if err := genRows.Scan(&col); err != nil {
+			genRows.Close()
+			return info, false, err
+		}
+		gen[col] = true
+	}
+	genRows.Close()
+	c.generated[name] = gen
 
 	// Constraints: primary key and foreign keys, with column names in order.
 	rows, err = c.db.QueryContext(ctx, `

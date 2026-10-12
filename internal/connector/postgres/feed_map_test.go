@@ -337,3 +337,36 @@ func TestMapSchemaDriftLoggedOncePerTable(t *testing.T) {
 		t.Errorf("a second message for the same table must not log again, got %d: %s", n, buf.String())
 	}
 }
+
+// A stored generated column is never in the WAL before Postgres 18, so a
+// RelationMessage for a table with one never names it either. The catalog
+// must leave it out of its own column set too, so the two agree and no
+// drift is logged.
+func TestMapNoDriftFromGeneratedColumn(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&buf, nil))
+	cfg := testConfig(t, `{
+  "auth": { "issuer": "https://a.example.com", "jwks": "https://a.example.com/jwks.json" },
+  "tables": { "gadgets": { "scopes": { "tenant_id": true } } }
+}`)
+	tables := map[string]config.TableInfo{
+		"gadgets": {PrimaryKey: []string{"id"}, Columns: map[string]config.Column{
+			"id":        {Kind: config.KindNumber, Type: "integer"},
+			"tenant_id": {Kind: config.KindNumber, Type: "integer"},
+			"qty":       {Kind: config.KindNumber, Type: "integer"},
+		}},
+	}
+	src := &fakeSource{parents: map[string]map[string]string{}, fetched: map[string]connector.Row{}}
+	m := newMapper(cfg, "public", tables, src, log)
+
+	// "twice" is the generated column; the relation message carries only
+	// what pgoutput actually sends, matching the catalog once it excludes
+	// the generated column too.
+	r := rel(1, "gadgets", "id", "tenant_id", "qty")
+	if _, _, _, err := m.handle(context.Background(), r); err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(buf.String(), "table columns changed since startup"); n != 0 {
+		t.Errorf("a relation message matching the catalog must not log drift, got %d: %s", n, buf.String())
+	}
+}

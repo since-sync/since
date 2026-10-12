@@ -107,6 +107,21 @@ ALTER TABLE ONLY public.assets
 
 CREATE INDEX assets_team_id ON public.assets USING btree ((team ->> '_id'));
 
+-- A stored generated column, never sent in the WAL before Postgres 18 and
+-- never listed in pg_publication_tables.attnames: the catalog must leave
+-- it out of Columns rather than expect the feed or publication to carry it.
+CREATE TABLE public.gadgets (
+    id integer NOT NULL,
+    tenant_id integer NOT NULL,
+    qty integer,
+    twice integer GENERATED ALWAYS AS (qty * 2) STORED
+);
+
+ALTER TABLE ONLY public.gadgets
+    ADD CONSTRAINT gadgets_pkey PRIMARY KEY (id);
+
+ALTER TABLE public.gadgets REPLICA IDENTITY FULL;
+
 -- The feed stamps deletes and detects scope moves from the old tuple.
 ALTER TABLE public.audit_log REPLICA IDENTITY FULL;
 ALTER TABLE public.employees REPLICA IDENTITY FULL;

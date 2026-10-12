@@ -376,6 +376,60 @@ func TestChangeFeedRejectsPartitionedTable(t *testing.T) {
 	}
 }
 
+// gadgetsOnly configures just gadgets, which has a stored generated column
+// ("twice") that Postgres never writes to the WAL or lists in
+// pg_publication_tables before version 18. The catalog must leave it out
+// of Columns, and ChangeFeed must not report it missing from since_pub.
+const gadgetsOnly = `{
+  "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
+  "tables": { "gadgets": { "scopes": { "tenant_id": true } } }
+}`
+
+func TestCatalogExcludesGeneratedColumn(t *testing.T) {
+	db := testDB(t)
+	cfg := testConfig(t, gadgetsOnly)
+	cat, err := Open(context.Background(), db, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+
+	gad, ok := cat.Table("gadgets")
+	if !ok {
+		t.Fatal("gadgets not found")
+	}
+	if _, present := gad.Columns["twice"]; present {
+		t.Error("a generated column must not appear in Columns: it is never synced")
+	}
+	if gad.Columns["qty"].Kind != config.KindNumber {
+		t.Errorf("gadgets.qty kind = %v", gad.Columns["qty"].Kind)
+	}
+
+	if err := cat.ChangeFeed(); err != nil {
+		t.Errorf("a generated column must not be reported missing from the publication: %v", err)
+	}
+}
+
+// Excluding a generated column is always redundant (it is never synced
+// regardless), but the message should say so plainly instead of claiming
+// the column does not exist.
+func TestExcludeGeneratedColumnGetsAClearerMessage(t *testing.T) {
+	db := testDB(t)
+	cfg := testConfig(t, `{
+  "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
+  "tables": { "gadgets": { "scopes": { "tenant_id": true }, "exclude": ["twice"] } }
+}`)
+	cat, err := Open(context.Background(), db, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+	_, err = cfg.ValidateCatalog(cat, IndexStatement)
+	if err == nil || !strings.Contains(err.Error(), `tables.gadgets.exclude: column "twice" is generated and never synced; remove it from exclude`) {
+		t.Errorf("expected a clearer generated-column message, got %v", err)
+	}
+}
+
 func TestRedactPostgresURL(t *testing.T) {
 	err := errors.New("dial tcp: postgres://since_rw:correct-horse-battery@localhost:54329/app?sslmode=disable: connection refused")
 	got := redact(err).Error()

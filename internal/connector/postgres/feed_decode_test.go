@@ -69,6 +69,74 @@ func TestDecodeTextMatchesReader(t *testing.T) {
 	}
 }
 
+// gadgets has a stored generated column ("twice") that the catalog must
+// leave out of Columns, since Postgres never puts it in the WAL before
+// version 18. The feed and the reader must still hash a gadgets row
+// identically over the columns that remain.
+func TestDecodeTextMatchesReaderForGeneratedColumnTable(t *testing.T) {
+	db := testDB(t)
+	cfg := testConfig(t, gadgetsOnly)
+	cat, err := Open(context.Background(), db, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+	r := NewReader(cat, cfg)
+	ctx := context.Background()
+
+	const table = "gadgets"
+	info := r.tables[table]
+	cols := r.Columns(table)
+	for _, c := range cols {
+		if c == "twice" {
+			t.Fatal("the generated column must not be among the synced columns")
+		}
+	}
+	sel := make([]string, len(cols))
+	for i, c := range cols {
+		sel[i] = pq.QuoteIdentifier(c) + "::text"
+	}
+	rows, err := r.db.Query("SELECT " + strings.Join(sel, ", ") + " FROM " + r.qualified(table) + " ORDER BY 1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for rows.Next() {
+		dest := make([]sql.NullString, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range dest {
+			ptrs[i] = &dest[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			t.Fatal(err)
+		}
+		vals := map[string]any{}
+		for i, c := range cols {
+			if dest[i].Valid {
+				vals[c] = decodeText([]byte(dest[i].String), info.Columns[c])
+			} else {
+				vals[c] = nil
+			}
+		}
+		keyParts := make([]string, len(info.PrimaryKey))
+		for i, pk := range info.PrimaryKey {
+			keyParts[i] = asText(vals[pk])
+		}
+		key := strings.Join(keyParts, "\x1f")
+		fetched, err := r.Fetch(ctx, table, []string{key})
+		if err != nil || len(fetched) != 1 {
+			t.Fatalf("%s %s: fetch %v %v", table, key, fetched, err)
+		}
+		if got := version.Of(vals); got != fetched[0].Version {
+			t.Errorf("%s %s: feed %s, reader %s\nfeed=%v\nreader=%v", table, key, got, fetched[0].Version, vals, fetched[0].Values)
+		}
+		n++
+	}
+	if n == 0 {
+		t.Error("gadgets: no rows")
+	}
+}
+
 // Column types and values the seeded schema has no row for: real, the
 // float special values, time, timetz and a bytea in either output format.
 // Each literal is read from the server twice, once as the driver's own
