@@ -95,6 +95,15 @@
           "default": "since.db"
         }
       }
+    },
+    "feed": {
+      "description": "Change-feed objects on the source database. Postgres only.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "publication": { "type": "string", "pattern": "^[a-z_][a-z0-9_]{0,62}$", "description": "Publication to read. Default since_pub." },
+        "slot": { "type": "string", "pattern": "^[a-z_][a-z0-9_]{0,62}$", "description": "Replication slot Since owns. Default since." }
+      }
     }
   },
   "$defs": {

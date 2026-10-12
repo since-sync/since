@@ -73,6 +73,8 @@ type Config struct {
 	Tables map[string]Table `json:"tables"`
 	// Journal bounds the server's change journal.
 	Journal Journal `json:"journal"`
+	// Feed names the change-feed objects on the source database.
+	Feed Feed `json:"feed"`
 }
 
 // Auth describes how client JWTs are verified and where scopes are read from.
@@ -148,6 +150,24 @@ type Journal struct {
 	// relative to the working directory.
 	Path string `json:"path,omitempty"`
 }
+
+// Feed names the change-feed objects the connector subscribes to. Both are
+// Postgres identifiers; MongoDB ignores them.
+type Feed struct {
+	// Publication is the publication the feed reads. Default "since_pub".
+	// It must include every configured table and publish insert, update
+	// and delete.
+	Publication string `json:"publication,omitempty"`
+	// Slot is the logical replication slot Since owns. Default "since".
+	// Since creates it on first start and resumes from it afterwards.
+	Slot string `json:"slot,omitempty"`
+}
+
+// Defaults for the feed section.
+const (
+	DefaultPublication = "since_pub"
+	DefaultSlot        = "since"
+)
 
 //go:embed schema.json
 var schemaJSON []byte
@@ -290,6 +310,12 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Journal.Path == "" {
 		c.Journal.Path = DefaultJournalPath
+	}
+	if c.Feed.Publication == "" {
+		c.Feed.Publication = DefaultPublication
+	}
+	if c.Feed.Slot == "" {
+		c.Feed.Slot = DefaultSlot
 	}
 	for name, t := range c.Tables {
 		if t.Conflict.Default == "" {

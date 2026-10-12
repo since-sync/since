@@ -189,6 +189,7 @@ func checkConfig(args []string) {
 	fmt.Printf("  mode: %s\n", cfg.Mode)
 	fmt.Printf("  auth: issuer %s, scope claim %q\n", cfg.Auth.Issuer, cfg.Auth.ScopeClaim)
 	fmt.Printf("  journal: retention %dh\n", cfg.Journal.RetentionHours)
+	fmt.Printf("  feed: publication %s, slot %s\n", cfg.Feed.Publication, cfg.Feed.Slot)
 	fmt.Printf("  tables (%d):\n", len(cfg.Tables))
 	for _, name := range cfg.TableNames() {
 		t := cfg.Tables[name]

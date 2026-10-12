@@ -5,9 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 )
+
+// pgIdentifier is the unquoted-identifier form Since accepts for the slot
+// and publication: what psql shows without quotes, 63 bytes at most.
+var pgIdentifier = regexp.MustCompile(`^[a-z_][a-z0-9_]{0,62}$`)
 
 // ValidationError lists every problem found in a configuration so they can
 // all be fixed in one pass.
@@ -50,6 +55,12 @@ func (c *Config) Validate() error {
 
 	if c.Journal.RetentionHours <= 0 {
 		v.addf("journal.retentionHours: must be a positive number of hours, got %d", c.Journal.RetentionHours)
+	}
+
+	for _, f := range []struct{ name, val string }{{"publication", c.Feed.Publication}, {"slot", c.Feed.Slot}} {
+		if !pgIdentifier.MatchString(f.val) {
+			v.addf("feed.%s: %q is not a Postgres identifier; use lowercase letters, digits and underscores", f.name, f.val)
+		}
 	}
 
 	if len(c.Tables) == 0 {
