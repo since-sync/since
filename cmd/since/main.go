@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -163,11 +164,21 @@ func run(cfg *config.Config, db *config.Database, listen string) error {
 	feedErr := make(chan error, 1)
 	go func() { feedErr <- feed.Run(ctx) }()
 
+	// feedFatal records a non-nil feed error so run can return it after
+	// ListenAndServe returns. feedErr itself cannot be read twice: the
+	// watcher below always drains it first to decide whether to shut the
+	// server down, which would otherwise leave nothing for the final
+	// check and let a fatal feed error exit 0.
+	var feedMu sync.Mutex
+	var feedFatal error
 	go func() {
 		select {
 		case <-ctx.Done():
 		case err := <-feedErr:
 			if err != nil {
+				feedMu.Lock()
+				feedFatal = err
+				feedMu.Unlock()
 				log.Error("feed stopped", "err", err)
 			}
 			stop()
@@ -181,12 +192,9 @@ func run(cfg *config.Config, db *config.Database, listen string) error {
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
-	select {
-	case err := <-feedErr:
-		return err
-	default:
-		return nil
-	}
+	feedMu.Lock()
+	defer feedMu.Unlock()
+	return feedFatal
 }
 
 func checkConfig(args []string) {
