@@ -1,9 +1,9 @@
 package postgres
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
-	"math"
 	"strings"
 	"testing"
 
@@ -69,27 +69,96 @@ func TestDecodeTextMatchesReader(t *testing.T) {
 	}
 }
 
-// The seeded schema has no real column and no special float value, so
-// these cases pin the float path against the value lib/pq hands the
-// reader for the same text: strconv.ParseFloat at the column's width.
-func TestDecodeTextFloatsMatchDriver(t *testing.T) {
+// Column types and values the seeded schema has no row for: real, the
+// float special values, time, timetz and a bytea in either output format.
+// Each literal is read from the server twice, once as the driver's own
+// value, which the reader normalizes, and once as text, which the feed
+// decodes. The two must hash alike, and taking the expectation from lib/pq
+// itself keeps the test from certifying a divergence.
+func TestDecodeTextMatchesDriverPerType(t *testing.T) {
+	r := openReader(t)
+	ctx := context.Background()
 	f8 := config.Column{Kind: config.KindNumber, Type: "double precision"}
 	f4 := config.Column{Kind: config.KindNumber, Type: "real"}
+	num := config.Column{Kind: config.KindNumber, Type: "numeric"}
+	tm := config.Column{Kind: config.KindTime, Type: "time without time zone"}
+	tmz := config.Column{Kind: config.KindTime, Type: "time with time zone"}
+	ts := config.Column{Kind: config.KindTime, Type: "timestamp without time zone"}
+	by := config.Column{Kind: config.KindBinary, Type: "bytea"}
 	for _, c := range []struct {
-		col    config.Column
-		text   string
-		driver any
+		col     config.Column
+		cast    string
+		literal string
+		// bytea is the bytea_output to read this case under, for the two
+		// forms a server can print a bytea in.
+		bytea string
 	}{
-		{f8, "12.5", 12.5},
-		{f8, "100", float64(100)},
-		{f8, "NaN", math.NaN()},
-		{f8, "Infinity", math.Inf(1)},
-		{f8, "-Infinity", math.Inf(-1)},
-		{f4, "0.1", float64(float32(0.1))},
+		{col: f4, cast: "real", literal: "0.1"},
+		{col: f4, cast: "real", literal: "(1.0/3)"},
+		{col: f8, cast: "double precision", literal: "12.5"},
+		{col: f8, cast: "double precision", literal: "100"},
+		{col: f8, cast: "double precision", literal: "'NaN'"},
+		{col: f8, cast: "double precision", literal: "'Infinity'"},
+		{col: f8, cast: "double precision", literal: "'-Infinity'"},
+		{col: num, cast: "numeric", literal: "'31.50'"},
+		{col: tm, cast: "time", literal: "'10:30:00'"},
+		{col: tm, cast: "time", literal: "'10:30:00.5'"},
+		{col: tm, cast: "time", literal: "'24:00:00'"},
+		{col: tmz, cast: "timetz", literal: "'10:30:00+05:30'"},
+		{col: tmz, cast: "timetz", literal: "'10:30:00-07'"},
+		{col: tmz, cast: "timetz", literal: "'24:00:00+00'"},
+		{col: ts, cast: "timestamp", literal: "'2026-03-01 10:00:00.5'"},
+		{col: by, cast: "bytea", literal: `'abcd'`, bytea: "hex"},
+		{col: by, cast: "bytea", literal: `'abcd'`, bytea: "escape"},
+		{col: by, cast: "bytea", literal: `'\x00de5c'`, bytea: "hex"},
+		{col: by, cast: "bytea", literal: `'\x00de5c'`, bytea: "escape"},
 	} {
-		got := decodeText([]byte(c.text), c.col)
-		if version.Of(version.Row{"v": got}) != version.Of(version.Row{"v": c.driver}) {
-			t.Errorf("%s %q: feed has %v (%T), reader has %v", c.col.Type, c.text, got, got, c.driver)
+		name := c.cast + " " + c.literal + " " + c.bytea
+		expr := "(" + c.literal + "::" + c.cast + ")"
+		tx, err := r.db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.bytea != "" {
+			if _, err := tx.ExecContext(ctx, "SET LOCAL bytea_output = '"+c.bytea+"'"); err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+		}
+		var driverVal any
+		var text string
+		err = tx.QueryRowContext(ctx, "SELECT "+expr+", "+expr+"::text").Scan(&driverVal, &text)
+		tx.Rollback()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		reader := normalize(driverVal, c.col)
+		feed := decodeText([]byte(text), c.col)
+		if version.Of(version.Row{"v": feed}) != version.Of(version.Row{"v": reader}) {
+			t.Errorf("%s: text %q decodes to %v (%T), reader has %v (%T)",
+				name, text, feed, feed, reader, reader)
+		}
+	}
+}
+
+// The escape form must not be hex decoded, the mistake a bare TrimPrefix
+// invites: the escaped bytes "abcd" are four, not two, while a doubled
+// backslash and a backslash-octal escape are one byte each.
+func TestDecodeTextByteaForms(t *testing.T) {
+	by := config.Column{Kind: config.KindBinary, Type: "bytea"}
+	for _, c := range []struct {
+		text string
+		want []byte
+	}{
+		{`\xdeadbeef`, []byte{0xde, 0xad, 0xbe, 0xef}},
+		{`\x`, nil},
+		{"abcd", []byte("abcd")},
+		{`a\\b`, []byte(`a\b`)},
+		{`\000\336\134`, []byte{0x00, 0xde, 0x5c}},
+		{`ab\177cd`, []byte{'a', 'b', 0x7f, 'c', 'd'}},
+	} {
+		got, ok := decodeText([]byte(c.text), by).([]byte)
+		if !ok || !bytes.Equal(got, c.want) {
+			t.Errorf("%q decoded to %v, want %v", c.text, got, c.want)
 		}
 	}
 }

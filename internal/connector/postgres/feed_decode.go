@@ -27,10 +27,7 @@ func decodeText(text []byte, col config.Column) any {
 		// "false". Accept both so either source decodes alike.
 		return s == "t" || s == "true"
 	case col.Type == "bytea":
-		if b, err := hex.DecodeString(strings.TrimPrefix(s, `\x`)); err == nil {
-			return b
-		}
-		return []byte(s)
+		return decodeBytea(s)
 	case col.Type == "json" || col.Type == "jsonb":
 		var j any
 		if err := json.Unmarshal(text, &j); err == nil {
@@ -38,15 +35,12 @@ func decodeText(text []byte, col config.Column) any {
 		}
 		return s
 	case col.Type == "double precision" || col.Type == "real":
-		// lib/pq parses a float column with strconv.ParseFloat at the
-		// column's width, so the reader holds a float64: NaN, the
-		// infinities and a real's rounding do not survive a decimal
-		// detour. Parse the same way to keep both paths on that form.
-		bits := 64
-		if col.Type == "real" {
-			bits = 32
-		}
-		if f, err := strconv.ParseFloat(s, bits); err == nil {
+		// lib/pq parses every float column with strconv.ParseFloat at 64
+		// bits, real included, so the reader holds a float64 that
+		// version.Number canonicalizes. A decimal detour through
+		// json.Number would part company with it on NaN and the
+		// infinities, so parse the same way.
+		if f, err := strconv.ParseFloat(s, 64); err == nil {
 			return f
 		}
 		return json.Number(s)
@@ -63,23 +57,90 @@ func decodeText(text []byte, col config.Column) any {
 	return s
 }
 
-// pgTimeLayouts are the forms Postgres prints timestamp and timestamptz
-// in, with and without fractional seconds and with the three zone
-// spellings it uses. A value with no zone is UTC, as lib/pq reads it.
+// decodeBytea reads either of the two forms a server can print a bytea
+// in, the way lib/pq's parseBytea does, so the column hashes alike
+// whatever bytea_output is set to. The hex form, the default since
+// Postgres 9.0, is a "\x" prefix and two hex digits per byte. The escape
+// form spells a printable byte as itself, a backslash as two, and anything
+// else as a backslash and three octal digits, so it must not be hex
+// decoded: the escaped bytes "abcd" are four, not two.
+func decodeBytea(s string) []byte {
+	if hexed, ok := strings.CutPrefix(s, `\x`); ok {
+		if b, err := hex.DecodeString(hexed); err == nil {
+			return b
+		}
+		return []byte(s)
+	}
+	out := make([]byte, 0, len(s))
+	for i := 0; i < len(s); {
+		if s[i] != '\\' {
+			out = append(out, s[i])
+			i++
+			continue
+		}
+		if i+1 < len(s) && s[i+1] == '\\' {
+			out = append(out, '\\')
+			i += 2
+			continue
+		}
+		if i+4 <= len(s) {
+			if b, err := strconv.ParseUint(s[i+1:i+4], 8, 8); err == nil {
+				out = append(out, byte(b))
+				i += 4
+				continue
+			}
+		}
+		// A backslash no server would print. lib/pq fails the row here;
+		// keep the byte as it came so the feed stays running.
+		out = append(out, s[i])
+		i++
+	}
+	return out
+}
+
+// pgTimeLayouts are the forms Postgres prints its date and time types in:
+// first the timestamp types, with and without fractional seconds and with
+// the three zone spellings it uses, then time and timetz, which carry no
+// date. The zone of a timetz runs to minutes or, historically, to seconds,
+// which is why lib/pq grows its own layout the same way. A value with no
+// zone is UTC, as lib/pq reads it, and a time with no date lands on the
+// zero date, as lib/pq's mustParse leaves it.
 var pgTimeLayouts = []string{
 	"2006-01-02 15:04:05.999999999-07:00",
 	"2006-01-02 15:04:05.999999999-07",
 	"2006-01-02 15:04:05.999999999Z07:00",
 	"2006-01-02 15:04:05.999999999",
+	"15:04:05.999999999-07:00:00",
+	"15:04:05.999999999-07:00",
+	"15:04:05.999999999-07",
+	"15:04:05.999999999",
 }
 
 func parsePgTime(s string) any {
-	for _, layout := range pgTimeLayouts {
-		if t, err := time.Parse(layout, s); err == nil {
-			return t
+	if t, ok := parsePgTimeLayouts(s); ok {
+		return t
+	}
+	// Postgres prints the end of a day in a time or timetz column as
+	// 24:00:00, which time.Parse rejects. lib/pq reads it as the next
+	// midnight: it parses the value with 00:00:00 in place of the 24:00
+	// and adds a day. Hour 24 is valid in no other Postgres time, so
+	// replacing the hour alone matches that for every value a server can
+	// print.
+	if rest, ok := strings.CutPrefix(s, "24:"); ok {
+		if t, ok := parsePgTimeLayouts("00:" + rest); ok {
+			return t.Add(24 * time.Hour)
 		}
 	}
 	return s
+}
+
+func parsePgTimeLayouts(s string) (time.Time, bool) {
+	for _, layout := range pgTimeLayouts {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
 }
 
 // tupleValues decodes a tuple into values by column name, using the
