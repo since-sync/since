@@ -1,0 +1,14 @@
+.git
+.github
+docs
+dev
+*.db
+*.db-wal
+*.db-shm
+*.lock
+since
+dist
+go.work
+go.work.sum
+.env
+*.local.json

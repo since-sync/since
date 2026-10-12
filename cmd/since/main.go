@@ -98,6 +98,17 @@ func run(cfg *config.Config, db *config.Database, listen string) error {
 	if db.Type != config.Postgres {
 		return fmt.Errorf("serve supports postgres today; %s is catalog-only", db.Type)
 	}
+
+	// The journal is guarded before anything connects: a server waiting
+	// for another to release it (a rolling update) holds no database
+	// connections and serves nothing, so it is not ready until it owns
+	// the journal.
+	guard, err := journal.Prepare(ctx, cfg.Journal.Path, journal.GuardOptions{Log: log})
+	if err != nil {
+		return fmt.Errorf("journal: %w", err)
+	}
+	defer guard.Release()
+
 	cat, err := postgres.Open(ctx, db, cfg)
 	if err != nil {
 		return err

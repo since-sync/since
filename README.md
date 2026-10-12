@@ -76,6 +76,8 @@ since serve --config since.json --listen :8080
 
 Requires Go 1.24 or later. The SQLite journal currently uses a cgo driver; the switch to a pure-Go driver for a fully static binary is tracked in the roadmap.
 
+To run it in Docker, Compose, Kubernetes, or under systemd, see [docs/deployment.md](docs/deployment.md). The journal needs persistent local or block storage; the server checks this on start.
+
 For local development, `docker compose up -d --wait` starts PostgreSQL (logical WAL, test schema and seed rows loaded) and MongoDB (single-node replica set), and `make test-integration` runs the connector tests against them.
 
 ## Contributing

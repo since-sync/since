@@ -1,0 +1,139 @@
+# Deployment
+
+Since is one process with one journal file. The database connection comes from the environment ([configuration.md](configuration.md#database-connection-environment)), the behavior from the config file, and the journal is the only state the server keeps.
+
+## The journal
+
+The journal records which rows changed, never what they contain: table, primary key, operation, scope values, and the row's version hash. Push relies on it to tell a new row from one the server deleted, so it is guarded before the server starts:
+
+| Check | What happens |
+| --- | --- |
+| Permissions | The file is created `0600` in a `0700` directory. A journal that group or others can read is refused, with the `chmod` that fixes it. |
+| Integrity | SQLite's `quick_check` runs on start. A damaged journal is moved aside as `since.db.corrupt-<time>` for inspection and a fresh one starts. |
+| One writer | The server takes an exclusive lock on the journal directory and holds it while it runs. A second server pointed at the same journal waits, serving nothing and opening no database connections, until the first stops. |
+| Network filesystems | NFS, SMB, CIFS, and cluster filesystems are refused: SQLite's locking is not reliable there and corruption is silent. Use local or block storage. |
+| Containers | When the server runs in a container and the journal is on the container's own filesystem, it logs a warning on every start naming the volume to mount. |
+
+**Losing the journal is safe and costs a re-sync.** A new or replaced journal starts a new epoch. Every client cursor belongs to the old one, so the next pull or push returns `409 cursor-too-old` and the client bootstraps before anything else. No deleted row comes back, no change is skipped. What it costs is every device downloading its whole scope again, which is why the journal belongs on storage that survives a redeploy.
+
+**Do not back it up, and never restore it.** A restored journal is older than the replication slot it was paired with. The server notices that on start (the slot's position is ahead of the journal's) and starts a new epoch anyway, so a restore buys nothing over losing the file. Back up the config and the secrets; let the journal be recreated.
+
+## Docker
+
+The image runs as an unprivileged user (uid 65532) and keeps the journal in `/var/lib/since`, which is a declared volume. No image is published yet; build it from the repository:
+
+```sh
+docker build -t since --build-arg VERSION=$(git describe --tags --always) .
+```
+
+Then run it with a named volume on the journal directory:
+
+```sh
+docker volume create since-data
+docker run -d --name since \
+  -v since-data:/var/lib/since \
+  -v "$PWD/since.json:/etc/since/since.json:ro" \
+  -e SYNC_DB_TYPE=postgres -e SYNC_DB_HOST=db.internal -e SYNC_DB_NAME=app \
+  -e SYNC_DB_USER=since -e SYNC_DB_PASSWORD="$SINCE_DB_PASSWORD" \
+  -p 8080:8080 \
+  since
+```
+
+Leave `journal.path` unset in the config (it defaults to `since.db`, relative to `/var/lib/since`) or give it an absolute path inside the volume.
+
+A named volume gets the right owner automatically. A bind mount (`-v /srv/since:/var/lib/since`) needs the host directory owned by uid 65532 with mode `0700`: `sudo install -d -m 0700 -o 65532 -g 65532 /srv/since`.
+
+Docker Desktop on macOS and Windows serves bind mounts through a file-sharing layer; use a named volume there.
+
+### Compose
+
+```yaml
+services:
+  since:
+    image: since
+    restart: unless-stopped
+    ports: ["8080:8080"]
+    environment:
+      SYNC_DB_TYPE: postgres
+      SYNC_DB_HOST: db.internal
+      SYNC_DB_NAME: app
+      SYNC_DB_USER: since
+      SYNC_DB_PASSWORD: ${SINCE_DB_PASSWORD}
+    volumes:
+      - since-data:/var/lib/since
+      - ./since.json:/etc/since/since.json:ro
+    stop_grace_period: 30s
+
+volumes:
+  since-data:
+```
+
+## Kubernetes
+
+One replica with a persistent volume. A StatefulSet is the natural fit:
+
+```yaml
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: since
+spec:
+  replicas: 1
+  serviceName: since
+  selector:
+    matchLabels: { app: since }
+  template:
+    metadata:
+      labels: { app: since }
+    spec:
+      securityContext:
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: since
+          image: since   # your registry's copy of the built image
+          ports: [{ containerPort: 8080 }]
+          envFrom:
+            - secretRef: { name: since-db }
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/since }
+            - { name: config, mountPath: /etc/since, readOnly: true }
+          readinessProbe:
+            httpGet: { path: /healthz, port: 8080 }
+          livenessProbe:
+            httpGet: { path: /healthz, port: 8080 }
+            initialDelaySeconds: 30
+      volumes:
+        - name: config
+          configMap: { name: since-config }
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: { requests: { storage: 1Gi } }
+```
+
+- **Storage class:** block storage (EBS, Persistent Disk, Azure Disk). Not EFS, Filestore, or Azure Files; those are network filesystems and the server refuses them.
+- **Size:** the journal grows with change rate times retention, never with table size. 1 GiB holds tens of millions of entries.
+- **More replicas do not help yet.** One journal has one writer. A second pod on the same volume waits; a second pod with its own volume would be a second server with its own epoch. Horizontal scaling (a shared journal in Postgres and one elected feed consumer) is on the roadmap.
+- **Rolling updates** work with a Deployment too, as long as the volume can attach to the new pod: the new pod waits for the lock, is not ready while it waits, and takes over when the old pod stops. With `ReadWriteOnce` volumes on most clouds, use `strategy: Recreate` on a Deployment, or the StatefulSet above.
+
+## Without containers
+
+Run the binary under a service manager as a dedicated user, with the journal under that user's state directory:
+
+```ini
+# /etc/systemd/system/since.service
+[Service]
+User=since
+StateDirectory=since
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/since
+EnvironmentFile=/etc/since/env
+ExecStart=/usr/local/bin/since serve --config /etc/since/since.json
+Restart=on-failure
+```
+
+`StateDirectory` creates `/var/lib/since` owned by the service user with the right mode on first start.

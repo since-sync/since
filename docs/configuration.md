@@ -168,6 +168,7 @@ Column rules apply under every strategy. `onDelete` is `delete-wins` (default: a
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `retentionHours` | positive integer | `72` | How long journal entries are kept. Must exceed the longest bootstrap; a client whose cursor falls off retention bootstraps again. |
+| `path` | file path | `since.db` | Where the journal lives, relative to the working directory. Use local or block storage that survives a redeploy; network filesystems are refused. The file is created `0600` and a journal others can read is refused. See [deployment.md](deployment.md#the-journal). |
 
 ### `feed`
 
