@@ -231,3 +231,32 @@ func TestFeedDroppedSlotRotatesEpoch(t *testing.T) {
 	// failure signal as the immediate check it replaces.
 	f.waitFor(func() bool { after, _ := store.Epoch(ctx); return after != before })
 }
+
+// nextBackoff is a pure function, so this test needs no database: it does
+// not call testDB and so never skips for SINCE_TEST_PG.
+func TestNextBackoff(t *testing.T) {
+	const min, max = time.Second, 30 * time.Second
+	cases := []struct {
+		name     string
+		streamed bool
+		current  time.Duration
+		min, max time.Duration
+		want     time.Duration
+	}{
+		{name: "streamed resets to min", streamed: true, current: 16 * time.Second, min: min, max: max, want: min},
+		{name: "streamed resets to min even already there", streamed: true, current: min, min: min, max: max, want: min},
+		{name: "not streamed doubles", streamed: false, current: 2 * time.Second, min: min, max: max, want: 4 * time.Second},
+		{name: "not streamed doubles from min", streamed: false, current: min, min: min, max: max, want: 2 * time.Second},
+		{name: "not streamed clamps at max", streamed: false, current: 20 * time.Second, min: min, max: max, want: max},
+		{name: "not streamed already at max stays at max", streamed: false, current: max, min: min, max: max, want: max},
+		{name: "min equals max stays, not streamed", streamed: false, current: 5 * time.Second, min: 5 * time.Second, max: 5 * time.Second, want: 5 * time.Second},
+		{name: "min equals max stays, streamed", streamed: true, current: 5 * time.Second, min: 5 * time.Second, max: 5 * time.Second, want: 5 * time.Second},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := nextBackoff(c.streamed, c.current, c.min, c.max); got != c.want {
+				t.Errorf("nextBackoff(%v, %v, %v, %v) = %v, want %v", c.streamed, c.current, c.min, c.max, got, c.want)
+			}
+		})
+	}
+}

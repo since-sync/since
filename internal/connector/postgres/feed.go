@@ -83,18 +83,30 @@ func (f *Feed) Run(ctx context.Context) error {
 		// session that never got that far (it stalled or failed while
 		// still connecting) does not reset the delay, however long it
 		// took to fail.
-		if streamed {
-			backoff = f.MinBackoff
-		}
+		backoff = nextBackoff(streamed, backoff, f.MinBackoff, f.MaxBackoff)
 		f.log.Error("feed disconnected; reconnecting", "err", redact(err), "in", backoff)
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-time.After(backoff):
 		}
-		backoff = min(backoff*2, f.MaxBackoff)
 		first = false
 	}
+}
+
+// nextBackoff is the reconnect backoff policy: reset to min after a
+// session that streamed, otherwise double the current delay, capped at
+// max. It takes no state beyond its arguments, so it is tested without a
+// database.
+func nextBackoff(streamed bool, current, min, max time.Duration) time.Duration {
+	if streamed {
+		return min
+	}
+	d := current * 2
+	if d > max {
+		d = max
+	}
+	return d
 }
 
 // session connects once and streams until it fails or ctx ends. streamed
