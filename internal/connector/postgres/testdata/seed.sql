@@ -15,3 +15,10 @@ INSERT INTO training_records (id, employee_id, course, score, comment, taken_at)
  ('00000000-0000-0000-0000-000000000004',4,'MSHA Part 46',99,NULL,'2026-02-02T08:00:00Z')
 ON CONFLICT DO NOTHING;
 INSERT INTO shift_types VALUES (1,42,'Day'),(2,42,'Night'),(3,43,'Swing') ON CONFLICT DO NOTHING;
+INSERT INTO assets (id, team, name, weight, tags, created, blob, flag) VALUES
+ (1,'{"_id":"t1","name":"Team One"}','Drill',12.5,'["a","b"]','2026-03-01T10:00:00Z','\xDEADBEEF',true),
+ (2,'{"_id":"t1"}','Saw',NULL,NULL,NULL,NULL,false),
+ (3,'{"_id":"t2","name":"Team Two"}','Lift',100,'{"k":1}','2026-03-02T11:30:00.123456Z','\x00',true),
+ (4,NULL,'Orphan',1,NULL,NULL,NULL,false),
+ (5,'{"name":"no id"}','Nameless',2,NULL,NULL,NULL,false)
+ON CONFLICT DO NOTHING;

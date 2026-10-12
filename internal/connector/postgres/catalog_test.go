@@ -48,7 +48,8 @@ const good = `{
                    "conflict": { "fields": { "notes": "append" } } },
     "training_records": { "scopeFk": { "employee_id": "employees" },
                           "conflict": { "fields": { "score": "max", "taken_at": "max" } } },
-    "shift_types": { "scopes": { "tenant_id": true }, "writable": false }
+    "shift_types": { "scopes": { "tenant_id": true }, "writable": false },
+    "assets": { "scopes": { "team._id": true } }
   }
 }`
 
@@ -92,6 +93,25 @@ func TestCatalogAgainstPostgres(t *testing.T) {
 	if strings.Contains(joined, `"employees"`) {
 		t.Errorf("employees has a composite scope index and should not warn:\n%s", joined)
 	}
+
+	as, _ := cat.Table("assets")
+	if as.Columns["team"].Kind != config.KindJSON {
+		t.Errorf("assets.team kind = %v", as.Columns["team"].Kind)
+	}
+	found := false
+	for _, idx := range as.Indexes {
+		if len(idx) == 1 && idx[0] == "team._id" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("expression index not recognized: %v", as.Indexes)
+	}
+	for _, w := range warnings {
+		if w.Table == "assets" {
+			t.Errorf("assets should not warn about indexes: %v", w)
+		}
+	}
 }
 
 func TestCatalogFailuresAgainstPostgres(t *testing.T) {
@@ -100,7 +120,7 @@ func TestCatalogFailuresAgainstPostgres(t *testing.T) {
   "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
   "tables": {
     "sites": { "scopes": { "tenant_id": true } },
-    "employees": { "scopes": { "tenant_id": true, "site_id": true }, "exclude": ["pasword_hash"],
+    "employees": { "scopes": { "tenant_id": true, "site_id": true, "notes._id": true }, "exclude": ["pasword_hash"],
                    "conflict": { "fields": { "hired_on": "append" } } },
     "training_records": { "scopeFk": { "employee_id": "sites" } },
     "audit_log": { "scopes": { "who": true } },
@@ -122,6 +142,7 @@ func TestCatalogFailuresAgainstPostgres(t *testing.T) {
 		`tables.employees.conflict.fields.hired_on: "append" applies to string columns; this column is date`,
 		"tables.ghost: table does not exist",
 		`tables.training_records.scopeFk.employee_id: foreign key points at "employees", not "sites"`,
+		`tables.employees.scopes.notes._id: column "notes" is text, not json or jsonb; a path needs a json column`,
 	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("missing %q in:\n%v", want, err)

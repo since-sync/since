@@ -131,8 +131,17 @@ func (c *Config) ValidateCatalog(cat Catalog, dialect IndexDialect) ([]Warning, 
 			return ok
 		}
 		for _, col := range t.ScopeColumns() {
-			if !exists(col) {
-				v.addf("%s.scopes.%s: column does not exist", p, col)
+			base, _, isPath := SplitScope(col)
+			if !exists(base) {
+				if isPath {
+					v.addf("%s.scopes.%s: column %q does not exist", p, col, base)
+				} else {
+					v.addf("%s.scopes.%s: column does not exist", p, col)
+				}
+				continue
+			}
+			if isPath && known && info.Columns[base].Kind != KindJSON {
+				v.addf("%s.scopes.%s: column %q is %s, not json or jsonb; a path needs a json column", p, col, base, info.Columns[base].Type)
 			}
 		}
 		for _, col := range t.Exclude {
@@ -228,7 +237,7 @@ func findFK(info TableInfo, col string) (ForeignKey, bool) {
 
 func allExist(info TableInfo, cols []string) bool {
 	for _, c := range cols {
-		if _, ok := info.Columns[c]; !ok {
+		if _, ok := info.Columns[ScopeBase(c)]; !ok {
 			return false
 		}
 	}

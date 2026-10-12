@@ -91,9 +91,33 @@ ALTER TABLE ONLY public.training_records
 
 CREATE PUBLICATION since_pub FOR ALL TABLES WITH (publish = 'insert, update, delete, truncate');
 
+CREATE TABLE public.assets (
+    id integer NOT NULL,
+    team jsonb,
+    name text,
+    weight double precision,
+    tags jsonb,
+    created timestamp with time zone,
+    blob bytea,
+    flag boolean DEFAULT false
+);
+
+ALTER TABLE ONLY public.assets
+    ADD CONSTRAINT assets_pkey PRIMARY KEY (id);
+
+CREATE INDEX assets_team_id ON public.assets USING btree ((team ->> '_id'));
+
+-- The feed stamps deletes and detects scope moves from the old tuple.
+ALTER TABLE public.audit_log REPLICA IDENTITY FULL;
+ALTER TABLE public.employees REPLICA IDENTITY FULL;
+ALTER TABLE public.shift_types REPLICA IDENTITY FULL;
+ALTER TABLE public.sites REPLICA IDENTITY FULL;
+ALTER TABLE public.tenants REPLICA IDENTITY FULL;
+ALTER TABLE public.training_records REPLICA IDENTITY FULL;
+ALTER TABLE public.assets REPLICA IDENTITY FULL;
 
 -- Roles and grants used by the tests. Run as a superuser.
 CREATE ROLE since_ro LOGIN PASSWORD 'x';
 CREATE ROLE since_rw LOGIN PASSWORD 'x' REPLICATION;
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO since_ro, since_rw;
-GRANT INSERT, UPDATE, DELETE ON employees, training_records TO since_rw;
+GRANT INSERT, UPDATE, DELETE ON employees, training_records, assets TO since_rw;

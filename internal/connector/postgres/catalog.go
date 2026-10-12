@@ -152,14 +152,15 @@ func (c *Catalog) ChangeFeed() error {
 }
 
 // IndexStatement renders CREATE INDEX in Postgres syntax, CONCURRENTLY so
-// it can be pasted against a live database.
+// it can be pasted against a live database. A path scope becomes an
+// expression column.
 func IndexStatement(table string, cols []string) string {
-	quoted := make([]string, len(cols))
+	exprs := make([]string, len(cols))
 	for i, col := range cols {
-		quoted[i] = pq.QuoteIdentifier(col)
+		exprs[i] = indexExpr(col)
 	}
-	name := table + "_" + strings.Join(cols, "_") + "_idx"
-	return fmt.Sprintf("CREATE INDEX CONCURRENTLY %s ON %s (%s);", pq.QuoteIdentifier(name), pq.QuoteIdentifier(table), strings.Join(quoted, ", "))
+	name := table + "_" + strings.ReplaceAll(strings.Join(cols, "_"), ".", "_") + "_idx"
+	return fmt.Sprintf("CREATE INDEX CONCURRENTLY %s ON %s (%s);", pq.QuoteIdentifier(name), pq.QuoteIdentifier(table), strings.Join(exprs, ", "))
 }
 
 func (c *Catalog) load(ctx context.Context, names []string) error {
@@ -236,10 +237,13 @@ func (c *Catalog) loadTable(ctx context.Context, name string) (config.TableInfo,
 	}
 	rows.Close()
 
-	// Indexes, as ordered column lists. Expression indexes contribute an
-	// empty name for that position and are skipped by the prefix check.
+	// Indexes, as ordered column lists. An expression position is rendered
+	// by pg_get_indexdef and recognized when it is a jsonb path; any other
+	// expression keeps its SQL text and matches nothing.
 	rows, err = c.db.QueryContext(ctx, `
-	    SELECT ARRAY(SELECT COALESCE(a.attname, '') FROM unnest(i.indkey) WITH ORDINALITY k(attnum, ord)
+	    SELECT ARRAY(SELECT CASE WHEN k.attnum = 0 THEN pg_get_indexdef(i.indexrelid, k.ord::int, true)
+	                             ELSE a.attname END
+	                 FROM unnest(i.indkey) WITH ORDINALITY k(attnum, ord)
 	                 LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum ORDER BY k.ord)
 	    FROM pg_index i WHERE i.indrelid = $1 AND i.indisvalid`, oid)
 	if err != nil {
@@ -250,6 +254,9 @@ func (c *Catalog) loadTable(ctx context.Context, name string) (config.TableInfo,
 		if err := rows.Scan(pq.Array(&cols)); err != nil {
 			rows.Close()
 			return info, false, err
+		}
+		for j := range cols {
+			cols[j] = indexColumnName(cols[j])
 		}
 		info.Indexes = append(info.Indexes, cols)
 	}
