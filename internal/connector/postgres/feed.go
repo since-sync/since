@@ -1,0 +1,272 @@
+package postgres
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"github.com/jackc/pglogrepl"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgproto3"
+	"github.com/lib/pq"
+
+	"github.com/since-sync/since/internal/config"
+	"github.com/since-sync/since/internal/journal"
+)
+
+// connectorName keys the feed's position in the journal.
+const connectorName = "postgres"
+
+// Feed consumes logical replication into the journal. It owns one
+// replication slot, appends each transaction's entries together with the
+// LSN reached, and acknowledges that LSN to Postgres only after the
+// journal has committed it, so a restart resumes exactly.
+type Feed struct {
+	cat    *Catalog
+	cfg    *config.Config
+	db     *config.Database
+	reader *Reader
+	store  journal.Store
+	log    *slog.Logger
+	// MinBackoff and MaxBackoff bound the reconnect delay. Defaults 1s, 30s.
+	MinBackoff, MaxBackoff time.Duration
+	// StatusInterval is how often a standby status is sent unprompted.
+	// Default 10s.
+	StatusInterval time.Duration
+}
+
+// NewFeed builds a Feed over an open catalog and reader.
+func NewFeed(cat *Catalog, cfg *config.Config, db *config.Database, reader *Reader, store journal.Store, log *slog.Logger) *Feed {
+	if log == nil {
+		log = slog.Default()
+	}
+	return &Feed{cat: cat, cfg: cfg, db: db, reader: reader, store: store, log: log,
+		MinBackoff: time.Second, MaxBackoff: 30 * time.Second, StatusInterval: 10 * time.Second}
+}
+
+// fatalError wraps a condition the feed must not retry: a journal write
+// failure, or a slot or publication problem on the first connection.
+type fatalError struct{ err error }
+
+func (e *fatalError) Error() string { return e.err.Error() }
+func (e *fatalError) Unwrap() error { return e.err }
+
+// setupError marks slot and publication problems; fatal on the first
+// connection, retried afterwards.
+type setupError struct{ err error }
+
+func (e *setupError) Error() string { return e.err.Error() }
+func (e *setupError) Unwrap() error { return e.err }
+
+// Run streams until ctx ends. It returns nil on cancellation, and an error
+// only for conditions that cannot be retried. Connection loss reconnects
+// with backoff; the HTTP server keeps serving from the journal meanwhile.
+func (f *Feed) Run(ctx context.Context) error {
+	first := true
+	backoff := f.MinBackoff
+	for {
+		err := f.session(ctx, first)
+		if ctx.Err() != nil {
+			return nil
+		}
+		var fatal *fatalError
+		var setup *setupError
+		if errors.As(err, &fatal) || (first && errors.As(err, &setup)) {
+			return err
+		}
+		f.log.Error("feed disconnected; reconnecting", "err", redact(err), "in", backoff)
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(backoff):
+		}
+		backoff = min(backoff*2, f.MaxBackoff)
+		first = false
+	}
+}
+
+func (f *Feed) session(ctx context.Context, first bool) error {
+	conn, err := pgconn.Connect(ctx, DSN(f.db)+"&replication=database")
+	if err != nil {
+		return redact(err)
+	}
+	defer conn.Close(context.Background())
+
+	start, err := f.startPosition(ctx, conn)
+	if err != nil {
+		return err
+	}
+	slot, pub := f.cfg.Feed.Slot, f.cfg.Feed.Publication
+	err = pglogrepl.StartReplication(ctx, conn, slot, start, pglogrepl.StartReplicationOptions{
+		PluginArgs: []string{"proto_version '1'", "publication_names " + pq.QuoteLiteral(pub)},
+	})
+	if err != nil {
+		return &setupError{fmt.Errorf("start replication on slot %q: %w", slot, redact(err))}
+	}
+	// Persist the start so a fresh journal records where it began and so
+	// callers can tell the feed is live.
+	if _, err := f.store.Append(ctx, nil, journal.Position{Connector: connectorName, Pos: start.String()}); err != nil {
+		return &fatalError{fmt.Errorf("journal: %w", err)}
+	}
+	f.log.Info("feed streaming", "slot", slot, "publication", pub, "from", start.String())
+
+	m := newMapper(f.cfg, f.cat.schema, f.cat.tables, f.reader, f.log)
+	acked := start
+	ack := func(reply bool) error {
+		return pglogrepl.SendStandbyStatusUpdate(ctx, conn, pglogrepl.StandbyStatusUpdate{
+			WALWritePosition: acked, WALFlushPosition: acked, WALApplyPosition: acked, ReplyRequested: reply})
+	}
+	nextStatus := time.Now().Add(f.StatusInterval)
+	for {
+		if !time.Now().Before(nextStatus) {
+			if err := ack(false); err != nil {
+				return err
+			}
+			nextStatus = time.Now().Add(f.StatusInterval)
+		}
+		rctx, cancel := context.WithDeadline(ctx, nextStatus)
+		raw, err := conn.ReceiveMessage(rctx)
+		cancel()
+		if err != nil {
+			if pgconn.Timeout(err) && ctx.Err() == nil {
+				continue
+			}
+			return err
+		}
+		switch msg := raw.(type) {
+		case *pgproto3.ErrorResponse:
+			return fmt.Errorf("replication error %s: %s", msg.Code, msg.Message)
+		case *pgproto3.CopyData:
+			if len(msg.Data) == 0 {
+				continue
+			}
+			switch msg.Data[0] {
+			case pglogrepl.PrimaryKeepaliveMessageByteID:
+				pk, err := pglogrepl.ParsePrimaryKeepaliveMessage(msg.Data[1:])
+				if err != nil {
+					return err
+				}
+				if pos, act := m.keepalive(pk.ServerWALEnd); act == actAdvance && pos > acked {
+					if _, err := f.store.Append(ctx, nil, journal.Position{Connector: connectorName, Pos: pos.String()}); err != nil {
+						return &fatalError{fmt.Errorf("journal: %w", err)}
+					}
+					acked = pos
+				}
+				if pk.ReplyRequested {
+					if err := ack(false); err != nil {
+						return err
+					}
+				}
+			case pglogrepl.XLogDataByteID:
+				xld, err := pglogrepl.ParseXLogData(msg.Data[1:])
+				if err != nil {
+					return err
+				}
+				lm, err := pglogrepl.Parse(xld.WALData)
+				if err != nil {
+					return fmt.Errorf("pgoutput: %w", err)
+				}
+				entries, pos, act, err := m.handle(ctx, lm)
+				if err != nil {
+					return err
+				}
+				switch act {
+				case actCommit:
+					if _, err := f.store.Append(ctx, entries, journal.Position{Connector: connectorName, Pos: pos.String()}); err != nil {
+						return &fatalError{fmt.Errorf("journal: %w", err)}
+					}
+					acked = pos
+					if err := ack(false); err != nil {
+						return err
+					}
+				case actRotate:
+					epoch, err := f.store.RotateEpoch(ctx)
+					if err != nil {
+						return &fatalError{fmt.Errorf("journal: %w", err)}
+					}
+					f.log.Warn("journal epoch rotated after truncate", "epoch", epoch)
+				}
+			}
+		}
+	}
+}
+
+// startPosition decides where to start from the persisted position and
+// the slot's state, creating the slot and rotating the epoch as the spec's
+// four cases require.
+func (f *Feed) startPosition(ctx context.Context, conn *pgconn.PgConn) (pglogrepl.LSN, error) {
+	slot := f.cfg.Feed.Slot
+	pos, havePos, err := f.store.Position(ctx, connectorName)
+	if err != nil {
+		return 0, &fatalError{err}
+	}
+	slotLSN, haveSlot, err := slotState(ctx, conn, slot)
+	if err != nil {
+		return 0, err
+	}
+	create := func() (pglogrepl.LSN, error) {
+		res, err := pglogrepl.CreateReplicationSlot(ctx, conn, slot, "pgoutput", pglogrepl.CreateReplicationSlotOptions{Mode: pglogrepl.LogicalReplication})
+		if err != nil {
+			return 0, &setupError{fmt.Errorf("create replication slot %q: %w", slot, redact(err))}
+		}
+		lsn, err := pglogrepl.ParseLSN(res.ConsistentPoint)
+		if err != nil {
+			return 0, err
+		}
+		f.log.Info("created replication slot", "slot", slot, "at", res.ConsistentPoint)
+		return lsn, nil
+	}
+	rotate := func(why string) error {
+		epoch, err := f.store.RotateEpoch(ctx)
+		if err != nil {
+			return &fatalError{err}
+		}
+		f.log.Error("feed cannot resume exactly; journal epoch rotated, every client will bootstrap", "why", why, "epoch", epoch)
+		return nil
+	}
+	switch {
+	case !haveSlot && !havePos:
+		return create()
+	case haveSlot && havePos:
+		start, err := pglogrepl.ParseLSN(pos.Pos)
+		if err != nil {
+			return 0, &fatalError{fmt.Errorf("persisted position %q: %w", pos.Pos, err)}
+		}
+		if start < slotLSN {
+			if err := rotate("the slot advanced past the journal's position"); err != nil {
+				return 0, err
+			}
+			return slotLSN, nil
+		}
+		return start, nil
+	case haveSlot && !havePos:
+		if err := rotate("the journal is new but the slot already exists"); err != nil {
+			return 0, err
+		}
+		return slotLSN, nil
+	default: // !haveSlot && havePos
+		if err := rotate("the replication slot was dropped; changes since " + pos.Pos + " are lost"); err != nil {
+			return 0, err
+		}
+		return create()
+	}
+}
+
+// slotState reads the slot's confirmed flush LSN over the replication
+// connection, which accepts simple queries.
+func slotState(ctx context.Context, conn *pgconn.PgConn, slot string) (pglogrepl.LSN, bool, error) {
+	results, err := conn.Exec(ctx, "SELECT confirmed_flush_lsn FROM pg_replication_slots WHERE slot_name = "+pq.QuoteLiteral(slot)).ReadAll()
+	if err != nil {
+		return 0, false, redact(err)
+	}
+	if len(results) == 0 || len(results[0].Rows) == 0 {
+		return 0, false, nil
+	}
+	lsn, err := pglogrepl.ParseLSN(string(results[0].Rows[0][0]))
+	if err != nil {
+		return 0, false, err
+	}
+	return lsn, true, nil
+}

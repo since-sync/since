@@ -1,0 +1,233 @@
+package postgres
+
+import (
+	"context"
+	"fmt"
+	"math/rand"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/since-sync/since/internal/config"
+	"github.com/since-sync/since/internal/journal"
+)
+
+// feedRun owns one feed goroutine against a unique slot that is dropped
+// when the test ends.
+type feedRun struct {
+	t      *testing.T
+	cat    *Catalog
+	cfg    *config.Config
+	dbc    *config.Database
+	reader *Reader
+	slot   string
+	cancel context.CancelFunc
+	done   chan error
+}
+
+func newFeedRun(t *testing.T) *feedRun {
+	t.Helper()
+	slot := fmt.Sprintf("since_test_%d", rand.Int63())
+	src := strings.Replace(pushCfg, `"mode": "pull-push",`, fmt.Sprintf(`"mode": "pull-push", "feed": { "slot": %q },`, slot), 1)
+	cfg := testConfig(t, src)
+	dbc := testDB(t)
+	cat, err := Open(context.Background(), dbc, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cat.Close() })
+	f := &feedRun{t: t, cat: cat, cfg: cfg, dbc: dbc, reader: NewReader(cat, cfg), slot: slot}
+	t.Cleanup(func() {
+		f.stop()
+		for i := 0; i < 20; i++ {
+			if _, err := cat.db.Exec(`SELECT pg_drop_replication_slot($1)`, slot); err == nil || strings.Contains(err.Error(), "does not exist") {
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		t.Logf("slot %s was not dropped", slot)
+	})
+	return f
+}
+
+func (f *feedRun) start(store journal.Store) {
+	f.t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	f.cancel = cancel
+	f.done = make(chan error, 1)
+	feed := NewFeed(f.cat, f.cfg, f.dbc, f.reader, store, nil)
+	feed.StatusInterval = time.Second
+	go func() { f.done <- feed.Run(ctx) }()
+	// Stop this run before its journal store closes: start() always runs
+	// after the test's openStore(t), so this cleanup, being registered
+	// later, fires before the store's Close in t's LIFO cleanup order.
+	// Without it a change still in flight when the test ends can hit the
+	// store after it is closed.
+	f.t.Cleanup(func() { f.stop() })
+	// Live when the start position is persisted.
+	f.waitFor(func() bool { _, ok, _ := store.Position(ctx, connectorName); return ok })
+}
+
+func (f *feedRun) stop() {
+	if f.cancel == nil {
+		return
+	}
+	f.cancel()
+	select {
+	case err := <-f.done:
+		if err != nil {
+			f.t.Errorf("feed returned %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		f.t.Error("feed did not stop")
+	}
+	f.cancel = nil
+}
+
+func (f *feedRun) waitFor(cond func() bool) {
+	f.t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	f.t.Fatal("condition not met in time")
+}
+
+func (f *feedRun) waitHead(store journal.Store, n uint64) {
+	f.t.Helper()
+	f.waitFor(func() bool { h, _ := store.Head(context.Background()); return h >= n })
+}
+
+func (f *feedRun) exec(q string, args ...any) {
+	f.t.Helper()
+	if _, err := f.cat.db.Exec(q, args...); err != nil {
+		f.t.Fatalf("%s: %v", q, err)
+	}
+}
+
+func openStore(t *testing.T) *journal.SQLite {
+	t.Helper()
+	s, err := journal.OpenSQLite(filepath.Join(t.TempDir(), "j.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+
+func TestFeedDeliversChanges(t *testing.T) {
+	f := newFeedRun(t)
+	store := openStore(t)
+	f.start(store)
+	ctx := context.Background()
+	defer f.exec(`DELETE FROM assets WHERE id = 900`)
+
+	f.exec(`INSERT INTO assets (id, team, name) VALUES (900, '{"_id":"t1"}', 'Pump')`)
+	f.waitHead(store, 1)
+	rows, _ := f.reader.Fetch(ctx, "assets", []string{"900"})
+	entries, _ := store.Since(ctx, "assets", "900", 0)
+	if len(entries) != 1 || entries[0].Op != journal.Insert || entries[0].Scopes[0] != "team._id:t1" || entries[0].Version != rows[0].Version {
+		t.Fatalf("insert entry = %+v (reader version %s)", entries, rows[0].Version)
+	}
+
+	f.exec(`UPDATE assets SET name = 'Pump 2' WHERE id = 900`)
+	f.exec(`UPDATE employees SET title = title WHERE id = 1`)
+	f.exec(`DELETE FROM assets WHERE id = 900`)
+	f.waitHead(store, 4)
+	entries, _ = store.Since(ctx, "assets", "900", 0)
+	ops := []string{}
+	for _, e := range entries {
+		ops = append(ops, string(e.Op))
+	}
+	if strings.Join(ops, ",") != "insert,update,delete" || entries[2].Version != "" {
+		t.Errorf("asset entries = %+v", entries)
+	}
+	emp, _ := store.Since(ctx, "employees", "1", 0)
+	if len(emp) != 1 || strings.Join(emp[0].Scopes, ",") != "site_id:7,tenant_id:42" {
+		t.Errorf("employee entry = %+v", emp)
+	}
+	pos, ok, _ := store.Position(ctx, connectorName)
+	if !ok || !strings.Contains(pos.Pos, "/") || pos.Seq != 4 {
+		t.Errorf("position = %+v", pos)
+	}
+}
+
+func TestFeedScopeMove(t *testing.T) {
+	f := newFeedRun(t)
+	store := openStore(t)
+	f.start(store)
+	ctx := context.Background()
+	f.exec(`UPDATE employees SET site_id = 8 WHERE id = 1`)
+	defer f.exec(`UPDATE employees SET site_id = 7 WHERE id = 1`)
+	f.waitHead(store, 2)
+	entries, _ := store.Since(ctx, "employees", "1", 0)
+	if len(entries) != 2 || entries[0].Op != journal.Delete || strings.Join(entries[0].Scopes, ",") != "site_id:7,tenant_id:42" ||
+		entries[1].Op != journal.Update || strings.Join(entries[1].Scopes, ",") != "site_id:8,tenant_id:42" {
+		t.Errorf("scope move = %+v", entries)
+	}
+}
+
+func TestFeedResumesAfterRestart(t *testing.T) {
+	f := newFeedRun(t)
+	store := openStore(t)
+	ctx := context.Background()
+	defer f.exec(`DELETE FROM assets WHERE id IN (901, 902)`)
+
+	f.start(store)
+	f.exec(`INSERT INTO assets (id, team, name) VALUES (901, '{"_id":"t1"}', 'A')`)
+	f.waitHead(store, 1)
+	epoch, _ := store.Epoch(ctx)
+	f.stop()
+
+	f.exec(`INSERT INTO assets (id, team, name) VALUES (902, '{"_id":"t1"}', 'B')`)
+	f.exec(`UPDATE assets SET name = 'A2' WHERE id = 901`)
+	f.start(store)
+	f.waitHead(store, 3)
+	time.Sleep(500 * time.Millisecond) // give a duplicate time to show up
+	if h, _ := store.Head(ctx); h != 3 {
+		t.Errorf("head = %d, want exactly 3 (no replay)", h)
+	}
+	a, _ := store.Since(ctx, "assets", "901", 0)
+	b, _ := store.Since(ctx, "assets", "902", 0)
+	if len(a) != 2 || a[0].Op != journal.Insert || a[1].Op != journal.Update || len(b) != 1 {
+		t.Errorf("after restart: 901=%+v 902=%+v", a, b)
+	}
+	if e, _ := store.Epoch(ctx); e != epoch {
+		t.Error("an exact resume must not rotate the epoch")
+	}
+}
+
+func TestFeedFreshJournalRotatesEpoch(t *testing.T) {
+	f := newFeedRun(t)
+	first := openStore(t)
+	f.start(first)
+	f.stop()
+
+	second := openStore(t)
+	before, _ := second.Epoch(context.Background())
+	f.start(second)
+	after, _ := second.Epoch(context.Background())
+	if before == after {
+		t.Error("a new journal on an existing slot must rotate the epoch")
+	}
+}
+
+func TestFeedDroppedSlotRotatesEpoch(t *testing.T) {
+	f := newFeedRun(t)
+	store := openStore(t)
+	ctx := context.Background()
+	f.start(store)
+	f.stop()
+	f.waitFor(func() bool { _, err := f.cat.db.Exec(`SELECT pg_drop_replication_slot($1)`, f.slot); return err == nil })
+	before, _ := store.Epoch(ctx)
+	f.start(store)
+	// store.Position is already true from the first run against this same
+	// store, so it cannot signal the second run's progress; wait for the
+	// epoch itself to change instead. A fatal timeout here is as strong a
+	// failure signal as the immediate check it replaces.
+	f.waitFor(func() bool { after, _ := store.Epoch(ctx); return after != before })
+}
