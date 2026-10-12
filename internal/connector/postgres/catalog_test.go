@@ -51,9 +51,9 @@ const good = `{
   "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
   "tables": {
     "employees": { "scopes": { "tenant_id": true, "site_id": true }, "exclude": ["password_hash"],
-                   "conflict": { "fields": { "notes": "append" } } },
+                   "conflictResolution": { "columns": { "notes": "append" } } },
     "training_records": { "scopeFk": { "employee_id": "employees" },
-                          "conflict": { "fields": { "score": "max", "taken_at": "max" } } },
+                          "conflictResolution": { "columns": { "score": "max", "taken_at": "max" } } },
     "shift_types": { "scopes": { "tenant_id": true }, "writable": false },
     "assets": { "scopes": { "team._id": true } }
   }
@@ -127,7 +127,7 @@ func TestCatalogFailuresAgainstPostgres(t *testing.T) {
   "tables": {
     "sites": { "scopes": { "tenant_id": true } },
     "employees": { "scopes": { "tenant_id": true, "site_id": true, "notes._id": true }, "exclude": ["pasword_hash"],
-                   "conflict": { "fields": { "hired_on": "append" } } },
+                   "conflictResolution": { "columns": { "hired_on": "append" } } },
     "training_records": { "scopeFk": { "employee_id": "sites" } },
     "audit_log": { "scopes": { "who": true } },
     "ghost": { "scopes": { "tenant_id": true } }
@@ -145,7 +145,7 @@ func TestCatalogFailuresAgainstPostgres(t *testing.T) {
 	for _, want := range []string{
 		"tables.audit_log: table has no primary key",
 		`tables.employees.exclude: column "pasword_hash" does not exist`,
-		`tables.employees.conflict.fields.hired_on: "append" applies to string columns; this column is date`,
+		`tables.employees.conflictResolution.columns.hired_on: "append" applies to string columns; this column is date`,
 		"tables.ghost: table does not exist",
 		`tables.training_records.scopeFk.employee_id: foreign key points at "employees", not "sites"`,
 		`tables.employees.scopes.notes._id: column "notes" is text, not json or jsonb; a path needs a json column`,

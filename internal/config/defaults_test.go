@@ -16,12 +16,12 @@ const withDefaults = `{
   "defaults": {
     "scopes": { "tenant_id": true, "site_id": true },
     "exclude": ["password_hash", "updated_by"],
-    "conflict": { "default": "client-wins", "onDelete": "update-wins",
-                  "fields": { "notes": "append", "score": "max", "comment": "append" } },
+    "conflictResolution": { "strategy": "client", "onDelete": "update-wins",
+                  "columns": { "notes": "append", "score": "max", "comment": "append" } },
     "writable": false
   },
   "tables": {
-    "employees": { "writable": true, "conflict": { "fields": { "notes": "server-wins" } } },
+    "employees": { "writable": true, "conflictResolution": { "columns": { "notes": "server" } } },
     "training_records": { "scopeFk": { "employee_id": "employees" } }
   }
 }`
@@ -42,10 +42,10 @@ func TestDefaultsInherit(t *testing.T) {
 	if len(emp.Exclude) != 0 {
 		t.Errorf("inherited exclusions must not appear as the table's own list: %v", emp.Exclude)
 	}
-	if emp.Conflict.Default != RuleClientWins || emp.Conflict.OnDelete != UpdateWins {
-		t.Errorf("employees should inherit default and onDelete, got %+v", emp.Conflict)
+	if emp.Resolution.Strategy != StrategyClient || emp.Resolution.OnDelete != UpdateWins {
+		t.Errorf("employees should inherit default and onDelete, got %+v", emp.Resolution)
 	}
-	if r := emp.RuleFor("notes"); r.Rule != RuleServerWins || emp.Inherited("notes") {
+	if r := emp.RuleFor("notes"); r.Rule != RuleServer || emp.Inherited("notes") {
 		t.Errorf("table's own notes rule must win: %+v inherited=%v", r, emp.Inherited("notes"))
 	}
 	if r := emp.RuleFor("score"); r.Rule != RuleMax || !emp.Inherited("score") {
@@ -78,7 +78,7 @@ func TestDefaultsPrunedAgainstCatalog(t *testing.T) {
 	if tr.Excluded("password_hash") || tr.Excluded("updated_by") {
 		t.Error("exclusions for missing columns should be pruned")
 	}
-	if _, has := tr.Conflict.Fields["notes"]; has {
+	if _, has := tr.Resolution.Columns["notes"]; has {
 		t.Error("inherited rule for a missing column should be pruned")
 	}
 	if r := tr.RuleFor("score"); r.Rule != RuleMax {
@@ -86,7 +86,7 @@ func TestDefaultsPrunedAgainstCatalog(t *testing.T) {
 	}
 	// employees has notes and password_hash but no score or comment.
 	emp := cfg.Tables["employees"]
-	if _, has := emp.Conflict.Fields["score"]; has {
+	if _, has := emp.Resolution.Columns["score"]; has {
 		t.Error("employees has no score column; the inherited rule should be pruned")
 	}
 	if !emp.Excluded("password_hash") {
@@ -115,8 +115,8 @@ func TestDefaultsValidation(t *testing.T) {
 		{`{ "scopes": { "tenant_id": false } }`, "defaults.scopes.tenant_id: false is not allowed"},
 		{`{ "scopes": { "tenant_id": true }, "exclude": ["tenant_id"] }`, "defaults.exclude: default scope column \"tenant_id\" cannot be excluded"},
 		{`{ "scopes": { "tenant_id": true }, "exclude": ["a", "a"] }`, "defaults.exclude: \"a\" is listed twice"},
-		{`{ "scopes": { "tenant_id": true }, "conflict": { "default": "whatever" } }`, "defaults.conflict.default: \"whatever\" is not a rule"},
-		{`{ "scopes": { "tenant_id": true }, "conflict": { "fields": { "x": { "max": { "sep": "," } } } } }`, "defaults.conflict.fields.x: sep applies only to \"append\""},
+		{`{ "scopes": { "tenant_id": true }, "conflictResolution": { "strategy": "whatever" } }`, "defaults.conflictResolution.strategy: \"whatever\" is not a strategy"},
+		{`{ "scopes": { "tenant_id": true }, "conflictResolution": { "columns": { "x": { "max": { "sep": "," } } } } }`, "defaults.conflictResolution.columns.x: sep applies only to \"append\""},
 		{`{ "bogus": true }`, `defaults: unknown field "bogus"`},
 		{`{}`, "tables.employees: declare scope columns (scopes) or a one-hop foreign key to a scoped table (scopeFk), or set defaults.scopes"},
 	}
@@ -135,4 +135,29 @@ func TestDefaultsExcludeClashesWithTableScope(t *testing.T) {
   "tables": { "employees": { "scopes": { "tenant_id": true, "site_id": true } } }
 }`
 	wantError(t, src, Resolver{}, `defaults.exclude: "site_id" is a scope column of employees`)
+}
+
+func TestDefaultsStrategyMistakeReportedOnce(t *testing.T) {
+	src := `{
+  "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
+  "defaults": { "scopes": { "tenant_id": true }, "conflictResolution": "newest" },
+  "tables": { "a": {}, "b": {}, "c": {} }
+}`
+	_, err := Parse([]byte(src), Resolver{})
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if n := strings.Count(err.Error(), `"newest" is not a strategy`); n != 1 {
+		t.Errorf("reported %d times, want once under defaults:\n%v", n, err)
+	}
+	if strings.Contains(err.Error(), "tables.a.conflictResolution") {
+		t.Errorf("an inherited mistake must not be blamed on the table:\n%v", err)
+	}
+
+	// latest in defaults without a timestamp: once, under defaults.
+	src = strings.Replace(src, `"newest"`, `"latest"`, 1)
+	_, err = Parse([]byte(src), Resolver{})
+	if err == nil || strings.Count(err.Error(), "required for the latest strategy") != 1 {
+		t.Errorf("missing default timestamp should be reported once: %v", err)
+	}
 }

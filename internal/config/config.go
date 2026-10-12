@@ -19,14 +19,33 @@ const (
 	ModePullPush Mode = "pull-push"
 )
 
-// Rule resolves one field that both the client and the server changed.
+// Strategy decides, for a row that changed since the client saw it, whose
+// values the columns without a rule of their own take.
+type Strategy string
+
+const (
+	// StrategyServer keeps the row as the server has it: the first sync to
+	// land wins. Default, because it never moves data the server already
+	// accepted.
+	StrategyServer Strategy = "server"
+	// StrategyClient takes the push: the last sync to land wins.
+	StrategyClient Strategy = "client"
+	// StrategyLatest compares the timestamp column the table names and
+	// takes whichever side carries the later value. It trusts that column.
+	StrategyLatest Strategy = "latest"
+)
+
+// Strategies lists every valid Strategy.
+var Strategies = []Strategy{StrategyServer, StrategyClient, StrategyLatest}
+
+// Rule resolves one column that both the client and the server changed.
 type Rule string
 
 const (
-	// RuleServerWins keeps the current value and reports the client's. Default.
-	RuleServerWins Rule = "server-wins"
-	// RuleClientWins writes the client's value.
-	RuleClientWins Rule = "client-wins"
+	// RuleServer keeps the current value and reports the client's.
+	RuleServer Rule = "server"
+	// RuleClient writes the client's value.
+	RuleClient Rule = "client"
 	// RuleAppend writes current + separator + client. Strings only.
 	RuleAppend Rule = "append"
 	// RuleMax keeps the greater value. Numbers and timestamps.
@@ -40,7 +59,7 @@ const (
 )
 
 // Rules lists every valid Rule.
-var Rules = []Rule{RuleServerWins, RuleClientWins, RuleAppend, RuleMax, RuleMin, RuleSum, RuleReject}
+var Rules = []Rule{RuleServer, RuleClient, RuleAppend, RuleMax, RuleMin, RuleSum, RuleReject}
 
 // DeleteRule resolves a delete against a row that changed since the client saw it.
 type DeleteRule string
@@ -56,7 +75,7 @@ const (
 const (
 	DefaultMode           = ModePull
 	DefaultScopeClaim     = "scope"
-	DefaultRule           = RuleServerWins
+	DefaultStrategy       = StrategyServer
 	DefaultDeleteRule     = DeleteWins
 	DefaultAppendSep      = "\n"
 	DefaultRetentionHours = 72
@@ -112,13 +131,14 @@ type ScopeCipher struct {
 // Defaults is applied to every table before validation. A table that
 // declares neither scopes nor scopeFk takes the default scopes; exclude is
 // the union, and a default exclusion naming a column the table lacks is
-// skipped; conflict fields merge with the table winning per column; the
-// default rule, onDelete and writable fill in where the table is silent.
+// skipped; column rules merge with the table winning per column; the
+// strategy, timestamp, onDelete and writable fill in where the table is
+// silent.
 type Defaults struct {
-	Scopes   map[string]bool `json:"scopes,omitempty"`
-	Exclude  []string        `json:"exclude,omitempty"`
-	Conflict Conflict        `json:"conflict"`
-	Writable *bool           `json:"writable,omitempty"`
+	Scopes     map[string]bool `json:"scopes,omitempty"`
+	Exclude    []string        `json:"exclude,omitempty"`
+	Resolution Resolution      `json:"conflictResolution"`
+	Writable   *bool           `json:"writable,omitempty"`
 }
 
 // Table configures one synced table. Exactly one of Scopes and ScopeFk is set.
@@ -133,8 +153,9 @@ type Table struct {
 	// Exclude lists columns that are never delivered. Scope columns, the
 	// ScopeFk column, and the primary key cannot be excluded.
 	Exclude []string `json:"exclude,omitempty"`
-	// Conflict is the field-level resolution policy for pushes.
-	Conflict Conflict `json:"conflict"`
+	// Resolution is how a push that collides with a newer server change
+	// is resolved, column by column.
+	Resolution Resolution `json:"conflictResolution"`
 	// Writable is false for tables that never accept client writes. Omitted
 	// means true; use IsWritable.
 	Writable *bool `json:"writable,omitempty"`
@@ -143,20 +164,27 @@ type Table struct {
 	// itself. They are dropped for columns the table lacks (see
 	// ResolveInherited) and never reported as the table's own mistake.
 	inheritedExclude []string
-	// inheritedRules marks conflict fields that came from defaults.
+	// inheritedRules marks column rules that came from defaults.
 	inheritedRules map[string]bool
+	// inheritedStrategy and inheritedTimestamp mark a strategy or timestamp
+	// the table took from defaults, so a mistake there is reported once,
+	// under defaults, and not again for every table.
+	inheritedStrategy, inheritedTimestamp bool
 }
 
-// Conflict is a table's resolution policy, applied per field to fields both
-// sides changed. In JSON it is an object, or one of the shorthands "reject"
-// and "last-write-wins".
-type Conflict struct {
-	// Default applies to any colliding field without an entry in Fields.
-	Default Rule `json:"default"`
-	// Fields overrides the rule per column.
-	Fields map[string]FieldRule `json:"fields,omitempty"`
+// Resolution is a table's conflict policy for a push against a row that
+// changed since the client saw it. In JSON it is an object, or a bare
+// strategy name such as "client".
+type Resolution struct {
+	// Strategy decides the columns that have no rule in Columns.
+	Strategy Strategy `json:"strategy"`
+	// Timestamp names the column, or column.key path, that carries the
+	// edit time. Required for StrategyLatest; validated whenever set.
+	Timestamp string `json:"timestamp,omitempty"`
 	// OnDelete resolves a delete against a changed row.
 	OnDelete DeleteRule `json:"onDelete"`
+	// Columns overrides the rule per column.
+	Columns map[string]FieldRule `json:"columns,omitempty"`
 }
 
 // FieldRule is a Rule with its options. In JSON it is the rule name, or
@@ -267,10 +295,29 @@ func (t Table) Inherited(column string) bool { return t.inheritedRules[column] }
 
 // RuleFor returns the rule that resolves a collision on the column.
 func (t Table) RuleFor(column string) FieldRule {
-	if r, ok := t.Conflict.Fields[column]; ok {
+	if r, ok := t.Resolution.Columns[column]; ok {
 		return r
 	}
-	return FieldRule{Rule: t.Conflict.Default}
+	switch t.Resolution.Strategy {
+	case StrategyClient:
+		return FieldRule{Rule: RuleClient}
+	default:
+		// StrategyLatest is decided per push by the engine, which calls
+		// RuleForWith once it knows which side is newer.
+		return FieldRule{Rule: RuleServer}
+	}
+}
+
+// RuleForWith is RuleFor when the engine has already decided, for a
+// latest strategy, whether the client's row is the newer one.
+func (t Table) RuleForWith(column string, clientNewer bool) FieldRule {
+	if r, ok := t.Resolution.Columns[column]; ok {
+		return r
+	}
+	if t.Resolution.Strategy == StrategyLatest && clientNewer {
+		return FieldRule{Rule: RuleClient}
+	}
+	return t.RuleFor(column)
 }
 
 // Retention returns the retention window as a duration.
@@ -278,33 +325,25 @@ func (j Journal) Retention() time.Duration {
 	return time.Duration(j.RetentionHours) * time.Hour
 }
 
-// UnmarshalJSON accepts the object form and the shorthands "reject" and
-// "last-write-wins".
-func (c *Conflict) UnmarshalJSON(b []byte) error {
+// UnmarshalJSON accepts the object form or a bare strategy name.
+func (c *Resolution) UnmarshalJSON(b []byte) error {
 	var s string
 	if err := json.Unmarshal(b, &s); err == nil {
-		switch s {
-		case "reject":
-			*c = Conflict{Default: RuleReject}
-		case "last-write-wins":
-			*c = Conflict{Default: RuleClientWins}
-		default:
-			return fmt.Errorf("conflict: %q is not a policy; use an object, %q, or %q", s, "reject", "last-write-wins")
-		}
+		*c = Resolution{Strategy: Strategy(s)}
 		return nil
 	}
-	type raw Conflict
+	type raw Resolution
 	var r raw
 	if err := json.Unmarshal(b, &r); err != nil {
 		return err
 	}
-	*c = Conflict(r)
+	*c = Resolution(r)
 	return nil
 }
 
 // MarshalJSON writes the object form.
-func (c Conflict) MarshalJSON() ([]byte, error) {
-	type raw Conflict
+func (c Resolution) MarshalJSON() ([]byte, error) {
+	type raw Resolution
 	return json.Marshal(raw(c))
 }
 
@@ -319,7 +358,7 @@ func (f *FieldRule) UnmarshalJSON(b []byte) error {
 		Sep *string `json:"sep"`
 	}
 	if err := json.Unmarshal(b, &obj); err != nil {
-		return fmt.Errorf("a rule is a name such as %q, or {\"append\": {\"sep\": \"...\"}}", RuleServerWins)
+		return fmt.Errorf("a rule is a name such as %q, or {\"append\": {\"sep\": \"...\"}}", RuleClient)
 	}
 	if len(obj) != 1 {
 		return fmt.Errorf("a rule object has exactly one key, the rule name")
@@ -374,39 +413,45 @@ func (c *Config) applyDefaults() {
 				t.inheritedExclude = append(t.inheritedExclude, col)
 			}
 		}
-		if t.Conflict.Default == "" {
-			t.Conflict.Default = d.Conflict.Default
+		t.inheritedStrategy, t.inheritedTimestamp = false, false
+		if t.Resolution.Strategy == "" && d.Resolution.Strategy != "" {
+			t.Resolution.Strategy = d.Resolution.Strategy
+			t.inheritedStrategy = true
 		}
-		if t.Conflict.Default == "" {
-			t.Conflict.Default = DefaultRule
+		if t.Resolution.Strategy == "" {
+			t.Resolution.Strategy = DefaultStrategy
 		}
-		if t.Conflict.OnDelete == "" {
-			t.Conflict.OnDelete = d.Conflict.OnDelete
+		if t.Resolution.Timestamp == "" && d.Resolution.Timestamp != "" {
+			t.Resolution.Timestamp = d.Resolution.Timestamp
+			t.inheritedTimestamp = true
 		}
-		if t.Conflict.OnDelete == "" {
-			t.Conflict.OnDelete = DefaultDeleteRule
+		if t.Resolution.OnDelete == "" {
+			t.Resolution.OnDelete = d.Resolution.OnDelete
+		}
+		if t.Resolution.OnDelete == "" {
+			t.Resolution.OnDelete = DefaultDeleteRule
 		}
 		t.inheritedRules = nil
-		for col, r := range d.Conflict.Fields {
-			if _, own := t.Conflict.Fields[col]; own {
+		for col, r := range d.Resolution.Columns {
+			if _, own := t.Resolution.Columns[col]; own {
 				continue
 			}
 			if _, isFk := t.ScopeFk[col]; isFk || t.Scopes[col] || t.Excluded(col) {
 				continue
 			}
-			if t.Conflict.Fields == nil {
-				t.Conflict.Fields = map[string]FieldRule{}
+			if t.Resolution.Columns == nil {
+				t.Resolution.Columns = map[string]FieldRule{}
 			}
 			if t.inheritedRules == nil {
 				t.inheritedRules = map[string]bool{}
 			}
-			t.Conflict.Fields[col] = r
+			t.Resolution.Columns[col] = r
 			t.inheritedRules[col] = true
 		}
-		for col, r := range t.Conflict.Fields {
+		for col, r := range t.Resolution.Columns {
 			if r.Rule == RuleAppend && r.Sep == "" {
 				r.Sep = DefaultAppendSep
-				t.Conflict.Fields[col] = r
+				t.Resolution.Columns[col] = r
 			}
 		}
 		if t.Writable == nil && d.Writable != nil {
@@ -436,7 +481,7 @@ func (c *Config) ResolveInherited(cat Catalog) {
 		t.inheritedExclude = kept
 		for col := range t.inheritedRules {
 			if _, exists := info.Columns[col]; !exists {
-				delete(t.Conflict.Fields, col)
+				delete(t.Resolution.Columns, col)
 				delete(t.inheritedRules, col)
 			}
 		}

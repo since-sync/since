@@ -154,13 +154,13 @@ func typeError(err error) error {
 // and a suggestion, which encoding/json alone cannot do.
 var (
 	rootKeys     = []string{"mode", "schema", "auth", "defaults", "tables", "journal", "feed"}
-	defaultsKeys = []string{"scopes", "exclude", "conflict", "writable"}
+	defaultsKeys = []string{"scopes", "exclude", "conflictResolution", "writable"}
 	authKeys     = []string{"issuer", "jwks", "scopeClaim", "scopeCipher"}
 	cipherKeys   = []string{"alg", "key"}
 	journalKeys  = []string{"retentionHours", "path"}
 	feedKeys     = []string{"publication", "slot"}
-	tableKeys    = []string{"scopes", "scopeFk", "exclude", "conflict", "writable"}
-	conflictKeys = []string{"default", "fields", "onDelete"}
+	tableKeys    = []string{"scopes", "scopeFk", "exclude", "conflictResolution", "writable"}
+	conflictKeys = []string{"strategy", "timestamp", "onDelete", "columns"}
 )
 
 func checkShape(root map[string]any) error {
@@ -185,16 +185,16 @@ func checkShape(root map[string]any) error {
 	}
 	if d, ok := root["defaults"].(map[string]any); ok {
 		v.unknownFields("defaults", d, defaultsKeys)
-		if cf, ok := d["conflict"].(map[string]any); ok {
-			v.unknownFields("defaults.conflict", cf, conflictKeys)
+		if cf, ok := d["conflictResolution"].(map[string]any); ok {
+			v.unknownFields("defaults.conflictResolution", cf, conflictKeys)
 		}
 	}
 	if ts, ok := root["tables"].(map[string]any); ok {
 		for _, name := range sortedKeys(ts) {
 			if t, ok := ts[name].(map[string]any); ok {
 				v.unknownFields("tables."+name, t, tableKeys)
-				if cf, ok := t["conflict"].(map[string]any); ok {
-					v.unknownFields("tables."+name+".conflict", cf, conflictKeys)
+				if cf, ok := t["conflictResolution"].(map[string]any); ok {
+					v.unknownFields("tables."+name+".conflictResolution", cf, conflictKeys)
 				}
 			}
 		}

@@ -400,7 +400,7 @@ func TestE2EPushEchoAndStaleBase(t *testing.T) {
 
 	// The client, still holding the version from its push and the cursor
 	// from before the server write, pushes three fields. The journal names
-	// the missed sequence; title is client-wins, notes appends, pay_rate
+	// the missed sequence; title is pinned to client, notes appends, pay_rate
 	// keeps the larger value.
 	r = push("m-2", pushed,
 		map[string]any{"title": "Foreman", "notes": "client note", "pay_rate": 33.00},

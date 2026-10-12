@@ -44,7 +44,7 @@ func TestScopePathValidation(t *testing.T) {
 		{`{ "scopes": { ".id": true } }`, "tables.assets.scopes..id: a path is column.key with both parts non-empty"},
 		{`{ "scopes": { "team.meta.id": true } }`, "tables.assets.scopes.team.meta.id: a path reaches one level only (column.key)"},
 		{`{ "scopes": { "team._id": true }, "exclude": ["team"] }`, `tables.assets.exclude: scope column "team" cannot be excluded`},
-		{`{ "scopes": { "team._id": true }, "conflict": { "fields": { "team": "client-wins" } } }`, `tables.assets.conflict.fields.team: scope column "team" is never merged`},
+		{`{ "scopes": { "team._id": true }, "conflictResolution": { "columns": { "team": "client" } } }`, `tables.assets.conflictResolution.columns.team: scope column "team" is never merged`},
 	} {
 		src := strings.Replace(pathBase, "%s", c.table, 1)
 		_, err := Parse([]byte(src), Resolver{})

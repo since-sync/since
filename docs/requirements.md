@@ -133,11 +133,11 @@ The JSON file holds references, never secrets: `${ENV_VAR}` and `file:///path` a
     "employees": {
       "scopes": { "tenant_id": true, "site_id": true },
       "exclude": ["password_hash", "internal_notes"],
-      "conflict": { "default": "server-wins", "fields": { "notes": "append" } }
+      "conflictResolution": { "strategy": "server", "columns": { "notes": "append" } }
     },
     "training_records": {
       "scopeFk": { "employee_id": "employees" },
-      "conflict": "last-write-wins"
+      "conflictResolution": "client"
     },
     "shift_types": {
       "scopes": { "tenant_id": true },
@@ -212,7 +212,7 @@ The server owns compare-and-set, versioning, and field-level merge. The full con
 
 **Version without touching the schema.** The hash of the row's synced columns is its version. No `updated_at`, no `version` column, no clocks.
 
-**Field rules**, per table with per-field overrides: `server-wins` (default), `client-wins`, `append`, `max`, `min`, `sum`, `reject`; `onDelete` is `delete-wins` or `update-wins`. Shorthands `"reject"` and `"last-write-wins"` set every field. Rules that don't fit the column type fail validation.
+**Conflict resolution**, per table, usually set once in `defaults`. A strategy decides colliding columns without a rule: `server` (default, first sync to land), `client` (last sync to land), or `latest` (a timestamp column the developer names, including a `column.key` path into json). Column rules override it per column: `append`, `max`, `min`, `sum`, `reject`, or `server`/`client` to pin a side. `onDelete` is `delete-wins` or `update-wins`. Detection never uses a clock; only `latest` reads one, and only to decide. Rules that don't fit the column type, and a `latest` strategy without a usable timestamp column, fail validation.
 
 | Outcome | Meaning |
 | --- | --- |

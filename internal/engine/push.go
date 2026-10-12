@@ -251,7 +251,7 @@ func (p *Pusher) apply(ctx context.Context, t config.Table, info config.TableInf
 			res.Status = Gone
 			return res
 		}
-		if !version.Equal(current.Version, *m.Base) && t.Conflict.OnDelete == config.UpdateWins {
+		if !version.Equal(current.Version, *m.Base) && t.Resolution.OnDelete == config.UpdateWins {
 			return conflictResult(res, current, m, nil)
 		}
 		if err := tx.Delete(ctx, m.Table, key); err != nil {
@@ -282,7 +282,13 @@ func (p *Pusher) apply(ctx context.Context, t config.Table, info config.TableInf
 		return res
 	}
 
-	// The row moved. Merge field by field.
+	// The row moved. Merge column by column. Under the latest strategy the
+	// side whose timestamp is later takes every column without a rule of
+	// its own; the comparison happens once, here.
+	clientNewer, strategyNote := false, ""
+	if t.Resolution.Strategy == config.StrategyLatest {
+		clientNewer, strategyNote = latest(t.Resolution.Timestamp, current.Values, m.Set)
+	}
 	write := map[string]any{}
 	var applied []string
 	var overridden, rejected []FieldOutcome
@@ -291,18 +297,22 @@ func (p *Pusher) apply(ctx context.Context, t config.Table, info config.TableInf
 		cur := current.Values[col]
 		prev, hasPrev := m.Prev[col]
 		if hasPrev && sameValue(cur, prev) {
-			// Only the client changed this field.
+			// Only the client changed this column.
 			write[col] = yours
 			applied = append(applied, col)
 			continue
 		}
-		rule := t.RuleFor(col)
+		rule := t.RuleForWith(col, clientNewer)
 		switch rule.Rule {
-		case config.RuleClientWins:
+		case config.RuleClient:
 			write[col] = yours
 			applied = append(applied, col)
-		case config.RuleServerWins:
-			overridden = append(overridden, FieldOutcome{Field: col, Yours: yours, Current: cur, Rule: string(rule.Rule)})
+		case config.RuleServer:
+			why := string(rule.Rule)
+			if strategyNote != "" {
+				why = strategyNote
+			}
+			overridden = append(overridden, FieldOutcome{Field: col, Yours: yours, Current: cur, Rule: why})
 		case config.RuleAppend:
 			sep := rule.Sep
 			if sep == "" {
@@ -363,6 +373,46 @@ func (p *Pusher) apply(ctx context.Context, t config.Table, info config.TableInf
 }
 
 // ---- helpers ----
+
+// latest compares the timestamp column on the stored row and in the push.
+// It returns whether the client's side is newer and, when the server keeps
+// the row for a reason the client should see, a short note naming it.
+// A missing or unreadable timestamp on either side keeps the server's row:
+// the strategy trusts the column, and without it there is nothing to trust.
+func latest(column string, current, set map[string]any) (clientNewer bool, note string) {
+	cur, curOK := scope.Value(current, column)
+	yours, yoursOK := scope.Value(set, column)
+	if !yoursOK {
+		return false, "latest (push carries no " + column + ")"
+	}
+	if !curOK {
+		// The server row has no edit time; the client's is the only one.
+		return true, ""
+	}
+	if after, ok := laterThan(yours, cur); ok {
+		if after {
+			return true, ""
+		}
+		return false, "latest (server " + column + " is later)"
+	}
+	return false, "latest (" + column + " is not comparable)"
+}
+
+// laterThan reports whether a is later than b, reading both as RFC 3339
+// times or as numbers. Equal values are not later: the server keeps the row.
+func laterThan(a, b string) (after bool, ok bool) {
+	ta, errA := time.Parse(time.RFC3339Nano, a)
+	tb, errB := time.Parse(time.RFC3339Nano, b)
+	if errA == nil && errB == nil {
+		return ta.After(tb), true
+	}
+	fa, okA := toFloat(a)
+	fb, okB := toFloat(b)
+	if okA && okB {
+		return fa > fb, true
+	}
+	return false, false
+}
 
 func (p *Pusher) insertScope(t config.Table, set scope.Set, values map[string]any) error {
 	if fkCol, parent, isFk := t.Fk(); isFk {

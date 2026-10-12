@@ -66,9 +66,9 @@ const cfgSrc = `{
   "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
   "tables": {
     "employees": { "scopes": { "tenant_id": true, "site_id": true }, "exclude": ["password_hash"],
-                   "conflict": { "fields": { "notes": "append", "pay_rate": "max" } } },
+                   "conflictResolution": { "columns": { "notes": "append", "pay_rate": "max" } } },
     "training_records": { "scopeFk": { "employee_id": "employees" },
-                          "conflict": { "fields": { "score": "max" } } },
+                          "conflictResolution": { "columns": { "score": "max" } } },
     "shift_types": { "scopes": { "tenant_id": true }, "writable": false }
   }
 }`
@@ -159,8 +159,8 @@ func TestKnownColumnsAreChecked(t *testing.T) {
 	}
 	for _, want := range []string{
 		`tables.employees.exclude: column "pasword_hash" does not exist`,
-		`tables.employees.conflict.fields.pay_rate: "append" applies to string columns; this column is decimal`,
-		`tables.employees.conflict.fields.hired_on: "sum" applies to number columns; this column is date`,
+		`tables.employees.conflictResolution.columns.pay_rate: "append" applies to string columns; this column is decimal`,
+		`tables.employees.conflictResolution.columns.hired_on: "sum" applies to number columns; this column is date`,
 	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("missing %q in:\n%v", want, err)

@@ -228,7 +228,7 @@ func checkConfig(args []string) {
 		}
 		if cfg.PushEnabled() {
 			if t.IsWritable() {
-				notes = append(notes, describeConflict(t.Conflict))
+				notes = append(notes, describeResolution(t.Resolution))
 			} else {
 				notes = append(notes, "read-only")
 			}
@@ -301,18 +301,21 @@ func validateCatalog(cfg *config.Config, db *config.Database, logWarnings bool) 
 	return warnings, true
 }
 
-// describeConflict renders a policy on one line for check-config output.
-func describeConflict(c config.Conflict) string {
-	s := "conflict " + string(c.Default)
-	if len(c.Fields) > 0 {
-		cols := make([]string, 0, len(c.Fields))
-		for col := range c.Fields {
+// describeResolution renders a policy on one line for check-config output.
+func describeResolution(c config.Resolution) string {
+	s := "resolves " + string(c.Strategy)
+	if c.Strategy == config.StrategyLatest {
+		s += " by " + c.Timestamp
+	}
+	if len(c.Columns) > 0 {
+		cols := make([]string, 0, len(c.Columns))
+		for col := range c.Columns {
 			cols = append(cols, col)
 		}
 		sort.Strings(cols)
 		parts := make([]string, len(cols))
 		for i, col := range cols {
-			parts[i] = col + "=" + string(c.Fields[col].Rule)
+			parts[i] = col + "=" + string(c.Columns[col].Rule)
 		}
 		s += " [" + strings.Join(parts, " ") + "]"
 	}

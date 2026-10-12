@@ -12,8 +12,9 @@
   "defaults": {
     "scopes": { "tenant_id": true, "site_id": true },
     "exclude": ["created_by", "updated_by"],
-    // Fields both sides changed: keep the server's, except notes append.
-    "conflict": { "default": "server-wins", "fields": { "notes": "append" } }
+    // A push against a row that changed since the phone saw it: keep the
+    // server's values, except notes, where both edits are kept.
+    "conflictResolution": { "strategy": "server", "columns": { "notes": "append" } }
   },
 
   "tables": {

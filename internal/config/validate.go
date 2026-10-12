@@ -141,26 +141,33 @@ func (c *Config) validateDefaults(v *ValidationError) {
 		}
 		seen[ex] = true
 	}
-	if d.Conflict.Default != "" && !knownRule(d.Conflict.Default) {
-		v.addf("defaults.conflict.default: %q is not a rule; use one of %s", d.Conflict.Default, joinRules())
+	r := d.Resolution
+	if r.Strategy != "" && !knownStrategy(r.Strategy) {
+		v.addf("defaults.conflictResolution.strategy: %q is not a strategy; use one of %s", r.Strategy, joinStrategies())
 	}
-	switch d.Conflict.OnDelete {
+	if r.Strategy == StrategyLatest && r.Timestamp == "" {
+		v.add("defaults.conflictResolution.timestamp: required for the latest strategy; name the column that carries the edit time")
+	}
+	if r.Timestamp != strings.TrimSpace(r.Timestamp) || (r.Timestamp != "" && strings.TrimSpace(r.Timestamp) == "") {
+		v.add("defaults.conflictResolution.timestamp: must not be empty or padded with whitespace")
+	}
+	switch r.OnDelete {
 	case "", DeleteWins, UpdateWins:
 	default:
-		v.addf("defaults.conflict.onDelete: %q is not valid; use %q or %q", d.Conflict.OnDelete, DeleteWins, UpdateWins)
+		v.addf("defaults.conflictResolution.onDelete: %q is not valid; use %q or %q", r.OnDelete, DeleteWins, UpdateWins)
 	}
-	for _, col := range sortedFieldRules(d.Conflict.Fields) {
-		r := d.Conflict.Fields[col]
+	for _, col := range sortedFieldRules(r.Columns) {
+		fr := r.Columns[col]
 		switch {
 		case col == "":
-			v.add("defaults.conflict.fields: column name must not be empty")
-		case !knownRule(r.Rule):
-			v.addf("defaults.conflict.fields.%s: %q is not a rule; use one of %s", col, r.Rule, joinRules())
+			v.add("defaults.conflictResolution.columns: column name must not be empty")
+		case !knownRule(fr.Rule):
+			v.addf("defaults.conflictResolution.columns.%s: %q is not a rule; use one of %s", col, fr.Rule, joinRules())
 		case d.Scopes[col]:
-			v.addf("defaults.conflict.fields.%s: default scope column %q is never merged", col, col)
+			v.addf("defaults.conflictResolution.columns.%s: default scope column %q is never merged", col, col)
 		}
-		if r.Sep != "" && r.Rule != RuleAppend {
-			v.addf("defaults.conflict.fields.%s: sep applies only to %q", col, RuleAppend)
+		if fr.Sep != "" && fr.Rule != RuleAppend {
+			v.addf("defaults.conflictResolution.columns.%s: sep applies only to %q", col, RuleAppend)
 		}
 	}
 }
@@ -250,25 +257,48 @@ func (c *Config) validateTable(v *ValidationError, name string, t Table) {
 }
 
 func (c *Config) validateConflict(v *ValidationError, p string, t Table) {
-	if !knownRule(t.Conflict.Default) {
-		v.addf("%s.conflict.default: %q is not a rule; use one of %s", p, t.Conflict.Default, joinRules())
+	res := t.Resolution
+	if !knownStrategy(res.Strategy) && !t.inheritedStrategy {
+		v.addf("%s.conflictResolution.strategy: %q is not a strategy; use one of %s", p, res.Strategy, joinStrategies())
 	}
-	switch t.Conflict.OnDelete {
+	if res.Strategy == StrategyLatest && res.Timestamp == "" && !(t.inheritedStrategy && c.Defaults.Resolution.Timestamp == "") {
+		v.addf("%s.conflictResolution.timestamp: required for the latest strategy; name the column that carries the edit time", p)
+	}
+	if ts := res.Timestamp; ts != "" {
+		tp := p + ".conflictResolution.timestamp"
+		switch {
+		case ts != strings.TrimSpace(ts):
+			if !t.inheritedTimestamp {
+				v.addf("%s: must not be padded with whitespace", tp)
+			}
+		case t.UsesScopeColumn(ts):
+			v.addf("%s: %q is a scope column; clients cannot change it, so it cannot carry the edit time", tp, ts)
+		case t.Excluded(ScopeBase(ts)):
+			v.addf("%s: column %q is excluded and never pushed", tp, ScopeBase(ts))
+		}
+		if _, isFk := t.ScopeFk[ScopeBase(ts)]; isFk {
+			v.addf("%s: foreign key %q carries this table's scope", tp, ts)
+		}
+		if _, has := res.Columns[ts]; has {
+			v.addf("%s: the timestamp column decides the strategy and cannot also have a column rule", tp)
+		}
+	}
+	switch res.OnDelete {
 	case DeleteWins, UpdateWins:
 	default:
-		v.addf("%s.conflict.onDelete: %q is not valid; use %q or %q", p, t.Conflict.OnDelete, DeleteWins, UpdateWins)
+		v.addf("%s.conflictResolution.onDelete: %q is not valid; use %q or %q", p, res.OnDelete, DeleteWins, UpdateWins)
 	}
-	for _, col := range sortedFieldRules(t.Conflict.Fields) {
-		r := t.Conflict.Fields[col]
+	for _, col := range sortedFieldRules(res.Columns) {
+		r := res.Columns[col]
 		if t.Inherited(col) {
 			// A project-wide rule may name a column that is scope, fk or
 			// excluded on this one table; it simply does not apply here.
 			continue
 		}
-		fp := p + ".conflict.fields." + col
+		fp := p + ".conflictResolution.columns." + col
 		switch {
 		case col == "":
-			v.addf("%s.conflict.fields: column name must not be empty", p)
+			v.addf("%s.conflictResolution.columns: column name must not be empty", p)
 		case !knownRule(r.Rule):
 			v.addf("%s: %q is not a rule; use one of %s", fp, r.Rule, joinRules())
 		case t.UsesScopeColumn(col):
@@ -309,6 +339,23 @@ func checkHTTPURL(s string) error {
 		return fmt.Errorf("%q must be an http(s) URL", s)
 	}
 	return nil
+}
+
+func knownStrategy(s Strategy) bool {
+	for _, k := range Strategies {
+		if k == s {
+			return true
+		}
+	}
+	return false
+}
+
+func joinStrategies() string {
+	s := make([]string, len(Strategies))
+	for i, k := range Strategies {
+		s[i] = string(k)
+	}
+	return strings.Join(s, ", ")
 }
 
 func knownRule(r Rule) bool {

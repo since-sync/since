@@ -71,7 +71,7 @@ Always `200` when the request itself was valid. Per-mutation outcomes are in the
       "version": "h:c71d…",
       "applied": ["notes"],
       "overridden": [
-        { "field": "status", "yours": "done", "current": "blocked", "rule": "server-wins" }
+        { "field": "status", "yours": "done", "current": "blocked", "rule": "server" }
       ]
     },
     { "id": "m-7f3a9d", "status": "applied", "version": "h:0a8f…" },
@@ -137,7 +137,7 @@ For each mutation, in order. Stop at the first step that produces a result.
 6. **Transaction begins.** Read the current row by key. Check its scope columns against the token (failure → `rejected: scope`; the client never learns whether the row exists). If absent on update or delete → `gone`. If present on insert, compare the row's hash to the hash of `set`: equal means this client's own earlier insert landed, return `applied`; different → `conflict` with the existing row.
 7. **Compare the version.** Hash the current row. Equal to `base` → write `set`, return `applied`. Not equal → merge, one field at a time, for each column in `set`:
     1. If the column's current value equals the client's `prev` for it, only the client changed it → write the client's value.
-    2. Otherwise both sides changed it (or the client sent no `prev`) → apply that column's rule (next section). `reject` on any column means nothing from this mutation is written; return `conflict` with the colliding columns in `diff`.
+    2. Otherwise both sides changed it (or the client sent no `prev`) → apply that column's rule, or the table's strategy when it has none (next section). `reject` on any column means nothing from this mutation is written; return `conflict` with the colliding columns in `diff`.
     3. Write the surviving columns in one statement, commit, return `merged` with `applied` and `overridden` populated. If every column went to the server, nothing is written and the result is still `merged`, so the client learns the current version and what it lost.
 
     The journal holds no row data, so the server never reconstructs the row at `base`; `prev` carries exactly the history the merge needs and nothing more.
@@ -145,36 +145,38 @@ For each mutation, in order. Stop at the first step that produces a result.
 
 The journal check (step 5) is an optimization with history: it lets the server say precisely which changes the client missed. The hash comparison inside the transaction (step 7) is the guarantee, because the journal lags the database by feed latency.
 
-## Field rules
+## Conflict resolution
 
-Configured per table, with per-field overrides. Applied only to fields both sides changed.
+Configured per table, usually once under `defaults`. Applied only to columns both sides changed; the version comparison in step 7 decides whether there are any.
 
 ```json
 "work_orders": {
-  "conflict": {
-    "default": "server-wins",
-    "fields": {
-      "notes": "append",
-      "quantity": "max",
-      "status": "reject"
-    },
+  "conflictResolution": {
+    "strategy": "latest",
+    "timestamp": "edited_at",
+    "columns": { "notes": "append", "quantity": "sum", "status": "reject" },
     "onDelete": "delete-wins"
   }
 }
 ```
 
-| Rule | Behavior | Types |
+A column with a rule uses the rule. Every other colliding column follows the strategy:
+
+| Strategy | Colliding column takes | `rule` reported in `overridden` |
 | --- | --- | --- |
-| `server-wins` | Keep the current value. Report in `overridden`. **Default.** | any |
-| `client-wins` | Write the client's value. | any |
+| `server` (default) | The current value. | `server` |
+| `client` | The client's value. | none; the column is in `applied` |
+| `latest` | The client's value when the push's `timestamp` is later than the stored row's, else the current value. Compared once per mutation, as RFC 3339 instants or as numbers. | `latest (server edited_at is later)`, `latest (push carries no edited_at)`, or `latest (edited_at is not comparable)` |
+
+| Column rule | Behavior | Types |
+| --- | --- | --- |
+| `server` / `client` | Pin the column to one side whatever the strategy. | any |
 | `append` | Current value + separator + client value. Separator defaults to `"\n"`; configurable as `{"append": {"sep": " | "}}`. | string |
 | `max` / `min` | Keep the greater / lesser. | number, timestamp |
-| `sum` | Current + (client value − `prev`). Falls back to `server-wins` when the client sent no `prev`. | number |
+| `sum` | Current + (client value − `prev`). Falls back to `server` when the client sent no `prev`. | number |
 | `reject` | Do not write the mutation. Return `conflict`. | any |
 
-A table may set `"conflict": "reject"` or `"conflict": "last-write-wins"` as shorthand. `"last-write-wins"` is `{"default": "client-wins"}`; `"reject"` is `{"default": "reject"}`.
-
-Rules that don't fit the column's type are a config error at startup.
+`"conflictResolution": "client"` is shorthand for `{ "strategy": "client" }`. Rules that don't fit the column's type, and a `latest` strategy without a usable timestamp column, are config errors at startup.
 
 ## Versions
 
@@ -227,4 +229,6 @@ Ana pushes `{ base: f1, set: { status: "done", notes: "replaced belt" }, prev: {
 - `notes`: current `""` equals Ana's `prev` → only Ana changed it → write.
 - `status`: current `blocked` differs from Ana's `prev` `open` → both changed → rule `reject` → nothing is written; result is `conflict` with `current` and `diff: [{ field: status, yours: done, current: blocked }]`.
 
-With `status` under `server-wins` instead: `notes` is written, `status` keeps `blocked`, result is `merged`, `applied: ["notes"]`, `overridden: [{ field: status, yours: done, current: blocked, rule: server-wins }]`, version `f3`.
+With no rule on `status` and the default `server` strategy instead: `notes` is written, `status` keeps `blocked`, result is `merged`, `applied: ["notes"]`, `overridden: [{ field: status, yours: done, current: blocked, rule: server }]`, version `f3`.
+
+With `"strategy": "latest", "timestamp": "edited_at"` and no rule on `status`: if Ana's push carries an `edited_at` later than Ben's, `status` becomes `done`; if Ana's phone clock is behind and her `edited_at` is earlier, `status` keeps `blocked` and the result reports `rule: "latest (server edited_at is later)"`. The strategy trusts the column it is given.

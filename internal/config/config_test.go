@@ -52,19 +52,19 @@ func TestLoadExample(t *testing.T) {
 	if !emp.Excluded("password_hash") || emp.Excluded("name") {
 		t.Errorf("employees exclude = %v", emp.Exclude)
 	}
-	if emp.Conflict.Default != RuleServerWins || !emp.IsWritable() {
-		t.Errorf("employees conflict=%+v writable=%v", emp.Conflict, emp.IsWritable())
+	if emp.Resolution.Strategy != StrategyServer || !emp.IsWritable() {
+		t.Errorf("employees conflict=%+v writable=%v", emp.Resolution, emp.IsWritable())
 	}
 	if r := emp.RuleFor("notes"); r.Rule != RuleAppend || r.Sep != DefaultAppendSep {
 		t.Errorf("employees notes rule = %+v", r)
 	}
-	if r := emp.RuleFor("title"); r.Rule != RuleServerWins {
+	if r := emp.RuleFor("title"); r.Rule != RuleServer {
 		t.Errorf("employees title rule = %+v", r)
 	}
 	tr := cfg.Tables["training_records"]
 	col, table, ok := tr.Fk()
-	if !ok || col != "employee_id" || table != "employees" || tr.Conflict.Default != RuleServerWins || !tr.Inherited("notes") {
-		t.Errorf("training_records fk=%q->%q ok=%v conflict=%+v (should inherit defaults)", col, table, ok, tr.Conflict)
+	if !ok || col != "employee_id" || table != "employees" || tr.Resolution.Strategy != StrategyServer || !tr.Inherited("notes") {
+		t.Errorf("training_records fk=%q->%q ok=%v conflict=%+v (should inherit defaults)", col, table, ok, tr.Resolution)
 	}
 	if len(tr.Scopes) != 0 {
 		t.Errorf("a scopeFk table must not inherit default scopes: %v", tr.Scopes)
@@ -95,8 +95,8 @@ func TestDefaults(t *testing.T) {
 		t.Errorf("retentionHours = %d", cfg.Journal.RetentionHours)
 	}
 	emp := cfg.Tables["employees"]
-	if emp.Conflict.Default != DefaultRule || emp.Conflict.OnDelete != DefaultDeleteRule || !emp.IsWritable() {
-		t.Errorf("conflict=%+v writable=%v", emp.Conflict, emp.IsWritable())
+	if emp.Resolution.Strategy != DefaultStrategy || emp.Resolution.OnDelete != DefaultDeleteRule || !emp.IsWritable() {
+		t.Errorf("conflict=%+v writable=%v", emp.Resolution, emp.IsWritable())
 	}
 	if _, _, ok := emp.Fk(); ok {
 		t.Error("employees should not have a scopeFk")
@@ -236,22 +236,22 @@ func TestValidation(t *testing.T) {
 			[]string{`tables.t.exclude: scope column "tenant_id" cannot be excluded`}},
 		{"exclude via column", `{` + auth + `,"tables":{"p":{"scopes":{"a":true}},"t":{"scopeFk":{"p_id":"p"},"exclude":["p_id"]}}}`,
 			[]string{`tables.t.exclude: foreign key "p_id" carries this table's scope`}},
-		{"bad conflict shorthand", `{` + auth + `,"tables":{"t":{"scopes":{"a":true},"conflict":"merge"}}}`,
-			[]string{`conflict: "merge" is not a policy`}},
-		{"bad default rule", `{` + auth + `,"tables":{"t":{"scopes":{"a":true},"conflict":{"default":"newest"}}}}`,
-			[]string{`tables.t.conflict.default: "newest" is not a rule`}},
-		{"bad field rule", `{` + auth + `,"tables":{"t":{"scopes":{"a":true},"conflict":{"fields":{"n":"biggest"}}}}}`,
-			[]string{`tables.t.conflict.fields.n: "biggest" is not a rule`}},
-		{"rule on scope column", `{` + auth + `,"tables":{"t":{"scopes":{"a":true},"conflict":{"fields":{"a":"client-wins"}}}}}`,
-			[]string{`tables.t.conflict.fields.a: scope column "a" is never merged`}},
-		{"rule on excluded column", `{` + auth + `,"tables":{"t":{"scopes":{"a":true},"exclude":["x"],"conflict":{"fields":{"x":"max"}}}}}`,
-			[]string{`tables.t.conflict.fields.x: column "x" is excluded`}},
-		{"sep on non-append", `{` + auth + `,"tables":{"t":{"scopes":{"a":true},"conflict":{"fields":{"n":{"max":{"sep":","}}}}}}}`,
-			[]string{`tables.t.conflict.fields.n: sep applies only to "append"`}},
-		{"bad onDelete", `{` + auth + `,"tables":{"t":{"scopes":{"a":true},"conflict":{"onDelete":"newest"}}}}`,
-			[]string{`tables.t.conflict.onDelete: "newest" is not valid`}},
-		{"unknown conflict key", `{` + auth + `,"tables":{"t":{"scopes":{"a":true},"conflict":{"defualt":"reject"}}}}`,
-			[]string{`tables.t.conflict: unknown field "defualt" (did you mean "default"?)`}},
+		{"bad conflict shorthand", `{` + auth + `,"tables":{"t":{"scopes":{"a":true},"conflictResolution":"merge"}}}`,
+			[]string{`tables.t.conflictResolution.strategy: "merge" is not a strategy`}},
+		{"bad default rule", `{` + auth + `,"tables":{"t":{"scopes":{"a":true},"conflictResolution":{"strategy":"newest"}}}}`,
+			[]string{`tables.t.conflictResolution.strategy: "newest" is not a strategy`}},
+		{"bad field rule", `{` + auth + `,"tables":{"t":{"scopes":{"a":true},"conflictResolution":{"columns":{"n":"biggest"}}}}}`,
+			[]string{`tables.t.conflictResolution.columns.n: "biggest" is not a rule`}},
+		{"rule on scope column", `{` + auth + `,"tables":{"t":{"scopes":{"a":true},"conflictResolution":{"columns":{"a":"client"}}}}}`,
+			[]string{`tables.t.conflictResolution.columns.a: scope column "a" is never merged`}},
+		{"rule on excluded column", `{` + auth + `,"tables":{"t":{"scopes":{"a":true},"exclude":["x"],"conflictResolution":{"columns":{"x":"max"}}}}}`,
+			[]string{`tables.t.conflictResolution.columns.x: column "x" is excluded`}},
+		{"sep on non-append", `{` + auth + `,"tables":{"t":{"scopes":{"a":true},"conflictResolution":{"columns":{"n":{"max":{"sep":","}}}}}}}`,
+			[]string{`tables.t.conflictResolution.columns.n: sep applies only to "append"`}},
+		{"bad onDelete", `{` + auth + `,"tables":{"t":{"scopes":{"a":true},"conflictResolution":{"onDelete":"newest"}}}}`,
+			[]string{`tables.t.conflictResolution.onDelete: "newest" is not valid`}},
+		{"unknown conflict key", `{` + auth + `,"tables":{"t":{"scopes":{"a":true},"conflictResolution":{"stratgy":"client"}}}}`,
+			[]string{`tables.t.conflictResolution: unknown field "stratgy" (did you mean "strategy"?)`}},
 		{"duplicate exclude", `{` + auth + `,"tables":{"t":{"scopes":{"a":true},"exclude":["x","x"]}}}`,
 			[]string{`tables.t.exclude: "x" is listed twice`}},
 		{"cipher bad alg", `{` + auth[:len(auth)-2] + `,"scopeCipher":{"alg":"aes-128-cbc","key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}},"tables":{"t":{"scopes":{"a":true}}}}`,
@@ -273,7 +273,7 @@ func TestValidation(t *testing.T) {
 }
 
 func TestValidationCollectsEverything(t *testing.T) {
-	_, err := Parse([]byte(`{"mode":"x","tables":{"t":{"conflict":{"default":"y"}}}}`), Resolver{})
+	_, err := Parse([]byte(`{"mode":"x","tables":{"t":{"conflictResolution":{"strategy":"y"}}}}`), Resolver{})
 	var ve *ValidationError
 	if !errors.As(err, &ve) {
 		t.Fatalf("expected *ValidationError, got %T: %v", err, err)
@@ -304,19 +304,19 @@ func TestSchemaIsJSON(t *testing.T) {
 func TestConflictShorthands(t *testing.T) {
 	auth := `"auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" }`
 	cfg := mustParse(t, `{`+auth+`,"tables":{
-	  "r":{"scopes":{"a":true},"conflict":"reject"},
-	  "l":{"scopes":{"a":true},"conflict":"last-write-wins"},
-	  "o":{"scopes":{"a":true},"conflict":{"fields":{"notes":{"append":{"sep":" | "}},"qty":"sum"},"onDelete":"update-wins"}}
+	  "c":{"scopes":{"a":true},"conflictResolution":"client"},
+	  "t":{"scopes":{"a":true},"conflictResolution":{"strategy":"latest","timestamp":"updated_at"}},
+	  "o":{"scopes":{"a":true},"conflictResolution":{"columns":{"notes":{"append":{"sep":" | "}},"qty":"sum"},"onDelete":"update-wins"}}
 	}}`)
-	if cfg.Tables["r"].Conflict.Default != RuleReject {
-		t.Errorf("reject shorthand = %+v", cfg.Tables["r"].Conflict)
+	if cfg.Tables["c"].Resolution.Strategy != StrategyClient {
+		t.Errorf("client shorthand = %+v", cfg.Tables["c"].Resolution)
 	}
-	if cfg.Tables["l"].Conflict.Default != RuleClientWins {
-		t.Errorf("last-write-wins shorthand = %+v", cfg.Tables["l"].Conflict)
+	if lt := cfg.Tables["t"].Resolution; lt.Strategy != StrategyLatest || lt.Timestamp != "updated_at" {
+		t.Errorf("latest = %+v", lt)
 	}
 	o := cfg.Tables["o"]
-	if o.Conflict.Default != RuleServerWins || o.Conflict.OnDelete != UpdateWins {
-		t.Errorf("object policy = %+v", o.Conflict)
+	if o.Resolution.Strategy != StrategyServer || o.Resolution.OnDelete != UpdateWins {
+		t.Errorf("object policy = %+v", o.Resolution)
 	}
 	if r := o.RuleFor("notes"); r.Rule != RuleAppend || r.Sep != " | " {
 		t.Errorf("notes rule = %+v", r)
@@ -324,6 +324,19 @@ func TestConflictShorthands(t *testing.T) {
 	if r := o.RuleFor("qty"); r.Rule != RuleSum {
 		t.Errorf("qty rule = %+v", r)
 	}
+	if r := o.RuleFor("other"); r.Rule != RuleServer {
+		t.Errorf("unlisted column under the server strategy = %+v", r)
+	}
+
+	// The old shorthands are gone; a strategy is server, client, or latest.
+	wantError(t, `{`+auth+`,"tables":{"r":{"scopes":{"a":true},"conflictResolution":"reject"}}}`, Resolver{},
+		`tables.r.conflictResolution.strategy: "reject" is not a strategy; use one of server, client, latest`)
+	// latest needs to know which column carries the edit time.
+	wantError(t, `{`+auth+`,"tables":{"r":{"scopes":{"a":true},"conflictResolution":"latest"}}}`, Resolver{},
+		"tables.r.conflictResolution.timestamp: required for the latest strategy")
+	// The timestamp column decides; it cannot also have a column rule.
+	wantError(t, `{`+auth+`,"tables":{"r":{"scopes":{"a":true},"conflictResolution":{"strategy":"latest","timestamp":"t","columns":{"t":"max"}}}}}`, Resolver{},
+		"the timestamp column decides the strategy and cannot also have a column rule")
 }
 
 func TestFileReferenceRelativeToConfig(t *testing.T) {

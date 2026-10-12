@@ -102,6 +102,21 @@ CREATE TABLE hr.badges (
 );
 ALTER TABLE hr.badges REPLICA IDENTITY FULL;
 
+-- Field work edited only from phones; resolution by the latest edit time,
+-- either a column or a key inside a json document.
+CREATE TABLE public.work_orders (
+    id integer NOT NULL,
+    tenant_id integer NOT NULL,
+    site_id integer NOT NULL,
+    status text,
+    notes text,
+    edited_at timestamptz,
+    meta jsonb,
+    PRIMARY KEY (id)
+);
+CREATE INDEX work_orders_scope_idx ON public.work_orders (tenant_id, site_id);
+ALTER TABLE public.work_orders REPLICA IDENTITY FULL;
+
 CREATE PUBLICATION since_pub FOR ALL TABLES WITH (publish = 'insert, update, delete, truncate');
 
 CREATE TABLE public.assets (
@@ -150,6 +165,6 @@ CREATE ROLE since_rw LOGIN PASSWORD 'x' REPLICATION;
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO since_ro, since_rw;
 GRANT USAGE ON SCHEMA hr TO since_ro, since_rw;
 GRANT SELECT ON ALL TABLES IN SCHEMA hr TO since_ro, since_rw;
-GRANT INSERT, UPDATE, DELETE ON employees, training_records, assets, hr.badges TO since_rw;
+GRANT INSERT, UPDATE, DELETE ON employees, training_records, assets, hr.badges, work_orders TO since_rw;
 
 ALTER TABLE shift_types OWNER TO since_rw;

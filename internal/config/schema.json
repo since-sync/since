@@ -96,52 +96,13 @@
             "minLength": 1
           }
         },
-        "conflict": {
-          "description": "How a push that collides with a newer server change is resolved, field by field. Fields only the client changed are always written. An object, or the shorthand \"reject\" (every colliding field rejects) or \"last-write-wins\" (every colliding field is client-wins).",
-          "oneOf": [
-            {
-              "type": "string",
-              "enum": [
-                "reject",
-                "last-write-wins"
-              ]
-            },
-            {
-              "type": "object",
-              "additionalProperties": false,
-              "properties": {
-                "default": {
-                  "description": "Rule for any colliding field without an entry in fields.",
-                  "$ref": "#/$defs/rule",
-                  "default": "server-wins"
-                },
-                "fields": {
-                  "description": "Rule per column.",
-                  "type": "object",
-                  "propertyNames": {
-                    "minLength": 1
-                  },
-                  "additionalProperties": {
-                    "$ref": "#/$defs/fieldRule"
-                  }
-                },
-                "onDelete": {
-                  "description": "A delete against a row that changed since the client saw it: delete-wins deletes anyway; update-wins keeps the row and returns a conflict.",
-                  "type": "string",
-                  "enum": [
-                    "delete-wins",
-                    "update-wins"
-                  ],
-                  "default": "delete-wins"
-                }
-              }
-            }
-          ]
-        },
         "writable": {
           "description": "Set false for reference tables that must never accept client writes.",
           "type": "boolean",
           "default": true
+        },
+        "conflictResolution": {
+          "$ref": "#/$defs/resolution"
         }
       }
     },
@@ -243,67 +204,28 @@
             "minLength": 1
           }
         },
-        "conflict": {
-          "description": "How a push that collides with a newer server change is resolved, field by field. Fields only the client changed are always written. An object, or the shorthand \"reject\" (every colliding field rejects) or \"last-write-wins\" (every colliding field is client-wins).",
-          "oneOf": [
-            {
-              "type": "string",
-              "enum": [
-                "reject",
-                "last-write-wins"
-              ]
-            },
-            {
-              "type": "object",
-              "additionalProperties": false,
-              "properties": {
-                "default": {
-                  "description": "Rule for any colliding field without an entry in fields.",
-                  "$ref": "#/$defs/rule",
-                  "default": "server-wins"
-                },
-                "fields": {
-                  "description": "Rule per column.",
-                  "type": "object",
-                  "propertyNames": {
-                    "minLength": 1
-                  },
-                  "additionalProperties": {
-                    "$ref": "#/$defs/fieldRule"
-                  }
-                },
-                "onDelete": {
-                  "description": "A delete against a row that changed since the client saw it: delete-wins deletes anyway; update-wins keeps the row and returns a conflict.",
-                  "type": "string",
-                  "enum": [
-                    "delete-wins",
-                    "update-wins"
-                  ],
-                  "default": "delete-wins"
-                }
-              }
-            }
-          ]
-        },
         "writable": {
           "description": "Set false for reference tables that must never accept client writes.",
           "type": "boolean",
           "default": true
+        },
+        "conflictResolution": {
+          "$ref": "#/$defs/resolution"
         }
       }
     },
     "rule": {
       "type": "string",
       "enum": [
-        "server-wins",
-        "client-wins",
+        "server",
+        "client",
         "append",
         "max",
         "min",
         "sum",
         "reject"
       ],
-      "description": "server-wins: keep the current value and report the client's. client-wins: write the client's. append: current + separator + client (strings). max/min: keep the greater/lesser (numbers, timestamps). sum: current + the client's delta from its base (numbers). reject: write nothing from the push and return a conflict."
+      "description": "server: keep the current value and report the client's. client: write the client's. append: current + separator + client (strings). max/min: keep the greater/lesser (numbers, timestamps). sum: current + the client's delta from its base (numbers). reject: write nothing from the push and return a conflict."
     },
     "fieldRule": {
       "oneOf": [
@@ -324,6 +246,59 @@
                   "type": "string",
                   "description": "Separator between the current and the client's value. Default newline."
                 }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "resolution": {
+      "description": "How a push against a row that changed since the client saw it is resolved. Detection uses the row version, not a clock. An object, or a bare strategy name.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "server",
+            "client",
+            "latest"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "strategy": {
+              "description": "Whose values the colliding columns without a rule take. server keeps the row as the server has it (the first sync to land); client takes the push (the last sync to land); latest compares the timestamp column and takes the later side. None of them knows which edit a person meant; use column rules where that matters.",
+              "type": "string",
+              "enum": [
+                "server",
+                "client",
+                "latest"
+              ],
+              "default": "server"
+            },
+            "timestamp": {
+              "description": "Column, or column.key path into a json column, that carries the edit time. Required for latest; a timestamp or a number.",
+              "type": "string",
+              "minLength": 1
+            },
+            "onDelete": {
+              "description": "A delete against a row that changed since the client saw it: delete-wins deletes anyway; update-wins keeps the row and returns a conflict.",
+              "type": "string",
+              "enum": [
+                "delete-wins",
+                "update-wins"
+              ],
+              "default": "delete-wins"
+            },
+            "columns": {
+              "description": "Rule per column, for columns both sides changed. Columns only the client changed are always written. A column rule applies whatever the strategy.",
+              "type": "object",
+              "propertyNames": {
+                "minLength": 1
+              },
+              "additionalProperties": {
+                "$ref": "#/$defs/fieldRule"
               }
             }
           }

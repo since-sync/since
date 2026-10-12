@@ -21,10 +21,10 @@ const pushCfg = `{
   "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
   "tables": {
     "employees": { "scopes": { "tenant_id": true, "site_id": true }, "exclude": ["password_hash"],
-                   "conflict": { "default": "server-wins",
-                                 "fields": { "notes": "append", "title": "client-wins", "pay_rate": "max", "active": "reject" } } },
+                   "conflictResolution": { "strategy": "server",
+                                 "columns": { "notes": "append", "title": "client", "pay_rate": "max", "active": "reject" } } },
     "training_records": { "scopeFk": { "employee_id": "employees" },
-                          "conflict": { "fields": { "score": "sum" }, "onDelete": "update-wins" } },
+                          "conflictResolution": { "columns": { "score": "sum" }, "onDelete": "update-wins" } },
     "shift_types": { "scopes": { "tenant_id": true }, "writable": false },
     "assets": { "scopes": { "team._id": true } }
   }
@@ -140,8 +140,8 @@ func TestPushRulesOnCollision(t *testing.T) {
 	if res.Status != engine.Merged {
 		t.Fatalf("result = %+v", res)
 	}
-	// first_name: default server-wins → overridden.
-	// title: client-wins → applied.
+	// first_name: default server strategy → overridden.
+	// title: client rule → applied.
 	// notes: append → "second\nthird".
 	// pay_rate: max(15, 12) → server's 15 stays, reported as overridden.
 	if strings.Join(res.Applied, ",") != "notes,title" {
@@ -151,7 +151,7 @@ func TestPushRulesOnCollision(t *testing.T) {
 	for _, o := range res.Overridden {
 		over[o.Field] = o
 	}
-	if over["first_name"].Rule != "server-wins" || over["first_name"].Yours != "Ben" || over["first_name"].Current != "Bee" {
+	if over["first_name"].Rule != "server" || over["first_name"].Yours != "Ben" || over["first_name"].Current != "Bee" {
 		t.Errorf("first_name outcome = %+v", over["first_name"])
 	}
 	if over["pay_rate"].Rule != "max" {
@@ -189,7 +189,7 @@ func TestPushMissingPrevIsACollision(t *testing.T) {
 	_, base := h.row("employees", "205")
 	h.exec(`UPDATE employees SET title = 'moved' WHERE id = 205`)
 
-	// No prev for first_name and the row moved → conservative: collision → server-wins.
+	// No prev for first_name and the row moved → conservative: collision → server strategy.
 	res := h.push(h.site7, engine.Mutation{Table: "employees", Op: "update", Key: map[string]any{"id": 205}, Base: str(base),
 		Set: map[string]any{"first_name": "Dee"}})
 	if res.Status != engine.Merged || len(res.Overridden) != 1 || len(res.Applied) != 0 {

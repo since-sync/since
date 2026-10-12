@@ -38,7 +38,7 @@ The file is JSON with `//` line comments allowed. Unknown fields are errors, so 
   "defaults": {
     "scopes": { "tenant_id": true, "site_id": true },
     "exclude": ["created_by", "updated_by"],
-    "conflict": { "default": "server-wins", "fields": { "notes": "append" } }
+    "conflictResolution": { "strategy": "server", "columns": { "notes": "append" } }
   },
   "tables": {
     "employees": { "exclude": ["password_hash"] },
@@ -105,8 +105,8 @@ Most schemas use the same scope columns on every table and the same audit column
 | --- | --- | --- |
 | `scopes` | the table declares neither `scopes` nor `scopeFk` | Replaced, never merged: a table that names its own scopes names all of them. |
 | `exclude` | always | Union. A default exclusion naming a column the table does not have is skipped, so `updated_by` can be excluded project-wide even if only half the tables carry it. A default exclusion that is a scope or foreign-key column on some table is an error naming that table. |
-| `conflict.default`, `conflict.onDelete` | the table does not set them | Filled in. |
-| `conflict.fields` | per column, when the table has no rule for it | Merged, table wins. An inherited rule for a column the table lacks is dropped; one that lands on a scope, foreign-key or excluded column is ignored for that table. |
+| `conflictResolution.strategy`, `.timestamp`, `.onDelete` | the table does not set them | Filled in. A table can change only the timestamp, for example when its edit time lives in `meta.modifiedAt`. |
+| `conflictResolution.columns` | per column, when the table has no rule for it | Merged, table wins. An inherited rule for a column the table lacks is dropped; one that lands on a scope, foreign-key or excluded column is ignored for that table. |
 | `writable` | the table does not set it | Filled in. |
 
 `check-config` reports a mistake in `defaults` under `defaults.*`, and a mistake a table made itself under `tables.<name>.*`; an inherited setting is never reported as the table's error.
@@ -120,36 +120,48 @@ Each table reaches scope one of two ways: it has scope columns of its own (`scop
 | `scopes` | object of `column: true` | none | The columns that count as scope. A row is delivered only when every listed column matches the token. A table that lists only `tenant_id` matches on tenant and ignores site. A scope may be a one-level path into a json or jsonb column, written `column.key`, for example `"team._id": true`. The dimension clients carry in tokens is the full path (`team._id:<value>`). The column is delivered whole; only the key is compared. |
 | `scopeFk` | one entry `{ column: table }` | none | Reach scope through a foreign key, one hop: the column on this table and the configured table it points at, for example `{ "employee_id": "employees" }`. The target must declare `scopes` itself. The file states the relationship so it reads on its own; the catalog check then confirms the database agrees. |
 | `exclude` | array of column names | `[]` | Columns never delivered. All other columns sync. Scope columns, the `scopeFk` column, and the primary key cannot be excluded. |
-| `conflict` | policy object or shorthand | `"server-wins"` | How a push that collides with a newer server change is resolved, field by field. See [Conflict policy](#conflict-policy). Only consulted in `pull-push` mode. |
+| `conflictResolution` | object, or a strategy name | `"server"` | How a push against a row that changed since the client saw it is resolved. See [Conflict resolution](#conflict-resolution). Only consulted in `pull-push` mode. |
 | `writable` | boolean | `true` | `false` marks reference data that never accepts client writes, whatever the mode. |
 | `largeRows` | boolean | `false` | Mark a table whose rows carry heavy columns (long text, JSON documents, blobs). The server pages it separately with fewer rows per page. The client loop is unchanged. Planned; `check-config` rejects it as unknown until it ships. |
 
 The `scopeFk` column carries the row's scope, so clients cannot change it on update; moving a child row to a parent in another site is a server-side operation.
 
-### Conflict policy
+### Conflict resolution
 
-A push always says which version of the row the client last saw. If the row has not changed since, the push applies. If it has, the server merges: fields only the client changed are written, and fields both sides changed are resolved by rule. No client value is dropped without being returned in the push response. The full behavior is in [protocol/push.md](protocol/push.md).
+**Detection needs no clock.** Every row a client pulls carries a version, a hash of the row's synced columns. A push sends it back. Inside the write transaction the server hashes the row again: if it matches, nobody touched the row and the push applies. If not, the row moved, and only then does resolution start. Since keeps no timestamps of its own, and nothing here depends on your tables having one.
+
+**Columns only the client changed are always written.** The push carries what the client last saw in each column (`prev`); a column the server did not change since is not a conflict. What remains are the columns both sides changed. Those go to a column rule if there is one, and to the strategy if not.
 
 ```jsonc
-"conflict": {
-  "default": "server-wins",
-  "fields": { "notes": "append", "quantity": "max", "status": "reject" },
-  "onDelete": "delete-wins"
+"conflictResolution": {
+  "strategy": "latest",               // server | client | latest
+  "timestamp": "updated_at",          // required for latest; a column or column.key
+  "onDelete": "delete-wins",          // delete-wins | update-wins
+  "columns": { "notes": "append", "quantity": "sum", "approved": "reject" }
 }
 ```
 
-| Rule | Behavior | Column types |
+`"conflictResolution": "client"` is shorthand for a strategy with nothing else.
+
+| Strategy | Who wins a column both sides changed | Needs |
 | --- | --- | --- |
-| `server-wins` | Keep the current value; report the client's in the response. **Default.** | any |
-| `client-wins` | Write the client's value. | any |
-| `append` | Current value, a separator, then the client's. `{ "append": { "sep": " | " } }` sets the separator; default newline. | string |
+| `server` | The row as the server has it: the first sync to land. **Default**, because it never moves data the server already accepted. | nothing |
+| `client` | The push: the last sync to land. | nothing |
+| `latest` | Whichever side's `timestamp` is later, compared as instants (time zones respected) or as numbers. Equal, missing, or unreadable on the push side keeps the server's row. | a timestamp column |
+
+None of the three knows which edit a person meant. Two phones offline with the same work order: `server` keeps whichever synced first, `client` whichever synced last, and `latest` whichever clock said later, which is only as good as the phones' clocks. A phone a day behind loses under `latest` even if its edit was newer, and the push result says so (`"rule": "latest (server updated_at is later)"`). Pick the strategy for the columns where any answer is acceptable, and give the columns that matter a rule that keeps both edits or asks the person.
+
+| Column rule | Behavior | Column types |
+| --- | --- | --- |
+| `append` | Current value, a separator, then the client's. Both edits survive. `{ "append": { "sep": " | " } }` sets the separator; default newline. | string |
 | `max` / `min` | Keep the greater / lesser. | number, timestamp |
-| `sum` | Current plus the client's delta from its base. | number |
-| `reject` | Write nothing from this push; return both versions and the differing fields to the client. | any |
+| `sum` | Current plus the client's change from what it last saw: server 10, client saw 10 and wrote 7, server meanwhile 20, result 17. | number |
+| `reject` | Write nothing from this push; return the current row and the differing columns so the app can ask the person. | any |
+| `server` / `client` | Pin one column to a side whatever the strategy. | any |
 
-`onDelete` is `delete-wins` (default: a delete against a changed row still deletes) or `update-wins` (the row survives and the client gets a conflict).
+Column rules apply under every strategy. `onDelete` is `delete-wins` (default: a delete against a changed row still deletes) or `update-wins` (the row survives and the client gets a conflict).
 
-Shorthands: `"conflict": "reject"` means every colliding field rejects; `"conflict": "last-write-wins"` means every colliding field is `client-wins`. A rule that does not fit the column's type is a configuration error.
+`check-config` verifies that a rule fits its column's type, and that the timestamp column exists, holds a timestamp or a number (or is a key in a json column), and is not a scope, foreign-key, or excluded column. The timestamp column cannot also have a column rule.
 
 ### `journal`
 
@@ -173,7 +185,7 @@ Validation has two layers, and a configuration is valid only when both pass. The
 - the file parses, with line and column on a syntax error;
 - every field is known, with a suggestion for likely typos;
 - every `${NAME}` and `file://` reference resolves;
-- `mode`, `conflict` rules, and the auth URLs have valid values;
+- `mode`, `conflictResolution` strategies and rules, and the auth URLs have valid values;
 - every table has exactly one of `scopes` and `scopeFk`;
 - every `scopeFk` target is a configured table that declares `scopes` (one hop);
 - no scope column or `scopeFk` column is excluded;
