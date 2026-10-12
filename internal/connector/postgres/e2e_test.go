@@ -287,6 +287,152 @@ func TestE2EPushRoundTrip(t *testing.T) {
 	}
 }
 
+// The milestone 2 exit: a change round-trips both ways through the real
+// feed. A push lands in the database, re-enters through logical
+// replication, and the pushing client sees its own version on pull. A
+// server-side write then races a stale client, and the journal reports
+// what the client missed before the row is touched.
+func TestE2EPushEchoAndStaleBase(t *testing.T) {
+	e := newE2E(t)
+	tok := e.token("tenant_id:42", "site_id:7")
+	ctx := context.Background()
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := e.reader.db.Exec(q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	defer exec(`UPDATE employees SET title = 'Tech', notes = '', pay_rate = 31.50 WHERE id = 1`)
+	waitHead := func(n uint64) {
+		t.Helper()
+		for i := 0; i < 300; i++ {
+			if h, _ := e.store.Head(ctx); h >= n {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatalf("feed did not reach journal head %d in time", n)
+	}
+	pullOne := func(cursor string) (map[string]any, string) {
+		t.Helper()
+		code, body := e.do("GET", "/v1/sync/pull?cursor="+cursor, tok, nil)
+		if code != 200 {
+			t.Fatalf("pull: %d %v", code, body)
+		}
+		changes := body["changes"].([]any)
+		if len(changes) != 1 {
+			t.Fatalf("expected one change, got %v", changes)
+		}
+		return changes[0].(map[string]any), body["cursor"].(string)
+	}
+	push := func(id string, base string, set, prev map[string]any, cursor string) map[string]any {
+		t.Helper()
+		code, body := e.do("POST", "/v1/sync/push", tok, map[string]any{
+			"cursor": cursor,
+			"mutations": []any{map[string]any{
+				"id": id, "table": "employees", "op": "update", "key": map[string]any{"id": 1},
+				"base": base, "set": set, "prev": prev,
+			}},
+		})
+		if code != 200 {
+			t.Fatalf("push: %d %v", code, body)
+		}
+		return body["results"].([]any)[0].(map[string]any)
+	}
+
+	// Bootstrap to a steady cursor and learn row 1's version.
+	cursor := ""
+	var base string
+	for {
+		code, body := e.do("GET", "/v1/sync/pull?cursor="+cursor, tok, nil)
+		if code != 200 {
+			t.Fatalf("bootstrap: %d %v", code, body)
+		}
+		for _, c := range body["changes"].([]any) {
+			ch := c.(map[string]any)
+			if ch["table"] == "employees" && ch["key"].(map[string]any)["id"] == "1" {
+				base = ch["version"].(string)
+			}
+		}
+		cursor = body["cursor"].(string)
+		if body["more"] != true {
+			break
+		}
+	}
+	if base == "" {
+		t.Fatal("bootstrap did not deliver employee 1")
+	}
+
+	// 1. Push, then see the echo with the same version the push returned.
+	r := push("m-1", base, map[string]any{"title": "Supervisor"}, map[string]any{"title": "Tech"}, cursor)
+	if r["status"] != "applied" {
+		t.Fatalf("push = %v", r)
+	}
+	pushed := r["version"].(string)
+	waitHead(1)
+	echo, cursor := pullOne(cursor)
+	if echo["op"] != "upsert" || echo["version"] != pushed || echo["row"].(map[string]any)["title"] != "Supervisor" {
+		t.Fatalf("echo = %v, want version %s", echo, pushed)
+	}
+	if _, body := e.do("GET", "/v1/sync/check?cursor="+cursor, tok, nil); body["hasChanges"] != false {
+		t.Errorf("check after consuming the echo = %v", body)
+	}
+
+	// 2. A retry of the same mutation id returns the identical result and
+	// writes nothing: the journal head does not move.
+	if again := push("m-1", base, map[string]any{"title": "Supervisor"}, map[string]any{"title": "Tech"}, cursor); again["version"] != pushed || again["status"] != "applied" {
+		t.Errorf("retry = %v", again)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if h, _ := e.store.Head(ctx); h != 1 {
+		t.Errorf("retry moved the journal head to %d", h)
+	}
+
+	// 3. The server changes the row behind the client's back.
+	exec(`UPDATE employees SET title = 'Lead', notes = 'server note', pay_rate = 35.00 WHERE id = 1`)
+	waitHead(2)
+
+	// The client, still holding the version from its push and the cursor
+	// from before the server write, pushes three fields. The journal names
+	// the missed sequence; title is client-wins, notes appends, pay_rate
+	// keeps the larger value.
+	r = push("m-2", pushed,
+		map[string]any{"title": "Foreman", "notes": "client note", "pay_rate": 33.00},
+		map[string]any{"title": "Supervisor", "notes": "", "pay_rate": 31.50}, cursor)
+	if r["status"] != "merged" {
+		t.Fatalf("stale push = %v", r)
+	}
+	if missed, _ := r["missed"].([]any); len(missed) != 1 || missed[0].(json.Number) != "2" {
+		t.Errorf("missed = %v, want [2]", r["missed"])
+	}
+	rows, _ := e.reader.Fetch(ctx, "employees", []string{"1"})
+	got := rows[0].Values
+	if got["title"] != "Foreman" || got["notes"] != "server note\nclient note" {
+		t.Errorf("merged row = %v", got)
+	}
+	if fmt.Sprint(got["pay_rate"]) != "35.00" && fmt.Sprint(got["pay_rate"]) != "35" {
+		t.Errorf("pay_rate = %v, want the server's larger 35.00", got["pay_rate"])
+	}
+	overridden, _ := r["overridden"].([]any)
+	if len(overridden) != 1 || overridden[0].(map[string]any)["field"] != "pay_rate" {
+		t.Errorf("overridden = %v, want pay_rate only", r["overridden"])
+	}
+	if r["version"] != rows[0].Version {
+		t.Errorf("merged version %v does not match the stored row %v", r["version"], rows[0].Version)
+	}
+
+	// 4. The merge echoes too, and the client's next pull is clean after it.
+	waitHead(3)
+	code, body := e.do("GET", "/v1/sync/pull?cursor="+cursor, tok, nil)
+	if code != 200 {
+		t.Fatalf("pull after merge: %d %v", code, body)
+	}
+	changes := body["changes"].([]any)
+	if len(changes) != 1 || changes[0].(map[string]any)["version"] != rows[0].Version {
+		t.Errorf("two journal entries for one row should coalesce into one change at the merged version: %v", changes)
+	}
+}
+
 func TestE2ECursorFromAnotherEpochIs409(t *testing.T) {
 	e := newE2E(t)
 	tok := e.token("tenant_id:42", "site_id:7")
