@@ -24,6 +24,7 @@ import (
 	"github.com/since-sync/since/internal/connector/postgres"
 	"github.com/since-sync/since/internal/engine"
 	"github.com/since-sync/since/internal/journal"
+	"github.com/since-sync/since/internal/observe"
 )
 
 // Set at build time via -ldflags "-X main.version=...".
@@ -42,6 +43,8 @@ func main() {
 		checkConfig(os.Args[2:])
 	case "schema":
 		os.Stdout.Write(config.Schema())
+	case "alert-test":
+		alertTest(os.Args[2:])
 	case "version":
 		fmt.Printf("since %s %s/%s\n", version, runtime.GOOS, runtime.GOARCH)
 	case "help", "-h", "--help":
@@ -60,6 +63,7 @@ Commands:
   serve          Start the sync server
   check-config   Validate configuration and database setup, then exit
   schema         Print the JSON Schema for the config file
+  alert-test     Send one test email through alerts.email
   version        Print version
 
 Database connection is read from the environment:
@@ -79,10 +83,11 @@ func serve(args []string) {
 	if !ok {
 		os.Exit(1)
 	}
-	if _, ok := validateCatalog(cfg, db, true); !ok {
+	warnings, ok := validateCatalog(cfg, db, true)
+	if !ok {
 		os.Exit(1)
 	}
-	if err := run(cfg, db, *listen); err != nil {
+	if err := run(cfg, db, *listen, warnings); err != nil {
 		fmt.Fprintf(os.Stderr, "since: %v\n", err)
 		os.Exit(1)
 	}
@@ -90,10 +95,22 @@ func serve(args []string) {
 
 // run serves check, pull and push while the feed fills the journal. A feed
 // error that cannot be retried stops the server.
-func run(cfg *config.Config, db *config.Database, listen string) error {
-	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+func run(cfg *config.Config, db *config.Database, listen string, warnings []config.Warning) error {
+	log := newLogger()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	// One observer feeds logs, /metrics and email from the same events.
+	obs := observe.New(log, newMailer(cfg, db))
+	obs.Start(ctx)
+	defer func() {
+		done, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		obs.Close(done)
+	}()
+	for _, w := range warnings {
+		obs.Warning(w.String())
+	}
 
 	if db.Type != config.Postgres {
 		return fmt.Errorf("serve supports postgres today; %s is catalog-only", db.Type)
@@ -103,7 +120,10 @@ func run(cfg *config.Config, db *config.Database, listen string) error {
 	// for another to release it (a rolling update) holds no database
 	// connections and serves nothing, so it is not ready until it owns
 	// the journal.
-	guard, err := journal.Prepare(ctx, cfg.Journal.Path, journal.GuardOptions{Log: log})
+	guard, err := journal.Prepare(ctx, cfg.Journal.Path, journal.GuardOptions{Log: log,
+		OnDamaged: func(movedTo, detail string) {
+			obs.Critical(observe.JournalDamaged, "the journal failed its integrity check and was replaced", "moved to", movedTo, "detail", detail)
+		}})
 	if err != nil {
 		return fmt.Errorf("journal: %w", err)
 	}
@@ -148,8 +168,10 @@ func run(cfg *config.Config, db *config.Database, listen string) error {
 		pusher = engine.NewPusher(cfg, cat.Tables(), reader, reader, store)
 	}
 	feed := postgres.NewFeed(cat, cfg, db, reader, store, log)
+	feed.Observe = obs
 	apiServer := api.New(cfg, verifier, puller, pusher, log)
 	apiServer.Version = version
+	apiServer.Observe = obs
 	srv := &http.Server{
 		Addr:              listen,
 		Handler:           apiServer.Handler(),
@@ -192,7 +214,7 @@ func run(cfg *config.Config, db *config.Database, listen string) error {
 				feedMu.Lock()
 				feedFatal = err
 				feedMu.Unlock()
-				log.Error("feed stopped", "err", err)
+				obs.Critical(observe.FeedStopped, "the change feed stopped with an error it cannot retry; the server is exiting", "err", err.Error())
 			}
 			stop()
 		}
@@ -208,6 +230,50 @@ func run(cfg *config.Config, db *config.Database, listen string) error {
 	feedMu.Lock()
 	defer feedMu.Unlock()
 	return feedFatal
+}
+
+// newLogger writes JSON when stderr is not a terminal, which is what log
+// collectors parse, and readable text when a person is watching.
+func newLogger() *slog.Logger {
+	if fi, err := os.Stderr.Stat(); err == nil && fi.Mode()&os.ModeCharDevice != 0 {
+		return slog.New(slog.NewTextHandler(os.Stderr, nil))
+	}
+	return slog.New(slog.NewJSONHandler(os.Stderr, nil))
+}
+
+// newMailer builds the email alerter, or nil when alerts.email is not set.
+func newMailer(cfg *config.Config, db *config.Database) *observe.Mailer {
+	e := cfg.Alerts.Email
+	if e == nil {
+		return nil
+	}
+	return observe.NewMailer(observe.MailConfig{SMTP: e.SMTP, From: e.From, To: e.To,
+		Digest: time.Duration(e.DigestMinutes) * time.Minute, Server: db.Host + "/" + db.Name})
+}
+
+func alertTest(args []string) {
+	fs := flag.NewFlagSet("alert-test", flag.ExitOnError)
+	configPath := fs.String("config", "since.json", "path to the JSON config file")
+	_ = fs.Parse(args)
+	cfg, db, ok := load(*configPath)
+	if !ok {
+		os.Exit(1)
+	}
+	m := newMailer(cfg, db)
+	if m == nil {
+		fmt.Fprintln(os.Stderr, "since: alerts.email is not configured")
+		os.Exit(1)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	body := "This is a test from since alert-test. Alerts for this server will arrive at this address:\n\n" +
+		"  a digest every " + fmt.Sprint(cfg.Alerts.Email.DigestMinutes) + " minutes when devices had push problems,\n" +
+		"  and an immediate notice when the feed is down, the journal epoch rotates, the journal is damaged, or a table's schema changes.\n"
+	if err := m.Send(ctx, "[since] alert test", body); err != nil {
+		fmt.Fprintf(os.Stderr, "since: test email not sent: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("test email sent to %s\n", strings.Join(cfg.Alerts.Email.To, ", "))
 }
 
 func checkConfig(args []string) {
@@ -226,6 +292,9 @@ func checkConfig(args []string) {
 	fmt.Printf("  auth: issuer %s, scope claim %q\n", cfg.Auth.Issuer, cfg.Auth.ScopeClaim)
 	fmt.Printf("  journal: retention %dh\n", cfg.Journal.RetentionHours)
 	fmt.Printf("  feed: publication %s, slot %s\n", cfg.Feed.Publication, cfg.Feed.Slot)
+	if e := cfg.Alerts.Email; e != nil {
+		fmt.Printf("  alerts: email to %s, digest every %d minutes (send a test with since alert-test)\n", strings.Join(e.To, ", "), e.DigestMinutes)
+	}
 	fmt.Printf("  tables (%d):\n", len(cfg.Tables))
 	for _, name := range cfg.TableNames() {
 		t := cfg.Tables[name]

@@ -176,6 +176,42 @@ Column rules apply under every strategy.
 | `publication` | identifier | `since_pub` | The Postgres publication the feed reads. It must include every configured table and publish insert, update and delete. |
 | `slot` | identifier | `since` | The replication slot Since owns. Created on first start; never share it between servers. |
 
+### `alerts`
+
+Email for what devices cannot see. Optional; without it, the same events are in the log and on `/metrics` (see [deployment.md](deployment.md#monitoring)).
+
+```jsonc
+"alerts": {
+  "email": {
+    "smtp": "smtp://since:${SMTP_PASSWORD}@smtp.example.com:587",
+    "from": "Since <since@example.com>",
+    "to": ["ops@example.com"],
+    "digestMinutes": 60
+  }
+}
+```
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `smtp` | URL | required | `smtp://host:587` upgrades with STARTTLS when the server offers it; `smtps://host:465` is TLS from the start. Credentials in the URL are sent only over an encrypted connection (or to localhost); a server that offers no AUTH is an error rather than a silent skip. |
+| `from` | address | required | The sender, optionally with a display name. |
+| `to` | array of addresses | required | Recipients. |
+| `digestMinutes` | 60 to 1440 | `60` | How often the digest goes out. |
+
+**The digest** is sent only when something happened in the window: push changes that were `rejected` or came back `conflict`, `merged` changes where a device's value lost (`overridden`), and warnings such as a missing index. It lists counts by table, outcome and reason, the rows involved most often, and who sent them (the token's `sub`, and the `Since-Device` header when the app sends one). It never contains row values. A pending digest is sent when the server shuts down, so a restart loses nothing.
+
+**Immediate notices**, one per event and at most one per kind every 15 minutes (repeats are counted into the next):
+
+| Event | When |
+| --- | --- |
+| `feed-down` | The change feed has been disconnected for 2 minutes. |
+| `feed-stopped` | The feed hit an error it cannot retry and the server is exiting. |
+| `epoch-rotated` | The journal started a new epoch; every device will download its scope again. |
+| `journal-damaged` | The journal failed its integrity check and was replaced. |
+| `schema-changed` | A configured table's columns changed under the running server; restart it. |
+
+`check-config` validates the block without sending anything; `since alert-test --config since.json` sends one message to prove the settings work.
+
 ## Validation
 
 Validation has two layers, and a configuration is valid only when both pass. The first needs no database and catches typos and broken references instantly. The second connects and confirms that everything the file names is true of the database.

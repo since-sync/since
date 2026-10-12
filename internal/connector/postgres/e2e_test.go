@@ -10,6 +10,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
+	"log/slog"
 	"math/big"
 	mathrand "math/rand"
 	"net/http"
@@ -23,6 +25,7 @@ import (
 	"github.com/since-sync/since/internal/auth"
 	"github.com/since-sync/since/internal/engine"
 	"github.com/since-sync/since/internal/journal"
+	"github.com/since-sync/since/internal/observe"
 )
 
 // End to end over HTTP: tokens, bootstrap, incremental pull from journal
@@ -96,6 +99,7 @@ func newE2EWith(t *testing.T, src string) *e2e {
 	puller := engine.NewPuller(cfg, cat.tables, r, store)
 	pusher := engine.NewPusher(cfg, cat.tables, r, r, store)
 	s := api.New(cfg, verifier, puller, pusher, nil)
+	s.Observe = observe.New(slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
 	srv := httptest.NewServer(s.Handler())
 	t.Cleanup(srv.Close)
 	return &e2e{t: t, srv: srv, key: key, store: store, reader: r}
@@ -532,6 +536,35 @@ func TestCatalogSchemaMismatchIsMissingTable(t *testing.T) {
 	_, err = cfg.ValidateCatalog(cat, cat.IndexStatement)
 	if err == nil || !strings.Contains(err.Error(), "badges") {
 		t.Errorf("catalog validation should report badges missing from public, got %v", err)
+	}
+}
+
+// What a device was refused is visible to operators, not only in the
+// response the device may never read.
+func TestE2EPushOutcomesReachMetrics(t *testing.T) {
+	e := newE2E(t)
+	tok := e.token("tenant_id:42", "site_id:8")
+	rows, _ := e.reader.Fetch(context.Background(), "employees", []string{uid(1)})
+	code, body := e.do("POST", "/sync/push", tok, map[string]any{
+		"cursor":  "",
+		"changes": []any{map[string]any{"table": "employees", "key": map[string]any{"id": uid(1)}, "base": rows[0].Version, "values": map[string]any{"title": "X"}}},
+	})
+	if code != 200 || body["results"].([]any)[0].(map[string]any)["status"] != "rejected" {
+		t.Fatalf("cross-site push = %d %v", code, body)
+	}
+	resp, err := http.Get(e.srv.URL + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	m, _ := io.ReadAll(resp.Body)
+	for _, want := range []string{
+		`since_push_changes_total{table="employees",status="rejected",reason="scope"} 1`,
+		`since_http_requests_total{route="/sync/push",code="200"} 1`,
+	} {
+		if !strings.Contains(string(m), want) {
+			t.Errorf("/metrics missing %s:\n%s", want, m)
+		}
 	}
 }
 

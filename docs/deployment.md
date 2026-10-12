@@ -18,6 +18,28 @@ The journal records which rows changed, never what they contain: table, primary 
 
 **Do not back it up, and never restore it.** A restored journal is older than the replication slot it was paired with. The server notices that on start (the slot's position is ahead of the journal's) and starts a new epoch anyway, so a restore buys nothing over losing the file. Back up the config and the secrets; let the journal be recreated.
 
+## Monitoring
+
+Devices learn what happened to their pushes from the response, but a response can be lost or ignored. Operators get the same facts three ways, all from the same events and none carrying row values:
+
+- **Logs.** JSON lines on stderr when it is not a terminal (readable text when it is). Every push change that was rejected, came back `conflict`, or lost a column to a conflict rule is one line with table, key, status, reason, the token's `sub`, and the `Since-Device` header if the app sends one. Events that affect every device are logged at error level with an `event` field.
+- **Metrics.** `GET /metrics` in the Prometheus text format, on the same port as the API:
+
+| Series | Meaning |
+| --- | --- |
+| `since_push_changes_total{table,status,reason}` | Every pushed change by outcome. |
+| `since_push_overridden_columns_total{table}` | Device values that lost to a conflict rule. |
+| `since_http_requests_total{route,code}` | `check`, `pull`, `push` responses. |
+| `since_feed_up` | 1 while the change feed is streaming. |
+| `since_feed_entries_total` | Journal entries appended by the feed. |
+| `since_critical_events_total{kind}` | Feed down or stopped, epoch rotations, damaged journal, schema changes. |
+| `since_warnings_total` | Warnings such as missing indexes. |
+| `since_alert_emails_total{result}` | Alert emails sent and failed. |
+
+  `/metrics` needs no token. It exposes table names and counts, never keys or values; if that is too much for your network, keep the port private and let the load balancer route only `/sync/*` and `/healthz`.
+
+- **Email.** A digest and immediate notices over SMTP, configured under `alerts` ([configuration.md](configuration.md#alerts)). For teams without a monitoring stack this is the whole story; teams with one can alert from `/metrics` instead and leave email off.
+
 ## Docker
 
 The image runs as an unprivileged user (uid 65532) and keeps the journal in `/var/lib/since`, which is a declared volume. No image is published yet; build it from the repository:

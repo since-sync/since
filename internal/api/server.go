@@ -16,6 +16,7 @@ import (
 	"github.com/since-sync/since/internal/config"
 	"github.com/since-sync/since/internal/engine"
 	"github.com/since-sync/since/internal/journal"
+	"github.com/since-sync/since/internal/observe"
 )
 
 // Server is the HTTP handler.
@@ -26,6 +27,8 @@ type Server struct {
 	pusher   *engine.Pusher
 	// Version is the server build, sent as Since-Version on every response.
 	Version string
+	// Observe receives push outcomes and request counts. Optional.
+	Observe *observe.Observer
 	log     *slog.Logger
 	// MaxBodyBytes caps a push body. Default 4 MiB.
 	MaxBodyBytes int64
@@ -46,13 +49,31 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /sync/pull", s.auth(s.pull))
 	mux.HandleFunc("POST /sync/push", s.auth(s.push))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	if m := s.Observe.Metrics(); m != nil {
+		mux.Handle("GET /metrics", m)
+	}
 	// The protocol has no version in its paths; it only grows. Every
 	// response names the server build so a client, or a fix aimed at old
 	// clients, can tell who it is talking to.
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Since-Version", s.Version)
-		mux.ServeHTTP(w, r)
+		rec := &statusRecorder{ResponseWriter: w, code: http.StatusOK}
+		mux.ServeHTTP(rec, r)
+		switch r.URL.Path {
+		case "/sync/check", "/sync/pull", "/sync/push":
+			s.Observe.HTTP(r.URL.Path, rec.code)
+		}
 	})
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	code int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	r.code = code
+	r.ResponseWriter.WriteHeader(code)
 }
 
 type ctxClaims struct{}
@@ -156,6 +177,20 @@ func (s *Server) push(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 		return
 	}
 	results := s.pusher.Push(r.Context(), c.Scope, seq, req.Changes)
+	if s.Observe != nil {
+		device := r.Header.Get("Since-Device")
+		for _, res := range results {
+			o := observe.PushOutcome{Table: res.Table, Status: string(res.Status), Reason: string(res.Reason),
+				Detail: res.Detail, Subject: c.Subject, Device: device}
+			for _, v := range res.Key {
+				o.Key = fmt.Sprint(v)
+			}
+			for _, f := range res.Overridden {
+				o.Overridden = append(o.Overridden, f.Field)
+			}
+			s.Observe.Push(o)
+		}
+	}
 	ok(w, pushResponse{Results: results, Cursor: req.Cursor})
 }
 

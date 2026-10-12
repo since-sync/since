@@ -1,0 +1,276 @@
+package observe
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"log/slog"
+	"net"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// fakeSMTP is just enough of an SMTP server to receive messages: no TLS,
+// no AUTH, which is what a local relay looks like.
+type fakeSMTP struct {
+	addr string
+	mu   sync.Mutex
+	got  []string
+}
+
+func startSMTP(t *testing.T) *fakeSMTP {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	f := &fakeSMTP{addr: ln.Addr().String()}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go f.serve(c)
+		}
+	}()
+	return f
+}
+
+func (f *fakeSMTP) serve(c net.Conn) {
+	defer c.Close()
+	r := bufio.NewReader(c)
+	say := func(s string) { c.Write([]byte(s + "\r\n")) }
+	say("220 fake")
+	var data strings.Builder
+	inData := false
+	for {
+		line, err := r.ReadString('\n')
+		if err != nil {
+			return
+		}
+		if inData {
+			if line == ".\r\n" {
+				inData = false
+				f.mu.Lock()
+				f.got = append(f.got, data.String())
+				f.mu.Unlock()
+				data.Reset()
+				say("250 ok")
+				continue
+			}
+			data.WriteString(line)
+			continue
+		}
+		switch cmd := strings.ToUpper(strings.TrimSpace(line)); {
+		case strings.HasPrefix(cmd, "EHLO"), strings.HasPrefix(cmd, "HELO"):
+			say("250 fake")
+		case strings.HasPrefix(cmd, "DATA"):
+			inData = true
+			say("354 go")
+		case strings.HasPrefix(cmd, "QUIT"):
+			say("221 bye")
+			return
+		default:
+			say("250 ok")
+		}
+	}
+}
+
+func (f *fakeSMTP) messages() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.got...)
+}
+
+func quiet() *slog.Logger { return slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)) }
+
+func mailer(f *fakeSMTP) *Mailer {
+	return NewMailer(MailConfig{SMTP: "smtp://" + f.addr, From: "Since <since@example.com>",
+		To: []string{"ops@example.com"}, Digest: time.Hour, Server: "db.internal/app"})
+}
+
+func TestNilObserverIsSafe(t *testing.T) {
+	var o *Observer
+	o.Push(PushOutcome{Status: "rejected"})
+	o.Critical(FeedDown, "x")
+	o.Warning("x")
+	o.FeedState(true)
+	o.FeedEntries(3)
+	o.HTTP("/sync/pull", 200)
+	o.Start(context.Background())
+	o.Close(context.Background())
+	if o.Metrics() != nil {
+		t.Error("nil observer has no metrics")
+	}
+}
+
+func TestPushLogsOnlyNoteworthyAndNeverValues(t *testing.T) {
+	var buf bytes.Buffer
+	o := New(slog.New(slog.NewJSONHandler(&buf, nil)), nil)
+	o.Push(PushOutcome{Table: "work_orders", Key: "k1", Status: "applied", Subject: "ana"})
+	o.Push(PushOutcome{Table: "work_orders", Key: "k2", Status: "gone", Subject: "ana"})
+	o.Push(PushOutcome{Table: "work_orders", Key: "k3", Status: "merged", Subject: "ana"})
+	if buf.Len() != 0 {
+		t.Fatalf("clean outcomes must not log: %s", buf.String())
+	}
+	o.Push(PushOutcome{Table: "work_orders", Key: "k4", Status: "rejected", Reason: "scope", Detail: "site_id=9 is outside the token's scope", Subject: "ana", Device: "tablet-7"})
+	o.Push(PushOutcome{Table: "work_orders", Key: "k5", Status: "merged", Overridden: []string{"status"}, Subject: "ben"})
+	out := buf.String()
+	for _, want := range []string{`"level":"WARN"`, `"msg":"push rejected"`, `"reason":"scope"`, `"device":"tablet-7"`, `"msg":"push merged"`, `"overridden":"status"`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("log missing %s:\n%s", want, out)
+		}
+	}
+	m := o.Metrics()
+	if m.Value("since_push_changes_total", "table", "work_orders", "status", "applied", "reason", "") != 1 ||
+		m.Value("since_push_changes_total", "table", "work_orders", "status", "rejected", "reason", "scope") != 1 ||
+		m.Value("since_push_overridden_columns_total", "table", "work_orders") != 1 {
+		t.Errorf("counters:\n%s", m.Render())
+	}
+}
+
+func TestMetricsRender(t *testing.T) {
+	m := NewMetrics()
+	m.Inc("since_http_requests_total", "route", "/sync/pull", "code", "200")
+	m.Inc("since_http_requests_total", "route", "/sync/pull", "code", "200")
+	m.Set("since_feed_up", 1)
+	m.Inc("since_push_changes_total", "table", `we"ird`, "status", "rejected", "reason", "scope")
+	got := m.Render()
+	for _, want := range []string{
+		"# TYPE since_feed_up gauge\nsince_feed_up 1\n",
+		"# TYPE since_http_requests_total counter\nsince_http_requests_total{route=\"/sync/pull\",code=\"200\"} 2\n",
+		`table="we\"ird"`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("render missing %q:\n%s", want, got)
+		}
+	}
+}
+
+func TestDigestOnlyWhenSomethingHappened(t *testing.T) {
+	f := startSMTP(t)
+	o := New(quiet(), mailer(f))
+	o.Close(context.Background())
+	if n := len(f.messages()); n != 0 {
+		t.Fatalf("a quiet window sends nothing, sent %d", n)
+	}
+	for i := 0; i < 3; i++ {
+		o.Push(PushOutcome{Table: "work_orders", Key: "k1", Status: "rejected", Reason: "scope", Subject: "ana", Device: "tablet-7"})
+	}
+	o.Push(PushOutcome{Table: "work_orders", Key: "k2", Status: "merged", Overridden: []string{"status"}, Subject: "ben"})
+	o.Push(PushOutcome{Table: "work_orders", Key: "k3", Status: "applied", Subject: "ben"})
+	o.Warning("tables.shift_types: scope columns (tenant_id) have no covering index")
+	o.Close(context.Background())
+	msgs := f.messages()
+	if len(msgs) != 1 {
+		t.Fatalf("one digest, got %d", len(msgs))
+	}
+	d := msgs[0]
+	for _, want := range []string{
+		"Subject: [since db.internal/app] 4 push problems",
+		"work_orders: rejected (scope) x3",
+		"work_orders: overridden x1",
+		"work_orders k1 x3",
+		"ana / tablet-7 x3",
+		"no covering index",
+	} {
+		if !strings.Contains(d, want) {
+			t.Errorf("digest missing %q:\n%s", want, d)
+		}
+	}
+	if strings.Contains(d, "k3") {
+		t.Error("a clean push does not belong in the digest")
+	}
+	// The window resets.
+	o.Close(context.Background())
+	if len(f.messages()) != 1 {
+		t.Error("the next quiet window must not resend")
+	}
+}
+
+func TestCriticalMailsAtOnceAndRateLimits(t *testing.T) {
+	f := startSMTP(t)
+	m := mailer(f)
+	o := New(quiet(), m)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	o.Start(ctx)
+
+	o.Critical(EpochRotated, "journal epoch rotated", "why", "the replication slot was dropped")
+	waitFor(t, func() bool { return len(f.messages()) == 1 })
+	first := f.messages()[0]
+	for _, want := range []string{"Subject: [since db.internal/app] epoch-rotated: journal epoch rotated", "why: the replication slot was dropped", "downloads its whole scope again"} {
+		if !strings.Contains(first, want) {
+			t.Errorf("notice missing %q:\n%s", want, first)
+		}
+	}
+
+	// Repeats inside the window are counted, not mailed.
+	o.Critical(EpochRotated, "journal epoch rotated")
+	o.Critical(EpochRotated, "journal epoch rotated")
+	time.Sleep(200 * time.Millisecond)
+	if n := len(f.messages()); n != 1 {
+		t.Fatalf("rate limit: %d messages", n)
+	}
+	// A different kind is not held back.
+	o.Critical(FeedDown, "feed down for 2m0s")
+	waitFor(t, func() bool { return len(f.messages()) == 2 })
+
+	// After the window, the next notice says how many were suppressed.
+	m.mu.Lock()
+	m.lastSent[EpochRotated] = time.Now().Add(-time.Hour)
+	m.mu.Unlock()
+	o.Critical(EpochRotated, "journal epoch rotated")
+	waitFor(t, func() bool { return len(f.messages()) == 3 })
+	if !strings.Contains(f.messages()[2], "This happened 2 more times") {
+		t.Errorf("suppressed count missing:\n%s", f.messages()[2])
+	}
+	if got := o.Metrics().Value("since_alert_emails_total", "result", "sent"); got != 3 {
+		t.Errorf("sent counter = %v", got)
+	}
+}
+
+func TestSendFailureIsLoggedNotFatal(t *testing.T) {
+	var buf bytes.Buffer
+	m := NewMailer(MailConfig{SMTP: "smtp://127.0.0.1:1", From: "s@example.com", To: []string{"o@example.com"}, Digest: time.Hour})
+	o := New(slog.New(slog.NewTextHandler(&buf, nil)), m)
+	o.Push(PushOutcome{Table: "t", Key: "k", Status: "rejected", Reason: "scope"})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	o.Close(ctx)
+	if !strings.Contains(buf.String(), "alert email not sent") {
+		t.Errorf("failure should be logged: %s", buf.String())
+	}
+	if o.Metrics().Value("since_alert_emails_total", "result", "failed") != 1 {
+		t.Error("failure should be counted")
+	}
+}
+
+func TestCredentialsNeverSentInClear(t *testing.T) {
+	f := startSMTP(t)
+	// The fake server offers neither STARTTLS nor AUTH: a URL with
+	// credentials must refuse rather than send the password in clear.
+	m := NewMailer(MailConfig{SMTP: "smtp://user:secret@" + f.addr, From: "s@example.com", To: []string{"o@example.com"}, Digest: time.Hour})
+	err := m.Send(context.Background(), "x", "y")
+	if err == nil || !strings.Contains(err.Error(), "AUTH") {
+		t.Errorf("expected a refusal, got %v", err)
+	}
+	if len(f.messages()) != 0 {
+		t.Error("nothing should have been delivered")
+	}
+}
+
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	for i := 0; i < 100; i++ {
+		if cond() {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("condition not met in time")
+}

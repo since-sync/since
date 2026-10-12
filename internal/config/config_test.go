@@ -368,3 +368,26 @@ func mustParseWith(t *testing.T, src string, r Resolver) *Config {
 	}
 	return cfg
 }
+
+func TestAlertsEmail(t *testing.T) {
+	base := `{
+  "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
+  "tables": { "employees": { "scopes": { "tenant_id": true } } },
+  "alerts": { "email": %s }
+}`
+	cfg := mustParse(t, strings.Replace(base, "%s", `{ "smtp": "smtp://u:p@smtp.example.com:587", "from": "Since <since@example.com>", "to": ["ops@example.com"] }`, 1))
+	if cfg.Alerts.Email.DigestMinutes != DefaultDigestMinutes {
+		t.Errorf("digest default = %d", cfg.Alerts.Email.DigestMinutes)
+	}
+	cases := []struct{ email, want string }{
+		{`{ "smtp": "smtp://h", "from": "a@b.c", "to": ["o@b.c"], "digestMinutes": 30 }`, "alerts.email.digestMinutes: 30 is out of range; use 60 (an hour) to 1440 (a day)"},
+		{`{ "smtp": "smtp://h", "from": "a@b.c", "to": ["o@b.c"], "digestMinutes": 2000 }`, "alerts.email.digestMinutes: 2000 is out of range"},
+		{`{ "smtp": "http://h", "from": "a@b.c", "to": ["o@b.c"] }`, "alerts.email.smtp: must be smtp://host:port (STARTTLS) or smtps://host:port (TLS)"},
+		{`{ "smtp": "smtp://h", "from": "nope", "to": ["o@b.c"] }`, `alerts.email.from: "nope" is not an email address`},
+		{`{ "smtp": "smtp://h", "from": "a@b.c", "to": [] }`, "alerts.email.to: at least one recipient is required"},
+		{`{ "smtp": "smtp://h", "from": "a@b.c", "to": ["o@b.c"], "webhook": "x" }`, `alerts.email: unknown field "webhook"`},
+	}
+	for _, c := range cases {
+		wantError(t, strings.Replace(base, "%s", c.email, 1), Resolver{}, c.want)
+	}
+}

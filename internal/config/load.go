@@ -153,7 +153,9 @@ func typeError(err error) error {
 // Known field names per object. Unknown fields are reported with their path
 // and a suggestion, which encoding/json alone cannot do.
 var (
-	rootKeys     = []string{"mode", "schema", "auth", "defaults", "tables", "journal", "feed"}
+	rootKeys     = []string{"mode", "schema", "auth", "defaults", "tables", "journal", "feed", "alerts"}
+	alertsKeys   = []string{"email"}
+	emailKeys    = []string{"smtp", "from", "to", "digestMinutes"}
 	defaultsKeys = []string{"scopes", "exclude", "conflictResolution", "writable"}
 	authKeys     = []string{"issuer", "jwks", "scopeClaim", "scopeCipher"}
 	cipherKeys   = []string{"alg", "key"}
@@ -181,6 +183,12 @@ func checkShape(root map[string]any) error {
 			if s, present := f[k].(string); present && s == "" {
 				v.addf("feed.%s: %q is not a Postgres identifier; use lowercase letters, digits and underscores", k, s)
 			}
+		}
+	}
+	if a, ok := root["alerts"].(map[string]any); ok {
+		v.unknownFields("alerts", a, alertsKeys)
+		if e, ok := a["email"].(map[string]any); ok {
+			v.unknownFields("alerts.email", e, emailKeys)
 		}
 	}
 	if d, ok := root["defaults"].(map[string]any); ok {

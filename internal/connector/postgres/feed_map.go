@@ -10,6 +10,7 @@ import (
 	"github.com/since-sync/since/internal/config"
 	"github.com/since-sync/since/internal/connector"
 	"github.com/since-sync/since/internal/journal"
+	"github.com/since-sync/since/internal/observe"
 	"github.com/since-sync/since/internal/scope"
 	"github.com/since-sync/since/internal/version"
 )
@@ -47,6 +48,7 @@ type mapper struct {
 	pending []journal.Entry
 	inTx    bool
 	warned  map[string]bool
+	obs     *observe.Observer
 }
 
 func newMapper(cfg *config.Config, schema string, tables map[string]config.TableInfo, src feedSource, log *slog.Logger) *mapper {
@@ -94,6 +96,7 @@ func (m *mapper) handle(ctx context.Context, msg pglogrepl.Message) ([]journal.E
 		} else if r, ok := m.rels[x.RelationID]; ok && m.configured(r) && !m.warned["update-identity:"+r.RelationName] {
 			m.warned["update-identity:"+r.RelationName] = true
 			m.log.Error("update carries no old row; set REPLICA IDENTITY FULL so a scope move can be stamped", "table", r.RelationName)
+			m.obs.Warning("table " + r.RelationName + " lacks REPLICA IDENTITY FULL: scope moves cannot be stamped")
 		}
 		return nil, 0, actNone, m.change(ctx, x.RelationID, journal.Update, old, x.NewTuple)
 	case *pglogrepl.DeleteMessage:
@@ -101,6 +104,7 @@ func (m *mapper) handle(ctx context.Context, msg pglogrepl.Message) ([]journal.E
 			if r, ok := m.rels[x.RelationID]; ok && m.configured(r) && !m.warned["delete-identity:"+r.RelationName] {
 				m.warned["delete-identity:"+r.RelationName] = true
 				m.log.Error("delete carries only the key; set REPLICA IDENTITY FULL so deletes can be stamped", "table", r.RelationName)
+				m.obs.Warning("table " + r.RelationName + " lacks REPLICA IDENTITY FULL: deletes cannot be stamped")
 			}
 			return nil, 0, actNone, nil
 		}
@@ -169,7 +173,7 @@ func (m *mapper) checkSchema(r *pglogrepl.RelationMessage) {
 		}
 	}
 	m.warned[key] = true
-	m.log.Error("table columns changed since startup; versions may differ from the reader until restart", "table", r.RelationName)
+	critical(m.obs, m.log, observe.SchemaChanged, "table columns changed since startup; versions may differ from the reader until restart", "table", r.RelationName)
 }
 
 // change builds the entries for one row change and appends them to the

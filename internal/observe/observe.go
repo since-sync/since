@@ -1,0 +1,333 @@
+// Package observe tells operators what devices cannot: pushes the server
+// refused or resolved against them, and events that affect every device.
+// One Observer feeds three outputs from the same events: a structured log
+// line, Prometheus counters, and email (a digest, plus immediate notices).
+// Nothing here ever carries row values; keys, reasons, and names only.
+package observe
+
+import (
+	"context"
+	"log/slog"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Kind names an event that affects every device and is mailed at once.
+type Kind string
+
+const (
+	// FeedDown: the change feed has been disconnected long enough that
+	// devices are not seeing changes.
+	FeedDown Kind = "feed-down"
+	// FeedStopped: the feed hit an error it cannot retry; the server exits.
+	FeedStopped Kind = "feed-stopped"
+	// EpochRotated: the journal started a new epoch; every device will
+	// download its whole scope again.
+	EpochRotated Kind = "epoch-rotated"
+	// JournalDamaged: the journal failed its integrity check and was
+	// replaced.
+	JournalDamaged Kind = "journal-damaged"
+	// SchemaChanged: a configured table's columns changed under a running
+	// server.
+	SchemaChanged Kind = "schema-changed"
+)
+
+// PushOutcome is one change's result, as seen by an operator.
+type PushOutcome struct {
+	Table  string
+	Key    string
+	Status string
+	Reason string
+	Detail string
+	// Subject is the token's sub claim; Device the Since-Device header.
+	Subject string
+	Device  string
+	// Overridden names the columns where the device's value lost.
+	Overridden []string
+}
+
+// noteworthy reports whether an operator should hear about this outcome:
+// anything except a clean apply or a server-side delete.
+func (o PushOutcome) noteworthy() bool {
+	switch o.Status {
+	case "rejected", "conflict":
+		return true
+	case "merged":
+		return len(o.Overridden) > 0
+	}
+	return false
+}
+
+// Observer records events. A nil Observer records nothing, so callers never
+// check.
+type Observer struct {
+	log     *slog.Logger
+	metrics *Metrics
+	mail    *Mailer
+}
+
+// New builds an Observer. mail may be nil when no email is configured.
+func New(log *slog.Logger, mail *Mailer) *Observer {
+	if log == nil {
+		log = slog.Default()
+	}
+	return &Observer{log: log, metrics: NewMetrics(), mail: mail}
+}
+
+// Metrics returns the counters, for the /metrics handler.
+func (o *Observer) Metrics() *Metrics {
+	if o == nil {
+		return nil
+	}
+	return o.metrics
+}
+
+// Push records one change's outcome.
+func (o *Observer) Push(p PushOutcome) {
+	if o == nil {
+		return
+	}
+	o.metrics.Inc("since_push_changes_total", "table", p.Table, "status", p.Status, "reason", p.Reason)
+	if len(p.Overridden) > 0 {
+		o.metrics.Add("since_push_overridden_columns_total", float64(len(p.Overridden)), "table", p.Table)
+	}
+	if !p.noteworthy() {
+		return
+	}
+	attrs := []any{"table", p.Table, "key", p.Key, "status", p.Status}
+	if p.Reason != "" {
+		attrs = append(attrs, "reason", p.Reason)
+	}
+	if p.Detail != "" {
+		attrs = append(attrs, "detail", p.Detail)
+	}
+	if len(p.Overridden) > 0 {
+		attrs = append(attrs, "overridden", strings.Join(p.Overridden, ","))
+	}
+	attrs = append(attrs, "subject", p.Subject)
+	if p.Device != "" {
+		attrs = append(attrs, "device", p.Device)
+	}
+	if p.Status == "rejected" {
+		o.log.Warn("push "+p.Status, attrs...)
+	} else {
+		o.log.Info("push "+p.Status, attrs...)
+	}
+	if o.mail != nil {
+		o.mail.digest.push(p)
+	}
+}
+
+// Critical records an event that affects every device: logged as an error,
+// counted, and mailed at once (rate limited per kind).
+func (o *Observer) Critical(kind Kind, message string, attrs ...any) {
+	if o == nil {
+		return
+	}
+	o.metrics.Inc("since_critical_events_total", "kind", string(kind))
+	o.log.Error(message, append([]any{"event", string(kind)}, attrs...)...)
+	if o.mail != nil {
+		o.mail.immediate(kind, message, attrs)
+	}
+}
+
+// Warning records something an operator should fix that affects no device
+// yet, such as a missing index. It goes in the next digest.
+func (o *Observer) Warning(message string) {
+	if o == nil {
+		return
+	}
+	o.metrics.Inc("since_warnings_total")
+	if o.mail != nil {
+		o.mail.digest.warn(message)
+	}
+}
+
+// FeedState records whether the feed is streaming.
+func (o *Observer) FeedState(up bool) {
+	if o == nil {
+		return
+	}
+	v := 0.0
+	if up {
+		v = 1
+	}
+	o.metrics.Set("since_feed_up", v)
+}
+
+// FeedEntries counts journal entries the feed appended.
+func (o *Observer) FeedEntries(n int) {
+	if o == nil || n == 0 {
+		return
+	}
+	o.metrics.Add("since_feed_entries_total", float64(n))
+}
+
+// HTTP counts one API response.
+func (o *Observer) HTTP(route string, code int) {
+	if o == nil {
+		return
+	}
+	o.metrics.Inc("since_http_requests_total", "route", route, "code", itoa(code))
+}
+
+// Start runs the digest timer until ctx ends. Without email it does
+// nothing.
+func (o *Observer) Start(ctx context.Context) {
+	if o == nil || o.mail == nil {
+		return
+	}
+	go o.mail.run(ctx, o.log, o.metrics)
+}
+
+// Close sends what is pending (immediate notices still queued, and a
+// digest if anything happened) and waits up to the deadline in ctx.
+func (o *Observer) Close(ctx context.Context) {
+	if o == nil || o.mail == nil {
+		return
+	}
+	o.mail.flush(ctx, o.log, o.metrics)
+}
+
+// digest accumulates push problems and warnings between sends.
+type digest struct {
+	mu       sync.Mutex
+	since    time.Time
+	counts   map[string]int // "table\x00status\x00reason"
+	keys     map[string]int // "table key"
+	devices  map[string]int // subject or device
+	warnings map[string]bool
+}
+
+func newDigest() *digest {
+	return &digest{since: time.Now(), counts: map[string]int{}, keys: map[string]int{}, devices: map[string]int{}, warnings: map[string]bool{}}
+}
+
+// maxTracked bounds the key and device maps between sends.
+const maxTracked = 2000
+
+func (d *digest) push(p PushOutcome) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	status := p.Status
+	if status == "merged" {
+		status = "overridden"
+	}
+	d.counts[p.Table+"\x00"+status+"\x00"+p.Reason]++
+	if k := p.Table + " " + p.Key; len(d.keys) < maxTracked || d.keys[k] > 0 {
+		d.keys[k]++
+	}
+	who := p.Subject
+	if p.Device != "" {
+		who += " / " + p.Device
+	}
+	if len(d.devices) < maxTracked || d.devices[who] > 0 {
+		d.devices[who]++
+	}
+}
+
+func (d *digest) warn(msg string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.warnings[msg] = true
+}
+
+// take returns the digest text and resets, or "" when nothing happened.
+func (d *digest) take(now time.Time) (subject, body string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.counts) == 0 && len(d.warnings) == 0 {
+		d.since = now
+		return "", ""
+	}
+	var b strings.Builder
+	total := 0
+	for _, n := range d.counts {
+		total += n
+	}
+	b.WriteString("Since digest, " + d.since.UTC().Format("2006-01-02 15:04") + " to " + now.UTC().Format("15:04") + " UTC\n\n")
+	if total > 0 {
+		b.WriteString("Push problems by table, outcome and reason:\n\n")
+		keys := sortedByCount(d.counts)
+		for _, k := range keys {
+			parts := strings.SplitN(k, "\x00", 3)
+			line := "  " + parts[0] + ": " + parts[1]
+			if parts[2] != "" {
+				line += " (" + parts[2] + ")"
+			}
+			b.WriteString(line + " x" + itoa(d.counts[k]) + "\n")
+		}
+		b.WriteString("\nRows involved most often:\n\n")
+		for _, k := range top(sortedByCount(d.keys), 10) {
+			b.WriteString("  " + k + " x" + itoa(d.keys[k]) + "\n")
+		}
+		b.WriteString("\nWho sent them (token subject / device):\n\n")
+		for _, k := range top(sortedByCount(d.devices), 10) {
+			b.WriteString("  " + k + " x" + itoa(d.devices[k]) + "\n")
+		}
+		b.WriteString("\n\"overridden\" means a device's value lost to a conflict rule; the device was told. Details for each event are in the server log.\n")
+	}
+	if len(d.warnings) > 0 {
+		b.WriteString("\nWarnings:\n\n")
+		ws := make([]string, 0, len(d.warnings))
+		for w := range d.warnings {
+			ws = append(ws, w)
+		}
+		sort.Strings(ws)
+		for _, w := range ws {
+			b.WriteString("  " + w + "\n")
+		}
+	}
+	subject = "[since] " + itoa(total) + " push problems"
+	if total == 0 {
+		subject = "[since] " + itoa(len(d.warnings)) + " warnings"
+	}
+	d.since = now
+	d.counts, d.keys, d.devices, d.warnings = map[string]int{}, map[string]int{}, map[string]int{}, map[string]bool{}
+	return subject, b.String()
+}
+
+func sortedByCount(m map[string]int) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if m[keys[i]] != m[keys[j]] {
+			return m[keys[i]] > m[keys[j]]
+		}
+		return keys[i] < keys[j]
+	})
+	return keys
+}
+
+func top(s []string, n int) []string {
+	if len(s) > n {
+		return s[:n]
+	}
+	return s
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	var b [20]byte
+	i := len(b)
+	for n > 0 {
+		i--
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	if neg {
+		i--
+		b[i] = '-'
+	}
+	return string(b[i:])
+}

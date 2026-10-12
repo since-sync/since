@@ -89,6 +89,8 @@ type Config struct {
 	Journal Journal `json:"journal"`
 	// Feed names the change-feed objects on the source database.
 	Feed Feed `json:"feed"`
+	// Alerts sends operators email about what devices cannot see. Optional.
+	Alerts Alerts `json:"alerts"`
 }
 
 // Auth describes how client JWTs are verified and where scopes are read from.
@@ -190,6 +192,34 @@ type Journal struct {
 	// relative to the working directory.
 	Path string `json:"path,omitempty"`
 }
+
+// Alerts configures operator notifications.
+type Alerts struct {
+	Email *EmailAlerts `json:"email,omitempty"`
+}
+
+// EmailAlerts sends a digest of push problems and immediate notices of
+// events that affect every device, over SMTP.
+type EmailAlerts struct {
+	// SMTP is the server as a URL: smtp://user:pass@host:587 (STARTTLS) or
+	// smtps://user:pass@host:465 (TLS from the start). Credentials usually
+	// come from ${ENV}.
+	SMTP string `json:"smtp"`
+	// From is the sender address.
+	From string `json:"from"`
+	// To lists the recipients.
+	To []string `json:"to"`
+	// DigestMinutes is how often a digest is sent when something happened:
+	// from 60 (the default) to 1440, a day.
+	DigestMinutes int `json:"digestMinutes,omitempty"`
+}
+
+// Digest bounds.
+const (
+	DefaultDigestMinutes = 60
+	MinDigestMinutes     = 60
+	MaxDigestMinutes     = 1440
+)
 
 // Feed names the change-feed objects the connector subscribes to. Both are
 // Postgres identifiers; MongoDB ignores them.
@@ -385,6 +415,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Feed.Slot == "" {
 		c.Feed.Slot = DefaultSlot
+	}
+	if e := c.Alerts.Email; e != nil && e.DigestMinutes == 0 {
+		e.DigestMinutes = DefaultDigestMinutes
 	}
 	d := c.Defaults
 	for name, t := range c.Tables {

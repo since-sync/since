@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/mail"
 	"net/url"
 	"regexp"
 	"sort"
@@ -57,6 +58,7 @@ func (c *Config) Validate() error {
 
 	c.validateAuth(&v)
 	c.validateDefaults(&v)
+	c.validateAlerts(&v)
 
 	if c.Journal.RetentionHours <= 0 {
 		v.addf("journal.retentionHours: must be a positive number of hours, got %d", c.Journal.RetentionHours)
@@ -114,6 +116,36 @@ func (c *Config) validateAuth(v *ValidationError) {
 		} else if len(key) != 32 {
 			v.addf("auth.scopeCipher.key: must decode to 32 bytes for AES-256, got %d", len(key))
 		}
+	}
+}
+
+// validateAlerts checks the email block without contacting the server;
+// since alert-test sends a real message.
+func (c *Config) validateAlerts(v *ValidationError) {
+	e := c.Alerts.Email
+	if e == nil {
+		return
+	}
+	u, err := url.Parse(e.SMTP)
+	switch {
+	case strings.TrimSpace(e.SMTP) == "":
+		v.add("alerts.email.smtp: required, for example smtp://user:${SMTP_PASSWORD}@smtp.example.com:587")
+	case err != nil || (u.Scheme != "smtp" && u.Scheme != "smtps") || u.Hostname() == "":
+		v.add("alerts.email.smtp: must be smtp://host:port (STARTTLS) or smtps://host:port (TLS)")
+	}
+	if _, err := mail.ParseAddress(e.From); err != nil {
+		v.addf("alerts.email.from: %q is not an email address", e.From)
+	}
+	if len(e.To) == 0 {
+		v.add("alerts.email.to: at least one recipient is required")
+	}
+	for _, to := range e.To {
+		if _, err := mail.ParseAddress(to); err != nil {
+			v.addf("alerts.email.to: %q is not an email address", to)
+		}
+	}
+	if e.DigestMinutes < MinDigestMinutes || e.DigestMinutes > MaxDigestMinutes {
+		v.addf("alerts.email.digestMinutes: %d is out of range; use %d (an hour) to %d (a day)", e.DigestMinutes, MinDigestMinutes, MaxDigestMinutes)
 	}
 }
 

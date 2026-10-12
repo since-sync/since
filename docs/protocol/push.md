@@ -38,6 +38,8 @@ The first change edits a row the device pulled. The second is a row the device c
 | `changes[].base` | string | for rows the device pulled | The `version` the device last pulled for this row. Absent for a row the device created. |
 | `changes[].prev` | object | no | The values the device last pulled, per column. With it, a column the server has not changed since is recognized as the device's alone and written without contest. Without it, every column that differs counts as changed on both sides and goes to the table's conflict resolution. |
 
+An optional `Since-Device` request header names the device (any short string the app chooses, such as an install id). It changes nothing about how the push is processed; it appears in operators' logs and alert digests next to the token's `sub`, so "one broken tablet" can be told apart from "every device after a release".
+
 There is no operation field and no client-made id. There is no delete: a row a device removes locally is local eviction and is never sent. A row that should disappear everywhere is soft-deleted (an `is_deleted` or `deleted_at` column), and that is an ordinary edit. Rows deleted on the server reach devices through [pull](pull.md).
 
 How a device keeps `base` and `prev` is its own design: a column, a side table, anything. Every pull delivers `version` and the row's values, which are exactly what a later push sends back.

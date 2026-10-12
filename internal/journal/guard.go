@@ -37,6 +37,9 @@ type GuardOptions struct {
 	// is what a rolling update needs: the new server waits for the old.
 	LockWait time.Duration
 	Log      *slog.Logger
+	// OnDamaged, when set, is told that a damaged journal was moved aside,
+	// so operators can be alerted.
+	OnDamaged func(movedTo, detail string)
 }
 
 // ErrNetworkFS means the journal is on a network filesystem, where SQLite's
@@ -103,6 +106,9 @@ func Prepare(ctx context.Context, path string, opt GuardOptions) (*Guard, error)
 		}
 		log.Error("journal failed its integrity check and was moved aside; starting a fresh journal, and clients will bootstrap",
 			"moved_to", moved, "detail", detail)
+		if opt.OnDamaged != nil {
+			opt.OnDamaged(moved, detail)
+		}
 		if err := ensureFile(abs); err != nil {
 			g.Release()
 			return nil, err

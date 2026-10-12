@@ -14,6 +14,7 @@ import (
 
 	"github.com/since-sync/since/internal/config"
 	"github.com/since-sync/since/internal/journal"
+	"github.com/since-sync/since/internal/observe"
 )
 
 // connectorName keys the feed's position in the journal.
@@ -35,6 +36,12 @@ type Feed struct {
 	// StatusInterval is how often a standby status is sent unprompted.
 	// Default 10s.
 	StatusInterval time.Duration
+	// Observe receives feed state and events that affect every device.
+	// Optional.
+	Observe *observe.Observer
+	// DownAlert is how long the feed must be disconnected before it is
+	// reported as down. Default 2 minutes; short blips are normal.
+	DownAlert time.Duration
 }
 
 // NewFeed builds a Feed over an open catalog and reader.
@@ -43,7 +50,17 @@ func NewFeed(cat *Catalog, cfg *config.Config, db *config.Database, reader *Read
 		log = slog.Default()
 	}
 	return &Feed{cat: cat, cfg: cfg, db: db, reader: reader, store: store, log: log,
-		MinBackoff: time.Second, MaxBackoff: 30 * time.Second, StatusInterval: 10 * time.Second}
+		MinBackoff: time.Second, MaxBackoff: 30 * time.Second, StatusInterval: 10 * time.Second, DownAlert: 2 * time.Minute}
+}
+
+// critical reports an event that affects every device through the
+// observer when there is one, and to the feed's log otherwise.
+func critical(o *observe.Observer, log *slog.Logger, kind observe.Kind, msg string, attrs ...any) {
+	if o != nil {
+		o.Critical(kind, msg, attrs...)
+		return
+	}
+	log.Error(msg, attrs...)
 }
 
 // fatalError wraps a condition the feed must not retry: a journal write
@@ -66,10 +83,21 @@ func (e *setupError) Unwrap() error { return e.err }
 func (f *Feed) Run(ctx context.Context) error {
 	first := true
 	backoff := f.MinBackoff
+	var downSince time.Time
+	alerted := false
 	for {
 		streamed, err := f.session(ctx)
+		f.Observe.FeedState(false)
 		if ctx.Err() != nil {
 			return nil
+		}
+		if streamed || downSince.IsZero() {
+			downSince, alerted = time.Now(), false
+		}
+		if !alerted && time.Since(downSince) >= f.DownAlert {
+			f.Observe.Critical(observe.FeedDown, "the change feed has been disconnected for "+time.Since(downSince).Round(time.Second).String(),
+				"slot", f.cfg.Feed.Slot, "last error", fmt.Sprint(redact(err)))
+			alerted = true
 		}
 		var fatal *fatalError
 		var setup *setupError
@@ -140,8 +168,10 @@ func (f *Feed) session(ctx context.Context) (streamed bool, err error) {
 	// session reached streaming, whatever happens to it from here on.
 	streamed = true
 	f.log.Info("feed streaming", "slot", slot, "publication", pub, "from", start.String())
+	f.Observe.FeedState(true)
 
 	m := newMapper(f.cfg, f.cat.schema, f.cat.tables, f.reader, f.log)
+	m.obs = f.Observe
 	acked := start
 	ack := func(reply bool) error {
 		return pglogrepl.SendStandbyStatusUpdate(ctx, conn, pglogrepl.StandbyStatusUpdate{
@@ -206,6 +236,7 @@ func (f *Feed) session(ctx context.Context) (streamed bool, err error) {
 					if _, err := f.store.Append(ctx, entries, journal.Position{Connector: connectorName, Pos: pos.String()}); err != nil {
 						return streamed, &fatalError{fmt.Errorf("journal: %w", err)}
 					}
+					f.Observe.FeedEntries(len(entries))
 					acked = pos
 					if err := ack(false); err != nil {
 						return streamed, err
@@ -216,6 +247,8 @@ func (f *Feed) session(ctx context.Context) (streamed bool, err error) {
 						return streamed, &fatalError{fmt.Errorf("journal: %w", err)}
 					}
 					f.log.Warn("journal epoch rotated after truncate", "epoch", epoch)
+					f.Observe.Critical(observe.EpochRotated, "a configured table was truncated; journal epoch rotated", "epoch", epoch)
+
 				}
 			}
 		}
@@ -252,7 +285,7 @@ func (f *Feed) startPosition(ctx context.Context, conn *pgconn.PgConn) (pglogrep
 		if err != nil {
 			return &fatalError{err}
 		}
-		f.log.Error("feed cannot resume exactly; journal epoch rotated, every client will bootstrap", "why", why, "epoch", epoch)
+		critical(f.Observe, f.log, observe.EpochRotated, "feed cannot resume exactly; journal epoch rotated, every client will bootstrap", "why", why, "epoch", epoch)
 		return nil
 	}
 	switch {

@@ -152,6 +152,47 @@
           "description": "Replication slot Since owns. Default since."
         }
       }
+    },
+    "alerts": {
+      "description": "Operator notifications for what devices cannot see: push rejections, conflicts, overridden values, and events that affect every device.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "email": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "smtp",
+            "from",
+            "to"
+          ],
+          "properties": {
+            "smtp": {
+              "description": "smtp://user:pass@host:587 (STARTTLS) or smtps://user:pass@host:465 (TLS). Use ${ENV} for the password.",
+              "type": "string"
+            },
+            "from": {
+              "type": "string",
+              "description": "Sender address."
+            },
+            "to": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "description": "Recipients."
+            },
+            "digestMinutes": {
+              "type": "integer",
+              "minimum": 60,
+              "maximum": 1440,
+              "default": 60,
+              "description": "How often the digest is sent when something happened."
+            }
+          }
+        }
+      }
     }
   },
   "$defs": {
