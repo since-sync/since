@@ -1,0 +1,34 @@
+# PostgreSQL connector
+
+Logical replication with the `pgoutput` plugin. The slot's position (an LSN) is the feed position and is stored in the journal with the entries it follows.
+
+## What the database needs
+
+`wal_level = logical`; a role with `REPLICATION` and `SELECT` on the synced tables; a publication that includes every synced table (`CREATE PUBLICATION since_pub FOR ALL TABLES` is the simplest); and `REPLICA IDENTITY FULL` on every synced table. `since check-config` reports each missing piece with the statement that fixes it.
+
+REPLICA IDENTITY FULL makes Postgres write the whole old row to the WAL on update and delete. Since needs it for two things: stamping a delete with the row's scope (the row is gone, so nothing else knows its tenant), and noticing a row that moved between scopes. The cost is WAL volume proportional to the width of updated and deleted rows.
+
+## The slot
+
+Since creates the slot named in `feed.slot` on first start and resumes from the journal's persisted LSN on every later start. Postgres keeps WAL from the slot's confirmed position until Since acknowledges it, and Since acknowledges only what the journal has committed. A stopped server therefore holds WAL; drop the slot if a server is decommissioned.
+
+On start, four situations are handled:
+
+| Journal position | Slot | Behavior |
+| --- | --- | --- |
+| none | missing | First run: create the slot, start there. |
+| present | present | Resume at the persisted LSN. |
+| none | present | The journal is new: rotate the epoch, start at the slot's position. Clients bootstrap. |
+| present | missing | The slot was dropped and WAL is gone: rotate the epoch, recreate the slot. Clients bootstrap. |
+
+## What becomes a journal entry
+
+Inserts and updates on a configured table in the configured schema; deletes, stamped from the old row. A row whose scope column is NULL, or whose jsonb path has no key, produces no entry. An update that changes a row's scope writes a delete under the old scope and an update under the new one. A `scopeFk` child is stamped through its parent, read from the database and cached briefly; a change to the parent invalidates the cache.
+
+The entry's version is computed from the WAL row with the same canonical form the reader uses. When Postgres leaves an unchanged TOAST value out of the WAL, the row is fetched once instead.
+
+`TRUNCATE` of a configured table rotates the journal epoch: every client bootstraps.
+
+## Failure behavior
+
+Connection loss reconnects with backoff from one to thirty seconds while HTTP keeps serving from the journal. A journal write failure stops the server. A slot that cannot be created or a publication that is missing stops the server at startup and is retried with backoff if it happens later.

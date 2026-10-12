@@ -9,7 +9,7 @@ Since is an open-source synchronization server for existing applications. It rea
 - No SDK you have to rebuild your app around.
 - One static binary, one SQLite file, one JSON config.
 
-> Status: pre-release. Bootstrap, incremental pull, and push with field-level merge run end to end against PostgreSQL; the logical-replication consumer that feeds the journal is the next piece. See [docs/requirements.md](docs/requirements.md), [docs/roadmap.md](docs/roadmap.md), and the protocol under [docs/protocol](docs/protocol).
+> Status: pre-release. Pull-only sync on PostgreSQL runs end to end: logical replication fills the journal, bootstrap and incremental pull serve clients over HTTP, and push with field-level merge works in pull-push mode. MongoDB has catalog validation only. See [docs/requirements.md](docs/requirements.md), [docs/roadmap.md](docs/roadmap.md), and the protocol under [docs/protocol](docs/protocol).
 
 ## How it works
 

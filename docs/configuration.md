@@ -106,7 +106,7 @@ Each table reaches scope one of two ways: it has scope columns of its own (`scop
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `scopes` | object of `column: true` | none | The columns that count as scope. A row is delivered only when every listed column matches the token. A table that lists only `tenant_id` matches on tenant and ignores site. |
+| `scopes` | object of `column: true` | none | The columns that count as scope. A row is delivered only when every listed column matches the token. A table that lists only `tenant_id` matches on tenant and ignores site. A scope may be a one-level path into a json or jsonb column, written `column.key`, for example `"team._id": true`. The dimension clients carry in tokens is the full path (`team._id:<value>`). The column is delivered whole; only the key is compared. |
 | `scopeFk` | one entry `{ column: table }` | none | Reach scope through a foreign key, one hop: the column on this table and the configured table it points at, for example `{ "employee_id": "employees" }`. The target must declare `scopes` itself. The file states the relationship so it reads on its own; the catalog check then confirms the database agrees. |
 | `exclude` | array of column names | `[]` | Columns never delivered. All other columns sync. Scope columns, the `scopeFk` column, and the primary key cannot be excluded. |
 | `conflict` | policy object or shorthand | `"server-wins"` | How a push that collides with a newer server change is resolved, field by field. See [Conflict policy](#conflict-policy). Only consulted in `pull-push` mode. |
@@ -145,6 +145,13 @@ Shorthands: `"conflict": "reject"` means every colliding field rejects; `"confli
 | --- | --- | --- | --- |
 | `retentionHours` | positive integer | `72` | How long journal entries are kept. Must exceed the longest bootstrap; a client whose cursor falls off retention bootstraps again. |
 
+### `feed`
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `publication` | identifier | `since_pub` | The Postgres publication the feed reads. It must include every configured table and publish insert, update and delete. |
+| `slot` | identifier | `since` | The replication slot Since owns. Created on first start; never share it between servers. |
+
 ## Validation
 
 Validation has two layers, and a configuration is valid only when both pass. The first needs no database and catches typos and broken references instantly. The second connects and confirms that everything the file names is true of the database.
@@ -168,7 +175,7 @@ Validation has two layers, and a configuration is valid only when both pass. The
 - every `scopes` column and every `exclude` column exists (a misspelled exclusion would otherwise leak the column forever);
 - every `scopeFk` column exists and, where the database declares foreign keys, its constraint points at the configured target table (a mismatch is an error; a schema with no declared foreign keys passes on the file's word);
 - conflict rules match the column's actual type (`append` on an integer is an error);
-- the change feed is enabled and readable by the role: `wal_level=logical`, the `REPLICATION` attribute on the role, and a publication covering the schema on Postgres; a replica set on MongoDB; `CHANGE_TRACKING` on SQL Server; row-format binlog on MySQL;
+- the change feed is enabled and readable by the role: `wal_level=logical`, the `REPLICATION` attribute on the role, and a publication covering the schema on Postgres; a replica set on MongoDB; `CHANGE_TRACKING` on SQL Server; row-format binlog on MySQL; on Postgres also that every configured table has REPLICA IDENTITY FULL and is in the configured publication;
 - in `pull-push` mode the role can write to every writable table.
 
 Layer 2 also produces warnings, which never block: a scope column or `scopeFk` column without an index, reported with the `CREATE INDEX` statement for that database ready to paste.
@@ -202,6 +209,11 @@ GRANT SELECT ON ALL TABLES IN SCHEMA public TO since;
 GRANT INSERT, UPDATE, DELETE ON employees, training_records TO since;
 
 CREATE PUBLICATION since_pub FOR ALL TABLES;
+
+-- Every synced table, so deletes and scope changes can be stamped:
+ALTER TABLE employees REPLICA IDENTITY FULL;
+ALTER TABLE training_records REPLICA IDENTITY FULL;
+ALTER TABLE shift_types REPLICA IDENTITY FULL;
 ```
 
 Layer 2 reads `pg_catalog` only: `pg_class`, `pg_attribute`, `pg_constraint`, `pg_index`, `pg_publication`, `pg_roles`, and `has_table_privilege`. It never selects from a configured table. Index suggestions use `CREATE INDEX CONCURRENTLY` so they can be pasted against a live database.

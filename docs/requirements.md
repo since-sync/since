@@ -279,7 +279,6 @@ Everything is bounded by config: retention window, journal size cap, concurrent 
 
 ## Open items
 
-- Logical-replication consumer (pgoutput via pglogrepl) writing journal entries and stamping scopes; the only unbuilt piece of pull.
 - Pure-Go SQLite driver (modernc.org/sqlite) in place of the cgo one, for a static binary.
 - First Level 2 engine.
 - Scope-value type coercion against integer or UUID columns.
@@ -287,7 +286,8 @@ Everything is bounded by config: retention window, journal size cap, concurrent 
 - Scope-column changes on an existing row (parent moving tenants).
 - Schema drift handling on reload.
 - Large-scope bootstrap sizing on mobile.
-- Cursor format: single sequence or per-table vector.
 - Global reference tables: sync to everyone by default, or explicit `global: true`.
 - Postgres exported-snapshot bootstrap as strict mode.
 - Encrypted (JWE) tokens and opaque-token introspection; `scopeCipher` covers encrypted claim values today.
+- Path form for `scopeFk` (`"scopeFk": { "employee._id": "employees" }`) for schemas that keep the parent reference inside jsonb.
+- A slot abandoned by a stopped server pins WAL until someone drops it; a staleness alarm belongs with the metrics work.
