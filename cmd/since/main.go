@@ -87,9 +87,8 @@ func serve(args []string) {
 	}
 }
 
-// run serves check, pull and push. The change feed consumer is not wired
-// yet: bootstrap and push work end to end, and incremental pull delivers
-// whatever the journal holds.
+// run serves check, pull and push while the feed fills the journal. A feed
+// error that cannot be retried stops the server.
 func run(cfg *config.Config, db *config.Database, listen string) error {
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -136,6 +135,7 @@ func run(cfg *config.Config, db *config.Database, listen string) error {
 	if cfg.PushEnabled() {
 		pusher = engine.NewPusher(cfg, cat.Tables(), reader, reader, store)
 	}
+	feed := postgres.NewFeed(cat, cfg, db, reader, store, log)
 	srv := &http.Server{
 		Addr:              listen,
 		Handler:           api.New(cfg, verifier, puller, pusher, log).Handler(),
@@ -160,18 +160,33 @@ func run(cfg *config.Config, db *config.Database, listen string) error {
 		}
 	}()
 
+	feedErr := make(chan error, 1)
+	go func() { feedErr <- feed.Run(ctx) }()
+
 	go func() {
-		<-ctx.Done()
+		select {
+		case <-ctx.Done():
+		case err := <-feedErr:
+			if err != nil {
+				log.Error("feed stopped", "err", err)
+			}
+			stop()
+		}
 		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		srv.Shutdown(shutdown)
 	}()
-	log.Info("since listening", "addr", listen, "mode", cfg.Mode, "tables", len(cfg.Tables), "journal", cfg.Journal.Path, "db", db.String())
-	log.Warn("change feed consumer is not wired yet; incremental pull delivers only what the journal holds")
+	log.Info("since listening", "addr", listen, "mode", cfg.Mode, "tables", len(cfg.Tables), "journal", cfg.Journal.Path, "db", db.String(),
+		"slot", cfg.Feed.Slot, "publication", cfg.Feed.Publication)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
-	return nil
+	select {
+	case err := <-feedErr:
+		return err
+	default:
+		return nil
+	}
 }
 
 func checkConfig(args []string) {

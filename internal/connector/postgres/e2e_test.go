@@ -9,7 +9,9 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"math/big"
+	mathrand "math/rand"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -37,7 +39,8 @@ type e2e struct {
 func newE2E(t *testing.T) *e2e {
 	t.Helper()
 	dbc := testDB(t)
-	cfg := testConfig(t, pushCfg)
+	slot := fmt.Sprintf("since_e2e_%d", mathrand.Int63())
+	cfg := testConfig(t, strings.Replace(pushCfg, `"mode": "pull-push",`, fmt.Sprintf(`"mode": "pull-push", "feed": { "slot": %q },`, slot), 1))
 	cat, err := Open(context.Background(), dbc, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -49,6 +52,29 @@ func newE2E(t *testing.T) *e2e {
 	}
 	t.Cleanup(func() { store.Close() })
 
+	r := NewReader(cat, cfg)
+	feedCtx, stopFeed := context.WithCancel(context.Background())
+	feed := NewFeed(cat, cfg, dbc, r, store, nil)
+	feed.StatusInterval = time.Second
+	done := make(chan error, 1)
+	go func() { done <- feed.Run(feedCtx) }()
+	t.Cleanup(func() {
+		stopFeed()
+		<-done
+		for i := 0; i < 20; i++ {
+			if _, err := cat.db.Exec(`SELECT pg_drop_replication_slot($1)`, slot); err == nil {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	})
+	for i := 0; i < 300; i++ {
+		if _, ok, _ := store.Position(context.Background(), connectorName); ok {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
 	key, _ := rsa.GenerateKey(rand.Reader, 2048)
 	enc := func(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
 	jwks, _ := json.Marshal(map[string]any{"keys": []any{map[string]any{
@@ -56,7 +82,6 @@ func newE2E(t *testing.T) *e2e {
 	keys, _ := auth.ParseJWKS(jwks)
 	verifier, _ := auth.New("https://auth.example.com", "scope", keys, nil)
 
-	r := NewReader(cat, cfg)
 	puller := engine.NewPuller(cfg, cat.tables, r, store)
 	pusher := engine.NewPusher(cfg, cat.tables, r, r, store)
 	s := api.New(cfg, verifier, puller, pusher, nil)
@@ -164,12 +189,25 @@ func TestE2EBootstrapThenIncremental(t *testing.T) {
 		t.Errorf("check on quiet journal = %v", body)
 	}
 
-	// Simulate the feed: two changes, one at site 7, one at site 8.
-	e.store.Append(context.Background(), []journal.Entry{
-		{Table: "employees", Key: "1", Op: journal.Update, Scopes: []string{"site_id:7", "tenant_id:42"}, Version: "h:x"},
-		{Table: "employees", Key: "3", Op: journal.Update, Scopes: []string{"site_id:8", "tenant_id:42"}, Version: "h:y"},
-		{Table: "employees", Key: "2", Op: journal.Delete, Scopes: []string{"site_id:7", "tenant_id:42"}},
-	}, journal.Position{Connector: "test", Pos: "p1"})
+	// Two changes at site 7, one at site 8, through the database.
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := e.reader.db.Exec(q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`UPDATE employees SET title = 'Tech II' WHERE id = 1`)
+	defer exec(`UPDATE employees SET title = 'Tech' WHERE id = 1`)
+	exec(`UPDATE employees SET title = 'Tech II' WHERE id = 3`)
+	defer exec(`UPDATE employees SET title = 'Tech' WHERE id = 3`)
+	exec(`INSERT INTO employees (id, tenant_id, site_id, first_name) VALUES (61, 42, 7, 'Zed')`)
+	exec(`DELETE FROM employees WHERE id = 61`)
+	for i := 0; i < 300; i++ {
+		if h, _ := e.store.Head(context.Background()); h >= 4 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 
 	if _, body := e.do("GET", "/v1/sync/check?cursor="+cursor, tok, nil); body["hasChanges"] != true {
 		t.Errorf("check after append = %v", body)
@@ -187,10 +225,10 @@ func TestE2EBootstrapThenIncremental(t *testing.T) {
 	if up["op"] != "upsert" || up["key"].(map[string]any)["id"] != "1" || up["row"].(map[string]any)["first_name"] != "Ana" {
 		t.Errorf("upsert = %v", up)
 	}
-	if del["op"] != "delete" || del["key"].(map[string]any)["id"] != "2" {
+	if del["op"] != "delete" || del["key"].(map[string]any)["id"] != "61" {
 		t.Errorf("delete = %v", del)
 	}
-	if c, _ := body["cursor"].(string); !strings.HasSuffix(c, ":3") || body["more"] != false {
+	if c, _ := body["cursor"].(string); !strings.HasSuffix(c, ":4") || body["more"] != false {
 		t.Errorf("cursor/more = %v %v", body["cursor"], body["more"])
 	}
 
