@@ -122,6 +122,14 @@ func (c *Config) validateTable(v *ValidationError, name string, t Table) {
 		if !t.Scopes[col] {
 			v.addf("%s.scopes.%s: false is not allowed; remove the column instead", p, col)
 		}
+		if base, key, isPath := SplitScope(col); isPath {
+			switch {
+			case base == "" || key == "":
+				v.addf("%s.scopes.%s: a path is column.key with both parts non-empty", p, col)
+			case strings.Contains(key, "."):
+				v.addf("%s.scopes.%s: a path reaches one level only (column.key)", p, col)
+			}
+		}
 	}
 
 	if hasFk {
@@ -155,7 +163,7 @@ func (c *Config) validateTable(v *ValidationError, name string, t Table) {
 			v.addf("%s.exclude: column name must not be empty", p)
 		case seen[ex]:
 			v.addf("%s.exclude: %q is listed twice", p, ex)
-		case t.Scopes[ex]:
+		case t.UsesScopeColumn(ex):
 			v.addf("%s.exclude: scope column %q cannot be excluded", p, ex)
 		default:
 			if _, isFk := t.ScopeFk[ex]; isFk {
@@ -185,7 +193,7 @@ func (c *Config) validateConflict(v *ValidationError, p string, t Table) {
 			v.addf("%s.conflict.fields: column name must not be empty", p)
 		case !knownRule(r.Rule):
 			v.addf("%s: %q is not a rule; use one of %s", fp, r.Rule, joinRules())
-		case t.Scopes[col]:
+		case t.UsesScopeColumn(col):
 			v.addf("%s: scope column %q is never merged; clients cannot change it", fp, col)
 		case t.Excluded(col):
 			v.addf("%s: column %q is excluded and never pushed", fp, col)

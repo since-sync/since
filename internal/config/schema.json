@@ -119,7 +119,8 @@
           "type": "object",
           "minProperties": 1,
           "propertyNames": {
-            "minLength": 1
+            "minLength": 1,
+            "pattern": "^[^.]+(\\.[^.]+)?$"
           },
           "additionalProperties": {
             "const": true
