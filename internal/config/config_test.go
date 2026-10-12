@@ -63,8 +63,14 @@ func TestLoadExample(t *testing.T) {
 	}
 	tr := cfg.Tables["training_records"]
 	col, table, ok := tr.Fk()
-	if !ok || col != "employee_id" || table != "employees" || tr.Conflict.Default != RuleClientWins {
-		t.Errorf("training_records fk=%q->%q ok=%v conflict=%+v", col, table, ok, tr.Conflict)
+	if !ok || col != "employee_id" || table != "employees" || tr.Conflict.Default != RuleServerWins || !tr.Inherited("notes") {
+		t.Errorf("training_records fk=%q->%q ok=%v conflict=%+v (should inherit defaults)", col, table, ok, tr.Conflict)
+	}
+	if len(tr.Scopes) != 0 {
+		t.Errorf("a scopeFk table must not inherit default scopes: %v", tr.Scopes)
+	}
+	if !emp.Excluded("updated_by") || len(emp.Exclude) != 1 {
+		t.Errorf("employees should inherit updated_by and keep its own single exclusion: %v", emp.Exclude)
 	}
 	if st := cfg.Tables["shift_types"]; st.IsWritable() {
 		t.Error("shift_types should not be writable")
