@@ -144,12 +144,13 @@ func parsePgTimeLayouts(s string) (time.Time, bool) {
 }
 
 // tupleValues decodes a tuple into values by column name, using the
-// relation message for names and the catalog for types. toasted is true
-// when any column was an unchanged TOAST value, which pgoutput does not
-// send: the map then lacks that column and cannot be hashed.
-func tupleValues(rel *pglogrepl.RelationMessage, tuple *pglogrepl.TupleData, info config.TableInfo) (map[string]any, bool) {
-	values := make(map[string]any, len(tuple.Columns))
-	toasted := false
+// relation message for names and the catalog for types. toasted lists the
+// columns that were an unchanged TOAST value, which pgoutput does not
+// send: the map lacks those columns and they cannot be hashed from this
+// tuple. The caller decides whether a toasted column actually matters,
+// since one excluded from sync does not require a fetch.
+func tupleValues(rel *pglogrepl.RelationMessage, tuple *pglogrepl.TupleData, info config.TableInfo) (values map[string]any, toasted []string) {
+	values = make(map[string]any, len(tuple.Columns))
 	for i, c := range tuple.Columns {
 		if i >= len(rel.Columns) {
 			break
@@ -159,7 +160,7 @@ func tupleValues(rel *pglogrepl.RelationMessage, tuple *pglogrepl.TupleData, inf
 		case 'n':
 			values[name] = nil
 		case 'u':
-			toasted = true
+			toasted = append(toasted, name)
 		case 't':
 			values[name] = decodeText(c.Data, info.Columns[name])
 		case 'b':

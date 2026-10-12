@@ -1,7 +1,10 @@
 package postgres
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"log/slog"
 	"strings"
 	"testing"
 
@@ -18,9 +21,15 @@ type fakeSource struct {
 	invalidated []string
 	fetched     map[string]connector.Row
 	fetches     int
+	// err, when set, is what ParentScope returns instead of a lookup
+	// result, simulating a transient database failure.
+	err error
 }
 
 func (f *fakeSource) ParentScope(table, key string) (map[string]string, bool, error) {
+	if f.err != nil {
+		return nil, false, f.err
+	}
 	p, ok := f.parents[table+"/"+key]
 	return p, ok, nil
 }
@@ -269,5 +278,62 @@ func TestMapTruncateRotates(t *testing.T) {
 	_, _, act = h.feed(&pglogrepl.TruncateMessage{RelationIDs: []uint32{3}})
 	if act != actRotate {
 		t.Error("truncating a configured table rotates")
+	}
+}
+
+// A transient failure resolving a scopeFk parent (not merely "no such
+// parent", which is reported as found=false with no error) must make
+// handle return an error instead of treating the row as scopeless: that
+// would let the transaction commit and acknowledge, losing the change.
+func TestMapScopeFkParentLookupErrorPropagates(t *testing.T) {
+	h := newMapHarness(t)
+	h.src.err = errors.New("connection reset")
+	h.feed(&pglogrepl.BeginMessage{FinalLSN: 100})
+	_, _, _, err := h.m.handle(context.Background(), &pglogrepl.InsertMessage{RelationID: 2, Tuple: tuple("u1", "3", "MSHA")})
+	if err == nil {
+		t.Fatal("a parent lookup error must propagate, not be swallowed as no-scope")
+	}
+	if len(h.m.pending) != 0 {
+		t.Errorf("no entry must be appended for a row whose scope lookup failed: %v", h.m.pending)
+	}
+}
+
+// A toasted column that is excluded from sync cannot change the version,
+// so it must not force a fetch.
+func TestMapToastedExcludedColumnSkipsFetch(t *testing.T) {
+	h := newMapHarness(t)
+	entries, _, _ := h.tx(&pglogrepl.UpdateMessage{RelationID: 1, NewTuple: tuple("1", "42", "7", "Ana", "\x00TOAST", "n")})
+	if len(entries) != 1 || h.src.fetches != 0 {
+		t.Errorf("toasted excluded column must compute the version from the tuple: entries=%+v fetches=%d", entries, h.src.fetches)
+	}
+	want := version.Of(map[string]any{"id": decodeText([]byte("1"), mapTables["employees"].Columns["id"]),
+		"tenant_id": decodeText([]byte("42"), mapTables["employees"].Columns["tenant_id"]),
+		"site_id":   decodeText([]byte("7"), mapTables["employees"].Columns["site_id"]), "first_name": "Ana", "notes": "n"})
+	if entries[0].Version != want {
+		t.Errorf("version = %s, want %s", entries[0].Version, want)
+	}
+}
+
+// Schema drift on a configured table (a column added, removed, or
+// renamed since startup) must be logged once, not once per message.
+func TestMapSchemaDriftLoggedOncePerTable(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&buf, nil))
+	cfg := testConfig(t, mapCfg)
+	src := &fakeSource{parents: map[string]map[string]string{}, fetched: map[string]connector.Row{}}
+	m := newMapper(cfg, "public", mapTables, src, log)
+
+	drifted := rel(1, "employees", "id", "tenant_id", "site_id", "first_name", "password_hash", "notes", "extra_column")
+	if _, _, _, err := m.handle(context.Background(), drifted); err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(buf.String(), "table columns changed since startup"); n != 1 {
+		t.Fatalf("first drifted relation message must log once, got %d: %s", n, buf.String())
+	}
+	if _, _, _, err := m.handle(context.Background(), drifted); err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(buf.String(), "table columns changed since startup"); n != 1 {
+		t.Errorf("a second message for the same table must not log again, got %d: %s", n, buf.String())
 	}
 }

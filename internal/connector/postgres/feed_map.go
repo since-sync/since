@@ -78,6 +78,7 @@ func (m *mapper) handle(ctx context.Context, msg pglogrepl.Message) ([]journal.E
 	switch x := msg.(type) {
 	case *pglogrepl.RelationMessage:
 		m.rels[x.RelationID] = x
+		m.checkSchema(x)
 	case *pglogrepl.BeginMessage:
 		m.pending, m.inTx = nil, true
 	case *pglogrepl.CommitMessage:
@@ -90,12 +91,15 @@ func (m *mapper) handle(ctx context.Context, msg pglogrepl.Message) ([]journal.E
 		var old *pglogrepl.TupleData
 		if x.OldTupleType == 'O' {
 			old = x.OldTuple
+		} else if r, ok := m.rels[x.RelationID]; ok && m.configured(r) && !m.warned["update-identity:"+r.RelationName] {
+			m.warned["update-identity:"+r.RelationName] = true
+			m.log.Error("update carries no old row; set REPLICA IDENTITY FULL so a scope move can be stamped", "table", r.RelationName)
 		}
 		return nil, 0, actNone, m.change(ctx, x.RelationID, journal.Update, old, x.NewTuple)
 	case *pglogrepl.DeleteMessage:
 		if x.OldTupleType != 'O' {
-			if r, ok := m.rels[x.RelationID]; ok && m.configured(r) && !m.warned[r.RelationName] {
-				m.warned[r.RelationName] = true
+			if r, ok := m.rels[x.RelationID]; ok && m.configured(r) && !m.warned["delete-identity:"+r.RelationName] {
+				m.warned["delete-identity:"+r.RelationName] = true
 				m.log.Error("delete carries only the key; set REPLICA IDENTITY FULL so deletes can be stamped", "table", r.RelationName)
 			}
 			return nil, 0, actNone, nil
@@ -130,6 +134,44 @@ func (m *mapper) configured(r *pglogrepl.RelationMessage) bool {
 	return ok
 }
 
+// checkSchema logs once per table when a RelationMessage's columns no
+// longer match the catalog snapshot taken at startup, which means a
+// column was added, removed or renamed since the feed started. It does
+// not stop the feed: the mismatch only means the version this table hashes
+// may differ from what the reader would hash until the feed restarts and
+// reloads the catalog.
+func (m *mapper) checkSchema(r *pglogrepl.RelationMessage) {
+	if !m.configured(r) {
+		return
+	}
+	info, ok := m.tables[r.RelationName]
+	if !ok {
+		return
+	}
+	key := "schema:" + r.RelationName
+	if m.warned[key] {
+		return
+	}
+	live := make(map[string]bool, len(r.Columns))
+	for _, c := range r.Columns {
+		live[c.Name] = true
+	}
+	if len(live) == len(info.Columns) {
+		same := true
+		for name := range info.Columns {
+			if !live[name] {
+				same = false
+				break
+			}
+		}
+		if same {
+			return
+		}
+	}
+	m.warned[key] = true
+	m.log.Error("table columns changed since startup; versions may differ from the reader until restart", "table", r.RelationName)
+}
+
 // change builds the entries for one row change and appends them to the
 // transaction. oldTup is the pre-image (REPLICA IDENTITY FULL), nil when
 // the message carries none; newTup is nil for a delete.
@@ -151,7 +193,11 @@ func (m *mapper) change(ctx context.Context, relID uint32, op journal.Op, oldTup
 	if oldTup != nil {
 		vals, _ := tupleValues(r, oldTup, info)
 		oldKey = keyOf(info, vals)
-		oldScopes, oldOK = m.stamp(t, vals)
+		var err error
+		oldScopes, oldOK, err = m.stamp(t, vals)
+		if err != nil {
+			return err
+		}
 	}
 
 	if op == journal.Delete {
@@ -164,7 +210,7 @@ func (m *mapper) change(ctx context.Context, relID uint32, op journal.Op, oldTup
 		return nil
 	}
 
-	vals, toasted := tupleValues(r, newTup, info)
+	vals, toastedCols := tupleValues(r, newTup, info)
 	key := keyOf(info, vals)
 	if m.parents[table] {
 		m.src.Invalidate(table, key)
@@ -172,14 +218,17 @@ func (m *mapper) change(ctx context.Context, relID uint32, op journal.Op, oldTup
 			m.src.Invalidate(table, oldKey)
 		}
 	}
-	scopes, ok := m.stamp(t, vals)
+	scopes, ok, err := m.stamp(t, vals)
+	if err != nil {
+		return err
+	}
 	if oldOK && (!ok || oldKey != key || !sameStrings(oldScopes, scopes)) {
 		m.pending = append(m.pending, journal.Entry{Table: table, Key: oldKey, Op: journal.Delete, Scopes: oldScopes})
 	}
 	if !ok {
 		return nil
 	}
-	ver, err := m.version(ctx, t, table, key, vals, toasted)
+	ver, err := m.version(ctx, t, table, key, vals, toastedCols)
 	if err != nil {
 		return err
 	}
@@ -188,27 +237,39 @@ func (m *mapper) change(ctx context.Context, relID uint32, op journal.Op, oldTup
 }
 
 // stamp returns the scopes to record for a row, through the parent for a
-// scopeFk table.
-func (m *mapper) stamp(t config.Table, vals map[string]any) ([]string, bool) {
-	if fkCol, _, isFk := t.Fk(); isFk {
+// scopeFk table. An error means the lookup itself failed (a transient
+// database problem); the caller must propagate it so the transaction is
+// retried rather than lost. found is false only when the parent lookup
+// succeeded and found no entry, in which case the row has no scope today.
+func (m *mapper) stamp(t config.Table, vals map[string]any) (stamped []string, found bool, err error) {
+	if fkCol, parent, isFk := t.Fk(); isFk {
 		row := scope.Row{}
 		if v, ok := scope.Value(vals, fkCol); ok {
 			row[fkCol] = v
 		}
-		stamped, ok, err := scope.StampVia(m.cfg, t, row, resolver{m.src})
+		stamped, found, err = scope.StampVia(m.cfg, t, row, resolver{m.src})
 		if err != nil {
-			m.log.Error("parent lookup failed; change not journaled", "err", err)
-			return nil, false
+			return nil, false, fmt.Errorf("parent lookup for %s: %w", parent, err)
 		}
-		return stamped, ok
+		return stamped, found, nil
 	}
-	return scope.Stamp(t, scope.RowFrom(t, vals))
+	stamped, found = scope.Stamp(t, scope.RowFrom(t, vals))
+	return stamped, found, nil
 }
 
-// version hashes the synced columns of the WAL tuple. When pgoutput left
-// a TOAST column out, the row is fetched once instead; a row that is
+// version hashes the synced columns of the WAL tuple. toastedCols are the
+// columns pgoutput left out as an unchanged TOAST value; only one that is
+// actually synced (not excluded) forces a fetch, since a toasted column
+// excluded from sync cannot change the version anyway. A row that is
 // already gone has no version.
-func (m *mapper) version(ctx context.Context, t config.Table, table, key string, vals map[string]any, toasted bool) (string, error) {
+func (m *mapper) version(ctx context.Context, t config.Table, table, key string, vals map[string]any, toastedCols []string) (string, error) {
+	toasted := false
+	for _, c := range toastedCols {
+		if !t.Excluded(c) {
+			toasted = true
+			break
+		}
+	}
 	if toasted {
 		rows, err := m.src.Fetch(ctx, table, []string{key})
 		if err != nil {

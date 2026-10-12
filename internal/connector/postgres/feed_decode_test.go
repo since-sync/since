@@ -173,8 +173,8 @@ func TestTupleValues(t *testing.T) {
 		{DataType: 't', Data: []byte("7")}, {DataType: 'u'}, {DataType: 't', Data: []byte(`{"_id":"t1"}`)}, {DataType: 'n'},
 	}}
 	vals, toasted := tupleValues(rel, tuple, info)
-	if !toasted {
-		t.Error("an unchanged TOAST column must be reported")
+	if len(toasted) != 1 || toasted[0] != "name" {
+		t.Errorf("an unchanged TOAST column must be named: %v", toasted)
 	}
 	if _, present := vals["name"]; present {
 		t.Error("a TOASTed column has no value")
