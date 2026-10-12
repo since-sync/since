@@ -12,6 +12,8 @@ Pull-only on Postgres is a legitimate product on its own, and it is the first mi
 | 5: MySQL, SQL Server | Tier 2 connectors; on-demand polling for Change Tracking | Same test suite passes. |
 | Later | Row cache per table, per-role precedence rules, SSE hint, revocation endpoint, shared journal for multi-node, cloud identity auth, JS scope hook, more adapters, pure-Go SQLite driver for a static binary, JWE tokens | Driven by a user's numbers, not speculation. |
 
+**Decided, not built.** `largeRows` per-table paging and `pull?encoding=zstd` (requirements, Pull section). Multi-node: a load balancer in front, the journal moved into Postgres, one leader-elected feed consumer.
+
 **Status.** Milestone 1 is complete on PostgreSQL, including the logical-replication consumer; milestone 2's push engine is complete and tested. What runs today: `check-config` (both validation layers, Postgres and MongoDB catalogs), `serve` with JWT auth, the Postgres feed, paged bootstrap, incremental pull, and push with per-field merge, all end to end against PostgreSQL. Scope columns may be a jsonb path. Next: the TypeScript SDK (milestone 3).
 
 The protocol (`check`, `pull`, `push`; cursor semantics; change and delete representation; hash-as-version; error and conflict shapes; retry semantics; bootstrap sequence) is documented before milestone 1 ships. A client written against the docs alone must work.

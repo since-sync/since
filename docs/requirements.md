@@ -189,6 +189,10 @@ Bootstrap bypasses the journal entirely. Retention must exceed bootstrap duratio
 
 **Per-table row cache (deferred).** A later switch stores full rows in the journal for a table, so pull and bootstrap never touch the database, at the cost of the server holding that table's recent rows. A footprint knob: edge runs metadata-only; heavy central servers may enable it on hot tables.
 
+**Large rows.** Some tables carry heavy columns: long text bodies, JSON documents, base64 blobs. A table marked `"largeRows": true` is served in its own pages with a smaller row count, so a page of fat rows never shares a response with two thousand thin ones. The cursor decides where those pages fall; the client sees the same `pull` shape and runs the same loop. There is no `pageSize`, no column-level setting, no separate blob endpoint, and no streaming API. A second call would mean a second cursor to keep consistent, and splitting a row across two fetches would split the version that push's compare-and-set depends on.
+
+**Compression.** `pull?encoding=zstd` returns a zstd-compressed body; the default is plain JSON. The Level 2 SDK turns it on by default with a switch to disable it. Level 1 clients opt in.
+
 **Freshness.** For Postgres and Mongo there is no timer; the journal lags the database by milliseconds. A change not yet journaled is delivered on the next pull, never missed. For SQL Server, poll on demand when `check` arrives and the last poll is older than a small threshold; default 1–2 s.
 
 ## Push and conflicts

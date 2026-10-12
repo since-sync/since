@@ -60,7 +60,9 @@ Authorization: Bearer …
 | `changes[].version` | The row's [version](version.md). Store it with the row; push sends it back as `base`. |
 | `changes[].row` | Every synced column. Excluded columns never appear. |
 
-`limit` caps rows per page; the server also caps by its own `pull.maxRows` (default 2000) and may return fewer than asked.
+`limit` caps rows per page; the server also caps by its own `pull.maxRows` (default 2000) and may return fewer than asked. Tables configured with `largeRows` are paged on their own with fewer rows; the cursor carries that, and the client loop does not change.
+
+`encoding=zstd` (planned) asks for a zstd-compressed body. Without it the body is plain JSON. The Level 2 SDK will request it by default.
 
 ## Bootstrap
 
