@@ -164,6 +164,31 @@ func TestVersionStableAcrossReads(t *testing.T) {
 	}
 }
 
+func TestSnapshotAndParentScopeByPath(t *testing.T) {
+	r := openReader(t)
+	ctx := context.Background()
+	rows, _, more, err := r.Snapshot(ctx, "assets", []string{"team._id"}, []string{"t1"}, "", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if keysOf(rows) != "1,2" || more {
+		t.Fatalf("t1 assets = %s more=%v", keysOf(rows), more)
+	}
+	team, ok := rows[0].Values["team"].(map[string]any)
+	if !ok || team["_id"] != "t1" {
+		t.Errorf("team delivered whole and decoded, got %T %v", rows[0].Values["team"], rows[0].Values["team"])
+	}
+	ps, found, err := r.ParentScope("assets", "3")
+	if err != nil || !found || ps["team._id"] != "t2" {
+		t.Errorf("ParentScope(3) = %v %v %v", ps, found, err)
+	}
+	for _, k := range []string{"4", "5", "999"} {
+		if _, found, err := r.ParentScope("assets", k); found || err != nil {
+			t.Errorf("ParentScope(%s) should be absent: %v %v", k, found, err)
+		}
+	}
+}
+
 func keysOf(rows []connector.Row) string {
 	ks := make([]string, len(rows))
 	for i, r := range rows {

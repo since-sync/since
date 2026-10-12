@@ -100,12 +100,12 @@ func (r *Reader) Snapshot(ctx context.Context, table string, scopeCols, scopeVal
 		sb.WriteString(" JOIN " + r.qualified(parent) + " p ON p." + pq.QuoteIdentifier(ptarget[0]) + " = t." + pq.QuoteIdentifier(fkCol))
 		for i, c := range scopeCols {
 			args = append(args, scopeVals[i])
-			where = append(where, fmt.Sprintf("p.%s = $%d", pq.QuoteIdentifier(c), len(args)))
+			where = append(where, fmt.Sprintf("%s = $%d", scopeExpr("p.", c), len(args)))
 		}
 	} else {
 		for i, c := range scopeCols {
 			args = append(args, scopeVals[i])
-			where = append(where, fmt.Sprintf("t.%s = $%d", pq.QuoteIdentifier(c), len(args)))
+			where = append(where, fmt.Sprintf("%s = $%d", scopeExpr("t.", c), len(args)))
 		}
 	}
 
@@ -230,7 +230,11 @@ func (r *Reader) ParentScope(table, key string) (map[string]string, bool, error)
 		where[i] = fmt.Sprintf("%s::text = $%d", pq.QuoteIdentifier(info.PrimaryKey[i]), i+1)
 		args[i] = p
 	}
-	q := "SELECT " + strings.Join(quoteAll(cols, ""), ", ") + " FROM " + r.qualified(table) + " WHERE " + strings.Join(where, " AND ")
+	exprs := make([]string, len(cols))
+	for i, c := range cols {
+		exprs[i] = scopeExpr("", c)
+	}
+	q := "SELECT " + strings.Join(exprs, ", ") + " FROM " + r.qualified(table) + " WHERE " + strings.Join(where, " AND ")
 	dest := make([]any, len(cols))
 	ptrs := make([]any, len(cols))
 	for i := range dest {
