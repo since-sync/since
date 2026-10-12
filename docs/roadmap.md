@@ -12,7 +12,7 @@ Pull-only on Postgres is a legitimate product on its own, and it is the first mi
 | 5: MySQL, SQL Server | Tier 2 connectors; on-demand polling for Change Tracking | Same test suite passes. |
 | Later | Row cache per table, per-role precedence rules, SSE hint, revocation endpoint, shared journal for multi-node, cloud identity auth, JS scope hook, more adapters, pure-Go SQLite driver for a static binary, JWE tokens | Driven by a user's numbers, not speculation. |
 
-**Observability.** Done: structured logs for every push problem, Prometheus counters on `/metrics`, and SMTP email (an hourly to daily digest, plus immediate notices for feed outages, epoch rotations, a damaged journal, and schema changes). Later, if a support workflow needs it: a queryable rejection log (`since rejections`) and webhooks.
+**Observability.** Done: structured logs for every push problem, Prometheus counters on `/metrics`, and SMTP email (a report every hour to every day with server stats and push problems, plus immediate notices for feed outages, epoch rotations, a damaged journal, schema changes, and a nearly full disk). Later, if a support workflow needs it: a queryable rejection log (`since rejections`) and webhooks.
 
 **Decided, not built.** `largeRows` per-table paging and `pull?encoding=zstd` (requirements, Pull section). Multi-node: a load balancer in front, the journal moved into Postgres, one leader-elected feed consumer.
 

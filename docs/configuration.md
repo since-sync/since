@@ -196,11 +196,17 @@ Email for what devices cannot see. Optional; without it, the same events are in 
 | `smtp` | URL | required | `smtp://host:587` upgrades with STARTTLS when the server offers it; `smtps://host:465` is TLS from the start. Credentials in the URL are sent only over an encrypted connection (or to localhost); a server that offers no AUTH is an error rather than a silent skip. |
 | `from` | address | required | The sender, optionally with a display name. |
 | `to` | array of addresses | required | Recipients. |
-| `digestMinutes` | 60 to 1440 | `60` | How often the digest goes out. |
+| `digestMinutes` | 60 to 1440 | `60` | How often the report goes out. |
 
-**The digest** is sent only when something happened in the window: push changes that were `rejected` or came back `conflict`, `merged` changes where a device's value lost (`overridden`), and warnings such as a missing index. It lists counts by table, outcome and reason, the rows involved most often, and who sent them (the token's `sub`, and the `Since-Device` header when the app sends one). It never contains row values. A pending digest is sent when the server shuts down, so a restart loses nothing.
+**The report** goes out every `digestMinutes`, whether or not anything happened. Its arrival is the liveness signal: a server that is down cannot say so, so if reports stop, the server, its disk, or its mail path is broken. The subject says at a glance whether to open it: `report: all clear`, or `report: 4 push problems, 1 warnings`. Each report carries:
 
-**Immediate notices**, one per event and at most one per kind every 15 minutes (repeats are counted into the next):
+- **Server stats**: CPU peak and average over the window (sampled every 15 seconds, as a share of the cores the process may use, container limits respected), peak memory, journal size and entry count, and free space on the journal's disk.
+- **Push problems**: changes that were `rejected` or came back `conflict`, and `merged` changes where a device's value lost (`overridden`), as counts by table, outcome and reason, the rows involved most often, and who sent them (the token's `sub`, and the `Since-Device` header when the app sends one).
+- **Warnings**, such as a missing index.
+
+No email ever contains row values. When the server shuts down with problems not yet reported, it sends a report then, so a restart loses nothing; a clean shutdown sends nothing extra. At the default interval that is 24 emails a day per server; set `1440` for one a day.
+
+**Immediate notices**, one per event and at most one per kind every 15 minutes (repeats are counted into the next), each with the server stats attached:
 
 | Event | When |
 | --- | --- |
@@ -209,8 +215,9 @@ Email for what devices cannot see. Optional; without it, the same events are in 
 | `epoch-rotated` | The journal started a new epoch; every device will download its scope again. |
 | `journal-damaged` | The journal failed its integrity check and was replaced. |
 | `schema-changed` | A configured table's columns changed under the running server; restart it. |
+| `disk-low` | The journal's disk has under 10% or under 1 GiB free. A full disk stops the feed. Fires once per crossing and again only after free space recovers above 15%. |
 
-`check-config` validates the block without sending anything; `since alert-test --config since.json` sends one message to prove the settings work.
+`check-config` validates the block without sending anything; `since alert-test --config since.json` sends a sample report with live stats, to prove the settings work and show what the report looks like.
 
 ## Validation
 

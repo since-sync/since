@@ -102,7 +102,6 @@ func run(cfg *config.Config, db *config.Database, listen string, warnings []conf
 
 	// One observer feeds logs, /metrics and email from the same events.
 	obs := observe.New(log, newMailer(cfg, db))
-	obs.Start(ctx)
 	defer func() {
 		done, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -141,6 +140,21 @@ func run(cfg *config.Config, db *config.Database, listen string, warnings []conf
 		return fmt.Errorf("journal: %w", err)
 	}
 	defer store.Close()
+
+	// Stats for /metrics and every email. Sequences are contiguous between
+	// the oldest and newest entry, so the count needs no table scan.
+	obs.TrackStats(cfg.Journal.Path, func(ctx context.Context) (int64, error) {
+		head, err := store.Head(ctx)
+		if err != nil || head == 0 {
+			return 0, err
+		}
+		oldest, err := store.Oldest(ctx)
+		if err != nil || oldest == 0 {
+			return 0, err
+		}
+		return int64(head - oldest + 1), nil
+	})
+	obs.Start(ctx)
 
 	keys, err := auth.KeysFromConfig(cfg.Auth.JWKS)
 	if err != nil {
@@ -266,10 +280,7 @@ func alertTest(args []string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	body := "This is a test from since alert-test. Alerts for this server will arrive at this address:\n\n" +
-		"  a digest every " + fmt.Sprint(cfg.Alerts.Email.DigestMinutes) + " minutes when devices had push problems,\n" +
-		"  and an immediate notice when the feed is down, the journal epoch rotates, the journal is damaged, or a table's schema changes.\n"
-	if err := m.Send(ctx, "[since] alert test", body); err != nil {
+	if err := m.SendTest(ctx, cfg.Journal.Path); err != nil {
 		fmt.Fprintf(os.Stderr, "since: test email not sent: %v\n", err)
 		os.Exit(1)
 	}

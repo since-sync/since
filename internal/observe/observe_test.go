@@ -6,6 +6,8 @@ import (
 	"context"
 	"log/slog"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -151,27 +153,48 @@ func TestMetricsRender(t *testing.T) {
 	}
 }
 
-func TestDigestOnlyWhenSomethingHappened(t *testing.T) {
+func TestReportEveryIntervalEvenWhenQuiet(t *testing.T) {
 	f := startSMTP(t)
-	o := New(quiet(), mailer(f))
-	o.Close(context.Background())
-	if n := len(f.messages()); n != 0 {
-		t.Fatalf("a quiet window sends nothing, sent %d", n)
+	m := mailer(f)
+	o := New(quiet(), m)
+	o.TrackStats(filepath.Join(t.TempDir(), "since.db"), func(context.Context) (int64, error) { return 1234, nil })
+
+	// A quiet interval still sends a report: its arrival is the liveness
+	// signal, and it carries the server stats.
+	m.report(time.Now())
+	m.drain(context.Background(), quiet(), o.metrics)
+	msgs := f.messages()
+	if len(msgs) != 1 {
+		t.Fatalf("one report per interval, got %d", len(msgs))
 	}
+	for _, want := range []string{"Subject: [since db.internal/app] report: all clear", "No push problems", "Journal: ", "1234 entries", "CPU: "} {
+		if !strings.Contains(msgs[0], want) {
+			t.Errorf("quiet report missing %q:\n%s", want, msgs[0])
+		}
+	}
+
+	// Shutting down with nothing pending sends nothing extra.
+	o.Close(context.Background())
+	if len(f.messages()) != 1 {
+		t.Fatal("a routine restart must not add an email")
+	}
+
+	// Problems are counted into the next report.
 	for i := 0; i < 3; i++ {
 		o.Push(PushOutcome{Table: "work_orders", Key: "k1", Status: "rejected", Reason: "scope", Subject: "ana", Device: "tablet-7"})
 	}
 	o.Push(PushOutcome{Table: "work_orders", Key: "k2", Status: "merged", Overridden: []string{"status"}, Subject: "ben"})
 	o.Push(PushOutcome{Table: "work_orders", Key: "k3", Status: "applied", Subject: "ben"})
 	o.Warning("tables.shift_types: scope columns (tenant_id) have no covering index")
+	// And pending problems are not lost on shutdown.
 	o.Close(context.Background())
-	msgs := f.messages()
-	if len(msgs) != 1 {
-		t.Fatalf("one digest, got %d", len(msgs))
+	msgs = f.messages()
+	if len(msgs) != 2 {
+		t.Fatalf("pending problems are reported at shutdown, got %d emails", len(msgs))
 	}
-	d := msgs[0]
+	d := msgs[1]
 	for _, want := range []string{
-		"Subject: [since db.internal/app] 4 push problems",
+		"Subject: [since db.internal/app] report: 4 push problems, 1 warnings",
 		"work_orders: rejected (scope) x3",
 		"work_orders: overridden x1",
 		"work_orders k1 x3",
@@ -179,16 +202,70 @@ func TestDigestOnlyWhenSomethingHappened(t *testing.T) {
 		"no covering index",
 	} {
 		if !strings.Contains(d, want) {
-			t.Errorf("digest missing %q:\n%s", want, d)
+			t.Errorf("report missing %q:\n%s", want, d)
 		}
 	}
 	if strings.Contains(d, "k3") {
-		t.Error("a clean push does not belong in the digest")
+		t.Error("a clean push does not belong in the report")
 	}
-	// The window resets.
-	o.Close(context.Background())
-	if len(f.messages()) != 1 {
-		t.Error("the next quiet window must not resend")
+}
+
+func TestStatsGaugesAndDiskLow(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "since.db")
+	os.WriteFile(path, make([]byte, 4096), 0o600)
+	os.WriteFile(path+"-wal", make([]byte, 1024), 0o600)
+
+	free, total := uint64(50<<30), uint64(100<<30)
+	diskSpaceOf = func(string) (uint64, uint64, bool) { return free, total, true }
+	defer func() { diskSpaceOf = diskSpace }()
+
+	f := startSMTP(t)
+	o := New(quiet(), mailer(f))
+	o.TrackStats(path, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	o.Start(ctx) // samples once immediately
+
+	m := o.Metrics()
+	if m.Value("since_journal_bytes") != 5120 || m.Value("since_disk_free_bytes") != float64(50<<30) {
+		t.Errorf("gauges:\n%s", m.Render())
+	}
+	report := o.stats.report(false)
+	for _, want := range []string{"Journal: 5.0 KiB", "Disk: 50.0 GiB free of 100.0 GiB (50% used)"} {
+		if !strings.Contains(report, want) {
+			t.Errorf("stats section missing %q:\n%s", want, report)
+		}
+	}
+
+	// Crossing under 10% free mails once; staying low does not repeat;
+	// recovering above 15% re-arms it.
+	free = 5 << 30
+	o.stats.sample()
+	o.stats.sample()
+	waitFor(t, func() bool { return len(f.messages()) == 1 })
+	time.Sleep(100 * time.Millisecond)
+	if n := len(f.messages()); n != 1 {
+		t.Fatalf("disk-low should fire once per crossing, got %d", n)
+	}
+	if !strings.Contains(f.messages()[0], "disk-low") || !strings.Contains(f.messages()[0], "free: 5.0 GiB") {
+		t.Errorf("notice = %s", f.messages()[0])
+	}
+	free = 20 << 30
+	o.stats.sample()
+	o.mail.mu.Lock()
+	o.mail.lastSent = map[Kind]time.Time{}
+	o.mail.mu.Unlock()
+	free = 4 << 30
+	o.stats.sample()
+	waitFor(t, func() bool { return len(f.messages()) == 2 })
+}
+
+func TestBytesText(t *testing.T) {
+	for n, want := range map[uint64]string{0: "0 B", 1023: "1023 B", 1024: "1.0 KiB", 5 << 20: "5.0 MiB", 3 << 30: "3.0 GiB"} {
+		if got := bytesText(n); got != want {
+			t.Errorf("bytesText(%d) = %q, want %q", n, got, want)
+		}
 	}
 }
 

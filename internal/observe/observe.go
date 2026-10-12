@@ -32,6 +32,9 @@ const (
 	// SchemaChanged: a configured table's columns changed under a running
 	// server.
 	SchemaChanged Kind = "schema-changed"
+	// DiskLow: the disk holding the journal is nearly full; a full disk
+	// stops the feed.
+	DiskLow Kind = "disk-low"
 )
 
 // PushOutcome is one change's result, as seen by an operator.
@@ -66,6 +69,7 @@ type Observer struct {
 	log     *slog.Logger
 	metrics *Metrics
 	mail    *Mailer
+	stats   *Stats
 }
 
 // New builds an Observer. mail may be nil when no email is configured.
@@ -74,6 +78,22 @@ func New(log *slog.Logger, mail *Mailer) *Observer {
 		log = slog.Default()
 	}
 	return &Observer{log: log, metrics: NewMetrics(), mail: mail}
+}
+
+// TrackStats samples CPU, memory, the journal and its disk while the
+// server runs, for /metrics and every email. entries may be nil.
+func (o *Observer) TrackStats(journalPath string, entries func(context.Context) (int64, error)) {
+	if o == nil {
+		return
+	}
+	o.stats = newStats(journalPath, entries, o.metrics)
+	o.stats.onDiskLow = func(free, total uint64) {
+		o.Critical(DiskLow, "the disk holding the journal is nearly full",
+			"free", bytesText(free), "total", bytesText(total), "journal", journalPath)
+	}
+	if o.mail != nil {
+		o.mail.stats = o.stats
+	}
 }
 
 // Metrics returns the counters, for the /metrics handler.
@@ -173,13 +193,18 @@ func (o *Observer) HTTP(route string, code int) {
 	o.metrics.Inc("since_http_requests_total", "route", route, "code", itoa(code))
 }
 
-// Start runs the digest timer until ctx ends. Without email it does
-// nothing.
+// Start runs the stats sampler and the report timer until ctx ends.
 func (o *Observer) Start(ctx context.Context) {
-	if o == nil || o.mail == nil {
+	if o == nil {
 		return
 	}
-	go o.mail.run(ctx, o.log, o.metrics)
+	if o.stats != nil {
+		o.stats.sample()
+		go o.stats.run(ctx)
+	}
+	if o.mail != nil {
+		go o.mail.run(ctx, o.log, o.metrics)
+	}
 }
 
 // Close sends what is pending (immediate notices still queued, and a
@@ -234,24 +259,26 @@ func (d *digest) warn(msg string) {
 	d.warnings[msg] = true
 }
 
-// take returns the digest text and resets, or "" when nothing happened.
-func (d *digest) take(now time.Time) (subject, body string) {
+// take returns the scheduled report and starts a new window. stats is the
+// server section, rendered by the caller. The report is produced whether
+// or not anything happened: its arrival is the sign the server is alive.
+func (d *digest) take(now time.Time, stats string) (subject, body string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if len(d.counts) == 0 && len(d.warnings) == 0 {
-		d.since = now
-		return "", ""
-	}
 	var b strings.Builder
 	total := 0
 	for _, n := range d.counts {
 		total += n
 	}
-	b.WriteString("Since digest, " + d.since.UTC().Format("2006-01-02 15:04") + " to " + now.UTC().Format("15:04") + " UTC\n\n")
-	if total > 0 {
+	b.WriteString("Since report, " + d.since.UTC().Format("2006-01-02 15:04") + " to " + now.UTC().Format("15:04") + " UTC\n\n")
+	if stats != "" {
+		b.WriteString(stats + "\n")
+	}
+	if total == 0 {
+		b.WriteString("No push problems: every change devices sent was applied, or merged with nothing lost.\n")
+	} else {
 		b.WriteString("Push problems by table, outcome and reason:\n\n")
-		keys := sortedByCount(d.counts)
-		for _, k := range keys {
+		for _, k := range sortedByCount(d.counts) {
 			parts := strings.SplitN(k, "\x00", 3)
 			line := "  " + parts[0] + ": " + parts[1]
 			if parts[2] != "" {
@@ -280,13 +307,26 @@ func (d *digest) take(now time.Time) (subject, body string) {
 			b.WriteString("  " + w + "\n")
 		}
 	}
-	subject = "[since] " + itoa(total) + " push problems"
-	if total == 0 {
-		subject = "[since] " + itoa(len(d.warnings)) + " warnings"
+	switch {
+	case total == 0 && len(d.warnings) == 0:
+		subject = "[since] report: all clear"
+	case len(d.warnings) == 0:
+		subject = "[since] report: " + itoa(total) + " push problems"
+	case total == 0:
+		subject = "[since] report: " + itoa(len(d.warnings)) + " warnings"
+	default:
+		subject = "[since] report: " + itoa(total) + " push problems, " + itoa(len(d.warnings)) + " warnings"
 	}
 	d.since = now
 	d.counts, d.keys, d.devices, d.warnings = map[string]int{}, map[string]int{}, map[string]int{}, map[string]bool{}
 	return subject, b.String()
+}
+
+// pending reports whether anything happened since the last report.
+func (d *digest) pending() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.counts) > 0 || len(d.warnings) > 0
 }
 
 func sortedByCount(m map[string]int) []string {

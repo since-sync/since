@@ -32,13 +32,17 @@ Devices learn what happened to their pushes from the response, but a response ca
 | `since_http_requests_total{route,code}` | `check`, `pull`, `push` responses. |
 | `since_feed_up` | 1 while the change feed is streaming. |
 | `since_feed_entries_total` | Journal entries appended by the feed. |
-| `since_critical_events_total{kind}` | Feed down or stopped, epoch rotations, damaged journal, schema changes. |
+| `since_critical_events_total{kind}` | Feed down or stopped, epoch rotations, damaged journal, schema changes, disk low. |
 | `since_warnings_total` | Warnings such as missing indexes. |
 | `since_alert_emails_total{result}` | Alert emails sent and failed. |
+| `since_process_cpu_ratio` | CPU over the last 15 seconds, as a share of the cores available. |
+| `since_process_memory_bytes` | Resident memory. |
+| `since_journal_bytes` | Journal size on disk, including its WAL. |
+| `since_disk_free_bytes`, `since_disk_total_bytes` | Space on the journal's disk. |
 
   `/metrics` needs no token. It exposes table names and counts, never keys or values; if that is too much for your network, keep the port private and let the load balancer route only `/sync/*` and `/healthz`.
 
-- **Email.** A digest and immediate notices over SMTP, configured under `alerts` ([configuration.md](configuration.md#alerts)). For teams without a monitoring stack this is the whole story; teams with one can alert from `/metrics` instead and leave email off.
+- **Email.** A scheduled report (server stats plus any push problems, sent every interval so its absence is itself an alert) and immediate notices over SMTP, configured under `alerts` ([configuration.md](configuration.md#alerts)). For teams without a monitoring stack this is the whole story; teams with one can alert from `/metrics` instead and leave email off.
 
 ## Docker
 

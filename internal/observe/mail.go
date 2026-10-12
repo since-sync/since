@@ -33,6 +33,7 @@ type MailConfig struct {
 type Mailer struct {
 	cfg    MailConfig
 	digest *digest
+	stats  *Stats
 
 	mu         sync.Mutex
 	queue      []message
@@ -72,6 +73,9 @@ func (m *Mailer) immediate(kind Kind, text string, attrs []any) {
 		fmt.Fprintf(&b, "\nThis happened %d more times since the last notice.\n", extra)
 	}
 	b.WriteString("\n" + whatItMeans(kind) + "\n")
+	if st := m.stats.report(false); st != "" {
+		b.WriteString("\n" + st)
+	}
 	m.queue = append(m.queue, message{subject: "[since] " + string(kind) + ": " + firstLine(text), body: b.String()})
 	m.mu.Unlock()
 	select {
@@ -90,6 +94,8 @@ func whatItMeans(k Kind) string {
 		return "Every device's cursor is now from the old epoch: on its next pull or push it gets 409 and downloads its whole scope again. Nothing is lost, but expect a burst of bootstrap traffic."
 	case JournalDamaged:
 		return "The damaged file was kept for inspection and a fresh journal started, which also rotates the epoch: every device bootstraps."
+	case DiskLow:
+		return "When the disk is full the journal cannot be written and the feed stops. Free space, or move the journal to a larger volume; the journal itself is bounded by retention, so check what else is on the disk."
 	case SchemaChanged:
 		return "Rows of this table may hash differently from what devices hold until the server restarts with the new catalog, so some pushes can come back as conflicts. Restart Since after a schema change, and run since check-config first."
 	}
@@ -113,17 +119,25 @@ func (m *Mailer) run(ctx context.Context, log *slog.Logger, metrics *Metrics) {
 		case <-m.wake:
 			m.drain(ctx, log, metrics)
 		case now := <-t.C:
-			if subject, body := m.digest.take(now); subject != "" {
-				m.enqueue(subject, body)
-			}
+			m.report(now)
 			m.drain(ctx, log, metrics)
 		}
 	}
 }
 
+// report queues the scheduled report, sent every interval whatever
+// happened.
+func (m *Mailer) report(now time.Time) {
+	subject, body := m.digest.take(now, m.stats.report(true))
+	m.enqueue(subject, body)
+}
+
+// flush runs at shutdown: queued notices go out, and a report only when
+// problems are pending, so a routine restart adds no email but loses no
+// events.
 func (m *Mailer) flush(ctx context.Context, log *slog.Logger, metrics *Metrics) {
-	if subject, body := m.digest.take(time.Now()); subject != "" {
-		m.enqueue(subject, body)
+	if m.digest.pending() {
+		m.report(time.Now())
 	}
 	m.drain(ctx, log, metrics)
 }
@@ -150,7 +164,20 @@ func (m *Mailer) drain(ctx context.Context, log *slog.Logger, metrics *Metrics) 
 	}
 }
 
-// Send delivers one message now. since alert-test uses it directly.
+// SendTest sends a sample of the scheduled report with live stats, so an
+// operator sees both that mail arrives and what it will look like.
+func (m *Mailer) SendTest(ctx context.Context, journalPath string) error {
+	st := newStats(journalPath, nil, NewMetrics())
+	time.Sleep(time.Second) // one CPU interval to measure
+	st.sample()
+	body := "This is a test from since alert-test.\n\n" +
+		"Every " + itoa(int(m.cfg.Digest/time.Minute)) + " minutes this address gets a report like the one below, whether or not anything happened; if reports stop arriving, the server or its mail path is down. " +
+		"Immediate notices arrive when the feed is down, the journal epoch rotates, the journal is damaged, a table's schema changes, or the journal's disk is nearly full.\n\n" +
+		st.report(false) + "\nNo push problems: this is a test.\n"
+	return m.Send(ctx, "[since] alert test", body)
+}
+
+// Send delivers one message now.
 func (m *Mailer) Send(ctx context.Context, subject, body string) error {
 	u, err := url.Parse(m.cfg.SMTP)
 	if err != nil {
