@@ -683,3 +683,52 @@ func TestPushParentAndChildInOnePush(t *testing.T) {
 		t.Errorf("child of an out-of-scope parent = %+v", res)
 	}
 }
+
+// Two tables with scopes of their own, related only by a foreign key the
+// database declares: a downtime record and its root-cause analysis, both
+// created offline. The push is ordered by the declared key.
+func TestPushOrdersByDeclaredForeignKey(t *testing.T) {
+	h := newHarness(t)
+	su := superDB(t, testDB(t))
+	for _, q := range []string{
+		`CREATE TABLE IF NOT EXISTS public.downtime_events (id uuid PRIMARY KEY, tenant_id int NOT NULL, site_id int NOT NULL, reason text)`,
+		`CREATE TABLE IF NOT EXISTS public.rcas (id uuid PRIMARY KEY, tenant_id int NOT NULL, site_id int NOT NULL,
+		   downtime_id uuid NOT NULL REFERENCES public.downtime_events (id), finding text)`,
+		`GRANT SELECT, INSERT, UPDATE ON public.downtime_events, public.rcas TO since_rw`,
+	} {
+		if _, err := su.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { su.Exec(`DROP TABLE public.rcas, public.downtime_events`) })
+
+	cfg := testConfig(t, `{
+  "mode": "pull-push",
+  "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
+  "defaults": { "scopes": { "tenant_id": true, "site_id": true } },
+  "tables": { "downtime_events": {}, "rcas": {} }
+}`)
+	cat, err := Open(context.Background(), testDB(t), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+	r := NewReader(cat, cfg)
+	down, rca := uid(290), uid(291)
+	for name, p := range map[string]*engine.Pusher{
+		"batched":    engine.NewPusher(cfg, cat.tables, r, r, nil),
+		"sequential": engine.NewPusher(cfg, cat.tables, sequentialOnly{r}, r, nil),
+	} {
+		su.Exec(`DELETE FROM public.rcas`)
+		su.Exec(`DELETE FROM public.downtime_events`)
+		res := p.Push(h.ctx, h.site7, 0, []engine.PushChange{
+			{Table: "rcas", Key: map[string]any{"id": rca},
+				Values: map[string]any{"tenant_id": 42, "site_id": 7, "downtime_id": down, "finding": "bearing failure"}},
+			{Table: "downtime_events", Key: map[string]any{"id": down},
+				Values: map[string]any{"tenant_id": 42, "site_id": 7, "reason": "conveyor stopped"}},
+		})
+		if res[0].Status != engine.Applied || res[1].Status != engine.Applied {
+			t.Errorf("%s: RCA sent before its downtime record = %+v", name, res)
+		}
+	}
+}
