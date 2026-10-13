@@ -275,7 +275,17 @@ All problems from both layers are reported together, each with the path to the f
 
 Edit the file and restart the server. The new process validates the file and the catalog before it serves anything, and refuses to start if either fails, so run `since check-config` against the edited file first. During a rolling restart the new process waits for the old one to release the journal (see [deployment.md](../deployment.md#the-journal)), then takes over. Clients keep their cursors across restarts.
 
-Changing a table's columns in the database while the server runs is reported as `schema-changed` in the log and by email; restart to pick up the new columns.
+### Changing the schema
+
+Since reads each table's columns once, at startup, and names them in every query; it never selects `*`. A column added while the server runs is not sent to devices until the next restart. This is on purpose: Since is the barrier between your database and your apps, and a device should never receive a column its local schema does not expect, nor a sensitive column nobody has decided to `exclude` yet.
+
+To add a column that devices should receive:
+
+1. Ship an app version that can store it, or ignores columns it does not know.
+2. Add the column in the database. Add it to `exclude` if devices should never see it.
+3. Run `since check-config`, then restart the server.
+
+Until the restart, the change is reported as `schema-changed` in the log and by email. Pull and push keep working on the columns read at startup, and versions stay consistent between them. Removing or renaming a synced column also needs a restart, and the app must stop relying on the old name first.
 
 ## PostgreSQL setup
 
