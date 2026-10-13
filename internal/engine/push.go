@@ -793,6 +793,13 @@ func writeError(r Result, err error) Result {
 	if errors.As(err, &ce) {
 		return reject(r, ReasonConstraint, ce.Detail)
 	}
+	// A column the database role may not write (a column-level grant
+	// leaves it out) is read-only to devices. Name the columns this change
+	// tried to write, since the database's message names only the table.
+	var pe *connector.PermissionError
+	if errors.As(err, &pe) {
+		return reject(r, ReasonReadOnly, fmt.Sprintf("%s; this change writes %s", pe.Detail, strings.Join(r.Applied, ", ")))
+	}
 	return reject(r, ReasonConstraint, err.Error())
 }
 

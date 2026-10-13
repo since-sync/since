@@ -986,3 +986,74 @@ func (r *Reader) pushWithoutActor(t *testing.T, ctx context.Context, id string) 
 	return string(p.Push(ctx, set, 0, []engine.PushChange{{Table: "aud_items", Key: map[string]any{"id": id},
 		Values: map[string]any{"tenant_id": 42, "site_id": 7, "note": "internal"}}})[0].Status)
 }
+
+// Column-level grants make columns read-only to devices: check-config
+// accepts the role, and a push that changes a protected column is
+// rejected as read-only while the rest of the push still applies.
+func TestE2EColumnGrantsProtectColumns(t *testing.T) {
+	su := superDB(t, testDB(t))
+	for _, q := range []string{
+		`CREATE TABLE IF NOT EXISTS public.prot_items (id uuid PRIMARY KEY, tenant_id int NOT NULL, site_id int NOT NULL,
+		   note text, deleted_at timestamptz)`,
+		`CREATE INDEX IF NOT EXISTS prot_items_scope_idx ON public.prot_items (tenant_id, site_id)`,
+		`ALTER TABLE public.prot_items REPLICA IDENTITY FULL`,
+		`GRANT SELECT, INSERT ON public.prot_items TO since_rw`,
+		`GRANT UPDATE (note) ON public.prot_items TO since_rw`,
+		`INSERT INTO public.prot_items VALUES (u(420), 42, 7, 'a', now()), (u(421), 42, 7, 'b', NULL)`,
+	} {
+		if _, err := su.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { su.Exec(`DROP TABLE public.prot_items`) })
+	src := `{
+  "mode": "pull-push",
+  "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
+  "defaults": { "scopes": { "tenant_id": true, "site_id": true } },
+  "tables": { "prot_items": {} }
+}`
+	// check-config accepts a role with column-level UPDATE.
+	cfg := testConfig(t, src)
+	cat, err := Open(context.Background(), testDB(t), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cfg.ValidateCatalog(cat, cat.IndexStatement); err != nil {
+		t.Fatalf("column grants refused by check-config: %v", err)
+	}
+	cat.Close()
+
+	e := newE2EWith(t, src)
+	tok := e.token("tenant_id:42", "site_id:7")
+	cursor := e.steady(tok)
+	versions := map[string]string{}
+	_, boot := e.do("GET", "/sync/pull", tok, nil)
+	for _, c := range boot["changes"].([]any) {
+		ch := c.(map[string]any)
+		versions[ch["key"].(map[string]any)["id"].(string)] = ch["version"].(string)
+	}
+	code, body := e.do("POST", "/sync/push", tok, map[string]any{"cursor": cursor, "changes": []any{
+		// Undo the office's soft delete: refused.
+		map[string]any{"table": "prot_items", "key": map[string]any{"id": uid(420)}, "base": versions[uid(420)],
+			"prev": map[string]any{"deleted_at": nil}, "values": map[string]any{"deleted_at": nil}},
+		// An edit to a writable column in the same push: applied.
+		map[string]any{"table": "prot_items", "key": map[string]any{"id": uid(421)}, "base": versions[uid(421)],
+			"prev": map[string]any{"note": "b"}, "values": map[string]any{"note": "b2"}},
+	}})
+	if code != 200 {
+		t.Fatalf("push: %d %v", code, body)
+	}
+	res := body["results"].([]any)
+	r0, r1 := res[0].(map[string]any), res[1].(map[string]any)
+	if r0["status"] != "rejected" || r0["reason"] != "read-only" || !strings.Contains(fmt.Sprint(r0["detail"]), "deleted_at") {
+		t.Errorf("protected column = %v", r0)
+	}
+	if r1["status"] != "applied" {
+		t.Errorf("writable column = %v", r1)
+	}
+	var deleted bool
+	su.QueryRow(`SELECT deleted_at IS NOT NULL FROM public.prot_items WHERE id = u(420)`).Scan(&deleted)
+	if !deleted {
+		t.Error("the soft delete was undone")
+	}
+}

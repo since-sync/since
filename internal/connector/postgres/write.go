@@ -180,6 +180,9 @@ func classify(err error) error {
 		case "22": // data_exception (bad input syntax, out of range)
 			return &connector.ConstraintError{Constraint: pe.Code.Name(), Detail: pe.Message}
 		}
+		if pe.Code == "42501" { // insufficient_privilege
+			return &connector.PermissionError{Detail: pe.Message}
+		}
 	}
 	return redact(err)
 }

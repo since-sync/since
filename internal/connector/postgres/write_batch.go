@@ -250,6 +250,8 @@ func classifyPg(pe *pgconn.PgError) error {
 		return &connector.ConstraintError{Constraint: pe.ConstraintName, Detail: detail}
 	case strings.HasPrefix(pe.Code, "22"): // data_exception
 		return &connector.ConstraintError{Constraint: pe.Code, Detail: pe.Message}
+	case pe.Code == "42501": // insufficient_privilege
+		return &connector.PermissionError{Detail: pe.Message}
 	}
 	return redact(pe)
 }

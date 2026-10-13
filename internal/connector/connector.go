@@ -60,6 +60,16 @@ type ConstraintError struct {
 
 func (e *ConstraintError) Error() string { return "constraint " + e.Constraint + ": " + e.Detail }
 
+// PermissionError is a write the database refused for lack of privilege,
+// typically a column the role has no column-level grant to write. That is
+// how an operator makes columns such as deleted_at or updated_by read-only
+// to devices.
+type PermissionError struct {
+	Detail string
+}
+
+func (e *PermissionError) Error() string { return "permission: " + e.Detail }
+
 // Writer is the write side of a connector: everything push needs.
 type Writer interface {
 	// Begin opens a transaction for one mutation.

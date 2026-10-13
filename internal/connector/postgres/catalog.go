@@ -175,9 +175,12 @@ func (c *Catalog) IsGenerated(table, column string) bool {
 // CanWrite implements config.Catalog.
 func (c *Catalog) CanWrite(table string) bool {
 	var ok bool
-	// Push inserts and updates; it never deletes, so DELETE is not asked for.
-	q := `SELECT has_table_privilege($1, $2, 'INSERT')
-	         AND has_table_privilege($1, $2, 'UPDATE')`
+	// Push inserts and updates; it never deletes, so DELETE is not asked
+	// for. Column-level grants count: a role that may update only some
+	// columns can write the table, and the columns left out are read-only
+	// to devices.
+	q := `SELECT has_any_column_privilege($1, $2, 'INSERT')
+	         AND has_any_column_privilege($1, $2, 'UPDATE')`
 	if err := c.db.QueryRow(q, c.role, c.qualified(table)).Scan(&ok); err != nil {
 		return false
 	}
