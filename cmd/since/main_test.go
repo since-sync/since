@@ -119,7 +119,8 @@ func TestCheckConfigOffline(t *testing.T) {
 		t.Fatalf("check-config exit %d: %s", code, errOut)
 	}
 	for _, want := range []string{"config " + cfg + ": ok", "employees: scopes site_id, tenant_id (excludes password_hash)",
-		"alerts: email to ops@example.com, digest every 60 minutes", "catalog checks skipped (--offline)"} {
+		"alerts: email to ops@example.com, digest every 60 minutes", "catalog checks skipped (--offline)",
+		"any audience (set auth.audience"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output missing %q:\n%s", want, out)
 		}

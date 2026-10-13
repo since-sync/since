@@ -238,6 +238,9 @@ func run(cfg *config.Config, db *config.Database, listen string, warnings []conf
 		defer cancel()
 		srv.Shutdown(shutdown)
 	}()
+	if cfg.Auth.Audience == "" {
+		log.Warn("auth.audience is not set: tokens this issuer mints for other applications are accepted; set it if the issuer serves more than this app")
+	}
 	log.Info("since listening", "addr", listen, "mode", cfg.Mode, "tables", len(cfg.Tables), "journal", cfg.Journal.Path, "db", db.String(),
 		"slot", cfg.Feed.Slot, "publication", cfg.Feed.Publication)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -323,7 +326,7 @@ func checkConfig(args []string) {
 
 	fmt.Printf("config %s: ok\n", *configPath)
 	fmt.Printf("  mode: %s\n", cfg.Mode)
-	fmt.Printf("  auth: issuer %s, scope claim %q\n", cfg.Auth.Issuer, cfg.Auth.ScopeClaim)
+	fmt.Printf("  auth: issuer %s, scope claim %q, %s\n", cfg.Auth.Issuer, cfg.Auth.ScopeClaim, describeAudience(cfg.Auth.Audience))
 	fmt.Printf("  journal: retention %dh\n", cfg.Journal.RetentionHours)
 	fmt.Printf("  feed: publication %s, slot %s\n", cfg.Feed.Publication, cfg.Feed.Slot)
 	if e := cfg.Alerts.Email; e != nil {
@@ -479,4 +482,14 @@ func load(configPath string) (*config.Config, *config.Database, bool) {
 		ok = false
 	}
 	return cfg, db, ok
+}
+
+// describeAudience says whether tokens are checked for their audience. An
+// unset audience is legitimate (an issuer that serves only this app) but
+// should be a visible choice.
+func describeAudience(aud string) string {
+	if aud == "" {
+		return "any audience (set auth.audience if this issuer serves other applications)"
+	}
+	return fmt.Sprintf("audience %q", aud)
 }
