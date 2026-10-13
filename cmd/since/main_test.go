@@ -126,6 +126,36 @@ func TestCheckConfigOffline(t *testing.T) {
 	}
 }
 
+// CI checks the file with no database in sight: --offline needs no
+// connection variables, and says nothing about a database.
+func TestCheckConfigOfflineWithoutDatabase(t *testing.T) {
+	cfg := writeConfig(t, fmt.Sprintf(baseConfig, ""))
+	cmd := exec.Command(binary, "check-config", "--offline", "--config", cfg)
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "SYNC_DB_") && !strings.HasPrefix(kv, "DATABASE_URL=") {
+			cmd.Env = append(cmd.Env, kv)
+		}
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("check-config --offline without a database: %v\n%s", err, out)
+	}
+	if strings.Contains(string(out), "database:") || !strings.Contains(string(out), "catalog checks skipped") {
+		t.Errorf("unexpected output:\n%s", out)
+	}
+	// Without --offline the connection is still required.
+	cmd = exec.Command(binary, "check-config", "--config", cfg)
+	cmd.Env = cmd.Env[:0]
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "SYNC_DB_") && !strings.HasPrefix(kv, "DATABASE_URL=") {
+			cmd.Env = append(cmd.Env, kv)
+		}
+	}
+	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "database connection is not configured") {
+		t.Errorf("online check without a database should fail: %v\n%s", err, out)
+	}
+}
+
 func TestCheckConfigReportsEveryProblem(t *testing.T) {
 	cfg := writeConfig(t, `{
   "mode": "pull-pull",

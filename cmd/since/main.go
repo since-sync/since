@@ -294,7 +294,17 @@ func checkConfig(args []string) {
 	offline := fs.Bool("offline", false, "check the file against itself only; do not connect to the database")
 	_ = fs.Parse(args)
 
-	cfg, db, ok := load(*configPath)
+	var (
+		cfg *config.Config
+		db  *config.Database
+		ok  bool
+	)
+	if *offline && !databaseEnvSet() {
+		// CI checking the file alone has no database to describe.
+		cfg, ok = loadFile(*configPath)
+	} else {
+		cfg, db, ok = load(*configPath)
+	}
 	if !ok {
 		os.Exit(1)
 	}
@@ -333,7 +343,9 @@ func checkConfig(args []string) {
 		}
 		fmt.Println(line)
 	}
-	fmt.Printf("database: %s\n", db)
+	if db != nil {
+		fmt.Printf("database: %s\n", db)
+	}
 	if *offline {
 		fmt.Println("catalog checks skipped (--offline)")
 		return
@@ -418,6 +430,26 @@ func describeResolution(c config.Resolution) string {
 
 // load reads the config file and the database environment, reporting every
 // problem it finds before returning ok=false.
+// databaseEnvSet reports whether any database connection variable is set.
+func databaseEnvSet() bool {
+	for _, k := range []string{"DATABASE_URL", "SYNC_DB_TYPE", "SYNC_DB_HOST", "SYNC_DB_NAME", "SYNC_DB_USER", "SYNC_DB_PASSWORD", "SYNC_DB_PORT", "SYNC_DB_SCHEMA", "SYNC_DB_TLS"} {
+		if os.Getenv(k) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// loadFile loads and validates the config file alone.
+func loadFile(configPath string) (*config.Config, bool) {
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "since: %v\n", err)
+		return nil, false
+	}
+	return cfg, true
+}
+
 func load(configPath string) (*config.Config, *config.Database, bool) {
 	ok := true
 	cfg, err := config.Load(configPath)
