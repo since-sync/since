@@ -337,6 +337,32 @@ func TestPushWholeRowWritesOnlyWhatChanged(t *testing.T) {
 	}
 }
 
+// The journal was lost (a new epoch, nothing in it), and the row was
+// deleted while the device held an edit to it. The device's base proves
+// the row existed, so the edit is gone, not a new row.
+func TestPushEditToMissingRowIsGoneWithoutJournal(t *testing.T) {
+	h := newHarness(t)
+	store, err := journal.OpenSQLite(filepath.Join(t.TempDir(), "fresh.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	cfg := testConfig(t, pushCfg)
+	p := engine.NewPusher(cfg, h.reader.tables, h.reader, h.reader, store)
+
+	res := p.Push(h.ctx, h.site7, 0, []engine.PushChange{{Table: "employees", Key: map[string]any{"id": uid(214)}, Base: str("h:pulled-long-ago"),
+		Values: map[string]any{"tenant_id": 42, "site_id": 7, "first_name": "Ghost"}}})[0]
+	if res.Status != engine.Gone {
+		t.Fatalf("an edit to a missing row with an empty journal = %+v", res)
+	}
+	var n int
+	h.db.QueryRow(`SELECT count(*) FROM employees WHERE id = u(214)`).Scan(&n)
+	if n != 0 {
+		h.exec(`DELETE FROM employees WHERE id = u(214)`)
+		t.Error("the deleted row was resurrected")
+	}
+}
+
 func TestPushRowDeletedOnServerIsGone(t *testing.T) {
 	h := newHarness(t)
 	store, err := journal.OpenSQLite(filepath.Join(t.TempDir(), "j.db"))

@@ -35,7 +35,7 @@ The first change edits a row the device pulled. The second is a row the device c
 | `changes[].table` | string | yes | A configured table. |
 | `changes[].key` | object | yes | The primary key column and its UUID. A device mints the key of a row it creates. Any spelling is accepted (capitals, braces, no dashes); the server compares the canonical lowercase form. |
 | `changes[].values` | object | yes | The row's columns as the device has them: the edited columns, or the whole row. Columns that already hold the same value on the server are no-ops, so sending the whole row is fine. Scope columns may be sent but never changed. |
-| `changes[].base` | string | for rows the device pulled | The `version` the device last pulled for this row. Absent for a row the device created. |
+| `changes[].base` | string | for every edit | The `version` the device last pulled for this row. Its presence is what makes the change an edit; its absence makes it a create. A device must store each row's version to edit it. |
 | `changes[].prev` | object | no | The values the device last pulled, per column. With it, a column the server has not changed since is recognized as the device's alone and written without contest. Without it, every column that differs counts as changed on both sides and goes to the table's conflict resolution. |
 
 **Device identity.** Operators see which device sent a push that went wrong. If the server sets `auth.deviceClaim` and the token carries that claim, the claim names the device: it is signed, so it is trusted. Otherwise an optional `Since-Device` request header does, as the app reports it. Use a random id the app generates on first launch and keeps (not IMEI, MAC or other hardware ids). Neither changes how the push is processed; both appear only in operators' logs and alert reports, next to the token's `sub`. Mapping a device to its app version or owner is the app's own data.
@@ -55,8 +55,9 @@ For each change, in order:
 
 | Row on the server | Journal | `base` | Result |
 | --- | --- | --- | --- |
-| missing | its newest entry for this key is a delete | any | `gone`. The delete stands; nothing is written. |
-| missing | no delete | any | A new row. Scope columns must be present and match the token. Inserted: `applied`. |
+| missing | | present | `gone`. The device pulled this row, so it existed; keys are never reused, so it was deleted. Nothing is written. Decided without the journal, so a lost journal or an expired retention window cannot bring the row back. |
+| missing | its newest entry for this key is a delete | absent | `gone`. A create retried after the server deleted it. |
+| missing | no delete | absent | A new row. Scope columns must be present and match the token. Inserted: `applied`. |
 | exists, outside the token's scope | | | `rejected`, reason `scope`. The device cannot tell this from a row it may not touch. |
 | exists, already holds every sent value | | any | `applied`, nothing written. This is what makes a retried push harmless. |
 | exists, differs | | absent | `conflict`, nothing written, `current` and `diff` returned. The device created this row and it has since changed, or the device lost its base; either way it rebases. |

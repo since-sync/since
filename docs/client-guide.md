@@ -23,6 +23,8 @@ Three things per synced row, plus one cursor for the whole database:
 
 The row the app shows is *server* with *pending* on top.
 
+The version is not optional. A change without `base` is a create; a change with one is an edit. A device that does not keep versions can create rows, but every edit to an existing row comes back `conflict`.
+
 *Base* is kept apart from *server* on purpose. While an edit is pending, pulls keep updating *server* so the user sees everyone else's changes, but *base* stays frozen at the version the user actually edited. If the device sent the newer version instead, the server would conclude the device had seen a value it never saw, and the device's edit would silently win over a change made in between. With the frozen base, the server sees that both sides changed the row and applies your conflict rules.
 
 In SQLite, one way to hold this is the app's own table plus one bookkeeping table:
@@ -194,7 +196,7 @@ e.base = e.pending ? e.server : undefined;
 | Status | Meaning | What the device does |
 | --- | --- | --- |
 | `401` | Token missing, expired, or invalid. | Refresh the token and retry. |
-| `409` `cursor-too-old` | The cursor expired, or the server's journal was replaced. | Clear the cursor and every row without pending edits, keep pending edits and their bases, and sync: the next pull is a bootstrap, then the edits are pushed. |
+| `409` `cursor-too-old` | The cursor expired, or the server's journal was replaced. | Clear the cursor and every row without pending edits, keep pending edits and their bases, and sync: the next pull is a bootstrap, then the edits are pushed. An edit to a row deleted meanwhile comes back `gone`. |
 | `413` | Push body over 4 MB. | Send fewer changes per request. |
 | `503` | The database is unreachable. | Retry after `Retry-After` seconds. |
 | network error | No response. | Retry later with backoff. A push whose response was lost is safe to send again: rows already holding the values come back `applied` with nothing written. |

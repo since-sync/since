@@ -60,16 +60,17 @@ h:ae2f2f52eae315ce4033196364ff2753
 
 It is a hash of the row's synced columns, computed by the server from the row's contents. The same contents always give the same version, on any server, from any process. There is no clock in it, so no device clock can make an old edit look new.
 
-The device stores the version beside the row and sends it back as `base` when it pushes an edit. That is how the server knows which version of the row the device edited.
+The device stores the version beside the row and sends it back as `base` when it pushes an edit. That is how the server knows the change is an edit, which version of the row the device edited, and, if the row is no longer there, that it was deleted. Storing it is required to edit rows: without a `base`, an edit to an existing row comes back `conflict`.
 
 ## Push: rows, not operations
 
-A device pushes rows: the key, the values, and the `base` it pulled. It never says "insert" or "update", and it never says "delete". The server works out what each row is:
+A device pushes rows: the key, the values, and the `base` it pulled. It never says "insert" or "update", and it never says "delete". The `base` says it: a change without one is a create, a change with one is an edit of the row the device pulled. The server works out the rest:
 
 | On the server | The device sent | Result |
 | --- | --- | --- |
-| Row does not exist, journal saw it deleted | anything | `gone`: the delete stands, the device drops its copy |
-| Row does not exist | anything | Inserted: `applied` |
+| Row does not exist | `base` | `gone`: the device pulled it, so it was deleted. The device drops its copy. |
+| Row does not exist, journal saw it deleted | no `base` | `gone`: a create retried after the server deleted it |
+| Row does not exist | no `base` | Inserted: `applied` |
 | Row already holds these values | anything | `applied`, nothing written. A retry is harmless. |
 | Row exists, differs | no `base` | `conflict`: the device rebases on `current` |
 | Row exists, `base` is its current version | `base` | Written: `applied` |
@@ -117,7 +118,7 @@ This keeps one rule in place: a local `DELETE` on a device never destroys data o
 The journal is one SQLite file on the server, holding which rows changed and when. It is the only state Since keeps.
 
 - It contains no row data: no values, nothing a breach would expose beyond keys and scopes.
-- Losing it is safe. A new journal starts a new epoch, every device bootstraps, and no change is skipped and no deleted row returns.
+- Losing it costs a download, never data. A new journal starts a new epoch: every device clears its cursor and downloads the rows in its scope again. No change is skipped, and edits a device was holding are pushed afterwards; an edit to a row deleted meanwhile comes back `gone`, because its `base` proves the row existed.
 - It grows with your change rate times the retention window, not with your table sizes.
 - It belongs on persistent local or block storage. Network filesystems are refused. See [deployment](deployment.md#the-journal).
 

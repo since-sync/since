@@ -380,9 +380,17 @@ func (p *Pusher) decide(ctx context.Context, set scope.Set, pr prepared, current
 	pk := info.PrimaryKey[0]
 
 	if !exists {
-		// Deleted on the server since the device saw it, or a new row?
-		// The journal remembers deletes for the retention window; a row
-		// it saw deleted is never brought back by a device's edit.
+		// A base proves the device pulled this row, and keys are UUIDs that
+		// are never reused: the row was deleted on the server. This needs
+		// no journal, so neither a lost journal nor an expired retention
+		// window can bring a deleted row back.
+		if c.Base != nil {
+			res.Status = Gone
+			return res, nil
+		}
+		// No base: a new row, or a create the device is retrying after
+		// the server deleted it. The journal remembers deletes for the
+		// retention window.
 		if p.deletedOnServer(ctx, c.Table, key) {
 			res.Status = Gone
 			return res, nil
