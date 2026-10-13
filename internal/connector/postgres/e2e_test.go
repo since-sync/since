@@ -7,10 +7,12 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"github.com/klauspost/compress/zstd"
+	"github.com/since-sync/since/internal/scope"
 	"io"
 	"log/slog"
 	"math/big"
@@ -903,4 +905,84 @@ func TestE2EPullAppliesUnderForeignKeys(t *testing.T) {
 	if got := strings.Join(seen, " "); got != "delete:aa_lines delete:aa_lines delete:zz_orders" {
 		t.Errorf("cascade order across pages = %s", got)
 	}
+}
+
+// Audit: a trigger can record who made each change, from settings the push
+// sets for its own transaction only.
+func TestE2EPushActorReachesTriggers(t *testing.T) {
+	su := superDB(t, testDB(t))
+	for _, q := range []string{
+		`CREATE TABLE IF NOT EXISTS public.aud_items (id uuid PRIMARY KEY, tenant_id int NOT NULL, site_id int NOT NULL,
+		   note text, changed_by text, changed_device text, device_source text)`,
+		`CREATE INDEX IF NOT EXISTS aud_items_scope_idx ON public.aud_items (tenant_id, site_id)`,
+		`ALTER TABLE public.aud_items REPLICA IDENTITY FULL`,
+		`CREATE OR REPLACE FUNCTION public.aud_stamp() RETURNS trigger LANGUAGE plpgsql AS $$
+		 BEGIN
+		   NEW.changed_by := current_setting('since.sub', true);
+		   NEW.changed_device := current_setting('since.device', true);
+		   NEW.device_source := current_setting('since.device_source', true);
+		   RETURN NEW;
+		 END $$`,
+		`DROP TRIGGER IF EXISTS aud_stamp ON public.aud_items`,
+		`CREATE TRIGGER aud_stamp BEFORE INSERT OR UPDATE ON public.aud_items FOR EACH ROW EXECUTE FUNCTION public.aud_stamp()`,
+		`GRANT SELECT, INSERT, UPDATE ON public.aud_items TO since_rw`,
+	} {
+		if _, err := su.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() {
+		su.Exec(`DROP TABLE public.aud_items`)
+		su.Exec(`DROP FUNCTION public.aud_stamp()`)
+	})
+	e := newE2EWith(t, `{
+  "mode": "pull-push",
+  "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
+  "defaults": { "scopes": { "tenant_id": true, "site_id": true } },
+  "tables": { "aud_items": { "exclude": ["changed_by", "changed_device", "device_source"] } }
+}`)
+	tok := e.token("tenant_id:42", "site_id:7")
+	cursor := e.steady(tok)
+	push := func(id, note string) {
+		t.Helper()
+		code, body := e.doWith("POST", "/sync/push", tok, map[string]any{"cursor": cursor, "changes": []any{
+			map[string]any{"table": "aud_items", "key": map[string]any{"id": id}, "values": map[string]any{"tenant_id": 42, "site_id": 7, "note": note}},
+		}}, map[string]string{"Since-Device": "tablet-7"})
+		if code != 200 || body["results"].([]any)[0].(map[string]any)["status"] != "applied" {
+			t.Fatalf("push: %d %v", code, body)
+		}
+	}
+	push(uid(410), "first")
+	var by, dev, src sql.NullString
+	if err := su.QueryRow(`SELECT changed_by, changed_device, device_source FROM public.aud_items WHERE id = u(410)`).Scan(&by, &dev, &src); err != nil {
+		t.Fatal(err)
+	}
+	if by.String != "ana" || dev.String != "tablet-7" || src.String != "header" {
+		t.Errorf("trigger saw sub=%q device=%q source=%q", by.String, dev.String, src.String)
+	}
+
+	// Transaction-local: a later write on the same pooled connection with no
+	// actor sees nothing of the previous push.
+	ctx := context.Background()
+	for i := 0; i < 3; i++ {
+		res := e.reader.pushWithoutActor(t, ctx, uid(int64(411+i)))
+		if res != "applied" {
+			t.Fatalf("push without actor: %s", res)
+		}
+	}
+	var leaked int
+	su.QueryRow(`SELECT count(*) FROM public.aud_items WHERE id IN (u(411), u(412), u(413)) AND coalesce(changed_by, '') <> ''`).Scan(&leaked)
+	if leaked != 0 {
+		t.Errorf("the actor leaked into %d later writes", leaked)
+	}
+}
+
+// pushWithoutActor inserts one aud_items row through the batch writer with a
+// context that carries no actor, as an internal caller would.
+func (r *Reader) pushWithoutActor(t *testing.T, ctx context.Context, id string) string {
+	t.Helper()
+	set, _ := scope.Parse([]string{"tenant_id:42", "site_id:7"})
+	p := engine.NewPusher(r.cfg, r.tables, r, r, nil)
+	return string(p.Push(ctx, set, 0, []engine.PushChange{{Table: "aud_items", Key: map[string]any{"id": id},
+		Values: map[string]any{"tenant_id": 42, "site_id": 7, "note": "internal"}}})[0].Status)
 }

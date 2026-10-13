@@ -33,8 +33,22 @@ func (r *Reader) BeginBatch(ctx context.Context) (connector.Batch, error) {
 		r.cat.releasePush(pc, false)
 		return nil, redact(err)
 	}
+	if a, ok := connector.ActorFrom(ctx); ok {
+		rr := pc.ExecParams(ctx, actorSQL, [][]byte{[]byte(a.Subject), []byte(a.Device), []byte(a.DeviceSource)}, nil, nil, nil).Read()
+		if rr.Err != nil {
+			pc.Exec(ctx, "ROLLBACK").ReadAll()
+			r.cat.releasePush(pc, false)
+			return nil, redact(rr.Err)
+		}
+	}
 	return &pgBatch{r: r, pc: pc}, nil
 }
+
+// actorSQL makes the push's actor visible to triggers for the rest of the
+// transaction only (is_local true): current_setting('since.sub', true),
+// 'since.device' and 'since.device_source'. A connection returned to the
+// pool carries nothing over.
+const actorSQL = `SELECT set_config('since.sub', $1, true), set_config('since.device', $2, true), set_config('since.device_source', $3, true)`
 
 type pgBatch struct {
 	r    *Reader

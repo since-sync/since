@@ -14,6 +14,7 @@ import (
 
 	"github.com/since-sync/since/internal/auth"
 	"github.com/since-sync/since/internal/config"
+	"github.com/since-sync/since/internal/connector"
 	"github.com/since-sync/since/internal/engine"
 	"github.com/since-sync/since/internal/journal"
 	"github.com/since-sync/since/internal/observe"
@@ -181,18 +182,19 @@ func (s *Server) push(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 		s.engineError(w, err)
 		return
 	}
-	results := s.pusher.Push(r.Context(), c.Scope, seq, req.Changes)
+	// The device is the signed claim when the token carries one, else
+	// what the app reported. Either way it only labels; it never decides
+	// access. The database sees it too, for audit triggers.
+	device, source := observe.CleanDevice(c.Device), "token"
+	if device == "" {
+		device, source = observe.CleanDevice(r.Header.Get("Since-Device")), "header"
+	}
+	if device == "" {
+		source = ""
+	}
+	ctx := connector.WithActor(r.Context(), connector.Actor{Subject: c.Subject, Device: device, DeviceSource: source})
+	results := s.pusher.Push(ctx, c.Scope, seq, req.Changes)
 	if s.Observe != nil {
-		// The device is the signed claim when the token carries one, else
-		// what the app reported. Either way it only labels; it never
-		// decides access.
-		device, source := observe.CleanDevice(c.Device), "token"
-		if device == "" {
-			device, source = observe.CleanDevice(r.Header.Get("Since-Device")), "header"
-		}
-		if device == "" {
-			source = ""
-		}
 		for _, res := range results {
 			o := observe.PushOutcome{Table: res.Table, Status: string(res.Status), Reason: string(res.Reason),
 				Detail: res.Detail, Subject: c.Subject, Device: device, DeviceSource: source}

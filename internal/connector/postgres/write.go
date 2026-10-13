@@ -22,6 +22,12 @@ func (r *Reader) Begin(ctx context.Context) (connector.Tx, error) {
 	if err != nil {
 		return nil, redact(err)
 	}
+	if a, ok := connector.ActorFrom(ctx); ok {
+		if _, err := tx.ExecContext(ctx, actorSQL, a.Subject, a.Device, a.DeviceSource); err != nil {
+			tx.Rollback()
+			return nil, redact(err)
+		}
+	}
 	return &pgTx{r: r, tx: tx}, nil
 }
 
