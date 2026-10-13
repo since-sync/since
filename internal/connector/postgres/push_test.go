@@ -13,6 +13,7 @@ import (
 	"github.com/since-sync/since/internal/engine"
 	"github.com/since-sync/since/internal/journal"
 	"github.com/since-sync/since/internal/scope"
+	"github.com/since-sync/since/internal/version"
 )
 
 // These tests exercise the push algorithm end to end against real tables
@@ -546,4 +547,61 @@ func TestPushSequentialPathStillWorks(t *testing.T) {
 	if _, v := h.row("employees", uid(250)); v != res[0].Version {
 		t.Errorf("version mismatch on the sequential path")
 	}
+	checkResultRow(t, h, "employees", uid(251), res[1])
+}
+
+// checkResultRow asserts that a push result carries the whole row as pull
+// would deliver it: every synced column, including those the database
+// filled in, nothing excluded, and hashing to the result's version.
+func checkResultRow(t *testing.T, h *harness, table, key string, res engine.Result) {
+	t.Helper()
+	pulled, ver := h.row(table, key)
+	if res.Row == nil {
+		t.Fatalf("%s result carries no row", res.Status)
+	}
+	if got := version.Of(version.Row(res.Row)); got != res.Version || got != ver {
+		t.Errorf("row hashes to %s; result version %s, pulled %s", got, res.Version, ver)
+	}
+	for col := range pulled {
+		if _, ok := res.Row[col]; !ok {
+			t.Errorf("result row lacks %s", col)
+		}
+	}
+	if _, ok := res.Row["password_hash"]; ok {
+		t.Error("result row carries an excluded column")
+	}
+}
+
+func TestPushResultCarriesTheRow(t *testing.T) {
+	h := newHarness(t)
+	h.exec(`INSERT INTO employees (id, tenant_id, site_id, first_name, title) VALUES (u(260), 42, 7, 'R', 'Tech') ON CONFLICT (id) DO UPDATE SET title='Tech', first_name='R'`)
+	defer h.exec(`DELETE FROM employees WHERE id IN (u(260), u(261))`)
+	_, base := h.row("employees", uid(260))
+
+	// A new row: the database fills in what the device did not send.
+	res := h.push(h.site7, engine.PushChange{Table: "employees", Key: map[string]any{"id": uid(261)},
+		Values: map[string]any{"tenant_id": 42, "site_id": 7, "first_name": "New"}})
+	if res.Status != engine.Applied {
+		t.Fatalf("insert = %+v", res)
+	}
+	checkResultRow(t, h, "employees", uid(261), res)
+
+	// An edit, then a retry of it that writes nothing.
+	edit := engine.PushChange{Table: "employees", Key: map[string]any{"id": uid(260)}, Base: str(base), Values: map[string]any{"title": "Lead"}}
+	res = h.push(h.site7, edit)
+	checkResultRow(t, h, "employees", uid(260), res)
+	res = h.push(h.site7, edit)
+	if res.Status != engine.Applied {
+		t.Fatalf("retry = %+v", res)
+	}
+	checkResultRow(t, h, "employees", uid(260), res)
+
+	// A merge where every column goes to the server writes nothing either.
+	h.exec(`UPDATE employees SET first_name = 'Rae' WHERE id = u(260)`)
+	res = h.push(h.site7, engine.PushChange{Table: "employees", Key: map[string]any{"id": uid(260)}, Base: str(base),
+		Values: map[string]any{"first_name": "Ray"}})
+	if res.Status != engine.Merged || len(res.Overridden) != 1 {
+		t.Fatalf("merge = %+v", res)
+	}
+	checkResultRow(t, h, "employees", uid(260), res)
 }

@@ -87,10 +87,14 @@ type FieldOutcome struct {
 // Result is the outcome of one change. Results come back in the order the
 // changes were sent, and carry the table and key so they read on their own.
 type Result struct {
-	Table      string         `json:"table"`
-	Key        map[string]any `json:"key"`
-	Status     Status         `json:"status"`
-	Version    string         `json:"version,omitempty"`
+	Table   string         `json:"table"`
+	Key     map[string]any `json:"key"`
+	Status  Status         `json:"status"`
+	Version string         `json:"version,omitempty"`
+	// Row is the row as it now stands, every synced column, on applied
+	// and merged: the same values a pull of this version delivers, so the
+	// device holds the full row without waiting for the echo.
+	Row        map[string]any `json:"row,omitempty"`
 	Applied    []string       `json:"applied,omitempty"`
 	Overridden []FieldOutcome `json:"overridden,omitempty"`
 	Current    map[string]any `json:"current,omitempty"`
@@ -217,7 +221,7 @@ func (p *Pusher) pushBatch(ctx context.Context, bw connector.BatchWriter, set sc
 				out[q.idx] = writeError(q.res, r.Err)
 				continue
 			}
-			q.res.Version = r.Row.Version
+			q.res.Version, q.res.Row = r.Row.Version, map[string]any(r.Row.Values)
 			out[q.idx] = q.res
 			rows[writes[i].Table][writes[i].Key] = r.Row
 		}
@@ -363,7 +367,7 @@ func (p *Pusher) one(ctx context.Context, set scope.Set, cursor uint64, c PushCh
 	if err := tx.Commit(); err != nil {
 		return writeError(res, err)
 	}
-	res.Version = row.Version
+	res.Version, res.Row = row.Version, map[string]any(row.Values)
 	return res
 }
 
@@ -426,7 +430,7 @@ func (p *Pusher) decide(ctx context.Context, set scope.Set, pr prepared, current
 	if len(changed) == 0 {
 		// Already there: a retry of a push that landed, or a device
 		// sending a row it never edited.
-		res.Status, res.Version = Applied, current.Version
+		res.Status, res.Version, res.Row = Applied, current.Version, map[string]any(current.Values)
 		return res, nil
 	}
 
@@ -518,7 +522,7 @@ func (p *Pusher) merge(t config.Table, c PushChange, key string, current connect
 	if len(write) == 0 {
 		// Every column went to the server; nothing to write, but the
 		// device learns the current version and what it lost.
-		res.Version = current.Version
+		res.Version, res.Row = current.Version, map[string]any(current.Values)
 		return res, nil
 	}
 	res.Applied = applied
