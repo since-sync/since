@@ -834,8 +834,12 @@ func isHex(s string) bool {
 	return true
 }
 
+// reject turns a result into a refusal. Anything decided before the
+// refusal (columns to apply, values overridden) is dropped: nothing from
+// this change was written.
 func reject(r Result, reason Reason, detail string) Result {
 	r.Status, r.Reason, r.Detail = Rejected, reason, detail
+	r.Applied, r.Overridden, r.Row = nil, nil, nil
 	return r
 }
 

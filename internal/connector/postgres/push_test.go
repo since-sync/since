@@ -496,6 +496,10 @@ func TestPushBatchIsolatesAFailedWrite(t *testing.T) {
 	if res[1].Status != engine.Rejected || res[1].Reason != engine.ReasonConstraint || !strings.Contains(res[1].Detail, "score_range") {
 		t.Errorf("refused write = %+v", res[1])
 	}
+	// Nothing from a refused change was written, so it lists nothing applied.
+	if len(res[1].Applied) != 0 || len(res[1].Overridden) != 0 || res[1].Row != nil {
+		t.Errorf("a rejected result must not list applied columns: %+v", res[1])
+	}
 	for n, want := range map[int]int64{220: 50, 221: 10, 222: 70} {
 		vals, v := h.row("training_records", uid(int64(n)))
 		if vals["score"] != want {
