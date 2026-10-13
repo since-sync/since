@@ -8,7 +8,7 @@
 // read. Two rows with identical content have identical versions by design,
 // which is what lets a retried insert be recognized.
 //
-// The canonical form is specified in docs/protocol/version.md. In short:
+// The canonical form is specified in docs/reference/api/version.md. In short:
 // columns sorted by name, each value reduced to one of a small set of
 // typed scalars, serialized as length-prefixed fields, and hashed with
 // SHA-256. The version string is "h:" followed by the first 16 bytes of the

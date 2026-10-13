@@ -194,11 +194,11 @@ Bootstrap bypasses the journal entirely. Retention must exceed bootstrap duratio
 
 **Compression.** `pull?encoding=zstd` returns a zstd-compressed body; the default is plain JSON. The Level 2 SDK turns it on by default with a switch to disable it. Level 1 clients opt in.
 
-**Freshness.** For Postgres and Mongo there is no timer; the journal lags the database by milliseconds. A change not yet journaled is delivered on the next pull, never missed. For SQL Server, poll on demand when `check` arrives and the last poll is older than a small threshold; default 1–2 s.
+**Freshness.** For Postgres and Mongo there is no timer; the journal lags the database by milliseconds. A change not yet journaled is delivered on the next pull, never missed. For SQL Server, poll on demand when `check` arrives and the last poll is older than a small threshold; default 1 to 2 s.
 
 ## Push and conflicts
 
-The server owns compare-and-set, versioning, and field-level merge. The full contract is in `protocol/push.md`.
+The server owns compare-and-set, versioning, and field-level merge. The full contract is in [docs/reference/api/push.md](../docs/reference/api/push.md).
 
 **A change** is a row, not an operation: `table`, `key`, `values` (edited columns or the whole row), and, for a row the device pulled, `base` (the version it last received) and optionally `prev` (the values it last received). No operation field, no client id, no deletes. A row removed on the device is local eviction; a row meant to go away everywhere is soft-deleted, which is an edit. Server-side deletes reach devices through pull.
 

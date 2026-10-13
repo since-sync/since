@@ -123,7 +123,6 @@ Each table reaches scope one of two ways: it has scope columns of its own (`scop
 | `exclude` | array of column names | `[]` | Columns never delivered. All other columns sync. Scope columns, the `scopeFk` column, and the primary key cannot be excluded. |
 | `conflictResolution` | object, or a strategy name | `"server"` | How a push against a row that changed since the client saw it is resolved. See [Conflict resolution](#conflict-resolution). Only consulted in `pull-push` mode. |
 | `writable` | boolean | `true` | `false` marks reference data that never accepts client writes, whatever the mode. |
-| `largeRows` | boolean | `false` | Mark a table whose rows carry heavy columns (long text, JSON documents, blobs). The server pages it separately with fewer rows per page. The client loop is unchanged. Planned; `check-config` rejects it as unknown until it ships. |
 
 The `scopeFk` column carries the row's scope, so clients cannot change it on update; moving a child row to a parent in another site is a server-side operation.
 
@@ -168,7 +167,7 @@ Column rules apply under every strategy.
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `retentionHours` | positive integer | `72` | How long journal entries are kept. Must exceed the longest bootstrap; a client whose cursor falls off retention bootstraps again. |
-| `path` | file path | `since.db` | Where the journal lives, relative to the working directory. Use local or block storage that survives a redeploy; network filesystems are refused. The file is created `0600` and a journal others can read is refused. See [deployment.md](deployment.md#the-journal). |
+| `path` | file path | `since.db` | Where the journal lives, relative to the working directory. Use local or block storage that survives a redeploy; network filesystems are refused. The file is created `0600` and a journal others can read is refused. See [deployment.md](../deployment.md#the-journal). |
 
 ### `feed`
 
@@ -179,7 +178,7 @@ Column rules apply under every strategy.
 
 ### `alerts`
 
-Email for what devices cannot see. Optional; without it, the same events are in the log and on `/metrics` (see [deployment.md](deployment.md#monitoring)).
+Email for what devices cannot see. Optional; without it, the same events are in the log and on `/metrics` (see [deployment.md](../deployment.md#monitoring)).
 
 ```jsonc
 "alerts": {
@@ -235,7 +234,7 @@ Validation has two layers, and a configuration is valid only when both pass. The
 - no scope column or `scopeFk` column is excluded;
 - conflict rules match what is known of the column from the file (a `sum` on a column also listed in `exclude` is an error);
 - `retentionHours` is positive;
-- the database connection is complete and the type is supported.
+- the database connection is complete and the type is supported (`check-config --offline` skips this when no connection variable is set).
 
 **Layer 2: the file against the catalog.** Connects with the configured role and reads metadata only; it never reads rows.
 
@@ -256,11 +255,12 @@ All problems from both layers are reported together, each with the path to the f
 | --- | --- | --- |
 | `since check-config` | yes | yes; `--offline` skips it for CI without database access |
 | `since serve` at startup | yes | yes; the server refuses to start on any failure |
-| `since serve` on reload | yes | yes; on any failure the running configuration stays in effect and the problems are logged |
 
-## Reloading
+## Changing the configuration
 
-Loading is a pure function of the file, the environment, the filesystem, and the catalog. A reload reads the file again and runs both validation layers before the new configuration takes effect. A running server never degrades because someone edited the file: a bad reload is rejected and the previous configuration keeps serving.
+Edit the file and restart the server. The new process validates the file and the catalog before it serves anything, and refuses to start if either fails, so run `since check-config` against the edited file first. During a rolling restart the new process waits for the old one to release the journal (see [deployment.md](../deployment.md#the-journal)), then takes over. Clients keep their cursors across restarts.
+
+Changing a table's columns in the database while the server runs is reported as `schema-changed` in the log and by email; restart to pick up the new columns.
 
 ## PostgreSQL setup
 
@@ -271,10 +271,11 @@ What the database needs before `check-config` passes layer 2. Run as a superuser
 --   wal_level = logical
 
 CREATE ROLE since LOGIN PASSWORD '...' REPLICATION;
+-- Amazon RDS and Aurora: CREATE ROLE since LOGIN PASSWORD '...'; GRANT rds_replication TO since;
 GRANT USAGE ON SCHEMA public TO since;
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO since;
 -- pull-push mode only, and only the tables that accept client writes:
-GRANT INSERT, UPDATE, DELETE ON employees, training_records TO since;
+GRANT INSERT, UPDATE ON employees, training_records TO since;
 
 CREATE PUBLICATION since_pub FOR ALL TABLES;
 

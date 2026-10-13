@@ -87,6 +87,7 @@ Always `200` when the request itself was valid. Per-change outcomes are in the b
       "key": { "id": "9f2c41d0-6b1e-4a7c-9d3e-2b8f5a1c7e40" },
       "status": "merged",
       "version": "h:c71d…",
+      "row": { "id": "9f2c41d0-6b1e-4a7c-9d3e-2b8f5a1c7e40", "site_id": 7, "tenant_id": 42, "status": "blocked", "notes": "replaced belt", "asset_id": null, "quantity": 12 },
       "applied": ["notes"],
       "overridden": [
         { "field": "status", "yours": "done", "current": "blocked", "rule": "server" }
@@ -97,6 +98,7 @@ Always `200` when the request itself was valid. Per-change outcomes are in the b
       "key": { "id": "c71d5e02-8a4f-4b3e-9c1d-6e0f2a8b4d95" },
       "status": "applied",
       "version": "h:0a8f…",
+      "row": { "id": "c71d5e02-8a4f-4b3e-9c1d-6e0f2a8b4d95", "site_id": 7, "tenant_id": 42, "status": "open", "notes": "", "asset_id": "5b0e9d24-7c3a-4f18-a6e2-9d1c0b8f3a57", "quantity": 0 },
       "applied": ["asset_id", "site_id", "status", "tenant_id"]
     }
   ],
@@ -112,7 +114,7 @@ Always `200` when the request itself was valid. Per-change outcomes are in the b
 | `rejected` | The change can never apply as sent. `reason` says why. | no |
 | `gone` | The row was deleted on the server. The device drops its copy. | no |
 
-Every result carries `table`, `key` (canonical form), and `status`. `version` is present whenever the row exists afterwards; the device stores it as its new `base`. `missed` lists journal sequences the device had not pulled for this row.
+Every result carries `table`, `key` (canonical form), and `status`. `version` is present whenever the row exists afterwards; the device stores it as its new `base`. On `applied` and `merged`, `row` is the row as it now stands: every synced column, including values the database filled in (defaults, triggers), exactly as a pull of that version would deliver it. The device replaces its copy with it, so its next edit has a complete `prev` without waiting for the change to come back through pull. `missed` lists journal sequences the device had not pulled for this row.
 
 A `conflict`:
 
@@ -176,7 +178,7 @@ A column with a rule uses the rule. Every other colliding column follows the str
 
 ## Retries
 
-A device that lost a response sends the same changes again. No id is needed: a change whose values the row already holds is `applied` with nothing written, and its `version` is the row's current one. A retried new row finds the row it created and the same answer. A device processes results in order and updates its stored `base` from `version` on every `applied`, `merged`, and `conflict` result.
+A device that lost a response sends the same changes again. No id is needed: a change whose values the row already holds is `applied` with nothing written, and its `version` is the row's current one. A retried new row finds the row it created and the same answer. A device processes results in order and updates its stored row and `base` from `row` and `version` on every `applied` and `merged` result, and from `current` and `version` on `conflict`.
 
 ## Echo
 

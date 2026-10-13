@@ -1,6 +1,6 @@
 # Deployment
 
-Since is one process with one journal file. The database connection comes from the environment ([configuration.md](configuration.md#database-connection-environment)), the behavior from the config file, and the journal is the only state the server keeps.
+Since is one process with one journal file. The database connection comes from the environment ([configuration.md](reference/configuration.md#database-connection-environment)), the behavior from the config file, and the journal is the only state the server keeps.
 
 ## The journal
 
@@ -45,7 +45,7 @@ Devices learn what happened to their pushes from the response, but a response ca
 
   `/metrics` needs no token. It exposes table names and counts, never keys or values; if that is too much for your network, keep the port private and let the load balancer route only `/sync/*` and `/healthz`.
 
-- **Email.** A scheduled report (server stats plus any push problems, sent every interval so its absence is itself an alert) and immediate notices over SMTP, configured under `alerts` ([configuration.md](configuration.md#alerts)). For teams without a monitoring stack this is the whole story; teams with one can alert from `/metrics` instead and leave email off.
+- **Email.** A scheduled report (server stats plus any push problems, sent every interval so its absence is itself an alert) and immediate notices over SMTP, configured under `alerts` ([configuration.md](reference/configuration.md#alerts)). For teams without a monitoring stack this is the whole story; teams with one can alert from `/metrics` instead and leave email off.
 
 ## Docker
 
@@ -146,7 +146,7 @@ spec:
 
 - **Storage class:** block storage (EBS, Persistent Disk, Azure Disk). Not EFS, Filestore, or Azure Files; those are network filesystems and the server refuses them.
 - **Size:** the journal grows with change rate times retention, never with table size. 1 GiB holds tens of millions of entries.
-- **More replicas do not help yet.** One journal has one writer. A second pod on the same volume waits; a second pod with its own volume would be a second server with its own epoch. Horizontal scaling (a shared journal in Postgres and one elected feed consumer) is on the roadmap.
+- **More replicas do not help yet.** One journal has one writer. A second pod on the same volume waits; a second pod with its own volume would be a second server with its own epoch. Horizontal scaling (a shared journal in Postgres and one elected feed consumer) is planned.
 - **Rolling updates** work with a Deployment too, as long as the volume can attach to the new pod: the new pod waits for the lock, is not ready while it waits, and takes over when the old pod stops. With `ReadWriteOnce` volumes on most clouds, use `strategy: Recreate` on a Deployment, or the StatefulSet above.
 
 ## Without containers

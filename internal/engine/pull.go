@@ -14,7 +14,7 @@ import (
 	"github.com/since-sync/since/internal/scope"
 )
 
-// Cursor encoding. Opaque to clients; documented in protocol/pull.md.
+// Cursor encoding. Opaque to clients; documented in docs/reference/api/pull.md.
 //
 //	c:<epoch>:<seq>                      steady state: the journal epoch and
 //	                                      the journal position reached

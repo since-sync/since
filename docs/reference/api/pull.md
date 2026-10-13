@@ -60,9 +60,9 @@ Authorization: Bearer …
 | `changes[].version` | The row's [version](version.md). Store it with the row; push sends it back as `base`. |
 | `changes[].row` | Every synced column. Excluded columns never appear. |
 
-`limit` caps rows per page; the server also caps by its own `pull.maxRows` (default 2000) and may return fewer than asked. Tables configured with `largeRows` are paged on their own with fewer rows; the cursor carries that, and the client loop does not change.
+`limit` caps rows per page; the server caps a page at 2000 rows and may return fewer than asked. Tables marked `largeRows` (planned) will be paged on their own with fewer rows; the cursor carries that, and the client loop does not change.
 
-`encoding=zstd` (planned) asks for a zstd-compressed body. Without it the body is plain JSON. The Level 2 SDK will request it by default.
+`encoding=zstd` (planned) asks for a zstd-compressed body. Without it the body is plain JSON.
 
 ## Bootstrap
 
@@ -87,7 +87,7 @@ Rows are fetched live, so a client may receive a value newer than the journal en
 | --- | --- | --- |
 | `400` | `bad-cursor` | A cursor this server did not issue. |
 | `400` | `bad-request` | `limit` is not a positive integer. |
-| `401` | `unauthorized` | Token missing, expired, bad signature, wrong issuer, no scope claim, or more than one value per scope dimension. |
+| `401` | `unauthorized` | Token missing, expired, bad signature, wrong issuer, no scope claim, or more than one value per scope dimension. `detail` names which, for example `token has expired`. |
 | `409` | `cursor-too-old` | The cursor predates the journal's retention window, or carries an epoch the journal no longer has. Pull with no cursor to bootstrap. |
 | `503` | `unavailable` | The source database is unreachable. `Retry-After` is set. |
 

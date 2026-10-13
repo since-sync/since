@@ -2,7 +2,7 @@
 
 A row's version is a hash of its synced columns in a canonical form. The server computes it whenever it reads a row; pull delivers it; push sends it back as `base`. It is never stored for unchanged rows.
 
-The canonical form exists so that the same data produces the same version regardless of which database it came from, which driver read it, which column order came back, or which process computed it. An SDK that computes versions locally must reproduce it exactly; the test vector at the end is the contract.
+The canonical form exists so that the same data produces the same version regardless of which database it came from, which driver read it, which column order came back, or which process computed it. A client that computes versions locally must reproduce it exactly; the test vector at the end is the contract.
 
 ## Version string
 

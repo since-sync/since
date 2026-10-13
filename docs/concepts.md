@@ -1,0 +1,126 @@
+# Concepts
+
+Everything a developer needs to reason about Since, in one read. The [API reference](reference/api/) has the exact wire format; this page explains why it looks the way it does.
+
+## The shape of it
+
+```
+Your database ──change feed──▶ Since ──check / pull / push──▶ devices
+      ▲                          │
+      └──── pushed writes ───────┘
+```
+
+Since sits beside your database. It follows the database's own change feed (logical replication on Postgres), records **which** rows changed in a small journal, and serves those rows to devices over HTTP. Devices send their edits back with push, and Since writes them to your database as ordinary SQL.
+
+Three things Since does not do:
+
+- **Store your data.** The journal holds table, key, scope, operation and a version hash. Row contents are always read live from your database. Delete the journal and Since rebuilds it; devices download their data again.
+- **Own your schema.** No extra columns, triggers, or tables in your database. Your web app, jobs and `psql` keep writing as they always have, and those writes reach devices like any other.
+- **Issue tokens.** Devices present the JWT your auth provider already issues. Since verifies it and reads one claim.
+
+## Scopes
+
+A scope decides which rows a device receives and may write. It is a column, not a query: you name the columns that identify a tenant, a site, a team, and the token says which values the device holds.
+
+```json
+"defaults": { "scopes": { "tenant_id": true, "site_id": true } }
+```
+
+```json
+{ "sub": "user-17", "scope": ["tenant_id:42", "site_id:7"] }
+```
+
+- A row is delivered only when **every** scope column of its table matches the token. A table scoped by `tenant_id` alone is delivered to any token for tenant 42, whatever its site.
+- A token carries at most one value per dimension. A user who works at two sites holds two tokens, or your app picks one site at a time.
+- A table without scope columns of its own reaches scope through a foreign key, one hop: `"scopeFk": { "employee_id": "employees" }`. A training record belongs to whichever site its employee does.
+- A row whose scope column is NULL is delivered to nobody.
+- When a row's scope changes (your back office moves a task from team red to team blue), red devices receive a delete for it and blue devices receive the row.
+- Devices cannot change scope columns. Moving a row between scopes is a server-side operation.
+
+We recommend encrypting the scope claim (`auth.scopeCipher`) so tenant and site ids are not readable in a token sitting on a device. See [configuration](reference/configuration.md#scope-claim-encryption).
+
+## Cursors and bootstrap
+
+A **cursor** is an opaque string that says "this device has everything up to here". The server issues it, the device stores it, and the device sends it back. Never build or parse one.
+
+- **No cursor** means the device has nothing. The next pull is a **bootstrap**: a snapshot of every row the token can see, delivered in pages.
+- Each page returns a new cursor. Store it **after** applying the page, in the same local transaction if you can. A bootstrap that is interrupted resumes from its last stored cursor rather than starting over.
+- After the bootstrap, pulls are **incremental**: only rows that changed since the cursor, ten updates to one row collapsed into one.
+- `check` answers "is anything waiting?" with one indexed lookup. Poll check; call pull when it says yes.
+
+A cursor can expire. The journal keeps entries for `journal.retentionHours` (72 by default), and a new journal (lost, replaced, or reset after the database's change feed broke) starts a new **epoch**. Either way the server answers `409 cursor-too-old`, and the device clears its cursor and bootstraps. It is never told something false; it downloads its scope again.
+
+## Versions
+
+Every row a device receives carries a `version`:
+
+```
+h:ae2f2f52eae315ce4033196364ff2753
+```
+
+It is a hash of the row's synced columns, computed by the server from the row's contents. The same contents always give the same version, on any server, from any process. There is no clock in it, so no device clock can make an old edit look new.
+
+The device stores the version beside the row and sends it back as `base` when it pushes an edit. That is how the server knows which version of the row the device edited.
+
+## Push: rows, not operations
+
+A device pushes rows: the key, the values, and the `base` it pulled. It never says "insert" or "update", and it never says "delete". The server works out what each row is:
+
+| On the server | The device sent | Result |
+| --- | --- | --- |
+| Row does not exist, journal saw it deleted | anything | `gone`: the delete stands, the device drops its copy |
+| Row does not exist | anything | Inserted: `applied` |
+| Row already holds these values | anything | `applied`, nothing written. A retry is harmless. |
+| Row exists, differs | no `base` | `conflict`: the device rebases on `current` |
+| Row exists, `base` is its current version | `base` | Written: `applied` |
+| Row exists, has moved past `base` | `base` | Merged column by column: `merged` or `conflict` |
+
+Because a retried push finds the row already holding its values, a device that lost a response simply sends the same changes again. There are no request ids.
+
+## Keys are UUIDs
+
+Every synced table needs a single-column UUID primary key. A device creates rows while offline and must give each one an identity that will never collide and never be renumbered. A UUID minted on the device is that identity, from the moment the row is created to every later edit. Integer and sequence keys cannot work offline, and `check-config` refuses them.
+
+Mint version 4 or version 7 UUIDs on the device (`crypto.randomUUID()` in a browser or Node, `UUID()` in Swift, `UUID.randomUUID()` on Android). Any spelling is accepted on push; the server answers with the lowercase dashed form.
+
+## Conflicts
+
+A conflict is a column that both the device and someone else changed since the device's `base`. Columns only one side changed are not conflicts:
+
+- Send `prev`, the values the device last pulled, with each edit. A column whose server value still equals `prev` was changed only by the device and is written without contest.
+- Without `prev`, every differing column counts as changed on both sides.
+
+Colliding columns follow the table's `conflictResolution`, usually set once in `defaults`:
+
+| Strategy | The colliding column takes |
+| --- | --- |
+| `server` (default) | The value already in the database. |
+| `client` | The device's value. |
+| `latest` | Whichever side has the later `timestamp` column, a column you name, such as `updated_at`. |
+
+Per-column rules override the strategy: `append` for notes, `sum` for counters, `max` and `min`, `server` and `client` to pin one column, and `reject` to refuse the whole change and hand the decision to the user. See [conflict resolution](reference/configuration.md#conflict-resolution).
+
+Whatever wins, the device's losing values come back in the result (`overridden`, or `diff` on a `conflict`). Nothing a device sends is dropped silently.
+
+## Deletes
+
+Deletes travel one way: from the database to devices.
+
+- A row deleted in the database reaches devices as a `delete` on their next pull. A device that later pushes an edit to it gets `gone`; deleted rows never come back.
+- A device never deletes through push. Removing a row from local storage is local eviction (clearing a cache, dropping a finished job) and is never sent.
+- A row that should disappear for everyone is soft-deleted: set an `is_deleted` or `deleted_at` column, which is an ordinary edit. Your server-side code can hard-delete soft-deleted rows later, and that delete reaches every device.
+
+This keeps one rule in place: a local `DELETE` on a device never destroys data on the server.
+
+## The journal
+
+The journal is one SQLite file on the server, holding which rows changed and when. It is the only state Since keeps.
+
+- It contains no row data: no values, nothing a breach would expose beyond keys and scopes.
+- Losing it is safe. A new journal starts a new epoch, every device bootstraps, and no change is skipped and no deleted row returns.
+- It grows with your change rate times the retention window, not with your table sizes.
+- It belongs on persistent local or block storage. Network filesystems are refused. See [deployment](deployment.md#the-journal).
+
+## Writes reach everyone the same way
+
+A pushed write goes to your database. The database's change feed then reports it like any other change, the journal records it, and every device in scope receives it on its next pull, including the device that pushed it (with the same version push returned, so it can skip the row). A write from your web app takes the same path. There is one route for every change, so there is nothing to keep in step.

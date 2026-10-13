@@ -12,7 +12,7 @@ vet:
 	go vet ./...
 
 lint: vet
-	@if grep -rn $$'\xe2\x80\x94' --exclude-dir=.git . ; then echo "em-dash found" >&2; exit 1; fi
+	@if grep -rn $$'\xe2\x80\x94' --exclude-dir=.git --exclude-dir=node_modules . ; then echo "em-dash found" >&2; exit 1; fi
 
 clean:
 	rm -f since
@@ -26,4 +26,4 @@ dev-down:
 	docker compose down -v
 
 test-integration: dev-up
-	SINCE_TEST_PG=localhost:54329 SINCE_TEST_MONGO=localhost:27019 go test ./internal/connector/... -count=1
+	SINCE_TEST_PG=localhost:54329 SINCE_TEST_MONGO=localhost:27019 go test ./... -count=1

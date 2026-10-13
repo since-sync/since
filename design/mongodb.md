@@ -1,4 +1,6 @@
-# MongoDB connector
+# MongoDB connector (design)
+
+Not available yet: `since serve` runs on PostgreSQL only. This note records how the MongoDB connector is designed.
 
 The catalog half is implemented in `internal/connector/mongodb`; the feed and push halves follow the design below. The differences from Postgres come from MongoDB having no catalog of constraints.
 

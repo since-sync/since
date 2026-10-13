@@ -1,7 +1,7 @@
 //go:build mongo
 
 // The real Source over the official driver. Built only with -tags mongo
-// until the module is added to go.mod; see docs/connectors/mongodb.md.
+// until the module is added to go.mod; see design/mongodb.md.
 
 package mongodb
 

@@ -1,0 +1,11 @@
+{
+  "mode": "pull-push",
+  "auth": {
+    "issuer": "https://auth.example.com",
+    "jwks": "secret:${SINCE_JWT_SECRET}"
+  },
+  "defaults": { "scopes": { "team_id": true } },
+  "tables": {
+    "tasks": {}
+  }
+}

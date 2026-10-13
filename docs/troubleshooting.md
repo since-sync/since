@@ -1,0 +1,128 @@
+# Troubleshooting
+
+Problems by where they show up: `check-config`, server startup, the server log, and the responses devices get. Messages are quoted as Since prints them, so you can search this page for the line in front of you.
+
+## `check-config` and startup
+
+`since serve` runs the same checks as `since check-config` and refuses to start if any fail. Every problem is reported at once with the path of the field that caused it, and database problems come with the statement that fixes them.
+
+### Database connection
+
+| Message | Fix |
+| --- | --- |
+| `database connection is not configured` | Set `SYNC_DB_TYPE`, `SYNC_DB_HOST`, `SYNC_DB_NAME`, `SYNC_DB_USER`, `SYNC_DB_PASSWORD`, or `DATABASE_URL`. The connection never comes from the config file. |
+| `database connection is incomplete: missing ...` | Set the variable named. |
+| `pq: SSL is not enabled on the server` | A local database without TLS: set `SYNC_DB_TLS=false`. Keep TLS on everywhere else. |
+| `serve supports postgres today; ... is catalog-only` | Only PostgreSQL can be served yet. `check-config` can validate a MongoDB setup. |
+
+### Tables and keys
+
+| Message | Fix |
+| --- | --- |
+| `table does not exist in the configured schema` | Check the name, and the schema: top-level `schema` in the file, else `SYNC_DB_SCHEMA`, else `public`. |
+| `primary key "id" is integer; Since requires a single-column UUID primary key on every synced table` | Devices mint keys offline, so keys must be UUIDs. See [Migrating to UUID keys](#migrating-to-uuid-keys). |
+| `primary key is composite (...)` | Add a single `uuid` key column and make the old key a unique constraint. |
+| `table has no primary key` | Add one: `ALTER TABLE t ADD COLUMN id uuid PRIMARY KEY DEFAULT gen_random_uuid();` |
+| `exclude: column "..." does not exist; a misspelled exclusion would leak the column` | Fix the spelling. An exclusion that names nothing would let the real column sync. |
+| `declare scope columns (scopes) or a one-hop foreign key to a scoped table (scopeFk), or set defaults.scopes` | Every table needs a way to know whose rows are whose. |
+| `scopeFk.<col>: column has no foreign-key constraint` | Declare the foreign key in the database, or point `scopeFk` at a table that does. |
+| `the database role cannot write to this table; grant INSERT, UPDATE or set writable: false` | Only in `pull-push` mode, only for writable tables. |
+
+### Change feed (Postgres)
+
+| Message | Fix |
+| --- | --- |
+| `wal_level is "replica"; set wal_level = logical in postgresql.conf and restart the server` | Managed services: `rds.logical_replication = 1` (RDS, Aurora), `cloudsql.logical_decoding = on` (Cloud SQL), logical replication in Neon's project settings. All need a restart. |
+| `role "since" cannot open a replication connection` | `ALTER ROLE since REPLICATION;`. On RDS and Aurora: `GRANT rds_replication TO since;`. |
+| `publication "since_pub" does not exist` | `CREATE PUBLICATION since_pub FOR ALL TABLES;`, or `FOR TABLE` with your synced tables. |
+| `publication "since_pub" does not include ...` | `ALTER PUBLICATION since_pub ADD TABLE ...;` |
+| `publication ... filters rows of ...` / `does not publish every column of ...` | Since needs every row and column of a synced table. Remove the `WHERE` clause or column list. Use `exclude` to keep columns off devices. |
+| `deletes and scope changes can only be stamped from the old row, which needs REPLICA IDENTITY FULL` | `ALTER TABLE ... REPLICA IDENTITY FULL;` for each synced table. |
+| `partitioned table(s) ... are not supported by the feed yet` | Configure the partitions as tables, or wait for partitioned-table support. |
+
+### Journal
+
+| Message | Fix |
+| --- | --- |
+| `journal ... is accessible to group or others (mode 0644); run: chmod 600 ...` | Run the `chmod` shown. The journal holds keys and scopes and is private to the server. |
+| `... SQLite locking is unreliable there and corrupts silently; put the journal on local or block storage` | The journal is on NFS, SMB or a cluster filesystem. Move it to a local disk or a block volume (EBS, Persistent Disk, Azure Disk, a Docker volume). |
+| `journal is in use by another since server; waiting for it to stop` (warning) | Another server holds this journal. Expected during a rolling update; otherwise stop the other process, or give each server its own journal *and* its own `feed.slot`. |
+| `journal is on the container's own filesystem and is lost on every redeploy` (warning) | Mount a volume at the journal's directory (`/var/lib/since` in the image). See [Deployment](deployment.md#docker). |
+
+### Auth
+
+| Message | Fix |
+| --- | --- |
+| `auth.jwks: shared secret must be at least 32 bytes` | Use a longer secret: `openssl rand -hex 32`. |
+
+The key set URL is fetched when the first token arrives, not at startup. If it is wrong, every request fails; see `token could not be verified` below.
+
+## In the server log
+
+| Log line | Meaning | Action |
+| --- | --- | --- |
+| `feed disconnected; reconnecting` | The replication connection dropped. It reconnects with backoff; pulls keep working from the journal. | None unless it persists. After 2 minutes down, a `feed-down` alert fires. |
+| `feed cannot resume exactly; journal epoch rotated, every client will bootstrap` | The slot and journal disagreed: the slot was dropped, the journal was replaced, or WAL was removed. `why` says which. | Every device downloads its scope again. Find out why (a dropped slot, a restored journal, a redeploy without a volume) so it does not repeat. |
+| `configured table truncated; every client will bootstrap` | Someone ran `TRUNCATE` on a synced table. | None; devices resync. |
+| `table columns changed since startup; versions may differ from the reader until restart` | A synced table's columns changed while the server ran. | Restart the server. |
+| `update carries no old row; set REPLICA IDENTITY FULL so a scope move can be stamped` | Replica identity was changed back after startup. | `ALTER TABLE ... REPLICA IDENTITY FULL;` |
+| `journal failed its integrity check and was moved aside` | The journal file was damaged. A fresh one started; the old file is kept as `since.db.corrupt-<time>`. | Check the disk. Devices bootstrap. |
+| `the change feed stopped with an error it cannot retry; the server is exiting` | Usually the journal could not be written: a full disk or a permissions change. | Fix the cause and restart. |
+| `token could not be verified` (error) | Since could not check tokens at all, usually because the `auth.jwks` URL cannot be fetched. Every device gets `401`. | `auth.jwks` must be the URL of the key set itself, usually ending in `/.well-known/jwks.json`, reachable from the server. `err` has the detail. |
+| `push rejected` / `push conflict` / `push merged` | One line per push change that did not simply apply, with table, key, reason, the token's `sub`, and the device. | See [the client guide](client-guide.md#every-push-result) for what each means for the app. |
+
+## What devices see
+
+### `401 unauthorized`
+
+The response's `detail` says why the token was refused:
+
+| `detail` | Cause | Fix |
+| --- | --- | --- |
+| `a bearer token is required` | No `Authorization: Bearer <token>` header. | Send it on every request. |
+| `token key id is not in the key set` | The token's `kid` is not in the issuer's key set, even after a refresh. | Check `auth.jwks` points at the issuer that signed the token. |
+| `token signature is invalid` | Signed with another key or secret. | With `secret:`, Since uses the secret byte for byte, never decoded from hex or base64: use the same string on both sides. With a URL, check it is your issuer's key set. |
+| `token algorithm is not allowed` | An RS or ES token against a shared secret, or HS against a key set. | Match `auth.jwks` to how your issuer signs. |
+| `token issuer does not match` | `iss` differs from `auth.issuer`. | They must be equal byte for byte, trailing slash included. |
+| `token has expired` | `exp` is in the past (60 seconds of clock skew are allowed). | Refresh the token before it expires. |
+| `token has no scope claim` / `token scope claim is invalid` | The claim named by `auth.scopeClaim` is missing, is not an array of `dimension:value` strings, or has two values for one dimension. | Fix the claim in your issuer. |
+| `token could not be verified` | The server could not check any token. | See the server log. |
+
+Decode the token with any JWT debugger to compare its claims with the config.
+
+### Everything else
+
+| Device gets | Likely cause | Fix |
+| --- | --- | --- |
+| A pull with no rows | The token's scope matches no rows, or the table's scope columns are NULL for those rows. | Compare the token's `scope` with the scope columns. A token for `team_id:red` sees only rows whose `team_id` is `red`. |
+| A table missing from pulls | The token lacks a dimension the table is scoped by. A table scoped by `tenant_id` and `site_id` needs both in the token. | Add the dimension to the token, or narrow the table's `scopes`. |
+| `409` `cursor-too-old` | The device was offline longer than `journal.retentionHours`, or the journal epoch changed. | Normal: the device bootstraps. If it happens often, raise retention or find out why epochs rotate (see the log). |
+| `403` `pull-only` on push | The server runs in `mode: "pull"`. | Set `"mode": "pull-push"`. |
+| Push `rejected`, reason `scope` | A new row without its scope columns, scope values outside the token, or a change to a scope column. | Include the scope columns in new rows; move rows between scopes on the server. |
+| Push `rejected`, reason `constraint` | The database refused the write. `detail` has its message. | Fix the data. A not-null column the device does not send needs a database default. |
+| Push `conflict` on a row the device just created | The device pushed a row without `base` and the row exists with other values (often a retry after the row changed on the server). | Rebase on `current`; see [the client guide](client-guide.md#every-push-result). |
+| A device's edit keeps losing | `prev` not sent, so every differing column counts as a collision and the default `server` strategy keeps the database value. | Send `prev`. Or choose another strategy or column rules for that table. |
+| `503` `unavailable` | Since cannot reach the database. | Retry after `Retry-After`; check the database. |
+
+## Migrating to UUID keys
+
+Since needs a UUID primary key on every synced table. A table with an integer key can gain one while the integer stays for the code that uses it:
+
+```sql
+BEGIN;
+ALTER TABLE tasks ADD COLUMN uid uuid NOT NULL DEFAULT gen_random_uuid();
+ALTER TABLE tasks ADD CONSTRAINT tasks_id_key UNIQUE (id);
+-- Drop each foreign key that references tasks(id) ...
+ALTER TABLE comments DROP CONSTRAINT comments_task_id_fkey;
+ALTER TABLE tasks DROP CONSTRAINT tasks_pkey;
+ALTER TABLE tasks ADD PRIMARY KEY (uid);
+-- ... and re-create it, now against the unique integer.
+ALTER TABLE comments ADD CONSTRAINT comments_task_id_fkey FOREIGN KEY (task_id) REFERENCES tasks (id);
+COMMIT;
+```
+
+The integer keeps its sequence and stays unique, so existing queries and foreign keys work. Devices identify rows by `uid` and never send the integer; the database fills it in on insert. A synced table that reaches scope through this one (`scopeFk`) must reference the new UUID column.
+
+## Still stuck
+
+Run `since check-config` and include its output, the server version (`since version`), and the relevant log lines (they never contain row values) when you open an issue.

@@ -1,12 +1,32 @@
 # Contributing
 
-Thanks for your interest. Since is early; the design in `docs/requirements.md` is settled, and the code is catching up to it.
+Thanks for your interest. Since is pre-release. Using it is covered in [docs](docs/); this page is about changing it.
+
+## Design notes
+
+- [design/requirements.md](design/requirements.md): what Since is for, the decisions behind it, and what it deliberately does not do.
+- [design/roadmap.md](design/roadmap.md): what is done, what is decided but not built, and what waits for a user's numbers.
+- [design/mongodb.md](design/mongodb.md): how the MongoDB connector is designed.
+
+Read the design notes before proposing a change to the protocol or the configuration.
+
+## Running the tests
+
+```sh
+docker compose up -d --wait          # PostgreSQL with logical WAL and the test schema, MongoDB
+make test-integration                # everything, against those databases
+SINCE_TEST_LATENCY=1 make test-integration   # adds the push latency measurement
+```
+
+Without a database, `go test ./...` runs everything that does not need one and skips the rest.
+
+The example client is type-checked separately: `cd examples/client && npm install && npm run check`.
 
 ## Where help is most useful
 
 - **Database connectors.** The contract is in `internal/connector`. Each connector turns a native change feed into journal entries, introspects the catalog, runs scoped snapshot and fetch-by-id queries, and applies writes in a transaction.
-- **Local-storage adapters** for the Level 2 SDK, once the SDK repository is up.
-- **Protocol review.** If you have built a sync client before, read the pull and push sections of the requirements and tell us what breaks.
+- **Example clients** in Swift, Kotlin or Dart, following the [TypeScript one](examples/client).
+- **Protocol review.** If you have built a sync client before, read the [client guide](docs/client-guide.md) and the [API reference](docs/reference/api/) and tell us what breaks.
 
 ## Ground rules
 
