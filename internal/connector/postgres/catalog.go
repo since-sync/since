@@ -388,7 +388,9 @@ func (c *Catalog) loadTable(ctx context.Context, name string) (config.TableInfo,
 	// pg_publication_tables.attnames never lists them, so Since cannot
 	// sync them and must not expect them in the WAL or the publication.
 	rows, err := c.db.QueryContext(ctx, `
-	    SELECT a.attname, format_type(a.atttypid, a.atttypmod), t.typcategory
+	    SELECT a.attname, format_type(a.atttypid, a.atttypmod), t.typcategory,
+	           has_column_privilege(a.attrelid, a.attnum, 'INSERT'),
+	           has_column_privilege(a.attrelid, a.attnum, 'UPDATE')
 	    FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid
 	    WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = ''
 	    ORDER BY a.attnum`, oid)
@@ -397,11 +399,12 @@ func (c *Catalog) loadTable(ctx context.Context, name string) (config.TableInfo,
 	}
 	for rows.Next() {
 		var col, typ, cat string
-		if err := rows.Scan(&col, &typ, &cat); err != nil {
+		var ins, upd bool
+		if err := rows.Scan(&col, &typ, &cat, &ins, &upd); err != nil {
 			rows.Close()
 			return info, false, err
 		}
-		info.Columns[col] = config.Column{Kind: kindOf(cat, typ), Type: typ}
+		info.Columns[col] = config.Column{Kind: kindOf(cat, typ), Type: typ, NoInsert: !ins, NoUpdate: !upd}
 	}
 	rows.Close()
 

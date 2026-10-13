@@ -115,6 +115,15 @@ type Store interface {
 	// It never deletes the newest entry, so Head is stable across prunes.
 	Prune(ctx context.Context, cutoff time.Time) (int64, error)
 
+	// WasDeleted reports whether the row's key was last journaled as a
+	// delete, within the deleted-key retention, which outlives the
+	// entries themselves. Push uses it so a create retried long after the
+	// row was deleted cannot bring the row back.
+	WasDeleted(ctx context.Context, table, key string) (bool, error)
+
+	// PruneDeletedKeys forgets deleted keys recorded before cutoff.
+	PruneDeletedKeys(ctx context.Context, cutoff time.Time) (int64, error)
+
 	// Epoch returns the journal's epoch: a short random string fixed when
 	// the store is created and changed only by RotateEpoch. Cursors carry
 	// it, so a cursor from a different epoch is recognized as unusable.

@@ -60,6 +60,9 @@ func (c *Config) Validate() error {
 	c.validateDefaults(&v)
 	c.validateAlerts(&v)
 
+	if c.Journal.DeletedKeyDays <= 0 {
+		v.addf("journal.deletedKeyDays: must be a positive number of days, got %d", c.Journal.DeletedKeyDays)
+	}
 	if c.Journal.RetentionHours <= 0 {
 		v.addf("journal.retentionHours: must be a positive number of hours, got %d", c.Journal.RetentionHours)
 	}

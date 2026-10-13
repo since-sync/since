@@ -171,6 +171,7 @@ func (f *Feed) session(ctx context.Context) (streamed bool, err error) {
 	f.Observe.FeedState(true)
 
 	m := newMapper(f.cfg, f.cat.schema, f.cat.tables, f.reader, f.log)
+	m.history = f.store
 	m.obs = f.Observe
 	acked := start
 	ack := func(reply bool) error {

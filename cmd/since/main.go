@@ -208,6 +208,11 @@ func run(cfg *config.Config, db *config.Database, listen string, warnings []conf
 				} else if n > 0 {
 					log.Info("pruned journal", "entries", n)
 				}
+				if n, err := store.PruneDeletedKeys(ctx, time.Now().Add(-cfg.Journal.DeletedKeyRetention())); err != nil {
+					log.Warn("prune of deleted keys failed", "err", err)
+				} else if n > 0 {
+					log.Info("pruned deleted keys", "keys", n)
+				}
 			}
 		}
 	}()
@@ -327,7 +332,7 @@ func checkConfig(args []string) {
 	fmt.Printf("config %s: ok\n", *configPath)
 	fmt.Printf("  mode: %s\n", cfg.Mode)
 	fmt.Printf("  auth: issuer %s, scope claim %q, %s\n", cfg.Auth.Issuer, cfg.Auth.ScopeClaim, describeAudience(cfg.Auth.Audience))
-	fmt.Printf("  journal: retention %dh\n", cfg.Journal.RetentionHours)
+	fmt.Printf("  journal: retention %dh, deleted keys %dd\n", cfg.Journal.RetentionHours, cfg.Journal.DeletedKeyDays)
 	fmt.Printf("  feed: publication %s, slot %s\n", cfg.Feed.Publication, cfg.Feed.Slot)
 	if e := cfg.Alerts.Email; e != nil {
 		fmt.Printf("  alerts: email to %s, digest every %d minutes (send a test with since alert-test)\n", strings.Join(e.To, ", "), e.DigestMinutes)

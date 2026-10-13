@@ -196,3 +196,84 @@ func keysOf(rows []connector.Row) string {
 	}
 	return strings.Join(ks, ",")
 }
+
+// TestKeyLookupsUseIndexes checks that fetching by key, looking up a
+// parent's scope and loading a parent's children each use an index: a key
+// compared as text forces a full scan of the table on every pull page.
+func TestKeyLookupsUseIndexes(t *testing.T) {
+	su := superDB(t, testDB(t))
+	for _, q := range []string{
+		`CREATE TABLE IF NOT EXISTS public.idx_parents (id uuid PRIMARY KEY, tenant_id int NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS public.idx_children (id uuid PRIMARY KEY, parent_id uuid NOT NULL REFERENCES public.idx_parents(id))`,
+		`CREATE INDEX IF NOT EXISTS idx_children_parent ON public.idx_children (parent_id)`,
+		`GRANT SELECT ON public.idx_parents, public.idx_children TO since_rw`,
+		`INSERT INTO public.idx_parents SELECT gen_random_uuid(), 42 FROM generate_series(1, 20000)`,
+		`INSERT INTO public.idx_children SELECT gen_random_uuid(), id FROM public.idx_parents`,
+		`ANALYZE public.idx_parents`,
+		`ANALYZE public.idx_children`,
+	} {
+		if _, err := su.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { su.Exec(`DROP TABLE public.idx_children, public.idx_parents`) })
+	cfg := testConfig(t, `{
+  "mode": "pull",
+  "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
+  "defaults": { "scopes": { "tenant_id": true } },
+  "tables": { "idx_parents": {}, "idx_children": { "scopeFk": { "parent_id": "idx_parents" } } }
+}`)
+	cat, err := Open(context.Background(), testDB(t), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := NewReader(cat, cfg)
+	var key string
+	su.QueryRow(`SELECT id::text FROM public.idx_parents LIMIT 1`).Scan(&key)
+
+	seqScans := func() (n int64) {
+		su.Exec(`SELECT pg_stat_clear_snapshot()`)
+		su.QueryRow(`SELECT coalesce(sum(seq_scan), 0) FROM pg_stat_user_tables WHERE relname IN ('idx_parents', 'idx_children')`).Scan(&n)
+		return n
+	}
+	idxScans := func() (n int64) {
+		su.Exec(`SELECT pg_stat_clear_snapshot()`)
+		su.QueryRow(`SELECT coalesce(sum(idx_scan), 0) FROM pg_stat_user_tables WHERE relname IN ('idx_parents', 'idx_children')`).Scan(&n)
+		return n
+	}
+	// Let the setup's own scans reach the statistics first: a backend
+	// reports them about a second after it goes idle.
+	for prev := int64(-1); ; time.Sleep(1200 * time.Millisecond) {
+		n := seqScans() + idxScans()
+		if n == prev {
+			break
+		}
+		prev = n
+	}
+	seqBefore, idxBefore := seqScans(), idxScans()
+
+	ctx := context.Background()
+	if rows, err := r.Fetch(ctx, "idx_parents", []string{key}); err != nil || len(rows) != 1 {
+		t.Fatalf("fetch: %v %d", err, len(rows))
+	}
+	if _, ok, err := r.ParentScope("idx_parents", key); err != nil || !ok {
+		t.Fatalf("parent scope: %v %v", err, ok)
+	}
+	if rows, err := r.ChildRows(ctx, "idx_children", "parent_id", key); err != nil || len(rows) != 1 {
+		t.Fatalf("child rows: %v %d", err, len(rows))
+	}
+
+	// A backend reports its statistics when it exits; an idle one waits
+	// ten seconds.
+	cat.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for idxScans() < idxBefore+3 && time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+	}
+	if got := idxScans() - idxBefore; got < 3 {
+		t.Errorf("index scans = %d, want 3", got)
+	}
+	if got := seqScans() - seqBefore; got != 0 {
+		t.Errorf("sequential scans = %d, want 0", got)
+	}
+}

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -149,14 +148,18 @@ func (s *Server) push(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 		fail(w, http.StatusForbidden, "pull-only", "this server runs in pull mode")
 		return
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, s.MaxBodyBytes))
+	body, err := readBody(w, r, s.MaxBodyBytes)
 	if err != nil {
 		var tooBig *http.MaxBytesError
-		if errors.As(err, &tooBig) {
+		var unsupported errUnsupportedEncoding
+		switch {
+		case errors.As(err, &tooBig), errors.Is(err, errTooLarge):
 			fail(w, http.StatusRequestEntityTooLarge, "too-large", fmt.Sprintf("body over %d bytes", s.MaxBodyBytes))
-			return
+		case errors.As(err, &unsupported):
+			fail(w, http.StatusUnsupportedMediaType, "unsupported-encoding", fmt.Sprintf("Content-Encoding %q is not supported; send zstd, gzip or none", string(unsupported)))
+		default:
+			fail(w, http.StatusBadRequest, "bad-request", "could not read body: "+err.Error())
 		}
-		fail(w, http.StatusBadRequest, "bad-request", "could not read body")
 		return
 	}
 	var req pushRequest

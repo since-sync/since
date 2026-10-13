@@ -211,9 +211,6 @@ func textParam(v any, col config.Column) []byte {
 	case nil:
 		return nil
 	case string:
-		if col.Type == "bytea" {
-			return []byte(`\x` + hex.EncodeToString([]byte(x)))
-		}
 		return []byte(x)
 	case json.Number:
 		return []byte(string(x))

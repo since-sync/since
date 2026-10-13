@@ -44,6 +44,11 @@ type Column struct {
 	Kind Kind
 	// Type is the database's own type name, for messages.
 	Type string
+	// NoInsert and NoUpdate mark a column the server's database role has
+	// no privilege to insert or update (a column-level grant leaves it
+	// out). Devices cannot write it that way: push refuses such a change
+	// as read-only, naming the column, before it reaches the database.
+	NoInsert, NoUpdate bool
 }
 
 // Kind is the broad type category a conflict rule applies to.

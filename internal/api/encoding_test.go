@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http/httptest"
 	"strings"
@@ -99,5 +100,46 @@ func TestOkEncodedRoundTrips(t *testing.T) {
 			t.Errorf("reuse %d: %v %v", i, out, err)
 		}
 		d.Close()
+	}
+}
+
+func TestReadBody(t *testing.T) {
+	payload := []byte(`{"changes":[]}`)
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	zw.Write(payload)
+	zw.Close()
+	enc, _ := zstd.NewWriter(nil)
+	zs := enc.EncodeAll(payload, nil)
+
+	read := func(body []byte, encoding string, limit int64) ([]byte, error) {
+		r := httptest.NewRequest("POST", "/sync/push", bytes.NewReader(body))
+		if encoding != "" {
+			r.Header.Set("Content-Encoding", encoding)
+		}
+		return readBody(httptest.NewRecorder(), r, limit)
+	}
+	for enc, body := range map[string][]byte{"": payload, "identity": payload, "gzip": gz.Bytes(), "zstd": zs} {
+		got, err := read(body, enc, 1<<20)
+		if err != nil || string(got) != string(payload) {
+			t.Errorf("%q: %q %v", enc, got, err)
+		}
+	}
+	var unsupported errUnsupportedEncoding
+	if _, err := read(payload, "br", 1<<20); !errors.As(err, &unsupported) {
+		t.Errorf("br: %v", err)
+	}
+
+	// A small compressed body that expands past the limit is refused.
+	big := bytes.Repeat([]byte(" "), 8<<20)
+	var bomb bytes.Buffer
+	zw = gzip.NewWriter(&bomb)
+	zw.Write(big)
+	zw.Close()
+	if _, err := read(bomb.Bytes(), "gzip", 1<<20); !errors.Is(err, errTooLarge) {
+		t.Errorf("gzip bomb: %v", err)
+	}
+	if _, err := read(enc.EncodeAll(big, nil), "zstd", 1<<20); !errors.Is(err, errTooLarge) {
+		t.Errorf("zstd bomb: %v", err)
 	}
 }

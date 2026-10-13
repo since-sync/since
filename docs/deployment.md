@@ -14,7 +14,7 @@ The journal records which rows changed, never what they contain: table, primary 
 | Network filesystems | NFS, SMB, CIFS, and cluster filesystems are refused: SQLite's locking is not reliable there and corruption is silent. Use local or block storage. |
 | Containers | When the server runs in a container and the journal is on the container's own filesystem, it logs a warning on every start naming the volume to mount. |
 
-**Losing the journal is safe and costs a re-sync.** A new or replaced journal starts a new epoch. Every client cursor belongs to the old one, so the next pull or push returns `409 cursor-too-old` and the client bootstraps before anything else. No deleted row comes back, no change is skipped. What it costs is every device downloading its whole scope again, which is why the journal belongs on storage that survives a redeploy.
+**Losing the journal is safe and costs a re-sync.** A new or replaced journal starts a new epoch. Every client cursor belongs to the old one, so the next pull or push returns `409 cursor-too-old` and the client bootstraps before anything else. No change is skipped, and an edit to a deleted row still comes back `gone`. What it costs is every device downloading its whole scope again, and the memory of deleted keys: a create a device retries for a row deleted before the loss is written again. That is why the journal belongs on storage that survives a redeploy.
 
 **Do not back it up, and never restore it.** A restored journal is older than the replication slot it was paired with. The server notices that on start (the slot's position is ahead of the journal's) and starts a new epoch anyway, so a restore buys nothing over losing the file. Back up the config and the secrets; let the journal be recreated.
 

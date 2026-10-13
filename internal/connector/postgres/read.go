@@ -173,9 +173,9 @@ func (r *Reader) Fetch(ctx context.Context, table string, keys []string) ([]conn
 		var args []any
 		if len(pk) == 1 {
 			args = append(args, pq.Array(chunk))
-			// Cast through text so any key type matches: the key arrives as
-			// its text form and the comparison happens in the column's type.
-			where = fmt.Sprintf("%s::text = ANY($1::text[])", pq.QuoteIdentifier(pk[0]))
+			// The keys arrive as text and are cast to the column's type, so
+			// the comparison uses the primary key index.
+			where = fmt.Sprintf("%s = ANY($1::text[]::%s[])", pq.QuoteIdentifier(pk[0]), colType(info, pk[0]))
 		} else {
 			tuples := make([]string, len(chunk))
 			for i, k := range chunk {
@@ -183,7 +183,7 @@ func (r *Reader) Fetch(ctx context.Context, table string, keys []string) ([]conn
 				ph := make([]string, len(parts))
 				for j, p := range parts {
 					args = append(args, p)
-					ph[j] = fmt.Sprintf("$%d", len(args))
+					ph[j] = fmt.Sprintf("$%d::%s", len(args), colType(info, pk[j]))
 				}
 				tuples[i] = "(" + strings.Join(ph, ", ") + ")"
 			}
@@ -205,13 +205,13 @@ func (r *Reader) Fetch(ctx context.Context, table string, keys []string) ([]conn
 }
 
 // ChildRows returns every synced row of table whose fkCol holds parentKey,
-// for access revocation when a parent moves or is deleted. fkCol is
-// compared as text, like keys, so any key type matches.
+// for access revocation when a parent moves or is deleted. The key is cast
+// to fkCol's type, so an index on fkCol serves the lookup.
 func (r *Reader) ChildRows(ctx context.Context, table, fkCol, parentKey string) ([]connector.Row, error) {
 	info := r.tables[table]
 	cols := r.Columns(table)
 	q := "SELECT " + strings.Join(quoteAll(cols, ""), ", ") + " FROM " + r.qualified(table) +
-		" WHERE " + pq.QuoteIdentifier(fkCol) + "::text = $1"
+		" WHERE " + pq.QuoteIdentifier(fkCol) + " = $1::" + colType(info, fkCol)
 	rows, err := r.db.QueryContext(ctx, q, parentKey)
 	if err != nil {
 		return nil, redact(err)
@@ -244,7 +244,7 @@ func (r *Reader) ParentScope(table, key string) (map[string]string, bool, error)
 	where := make([]string, len(parts))
 	args := make([]any, len(parts))
 	for i, p := range parts {
-		where[i] = fmt.Sprintf("%s::text = $%d", pq.QuoteIdentifier(info.PrimaryKey[i]), i+1)
+		where[i] = fmt.Sprintf("%s = $%d::%s", pq.QuoteIdentifier(info.PrimaryKey[i]), i+1, colType(info, info.PrimaryKey[i]))
 		args[i] = p
 	}
 	exprs := make([]string, len(cols))
@@ -274,9 +274,14 @@ func (r *Reader) ParentScope(table, key string) (map[string]string, bool, error)
 			scope[c] = asText(dest[i])
 		}
 	}
-	r.parentMu.Lock()
-	r.parentCache[ck] = parentEntry{scope: scope, at: time.Now()}
-	r.parentMu.Unlock()
+	// Only found parents are cached: a parent missing now may be written
+	// a moment later, and its child must not be refused until the feed
+	// catches up.
+	if scope != nil {
+		r.parentMu.Lock()
+		r.parentCache[ck] = parentEntry{scope: scope, at: time.Now()}
+		r.parentMu.Unlock()
+	}
 	return scope, scope != nil, nil
 }
 
@@ -370,4 +375,15 @@ func sortStrings(s []string) {
 			s[j], s[j-1] = s[j-1], s[j]
 		}
 	}
+}
+
+// colType is a column's type as Postgres prints it (format_type), for
+// casting a text parameter so the comparison happens in the column's own
+// type and can use its index. A column the catalog does not know compares
+// as text.
+func colType(info config.TableInfo, col string) string {
+	if c, ok := info.Columns[col]; ok && c.Type != "" {
+		return c.Type
+	}
+	return "text"
 }

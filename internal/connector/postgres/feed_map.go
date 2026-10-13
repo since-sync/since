@@ -60,12 +60,18 @@ type mapper struct {
 	// in progress. A cascade deletes the children after the parent, when
 	// the parent can no longer be looked up; their deletes are stamped
 	// from here.
-	gone    map[string]scope.Row
-	rank    map[string]int
-	pending []journal.Entry
-	inTx    bool
-	warned  map[string]bool
-	obs     *observe.Observer
+	gone map[string]scope.Row
+	rank map[string]int
+	// history is the journal, read to find the scopes a parent held
+	// before; nil in tests that do not need it.
+	history journal.Store
+	// heldBefore caches parentScopes for the transaction in progress, so a
+	// cascade of many children reads the parent's history once.
+	heldBefore map[string][][]string
+	pending    []journal.Entry
+	inTx       bool
+	warned     map[string]bool
+	obs        *observe.Observer
 }
 
 func newMapper(cfg *config.Config, schema string, tables map[string]config.TableInfo, src feedSource, log *slog.Logger) *mapper {
@@ -108,7 +114,7 @@ func (m *mapper) handle(ctx context.Context, msg pglogrepl.Message) ([]journal.E
 		m.rels[x.RelationID] = x
 		m.checkSchema(x)
 	case *pglogrepl.BeginMessage:
-		m.pending, m.inTx, m.gone = nil, true, map[string]scope.Row{}
+		m.pending, m.inTx, m.gone, m.heldBefore = nil, true, map[string]scope.Row{}, map[string][][]string{}
 	case *pglogrepl.CommitMessage:
 		// Journal a transaction's entries in the order a device can apply
 		// them under foreign keys (a cascade's children deleted before
@@ -118,7 +124,7 @@ func (m *mapper) handle(ctx context.Context, msg pglogrepl.Message) ([]journal.E
 			return config.ApplyBefore(ea.Op == journal.Delete, m.rank[ea.Table], eb.Op == journal.Delete, m.rank[eb.Table])
 		})
 		entries := m.pending
-		m.pending, m.inTx, m.gone = nil, false, map[string]scope.Row{}
+		m.pending, m.inTx, m.gone, m.heldBefore = nil, false, map[string]scope.Row{}, nil
 		return entries, x.TransactionEndLSN, actCommit, nil
 	case *pglogrepl.InsertMessage:
 		return nil, 0, actNone, m.change(ctx, x.RelationID, journal.Insert, nil, x.Tuple)
@@ -238,12 +244,34 @@ func (m *mapper) change(ctx context.Context, relID uint32, op journal.Op, oldTup
 		}
 	}
 
+	if m.parents[table] && m.heldBefore != nil {
+		// A parent's history is about to grow.
+		clear(m.heldBefore)
+	}
 	if op == journal.Delete {
 		if m.parents[table] {
 			m.src.Invalidate(table, oldKey)
 			// Children deleted later in this transaction (a cascade) are
 			// stamped with this scope.
 			m.gone[table+"\x00"+oldKey] = scope.RowFrom(t, oldVals)
+		}
+		// A scopeFk child's delete also reaches every scope its parent held
+		// recently. When the feed lags, a parent can move and a child be
+		// deleted before either is processed; the move's revocation then
+		// no longer finds the child, and devices of the old scope would
+		// keep it.
+		if fkCol, parent, isFk := t.Fk(); isFk {
+			if v, ok := scope.Value(oldVals, fkCol); ok {
+				earlier, err := m.parentScopes(ctx, parent, v)
+				if err != nil {
+					return err
+				}
+				for _, s := range earlier {
+					if !oldOK || !sameStrings(s, oldScopes) {
+						m.pending = append(m.pending, journal.Entry{Table: table, Key: oldKey, Op: journal.Delete, Scopes: s})
+					}
+				}
+			}
 		}
 		if oldOK {
 			m.pending = append(m.pending, journal.Entry{Table: table, Key: oldKey, Op: journal.Delete, Scopes: oldScopes})
@@ -320,6 +348,42 @@ func (m *mapper) revoke(ctx context.Context, parent, key string, lost, gained []
 		}
 	}
 	return nil
+}
+
+// parentScopes returns each distinct scope a parent row was journaled
+// under, in this transaction or within the journal's retention.
+func (m *mapper) parentScopes(ctx context.Context, parent, key string) ([][]string, error) {
+	ck := parent + "\x00" + key
+	if s, ok := m.heldBefore[ck]; ok {
+		return s, nil
+	}
+	seen := map[string]bool{}
+	var out [][]string
+	add := func(e journal.Entry) {
+		if e.Table != parent || e.Key != key || len(e.Scopes) == 0 {
+			return
+		}
+		if k := journal.ScopeKey(e.Scopes); !seen[k] {
+			seen[k] = true
+			out = append(out, e.Scopes)
+		}
+	}
+	if m.history != nil {
+		entries, err := m.history.Since(ctx, parent, key, 0)
+		if err != nil {
+			return nil, fmt.Errorf("journal history of %s: %w", parent, err)
+		}
+		for _, e := range entries {
+			add(e)
+		}
+	}
+	for _, e := range m.pending {
+		add(e)
+	}
+	if m.heldBefore != nil {
+		m.heldBefore[ck] = out
+	}
+	return out, nil
 }
 
 // stamp returns the scopes to record for a row, through the parent for a

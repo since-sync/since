@@ -99,7 +99,7 @@ export SINCE_JWT_SECRET=$(openssl rand -hex 32)
 config examples/todo/since.json: ok
   mode: pull-push
   auth: issuer https://auth.example.com, scope claim "scope", any audience (set auth.audience if this issuer serves other applications)
-  journal: retention 72h
+  journal: retention 168h, deleted keys 365d
   feed: publication since_pub, slot since
   tables (1):
     tasks: scopes team_id (resolves server)

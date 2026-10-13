@@ -33,6 +33,13 @@ CREATE TABLE IF NOT EXISTS entries (
 CREATE INDEX IF NOT EXISTS entries_scope_seq ON entries (scope_key, seq);
 CREATE INDEX IF NOT EXISTS entries_row_seq   ON entries (tbl, key, seq);
 CREATE INDEX IF NOT EXISTS entries_at        ON entries (at);
+CREATE TABLE IF NOT EXISTS deleted_keys (
+  tbl TEXT    NOT NULL,
+  key TEXT    NOT NULL,
+  at  INTEGER NOT NULL,
+  PRIMARY KEY (tbl, key)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS deleted_keys_at ON deleted_keys (at);
 CREATE TABLE IF NOT EXISTS positions (
   connector TEXT PRIMARY KEY,
   pos       TEXT NOT NULL,
@@ -90,6 +97,20 @@ func (s *SQLite) Append(ctx context.Context, entries []Entry, pos Position) (uin
 			return 0, err
 		}
 		defer stmt.Close()
+		// A delete remembers the key; a later insert or update of the same
+		// key (a row restored, or a scope move's upsert after its revoking
+		// delete) forgets it again.
+		remember, err := tx.PrepareContext(ctx, `INSERT INTO deleted_keys (tbl, key, at) VALUES (?, ?, ?)
+			ON CONFLICT (tbl, key) DO UPDATE SET at = excluded.at`)
+		if err != nil {
+			return 0, err
+		}
+		defer remember.Close()
+		forget, err := tx.PrepareContext(ctx, `DELETE FROM deleted_keys WHERE tbl = ? AND key = ?`)
+		if err != nil {
+			return 0, err
+		}
+		defer forget.Close()
 		for i := range entries {
 			e := &entries[i]
 			if e.At.IsZero() {
@@ -105,6 +126,14 @@ func (s *SQLite) Append(ctx context.Context, entries []Entry, pos Position) (uin
 			}
 			e.Seq = uint64(id)
 			last = e.Seq
+			if e.Op == Delete {
+				_, err = remember.ExecContext(ctx, e.Table, e.Key, e.At.UnixNano())
+			} else {
+				_, err = forget.ExecContext(ctx, e.Table, e.Key)
+			}
+			if err != nil {
+				return 0, err
+			}
 		}
 	} else {
 		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM entries`).Scan(&last); err != nil {
@@ -248,6 +277,25 @@ func (s *SQLite) Position(ctx context.Context, connector string) (Position, bool
 func (s *SQLite) Prune(ctx context.Context, cutoff time.Time) (int64, error) {
 	res, err := s.db.ExecContext(ctx, `
 		DELETE FROM entries WHERE at < ? AND seq < (SELECT COALESCE(MAX(seq), 0) FROM entries)`, cutoff.UnixNano())
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// WasDeleted implements Store.
+func (s *SQLite) WasDeleted(ctx context.Context, table, key string) (bool, error) {
+	var one int
+	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM deleted_keys WHERE tbl = ? AND key = ?`, table, key).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// PruneDeletedKeys implements Store.
+func (s *SQLite) PruneDeletedKeys(ctx context.Context, cutoff time.Time) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM deleted_keys WHERE at < ?`, cutoff.UnixNano())
 	if err != nil {
 		return 0, err
 	}

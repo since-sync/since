@@ -145,7 +145,7 @@ The JSON file holds references, never secrets: `${ENV_VAR}` and `file:///path` a
       "writable": false
     }
   },
-  "journal": { "retentionHours": 72 }
+  "journal": { "retentionHours": 168 }
 }
 ```
 
@@ -276,7 +276,7 @@ Everything is bounded by config: retention window, journal size cap, concurrent 
 - Scope and `scopeFk` columns are indexed. Missing → **warn, not fail**: one log line per table with the `CREATE INDEX` statement ready to paste.
 - The change feed is enabled on the database. Missing → fail with the enablement steps.
 
-**Retention.** Entries older than the window are deleted in batches. Default 72 hours.
+**Retention.** Entries older than the window are deleted in batches. Default 168 hours, so a device offline for a week resumes from its cursor. The key of a deleted row is kept apart from the entries for `deletedKeyDays` (default 365), so a create retried long after the delete is still answered `gone`.
 
 **Failure recovery.** Feed interruption resumes from the persisted position. Corrupt or deleted SQLite → rebuild from the feed, mark all cursors stale, clients bootstrap.
 

@@ -260,3 +260,50 @@ func itoa(n uint64) string {
 	}
 	return string(b)
 }
+
+func TestDeletedKeysOutliveEntries(t *testing.T) {
+	s := open(t)
+	ctx := context.Background()
+	deleted := func(key string) bool {
+		t.Helper()
+		ok, err := s.WasDeleted(ctx, "work_orders", key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	s.Append(ctx, []Entry{e("work_orders", "a", Insert, site7, "h:a"), e("work_orders", "b", Insert, site7, "h:b")}, Position{})
+	// A real delete; and a scope move, journaled as a delete under the old
+	// scope then an upsert under the new one.
+	s.Append(ctx, []Entry{e("work_orders", "a", Delete, site7, ""), e("work_orders", "b", Delete, site7, ""), e("work_orders", "b", Update, site8, "h:b2")}, Position{})
+	if !deleted("a") || deleted("b") || deleted("never") {
+		t.Fatalf("deleted a=%v b=%v never=%v", deleted("a"), deleted("b"), deleted("never"))
+	}
+
+	// Pruning every entry keeps the key.
+	s.Append(ctx, []Entry{e("other", "x", Insert, site7, "h:x")}, Position{})
+	if n, err := s.Prune(ctx, time.Now().Add(time.Hour)); err != nil || n == 0 {
+		t.Fatalf("prune: %d %v", n, err)
+	}
+	if !deleted("a") {
+		t.Error("the deleted key was forgotten with its entries")
+	}
+
+	// Restoring the row forgets it; deleting it again remembers it.
+	s.Append(ctx, []Entry{e("work_orders", "a", Insert, site7, "h:a")}, Position{})
+	if deleted("a") {
+		t.Error("a restored row still reads as deleted")
+	}
+	s.Append(ctx, []Entry{e("work_orders", "a", Delete, site7, "")}, Position{})
+	if !deleted("a") {
+		t.Error("a second delete was not remembered")
+	}
+
+	// The deleted-key retention ends it.
+	if n, err := s.PruneDeletedKeys(ctx, time.Now().Add(time.Hour)); err != nil || n != 1 {
+		t.Fatalf("prune deleted keys: %d %v", n, err)
+	}
+	if deleted("a") {
+		t.Error("deleted key survived its retention")
+	}
+}

@@ -47,7 +47,7 @@ func (t *pgTx) keyWhere(info config.TableInfo, key string, argOffset int) (strin
 	where := make([]string, len(parts))
 	args := make([]any, len(parts))
 	for i, p := range parts {
-		where[i] = fmt.Sprintf("%s::text = $%d", pq.QuoteIdentifier(info.PrimaryKey[i]), argOffset+i+1)
+		where[i] = fmt.Sprintf("%s = $%d::%s", pq.QuoteIdentifier(info.PrimaryKey[i]), argOffset+i+1, colType(info, info.PrimaryKey[i]))
 		args[i] = p
 	}
 	return strings.Join(where, " AND "), args, nil
@@ -150,10 +150,9 @@ func toParam(v any, col config.Column) any {
 		return string(x)
 	case time.Time:
 		return x
+	case []byte:
+		return x
 	case string:
-		if col.Type == "bytea" {
-			return []byte(x)
-		}
 		return x
 	}
 	return v

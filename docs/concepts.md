@@ -62,7 +62,7 @@ A **cursor** is an opaque string that says "this device has everything up to her
 - After the bootstrap, pulls are **incremental**: only rows that changed since the cursor, ten updates to one row collapsed into one.
 - `check` answers "is anything waiting?" with one indexed lookup. Poll check; call pull when it says yes.
 
-A cursor can expire. The journal keeps entries for `journal.retentionHours` (72 by default), and a new journal (lost, replaced, or reset after the database's change feed broke) starts a new **epoch**. Either way the server answers `409 cursor-too-old`, and the device clears its cursor and bootstraps. It is never told something false; it downloads its scope again.
+A cursor can expire. The journal keeps entries for `journal.retentionHours` (168, seven days, by default), and a new journal (lost, replaced, or reset after the database's change feed broke) starts a new **epoch**. Either way the server answers `409 cursor-too-old`, and the device clears its cursor and bootstraps. It is never told something false; it downloads its scope again.
 
 ## Versions
 
@@ -123,13 +123,18 @@ Whatever wins, the device's losing values come back in the result (`overridden`,
 
 Deletes travel one way: from the database to devices.
 
-- A row deleted in the database reaches devices as a `delete` on their next pull. A device that later pushes an edit to it gets `gone`; deleted rows never come back.
+- A row deleted in the database reaches devices as a `delete` on their next pull. A device that later pushes an edit to it gets `gone`, and so does a create it retries for that row (a push whose response was lost, say) while the journal remembers the deleted key: `journal.deletedKeyDays`, a year by default.
 - A device never deletes through push. Removing a row from local storage is local eviction (clearing a cache, dropping a finished job) and is never sent.
 - A row that should disappear for everyone is soft-deleted: set an `is_deleted` or `deleted_at` column, which is an ordinary edit. Your server-side code can hard-delete soft-deleted rows later, and that delete reaches every device.
 
 This keeps one rule in place: a local `DELETE` on a device never destroys data on the server.
 
-To stop devices undoing a soft delete, make the column read-only to Since's database role with a column-level grant: grant `UPDATE` on the columns devices may change and leave `deleted_at` out. A push that changes it comes back `rejected` with reason `read-only`, naming the column; the rest of the push still applies. The same protects audit columns such as `updated_by`.
+To stop devices undoing a soft delete, make the column read-only to Since's database role with column-level grants: grant `INSERT` and `UPDATE` on the columns devices may write and leave `deleted_at` out of both. `UPDATE` alone is not enough, because a device could then set the column when it creates a row. A change that sets it comes back `rejected` with reason `read-only`, naming the column; the other changes in the push still apply. A new row that sends the column empty leaves it to the database's default. The same protects approval, billing and audit columns such as `approved_by` or `updated_by`.
+
+```sql
+REVOKE INSERT, UPDATE ON work_orders FROM since;
+GRANT INSERT (id, tenant_id, site_id, status, notes), UPDATE (status, notes) ON work_orders TO since;
+```
 
 ## Who changed what
 
@@ -158,7 +163,7 @@ The settings last for the push's transaction only. Writes from anything else (yo
 The journal is one SQLite file on the server, holding which rows changed and when. It is the only state Since keeps.
 
 - It contains no row data: no values, nothing a breach would expose beyond keys and scopes.
-- Losing it costs a download, never data. A new journal starts a new epoch: every device clears its cursor and downloads the rows in its scope again. No change is skipped, and edits a device was holding are pushed afterwards; an edit to a row deleted meanwhile comes back `gone`, because its `base` proves the row existed.
+- Losing it costs a download, never data. A new journal starts a new epoch: every device clears its cursor and downloads the rows in its scope again. No change is skipped, and edits a device was holding are pushed afterwards; an edit to a row deleted meanwhile comes back `gone`, because its `base` proves the row existed. What a new journal forgets is which keys were deleted, so a create a device retries for a row deleted before the loss would be written again.
 - It grows with your change rate times the retention window, not with your table sizes.
 - It belongs on persistent local or block storage. Network filesystems are refused. See [deployment](deployment.md#the-journal).
 

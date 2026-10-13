@@ -34,9 +34,11 @@ The first change edits a row the device pulled. The second is a row the device c
 | `changes` | array | yes | At most 500 per request, in any order: the server writes parents before children (see [Transactions and ordering](#transactions-and-ordering)). A device with more sends several requests in order and does not send request N+1 until it has processed the results of N. Push is capped below pull because a pushed row is a transaction and a pulled row is a read. |
 | `changes[].table` | string | yes | A configured table. |
 | `changes[].key` | object | yes | The primary key column and its UUID. A device mints the key of a row it creates. Any spelling is accepted (capitals, braces, no dashes); the server compares the canonical lowercase form. |
-| `changes[].values` | object | yes | The row's columns as the device has them: the edited columns, or the whole row. Columns that already hold the same value on the server are no-ops, so sending the whole row is fine. Scope columns may be sent but never changed. |
+| `changes[].values` | object | yes | The row's columns as the device has them: the edited columns, or the whole row. Columns that already hold the same value on the server are no-ops, so sending the whole row is fine. Scope columns may be sent but never changed. Values take the form pull sends: binary columns as standard base64, times as RFC 3339 text. |
 | `changes[].base` | string | for every edit | The `version` the device last pulled for this row. Its presence is what makes the change an edit; its absence makes it a create. A device must store each row's version to edit it. |
 | `changes[].prev` | object | no | The values the device last pulled, per column. With it, a column the server has not changed since is recognized as the device's alone and written without contest. Without it, every column that differs counts as changed on both sides and goes to the table's conflict resolution. |
+
+**Compression.** A device may compress the body with `Content-Encoding: zstd` or `gzip`; after days offline the upload is the larger direction. The 4 MB limit applies to the body after decompression. Any other encoding gets `415`.
 
 **Device identity.** Operators see which device sent a push that went wrong. If the server sets `auth.deviceClaim` and the token carries that claim, the claim names the device: it is signed, so it is trusted. Otherwise an optional `Since-Device` request header does, as the app reports it. Use a random id the app generates on first launch and keeps (not IMEI, MAC or other hardware ids). Neither changes how the push is processed; both appear only in operators' logs and alert reports, next to the token's `sub`. Mapping a device to its app version or owner is the app's own data.
 
@@ -48,7 +50,7 @@ How a device keeps `base` and `prev` is its own design: a column, a side table, 
 
 For each change, in order:
 
-1. **Shape.** Table configured, key a valid UUID, `values` present, every column exists and is not excluded, and a key in `values` (if sent) is the same row. Failure: `rejected`, reason `malformed` or `excluded`.
+1. **Shape.** Table configured, key a valid UUID, `values` present, every column exists and is not excluded, a key in `values` (if sent) is the same row, and binary values are valid base64. Failure: `rejected`, reason `malformed` or `excluded`.
 2. **Writable.** Server mode is `pull-push` and the table is writable. Failure: `rejected`, reason `read-only`.
 3. **What the device missed.** Journal entries for this row after the device's `cursor` are listed in `missed`. This needs no database read.
 4. **Read the row**, locked for the rest of the transaction, then:
@@ -56,8 +58,8 @@ For each change, in order:
 | Row on the server | Journal | `base` | Result |
 | --- | --- | --- | --- |
 | missing | | present | `gone`. The device pulled this row, so it existed; keys are never reused, so it was deleted. Nothing is written. Decided without the journal, so a lost journal or an expired retention window cannot bring the row back. |
-| missing | its newest entry for this key is a delete | absent | `gone`. A create retried after the server deleted it. |
-| missing | no delete | absent | A new row. Scope columns must be present and match the token. Inserted: `applied`. |
+| missing | remembers the key as deleted | absent | `gone`. A create retried after the server deleted it. The journal remembers a deleted key for `journal.deletedKeyDays` (a year by default), long after the entries themselves are pruned. |
+| missing | no delete | absent | A new row. Scope columns must be present and match the token, and so must every parent it references (below). Inserted: `applied`. |
 | exists, outside the token's scope | | | `rejected`, reason `scope`. The device cannot tell this from a row it may not touch. |
 | exists, already holds every sent value | | any | `applied`, nothing written. This is what makes a retried push harmless. |
 | exists, differs | | absent | `conflict`, nothing written, `current` and `diff` returned. The device created this row and it has since changed, or the device lost its base; either way it rebases. |
@@ -65,6 +67,10 @@ For each change, in order:
 | exists, differs | | older than the row's version | Column-level merge (below): `merged`, or `conflict` if a `reject` rule fires. |
 
 A changed scope column, or a changed `scopeFk` column, is `rejected` with reason `scope` in every row of that table. Moving a row between sites is a server-side operation.
+
+**Parents.** A row may only point at parents the token can see. For a `scopeFk` column and for every foreign key the database declares to another configured table with scope columns of its own, the parent must exist and be in the token's scope, whether the change creates the row or edits the column. Otherwise the result is `rejected`, reason `scope`, with a detail such as `downtime_id=...: no such downtime_events row in the token's scope`. A parent that does not exist and one in another tenant get the same answer, so a push cannot probe for rows outside the token.
+
+**Read-only columns.** A column Since's database role may not write, because a column-level grant leaves it out, is checked before anything is written. A create that sets such a column gets `rejected`, reason `read-only`, naming it; a create that sends it empty (`null`) leaves it to the database's default. An edit that changes such a column is `rejected` the same way. A change is all or nothing: its other columns are not written either.
 
 **Merge.** For each column the device would change:
 
@@ -134,8 +140,8 @@ A `conflict`:
 
 | `reason` | When |
 | --- | --- |
-| `scope` | The row, or a new row's scope columns, fall outside the token's scope; or the change would alter a scope column. |
-| `read-only` | Table has `writable: false`, the server runs in `pull` mode, or the change writes a column Since's database role has no grant to write (a column made read-only with a column-level grant; `detail` names the columns). |
+| `scope` | The row, or a new row's scope columns, fall outside the token's scope; a parent the row references is missing or outside it; or the change would alter a scope column. |
+| `read-only` | Table has `writable: false`, the server runs in `pull` mode, or the change writes a column Since's database role has no grant to insert or update (a column made read-only with a column-level grant; `detail` names only those columns). |
 | `constraint` | The database refused the write (unique, foreign key, check, not-null). `detail` carries the database's message with values redacted. |
 | `excluded` | `values` names an excluded column. |
 | `malformed` | Missing or ill-typed field, a key that is not a UUID, or an unknown column. |
@@ -207,7 +213,8 @@ A device that needs several changes to land together models them as one row, or 
 | `401` | Token missing, expired, bad signature, or more than one value per scope dimension. |
 | `403` | Server runs in `pull` mode. |
 | `409` | `cursor` is older than the journal's retention window, or from another journal epoch. The device bootstraps before pushing; see [pull.md](pull.md). |
-| `413` | Body over 4 MB. |
+| `413` | Body over 4 MB, after decompression. |
+| `415` | `Content-Encoding` other than `zstd`, `gzip` or none. |
 | `503` | Source database unreachable. Safe to retry. |
 
 Rate limiting belongs to the load balancer or gateway in front of Since.
@@ -215,7 +222,7 @@ Rate limiting belongs to the load balancer or gateway in front of Since.
 ## What the server never does
 
 - Write a row without a `base` that matches, or a merge computed from a matched `base`.
-- Bring back a row the journal saw deleted.
+- Bring back a deleted row. An edit to it is always `gone`. A create retried for it is `gone` while the journal remembers the key: `journal.deletedKeyDays`, a year by default, unless the journal itself is lost.
 - Drop a device's value without returning it in `overridden` or `diff`.
 - Let a device change scope columns, or learn whether a row outside its scope exists.
 - Store conflict branches. Resolution happens at push time; the journal holds metadata only.

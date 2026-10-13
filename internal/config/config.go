@@ -67,7 +67,8 @@ const (
 	DefaultScopeClaim     = "scope"
 	DefaultStrategy       = StrategyServer
 	DefaultAppendSep      = "\n"
-	DefaultRetentionHours = 72
+	DefaultRetentionHours = 168
+	DefaultDeletedKeyDays = 365
 	DefaultJournalPath    = "since.db"
 )
 
@@ -195,8 +196,14 @@ type FieldRule struct {
 
 // Journal bounds the server's change journal.
 type Journal struct {
-	// RetentionHours is how long journal entries are kept. Default 72.
+	// RetentionHours is how long journal entries are kept. Default 168
+	// (seven days), so a device offline for a week resumes from its
+	// cursor instead of bootstrapping.
 	RetentionHours int `json:"retentionHours"`
+	// DeletedKeyDays is how long the key of a deleted row is remembered
+	// after its journal entries are pruned, so a device retrying a create
+	// for that row cannot bring it back. Default 365.
+	DeletedKeyDays int `json:"deletedKeyDays"`
 	// Path is the SQLite file the journal lives in. Default "since.db",
 	// relative to the working directory.
 	Path string `json:"path,omitempty"`
@@ -351,6 +358,11 @@ func (j Journal) Retention() time.Duration {
 	return time.Duration(j.RetentionHours) * time.Hour
 }
 
+// DeletedKeyRetention returns how long deleted keys are remembered.
+func (j Journal) DeletedKeyRetention() time.Duration {
+	return time.Duration(j.DeletedKeyDays) * 24 * time.Hour
+}
+
 // UnmarshalJSON accepts the object form or a bare strategy name.
 func (c *Resolution) UnmarshalJSON(b []byte) error {
 	var s string
@@ -415,6 +427,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Journal.RetentionHours == 0 {
 		c.Journal.RetentionHours = DefaultRetentionHours
+	}
+	if c.Journal.DeletedKeyDays == 0 {
+		c.Journal.DeletedKeyDays = DefaultDeletedKeyDays
 	}
 	if c.Journal.Path == "" {
 		c.Journal.Path = DefaultJournalPath

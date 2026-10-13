@@ -159,7 +159,7 @@ var (
 	defaultsKeys = []string{"scopes", "exclude", "conflictResolution", "writable"}
 	authKeys     = []string{"issuer", "jwks", "audience", "scopeClaim", "scopeCipher", "deviceClaim"}
 	cipherKeys   = []string{"alg", "key"}
-	journalKeys  = []string{"retentionHours", "path"}
+	journalKeys  = []string{"retentionHours", "deletedKeyDays", "path"}
 	feedKeys     = []string{"publication", "slot"}
 	tableKeys    = []string{"scopes", "scopeFk", "exclude", "conflictResolution", "writable"}
 	conflictKeys = []string{"strategy", "timestamp", "columns"}

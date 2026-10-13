@@ -1,8 +1,10 @@
 package postgres
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"path/filepath"
 	"strings"
@@ -550,13 +552,32 @@ func TestPushBatchVersionMatchesPullForEveryType(t *testing.T) {
 	res := h.push(t1, engine.PushChange{Table: "assets", Key: map[string]any{"id": uid(240)}, Values: map[string]any{
 		"team": map[string]any{"_id": "t1", "name": "Team One"}, "name": "Every Type", "weight": 12.75,
 		"tags": []any{"x", map[string]any{"k": json.Number("1")}}, "created": "2026-10-12T14:30:00.123456-07:00",
-		"blob": "\x00\x01binary", "flag": true}})
+		"blob": base64.StdEncoding.EncodeToString([]byte("\x00\x01binary")), "flag": true}})
 	if res.Status != engine.Applied {
 		t.Fatalf("insert = %+v", res)
 	}
-	_, pulled := h.row("assets", uid(240))
+	vals, pulled := h.row("assets", uid(240))
 	if res.Version != pulled {
 		t.Errorf("batched write version %s differs from pull's %s", res.Version, pulled)
+	}
+	if b, _ := vals["blob"].([]byte); string(b) != "\x00\x01binary" {
+		t.Errorf("blob stored as %q", vals["blob"])
+	}
+
+	// The row as pull sends it (JSON, so bytes as base64), pushed back
+	// unchanged, changes nothing.
+	var wire map[string]any
+	j, _ := json.Marshal(vals)
+	dec := json.NewDecoder(bytes.NewReader(j))
+	dec.UseNumber()
+	dec.Decode(&wire)
+	again := h.push(t1, engine.PushChange{Table: "assets", Key: map[string]any{"id": uid(240)}, Base: &pulled, Values: wire})
+	if again.Status != engine.Applied || len(again.Applied) != 0 || again.Version != pulled {
+		t.Errorf("round trip = %+v", again)
+	}
+	if bad := h.push(t1, engine.PushChange{Table: "assets", Key: map[string]any{"id": uid(240)}, Base: &pulled,
+		Values: map[string]any{"blob": "not base64!"}}); bad.Status != engine.Rejected || bad.Reason != engine.ReasonMalformed {
+		t.Errorf("blob that is not base64 = %+v", bad)
 	}
 }
 
@@ -734,5 +755,28 @@ func TestPushOrdersByDeclaredForeignKey(t *testing.T) {
 		if res[0].Status != engine.Applied || res[1].Status != engine.Applied {
 			t.Errorf("%s: RCA sent before its downtime record = %+v", name, res)
 		}
+	}
+
+	// A row with scope columns of its own still may not point at a parent
+	// the token cannot see. Another site's record and one that does not
+	// exist get the same answer.
+	p := engine.NewPusher(cfg, cat.tables, r, r, nil)
+	su.Exec(`INSERT INTO public.downtime_events VALUES (u(292), 42, 8, 'other site')`)
+	for _, parent := range []string{uid(292), uid(293)} {
+		res := p.Push(h.ctx, h.site7, 0, []engine.PushChange{{Table: "rcas", Key: map[string]any{"id": uid(294)},
+			Values: map[string]any{"tenant_id": 42, "site_id": 7, "downtime_id": parent, "finding": "x"}}})
+		if res[0].Status != engine.Rejected || res[0].Reason != engine.ReasonScope || !strings.Contains(res[0].Detail, "no such downtime_events row in the token's scope") {
+			t.Errorf("RCA pointing at %s = %+v", parent, res[0])
+		}
+	}
+	// Nor be moved to one by an edit.
+	_, base := func() (map[string]any, string) {
+		rows, _ := r.Fetch(h.ctx, "rcas", []string{rca})
+		return rows[0].Values, rows[0].Version
+	}()
+	res := p.Push(h.ctx, h.site7, 0, []engine.PushChange{{Table: "rcas", Key: map[string]any{"id": rca}, Base: &base,
+		Values: map[string]any{"downtime_id": uid(292)}}})
+	if res[0].Status != engine.Rejected || res[0].Reason != engine.ReasonScope {
+		t.Errorf("RCA edited to point at another site = %+v", res[0])
 	}
 }

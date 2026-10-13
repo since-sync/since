@@ -55,7 +55,7 @@ The file is JSON with `//` line comments allowed. Unknown fields are errors, so 
     "training_records": { "scopeFk": { "employee_id": "employees" } },
     "shift_types": { "scopes": { "tenant_id": true }, "writable": false }
   },
-  "journal": { "retentionHours": 72 }
+  "journal": { "retentionHours": 168 }
 }
 ```
 
@@ -177,7 +177,8 @@ Column rules apply under every strategy.
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `retentionHours` | positive integer | `72` | How long journal entries are kept. Must exceed the longest bootstrap; a client whose cursor falls off retention bootstraps again. |
+| `retentionHours` | positive integer | `168` | How long journal entries are kept. Set it above the longest time a device stays offline: a device whose cursor falls off retention downloads its whole scope again. Must also exceed the longest bootstrap. The journal holds keys and versions only, so a long window is cheap. |
+| `deletedKeyDays` | positive integer | `365` | How long the key of a deleted row is remembered after its entries are pruned, so a create a device retries for that row comes back `gone` rather than writing it again. About 60 bytes per deleted row. |
 | `path` | file path | `since.db` | Where the journal lives, relative to the working directory. Use local or block storage that survives a redeploy; network filesystems are refused. The file is created `0600` and a journal others can read is refused. See [deployment.md](../deployment.md#the-journal). |
 
 ### `feed`
@@ -248,7 +249,7 @@ Validation has two layers, and a configuration is valid only when both pass. The
 - every `scopeFk` target is a configured table that declares `scopes` (one hop);
 - no scope column or `scopeFk` column is excluded;
 - conflict rules match what is known of the column from the file (a `sum` on a column also listed in `exclude` is an error);
-- `retentionHours` is positive;
+- `retentionHours` and `deletedKeyDays` are positive;
 - the database connection is complete and the type is supported (`check-config --offline` skips this when no connection variable is set).
 
 **Layer 2: the file against the catalog.** Connects with the configured role and reads metadata only; it never reads rows.

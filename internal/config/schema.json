@@ -136,7 +136,13 @@
           "description": "How long journal entries are kept. Must exceed the longest bootstrap.",
           "type": "integer",
           "minimum": 1,
-          "default": 72
+          "default": 168
+        },
+        "deletedKeyDays": {
+          "description": "How long the key of a deleted row is remembered after its journal entries are pruned, so a retried create cannot bring the row back.",
+          "type": "integer",
+          "minimum": 1,
+          "default": 365
         },
         "path": {
           "description": "SQLite file the journal lives in. Default since.db in the working directory.",

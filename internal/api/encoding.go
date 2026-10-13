@@ -3,6 +3,7 @@ package api
 import (
 	"compress/gzip"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
@@ -99,4 +100,53 @@ func okEncoded(w http.ResponseWriter, r *http.Request, v any) {
 	}
 	json.NewEncoder(cw).Encode(v)
 	cw.Close()
+}
+
+// Request compression for push. A device that has been offline for days
+// uploads more than it downloads, so it may compress the body and say so
+// with Content-Encoding: zstd or gzip. The size limit applies to the body
+// as decompressed, so a small compressed body cannot expand without bound.
+
+var errTooLarge = errors.New("body too large")
+
+type errUnsupportedEncoding string
+
+func (e errUnsupportedEncoding) Error() string { return "unsupported Content-Encoding " + string(e) }
+
+// readBody reads a request body of at most limit bytes after decoding its
+// Content-Encoding.
+func readBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, error) {
+	raw := http.MaxBytesReader(w, r.Body, limit)
+	var body io.Reader
+	switch enc := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding"))); enc {
+	case "", "identity":
+		return io.ReadAll(raw)
+	case "gzip", "x-gzip":
+		zr, err := gzip.NewReader(raw)
+		if err != nil {
+			return nil, err
+		}
+		defer zr.Close()
+		body = zr
+	case "zstd":
+		zr, err := zstd.NewReader(raw, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(uint64(limit)))
+		if err != nil {
+			return nil, err
+		}
+		defer zr.Close()
+		body = zr
+	default:
+		return nil, errUnsupportedEncoding(enc)
+	}
+	b, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if errors.Is(err, zstd.ErrDecoderSizeExceeded) || errors.Is(err, zstd.ErrWindowSizeExceeded) {
+		return nil, errTooLarge
+	}
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > limit {
+		return nil, errTooLarge
+	}
+	return b, nil
 }

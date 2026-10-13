@@ -141,6 +141,8 @@ function toPush(e: Entry): PushChange {
 }
 ```
 
+Send values in the form pull delivered them: binary columns as base64, times as RFC 3339 text. A row pulled and pushed back unchanged writes nothing.
+
 Always send `prev`. It is what lets the server tell a column only the device changed (written without contest) from a column both sides changed (decided by your conflict rules). Without it, every differing column is treated as a collision.
 
 Send at most 500 changes per request, and do not send the next request until the results of the previous one are recorded. Results come back in the order the changes were sent.
@@ -208,7 +210,7 @@ Most rejections are permanent for the change as sent, but `constraint` can also 
 
 ## Compression
 
-Send `Accept-Encoding: zstd, gzip` if your HTTP stack can decode zstd, and `gzip` otherwise. Most stacks already ask for gzip and decode it for you. Measured pages shrank 5x to 9x with zstd and somewhat less with gzip, depending on how much of each row is text rather than UUIDs and hashes. On a metered link that is the difference that matters. See [Compression](reference/api/pull.md#compression).
+Send `Accept-Encoding: zstd, gzip` if your HTTP stack can decode zstd, and `gzip` otherwise. Compress large pushes too, with `Content-Encoding: zstd` or `gzip`: after days offline the upload is the bigger direction. Most stacks already ask for gzip and decode it for you. Measured pages shrank 5x to 9x with zstd and somewhat less with gzip, depending on how much of each row is text rather than UUIDs and hashes. On a metered link that is the difference that matters. See [Compression](reference/api/pull.md#compression).
 
 ## Tokens and device id
 

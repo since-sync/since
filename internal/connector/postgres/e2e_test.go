@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto"
 	"crypto/rand"
@@ -139,7 +140,9 @@ func (e *e2e) do(method, path, token string, body any) (int, map[string]any) {
 func (e *e2e) doWith(method, path, token string, body any, headers map[string]string) (int, map[string]any) {
 	e.t.Helper()
 	var buf bytes.Buffer
-	if body != nil {
+	if raw, ok := body.([]byte); ok {
+		buf.Write(raw) // already encoded, for instance compressed
+	} else if body != nil {
 		json.NewEncoder(&buf).Encode(body)
 	}
 	req, _ := http.NewRequest(method, e.srv.URL+path, &buf)
@@ -997,7 +1000,8 @@ func TestE2EColumnGrantsProtectColumns(t *testing.T) {
 		   note text, deleted_at timestamptz)`,
 		`CREATE INDEX IF NOT EXISTS prot_items_scope_idx ON public.prot_items (tenant_id, site_id)`,
 		`ALTER TABLE public.prot_items REPLICA IDENTITY FULL`,
-		`GRANT SELECT, INSERT ON public.prot_items TO since_rw`,
+		`GRANT SELECT ON public.prot_items TO since_rw`,
+		`GRANT INSERT (id, tenant_id, site_id, note) ON public.prot_items TO since_rw`,
 		`GRANT UPDATE (note) ON public.prot_items TO since_rw`,
 		`INSERT INTO public.prot_items VALUES (u(420), 42, 7, 'a', now()), (u(421), 42, 7, 'b', NULL)`,
 	} {
@@ -1039,21 +1043,105 @@ func TestE2EColumnGrantsProtectColumns(t *testing.T) {
 		// An edit to a writable column in the same push: applied.
 		map[string]any{"table": "prot_items", "key": map[string]any{"id": uid(421)}, "base": versions[uid(421)],
 			"prev": map[string]any{"note": "b"}, "values": map[string]any{"note": "b2"}},
+		// A new row that sets a column it may not insert: refused.
+		map[string]any{"table": "prot_items", "key": map[string]any{"id": uid(422)},
+			"values": map[string]any{"tenant_id": 42, "site_id": 7, "note": "c", "deleted_at": "2026-10-01T00:00:00Z"}},
+		// A new row that sends that column empty: applied, the database
+		// fills it in.
+		map[string]any{"table": "prot_items", "key": map[string]any{"id": uid(423)},
+			"values": map[string]any{"tenant_id": 42, "site_id": 7, "note": "d", "deleted_at": nil}},
 	}})
 	if code != 200 {
 		t.Fatalf("push: %d %v", code, body)
 	}
 	res := body["results"].([]any)
 	r0, r1 := res[0].(map[string]any), res[1].(map[string]any)
-	if r0["status"] != "rejected" || r0["reason"] != "read-only" || !strings.Contains(fmt.Sprint(r0["detail"]), "deleted_at") {
+	if r0["status"] != "rejected" || r0["reason"] != "read-only" || r0["detail"] != `column "deleted_at" is read-only to devices` {
 		t.Errorf("protected column = %v", r0)
 	}
 	if r1["status"] != "applied" {
 		t.Errorf("writable column = %v", r1)
 	}
+	if r2 := res[2].(map[string]any); r2["status"] != "rejected" || r2["reason"] != "read-only" || !strings.Contains(fmt.Sprint(r2["detail"]), "deleted_at") {
+		t.Errorf("insert of a protected column = %v", r2)
+	}
+	if r3 := res[3].(map[string]any); r3["status"] != "applied" {
+		t.Errorf("insert leaving the protected column empty = %v", r3)
+	}
 	var deleted bool
 	su.QueryRow(`SELECT deleted_at IS NOT NULL FROM public.prot_items WHERE id = u(420)`).Scan(&deleted)
 	if !deleted {
 		t.Error("the soft delete was undone")
+	}
+}
+
+// TestE2EPushCompressed sends push bodies compressed, as a device uploading
+// days of offline work would.
+func TestE2EPushCompressed(t *testing.T) {
+	e := newE2E(t)
+	tok := e.token("tenant_id:42", "site_id:7")
+	cursor := e.steady(tok)
+	defer e.reader.db.Exec(`DELETE FROM employees WHERE id IN (u(430), u(431))`)
+	body := func(id int64) []byte {
+		b, _ := json.Marshal(map[string]any{"cursor": cursor, "changes": []any{map[string]any{
+			"table": "employees", "key": map[string]any{"id": uid(id)},
+			"values": map[string]any{"tenant_id": 42, "site_id": 7, "first_name": "Zip"}}}})
+		return b
+	}
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	zw.Write(body(430))
+	zw.Close()
+	enc, _ := zstd.NewWriter(nil)
+	zs := enc.EncodeAll(body(431), nil)
+	for name, req := range map[string]struct {
+		body []byte
+		enc  string
+	}{"gzip": {gz.Bytes(), "gzip"}, "zstd": {zs, "zstd"}} {
+		code, out := e.doWith("POST", "/sync/push", tok, req.body, map[string]string{"Content-Encoding": req.enc})
+		if code != 200 {
+			t.Fatalf("%s: %d %v", name, code, out)
+		}
+		if r := out["results"].([]any)[0].(map[string]any); r["status"] != "applied" {
+			t.Errorf("%s: %v", name, r)
+		}
+	}
+	if code, out := e.doWith("POST", "/sync/push", tok, body(432), map[string]string{"Content-Encoding": "br"}); code != 415 {
+		t.Errorf("brotli: %d %v", code, out)
+	}
+}
+
+// TestE2EDeletedRowStaysDeletedAfterRetention is a device whose create
+// landed but whose response was lost, offline past the journal's
+// retention while the office deletes the row. Its retry must not bring
+// the row back.
+func TestE2EDeletedRowStaysDeletedAfterRetention(t *testing.T) {
+	e := newE2E(t)
+	tok := e.token("tenant_id:42", "site_id:7")
+	e.steady(tok)
+	create := map[string]any{"cursor": "", "changes": []any{map[string]any{
+		"table": "employees", "key": map[string]any{"id": uid(440)},
+		"values": map[string]any{"tenant_id": 42, "site_id": 7, "first_name": "Lost"}}}}
+	defer e.reader.db.Exec(`DELETE FROM employees WHERE id = u(440)`)
+	if code, body := e.do("POST", "/sync/push", tok, create); code != 200 {
+		t.Fatalf("push: %d %v", code, body)
+	}
+	head, _ := e.store.Head(context.Background())
+	e.reader.db.Exec(`DELETE FROM employees WHERE id = u(440)`)
+	e.waitHead(head, 1)
+
+	// Every entry past retention.
+	e.store.Append(context.Background(), []journal.Entry{{Table: "other", Key: "x", Op: journal.Insert, Scopes: []string{"tenant_id:1"}}}, journal.Position{})
+	if _, err := e.store.Prune(context.Background(), time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	_, body := e.do("POST", "/sync/push", tok, create)
+	if r := body["results"].([]any)[0].(map[string]any); r["status"] != "gone" {
+		t.Errorf("retried create = %v", r)
+	}
+	var n int
+	e.reader.db.QueryRow(`SELECT count(*) FROM employees WHERE id = u(440)`).Scan(&n)
+	if n != 0 {
+		t.Error("the deleted row came back")
 	}
 }

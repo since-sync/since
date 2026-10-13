@@ -97,9 +97,13 @@ Decode the token with any JWT debugger to compare its claims with the config.
 | --- | --- | --- |
 | A pull with no rows | The token's scope matches no rows, or the table's scope columns are NULL for those rows. | Compare the token's `scope` with the scope columns. A token for `team_id:red` sees only rows whose `team_id` is `red`. |
 | A table missing from pulls | The token lacks a dimension the table is scoped by. A table scoped by `tenant_id` and `site_id` needs both in the token. | Add the dimension to the token, or narrow the table's `scopes`. |
-| `409` `cursor-too-old` | The device was offline longer than `journal.retentionHours`, or the journal epoch changed. | Normal: the device bootstraps. If it happens often, raise retention or find out why epochs rotate (see the log). |
+| `409` `cursor-too-old` | The device was offline longer than `journal.retentionHours`, or the journal epoch changed. | Normal: the device bootstraps. If it happens often, raise retention above your longest offline period, or find out why epochs rotate (see the log). |
+| `415` `unsupported-encoding` on push | The body was compressed with something other than zstd or gzip. | Send `Content-Encoding: zstd`, `gzip`, or an uncompressed body. |
 | `403` `pull-only` on push | The server runs in `mode: "pull"`. | Set `"mode": "pull-push"`. |
 | Push `rejected`, reason `scope` | A new row without its scope columns, scope values outside the token, or a change to a scope column. | Include the scope columns in new rows; move rows between scopes on the server. |
+| Push `rejected`, reason `scope`, `no such ... row in the token's scope` | The row points at a parent that was deleted, or that is outside the token (another site or tenant). The two read the same on purpose. | Push the parent first, in the same request or an earlier one; or the parent was deleted on the server and the child should go too. |
+| Push `rejected`, reason `read-only`, `column "..." is read-only to devices` | A column-level grant leaves the column out of what Since's role may insert or update. | Working as configured. Stop the app from editing that column, or grant the column if devices should write it. |
+| Push `rejected`, reason `malformed`, `column "..." is binary and takes base64` | A binary (`bytea`) value that is not standard base64. | Send binary columns back exactly as pull delivered them. |
 | A child row `rejected`, reason `constraint`, with a foreign-key message, when it was pushed with its parent | The relation is not declared, so Since kept the order sent and wrote the child first. | Declare the foreign key in the database and restart, or send the parent first. See [How push works](how-push-works.md#when-the-relation-is-not-declared). |
 | Push `rejected`, reason `constraint` | The database refused the write. `detail` has its message. | Fix the data. A not-null column the device does not send needs a database default. |
 | Push `conflict` on a row the device just created | The device pushed a row without `base` and the row exists with other values (often a retry after the row changed on the server). | Rebase on `current`; see [the client guide](client-guide.md#every-push-result). |
@@ -140,15 +144,19 @@ ALTER TABLE invoices ADD CONSTRAINT invoices_order_id_fkey
   FOREIGN KEY (order_id) REFERENCES orders (id);
 CREATE INDEX order_items_order_uid_idx ON order_items (order_uid);
 
--- 6. Keep both links filled, whichever one a writer sets: devices send
---    only the UUID, existing code may send only the integer.
+-- 6. Keep both links filled and in agreement, whichever one a writer sets:
+--    devices send only the UUID, existing code may send only the integer.
 ALTER TABLE order_items ALTER COLUMN order_id DROP NOT NULL;
 CREATE FUNCTION order_items_link() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-  IF NEW.order_uid IS NULL AND NEW.order_id IS NOT NULL THEN
-    SELECT uid INTO NEW.order_uid FROM orders WHERE id = NEW.order_id;
-  ELSIF NEW.order_id IS NULL AND NEW.order_uid IS NOT NULL THEN
+  IF TG_OP = 'UPDATE' AND NEW.order_uid IS DISTINCT FROM OLD.order_uid THEN
     SELECT id INTO NEW.order_id FROM orders WHERE uid = NEW.order_uid;
+  ELSIF TG_OP = 'UPDATE' AND NEW.order_id IS DISTINCT FROM OLD.order_id THEN
+    SELECT uid INTO NEW.order_uid FROM orders WHERE id = NEW.order_id;
+  ELSIF NEW.order_uid IS NOT NULL THEN
+    SELECT id INTO NEW.order_id FROM orders WHERE uid = NEW.order_uid;
+  ELSIF NEW.order_id IS NOT NULL THEN
+    SELECT uid INTO NEW.order_uid FROM orders WHERE id = NEW.order_id;
   END IF;
   RETURN NEW;
 END $$;
@@ -161,7 +169,16 @@ COMMIT;
 GRANT USAGE ON SEQUENCE orders_id_seq, order_items_id_seq TO since;
 ```
 
-Then configure the child with `"scopeFk": { "order_uid": "orders" }`. To find every foreign key step 3 must cover:
+Then configure the tables. Keep the integer columns away from devices: a device that could write `order_id` would move a line to another order, possibly another tenant's, behind the UUID link's back, and a device-chosen `id` would collide with the sequence later.
+
+```json
+"orders":      { "exclude": ["id"] },
+"order_items": { "scopeFk": { "order_uid": "orders" }, "exclude": ["id", "order_id"] }
+```
+
+If devices need to show the integers (an order number on screen), sync them but make them read-only instead: grant Since's role `INSERT` and `UPDATE` on every column except `id` and `order_id`, and push refuses a change that sets them with `read-only`.
+
+To find every foreign key step 3 must cover:
 
 ```sql
 SELECT conrelid::regclass AS from_table, conname
@@ -170,7 +187,7 @@ FROM pg_constraint WHERE contype = 'f' AND confrelid = 'orders'::regclass;
 
 - `check-config` refuses a `scopeFk` whose foreign key references anything but the parent's primary key: Since resolves scope by that key, and the children would silently stop syncing.
 - Without the sequence grant, inserts fail with `permission denied for sequence`, reported to the device as `rejected`.
-- Tested end to end: an integer-only insert and a UUID-only insert through the Since role both end with both links filled, the cascade still deletes the children, and `invoices` still protects its orders.
+- Tested end to end: an integer-only insert and a UUID-only insert through the Since role both end with both links filled, changing either link moves the other with it, the cascade still deletes the children, and `invoices` still protects its orders.
 
 ## Still stuck
 

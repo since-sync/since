@@ -444,3 +444,35 @@ func TestMapAccessRevocation(t *testing.T) {
 		t.Errorf("orphans: %q", got)
 	}
 }
+
+// TestMapChildDeleteReachesEarlierParentScopes is the lagging feed: a
+// parent moves and a child is deleted in a later transaction, both before
+// the feed processes the move. The move's revocation no longer finds the
+// child, so the child's own delete must reach the scope the parent left.
+func TestMapChildDeleteReachesEarlierParentScopes(t *testing.T) {
+	store, err := journal.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	h := newMapHarness(t)
+	h.m.history = store
+	h.src.parents["employees/1"] = map[string]string{"tenant_id": "42", "site_id": "8"}
+
+	// The move, journaled with no children found.
+	moved, _, _ := h.tx(&pglogrepl.UpdateMessage{RelationID: 1, OldTupleType: 'O',
+		OldTuple: tuple("1", "42", "7", "Ana", "s", "n"), NewTuple: tuple("1", "42", "8", "Ana", "s", "n")})
+	if _, err := store.Append(context.Background(), moved, journal.Position{}); err != nil {
+		t.Fatal(err)
+	}
+
+	entries, _, _ := h.tx(&pglogrepl.DeleteMessage{RelationID: 2, OldTupleType: 'O', OldTuple: tuple("c1", "1", "a")})
+	var got []string
+	for _, e := range entries {
+		got = append(got, string(e.Op)+":"+strings.Join(e.Scopes, ","))
+	}
+	want := "delete:site_id:7,tenant_id:42 delete:site_id:8,tenant_id:42"
+	if strings.Join(got, " ") != want {
+		t.Errorf("child delete:\n got %s\nwant %s", strings.Join(got, " "), want)
+	}
+}
