@@ -674,3 +674,126 @@ func (s *syncBuffer) String() string {
 	defer s.mu.Unlock()
 	return s.b.String()
 }
+
+// steady bootstraps a token's scope and returns the steady cursor.
+func (e *e2e) steady(tok string) string {
+	e.t.Helper()
+	cursor := ""
+	for {
+		code, body := e.do("GET", "/sync/pull?cursor="+cursor, tok, nil)
+		if code != 200 {
+			e.t.Fatalf("bootstrap: %d %v", code, body)
+		}
+		cursor = body["cursor"].(string)
+		if body["more"] != true {
+			return cursor
+		}
+	}
+}
+
+// waitFor pulls from cursor until every key in want has arrived with the
+// given op, and returns them. A key that never arrives fails the test.
+func (e *e2e) waitFor(tok, cursor, op string, want ...string) {
+	e.t.Helper()
+	missing := map[string]bool{}
+	for _, k := range want {
+		missing[k] = true
+	}
+	for i := 0; i < 200 && len(missing) > 0; i++ {
+		_, body := e.do("GET", "/sync/pull?cursor="+cursor, tok, nil)
+		for _, c := range body["changes"].([]any) {
+			ch := c.(map[string]any)
+			if ch["op"] == op {
+				delete(missing, ch["key"].(map[string]any)["id"].(string))
+			}
+		}
+		if len(missing) > 0 {
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	if len(missing) > 0 {
+		e.t.Errorf("never received %s for %v", op, missing)
+	}
+}
+
+// waitHead waits until the journal holds at least n more entries than at.
+func (e *e2e) waitHead(at uint64, n uint64) {
+	e.t.Helper()
+	for i := 0; i < 300; i++ {
+		if h, _ := e.store.Head(context.Background()); h >= at+n {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	e.t.Fatalf("feed did not journal %d entries in time", n)
+}
+
+// Access revocation: when a parent moves to another site, every device
+// that loses access is told to drop it and its scopeFk children, and every
+// device that gains access receives them all.
+func TestE2EAccessRevocationOnMove(t *testing.T) {
+	e := newE2E(t)
+	db := e.reader.db
+	emp, tr1, tr2 := uid(300), uid(301), uid(302)
+	t.Cleanup(func() {
+		db.Exec(`DELETE FROM training_records WHERE employee_id = $1`, emp)
+		db.Exec(`DELETE FROM employees WHERE id = $1`, emp)
+	})
+	h0, _ := e.store.Head(context.Background())
+	for _, q := range []string{
+		`INSERT INTO employees (id, tenant_id, site_id, first_name) VALUES (u(300), 42, 7, 'Mover')`,
+		`INSERT INTO training_records (id, employee_id, course) VALUES (u(301), u(300), 'Lockout'), (u(302), u(300), 'Confined space')`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	site7, site8 := e.token("tenant_id:42", "site_id:7"), e.token("tenant_id:42", "site_id:8")
+	e.waitHead(h0, 3)
+	c7, c8 := e.steady(site7), e.steady(site8)
+
+	if _, err := db.Exec(`UPDATE employees SET site_id = 8 WHERE id = u(300)`); err != nil {
+		t.Fatal(err)
+	}
+	e.waitFor(site7, c7, "delete", emp, tr1, tr2)
+	e.waitFor(site8, c8, "upsert", emp, tr1, tr2)
+}
+
+// Access revocation on a cascade delete: the children's deletes are
+// stamped with the scope of the parent deleted in the same transaction.
+func TestE2EAccessRevocationOnCascadeDelete(t *testing.T) {
+	e := newE2E(t)
+	db := e.reader.db
+	su := superDB(t, testDB(t))
+	for _, q := range []string{
+		`ALTER TABLE training_records DROP CONSTRAINT training_records_employee_id_fkey`,
+		`ALTER TABLE training_records ADD CONSTRAINT training_records_employee_id_fkey FOREIGN KEY (employee_id) REFERENCES employees (id) ON DELETE CASCADE`,
+	} {
+		if _, err := su.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() {
+		su.Exec(`DELETE FROM training_records WHERE employee_id = u(310)`)
+		su.Exec(`DELETE FROM employees WHERE id = u(310)`)
+		su.Exec(`ALTER TABLE training_records DROP CONSTRAINT training_records_employee_id_fkey`)
+		su.Exec(`ALTER TABLE training_records ADD CONSTRAINT training_records_employee_id_fkey FOREIGN KEY (employee_id) REFERENCES employees (id)`)
+	})
+	h0, _ := e.store.Head(context.Background())
+	for _, q := range []string{
+		`INSERT INTO employees (id, tenant_id, site_id, first_name) VALUES (u(310), 42, 7, 'Leaver')`,
+		`INSERT INTO training_records (id, employee_id, course) VALUES (u(311), u(310), 'a'), (u(312), u(310), 'b')`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	site7 := e.token("tenant_id:42", "site_id:7")
+	e.waitHead(h0, 3)
+	c7 := e.steady(site7)
+
+	if _, err := su.Exec(`DELETE FROM employees WHERE id = u(310)`); err != nil {
+		t.Fatal(err)
+	}
+	e.waitFor(site7, c7, "delete", uid(310), uid(311), uid(312))
+}

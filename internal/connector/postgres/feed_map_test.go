@@ -21,6 +21,8 @@ type fakeSource struct {
 	invalidated []string
 	fetched     map[string]connector.Row
 	fetches     int
+	// children maps "table/parentKey" to the child rows ChildRows returns.
+	children map[string][]connector.Row
 	// err, when set, is what ParentScope returns instead of a lookup
 	// result, simulating a transient database failure.
 	err error
@@ -32,6 +34,9 @@ func (f *fakeSource) ParentScope(table, key string) (map[string]string, bool, er
 	}
 	p, ok := f.parents[table+"/"+key]
 	return p, ok, nil
+}
+func (f *fakeSource) ChildRows(_ context.Context, table, fkCol, parentKey string) ([]connector.Row, error) {
+	return f.children[table+"/"+parentKey], nil
 }
 func (f *fakeSource) Invalidate(table, key string) {
 	f.invalidated = append(f.invalidated, table+"/"+key)
@@ -368,5 +373,74 @@ func TestMapNoDriftFromGeneratedColumn(t *testing.T) {
 	}
 	if n := strings.Count(buf.String(), "table columns changed since startup"); n != 0 {
 		t.Errorf("a relation message matching the catalog must not log drift, got %d: %s", n, buf.String())
+	}
+}
+
+// Access revocation, as the mapper sees it.
+func TestMapAccessRevocation(t *testing.T) {
+	children := []connector.Row{{Table: "training_records", Key: "c1", Version: "h:c1"}, {Table: "training_records", Key: "c2", Version: "h:c2"}}
+	ops := func(es []journal.Entry, table string) string {
+		var out []string
+		for _, e := range es {
+			if e.Table == table {
+				out = append(out, string(e.Op)+":"+e.Key+":"+strings.Join(e.Scopes, ","))
+			}
+		}
+		return strings.Join(out, " ")
+	}
+
+	// A parent moves: each child loses the old site and gains the new one,
+	// in the parent's transaction, with its version.
+	h := newMapHarness(t)
+	h.src.children = map[string][]connector.Row{"training_records/1": children}
+	entries, _, _ := h.tx(&pglogrepl.UpdateMessage{RelationID: 1, OldTupleType: 'O',
+		OldTuple: tuple("1", "42", "7", "Ana", "s", "n"), NewTuple: tuple("1", "42", "8", "Ana", "s", "n")})
+	want := "delete:c1:site_id:7,tenant_id:42 update:c1:site_id:8,tenant_id:42 delete:c2:site_id:7,tenant_id:42 update:c2:site_id:8,tenant_id:42"
+	if got := ops(entries, "training_records"); got != want {
+		t.Errorf("move:\n got %s\nwant %s", got, want)
+	}
+	for _, e := range entries {
+		if e.Table == "training_records" && e.Op == journal.Update && e.Version == "" {
+			t.Errorf("child upsert without a version: %+v", e)
+		}
+	}
+
+	// An edit that keeps the scope does not touch the children.
+	entries, _, _ = h.tx(&pglogrepl.UpdateMessage{RelationID: 1, OldTupleType: 'O',
+		OldTuple: tuple("1", "42", "8", "Ana", "s", "n"), NewTuple: tuple("1", "42", "8", "Anna", "s", "n")})
+	if got := ops(entries, "training_records"); got != "" {
+		t.Errorf("same-scope edit touched children: %s", got)
+	}
+
+	// A parent moved to a NULL scope: the children are only revoked.
+	entries, _, _ = h.tx(&pglogrepl.UpdateMessage{RelationID: 1, OldTupleType: 'O',
+		OldTuple: tuple("1", "42", "8", "Ana", "s", "n"), NewTuple: tuple("1", "42", "\x00NULL", "Ana", "s", "n")})
+	if got := ops(entries, "training_records"); got != "delete:c1:site_id:8,tenant_id:42 delete:c2:site_id:8,tenant_id:42" {
+		t.Errorf("move to null: %s", got)
+	}
+
+	// A cascade: the parent's delete comes first, then its children's,
+	// when the parent can no longer be looked up. They carry its scope.
+	h = newMapHarness(t)
+	entries, _, _ = h.tx(
+		&pglogrepl.DeleteMessage{RelationID: 1, OldTupleType: 'O', OldTuple: tuple("5", "42", "7", "Leo", "s", "n")},
+		&pglogrepl.DeleteMessage{RelationID: 2, OldTupleType: 'O', OldTuple: tuple("c5", "5", "a")},
+	)
+	if got := ops(entries, "training_records"); got != "delete:c5:site_id:7,tenant_id:42" {
+		t.Errorf("cascade: %q", got)
+	}
+	// The memory of deleted parents ends with the transaction.
+	entries, _, _ = h.tx(&pglogrepl.DeleteMessage{RelationID: 2, OldTupleType: 'O', OldTuple: tuple("c6", "5", "a")})
+	if len(entries) != 0 {
+		t.Errorf("a later transaction must not reuse a deleted parent's scope: %+v", entries)
+	}
+
+	// A parent deleted while children remain (no cascade, no declared key):
+	// the orphans are revoked too.
+	h = newMapHarness(t)
+	h.src.children = map[string][]connector.Row{"training_records/6": {{Table: "training_records", Key: "c7"}}}
+	entries, _, _ = h.tx(&pglogrepl.DeleteMessage{RelationID: 1, OldTupleType: 'O', OldTuple: tuple("6", "42", "7", "Mo", "s", "n")})
+	if got := ops(entries, "training_records"); got != "delete:c7:site_id:7,tenant_id:42" {
+		t.Errorf("orphans: %q", got)
 	}
 }

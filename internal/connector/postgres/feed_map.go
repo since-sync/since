@@ -22,6 +22,14 @@ type feedSource interface {
 	ParentScope(table, key string) (map[string]string, bool, error)
 	Invalidate(table, key string)
 	Fetch(ctx context.Context, table string, keys []string) ([]connector.Row, error)
+	// ChildRows returns the rows of table whose fkCol holds parentKey.
+	ChildRows(ctx context.Context, table, fkCol, parentKey string) ([]connector.Row, error)
+}
+
+// childRef is a scopeFk table and the column that points at its parent.
+type childRef struct {
+	table string
+	fkCol string
 }
 
 // action tells the session what to do after a message.
@@ -45,6 +53,13 @@ type mapper struct {
 	log     *slog.Logger
 	rels    map[uint32]*pglogrepl.RelationMessage
 	parents map[string]bool // tables some scopeFk table points at
+	// children lists, per parent table, the scopeFk tables beneath it.
+	children map[string][]childRef
+	// gone holds the scope of every parent row deleted in the transaction
+	// in progress. A cascade deletes the children after the parent, when
+	// the parent can no longer be looked up; their deletes are stamped
+	// from here.
+	gone    map[string]scope.Row
 	pending []journal.Entry
 	inTx    bool
 	warned  map[string]bool
@@ -56,19 +71,28 @@ func newMapper(cfg *config.Config, schema string, tables map[string]config.Table
 		log = slog.Default()
 	}
 	m := &mapper{cfg: cfg, schema: schema, tables: tables, src: src, log: log,
-		rels: map[uint32]*pglogrepl.RelationMessage{}, parents: map[string]bool{}, warned: map[string]bool{}}
-	for _, t := range cfg.Tables {
-		if _, parent, ok := t.Fk(); ok {
+		rels: map[uint32]*pglogrepl.RelationMessage{}, parents: map[string]bool{}, warned: map[string]bool{},
+		children: map[string][]childRef{}, gone: map[string]scope.Row{}}
+	for _, name := range cfg.TableNames() {
+		if fkCol, parent, ok := cfg.Tables[name].Fk(); ok {
 			m.parents[parent] = true
+			m.children[parent] = append(m.children[parent], childRef{table: name, fkCol: fkCol})
 		}
 	}
 	return m
 }
 
-// resolver adapts the source to scope.Resolver.
-type resolver struct{ src feedSource }
+// resolver adapts the source to scope.Resolver, answering first from the
+// parents deleted earlier in the same transaction.
+type resolver struct {
+	src  feedSource
+	gone map[string]scope.Row
+}
 
 func (r resolver) ParentScope(table, key string) (scope.Row, bool, error) {
+	if row, ok := r.gone[table+"\x00"+key]; ok {
+		return row, true, nil
+	}
 	ps, ok, err := r.src.ParentScope(table, key)
 	return scope.Row(ps), ok, err
 }
@@ -82,10 +106,10 @@ func (m *mapper) handle(ctx context.Context, msg pglogrepl.Message) ([]journal.E
 		m.rels[x.RelationID] = x
 		m.checkSchema(x)
 	case *pglogrepl.BeginMessage:
-		m.pending, m.inTx = nil, true
+		m.pending, m.inTx, m.gone = nil, true, map[string]scope.Row{}
 	case *pglogrepl.CommitMessage:
 		entries := m.pending
-		m.pending, m.inTx = nil, false
+		m.pending, m.inTx, m.gone = nil, false, map[string]scope.Row{}
 		return entries, x.TransactionEndLSN, actCommit, nil
 	case *pglogrepl.InsertMessage:
 		return nil, 0, actNone, m.change(ctx, x.RelationID, journal.Insert, nil, x.Tuple)
@@ -193,12 +217,13 @@ func (m *mapper) change(ctx context.Context, relID uint32, op journal.Op, oldTup
 
 	var oldKey string
 	var oldScopes []string
+	var oldVals map[string]any
 	oldOK := false
 	if oldTup != nil {
-		vals, _ := tupleValues(r, oldTup, info)
-		oldKey = keyOf(info, vals)
+		oldVals, _ = tupleValues(r, oldTup, info)
+		oldKey = keyOf(info, oldVals)
 		var err error
-		oldScopes, oldOK, err = m.stamp(t, vals)
+		oldScopes, oldOK, err = m.stamp(t, oldVals)
 		if err != nil {
 			return err
 		}
@@ -207,9 +232,18 @@ func (m *mapper) change(ctx context.Context, relID uint32, op journal.Op, oldTup
 	if op == journal.Delete {
 		if m.parents[table] {
 			m.src.Invalidate(table, oldKey)
+			// Children deleted later in this transaction (a cascade) are
+			// stamped with this scope.
+			m.gone[table+"\x00"+oldKey] = scope.RowFrom(t, oldVals)
 		}
 		if oldOK {
 			m.pending = append(m.pending, journal.Entry{Table: table, Key: oldKey, Op: journal.Delete, Scopes: oldScopes})
+			// Children still in the database (no cascade, or no declared
+			// foreign key) lose their parent and with it every device's
+			// access.
+			if err := m.revoke(ctx, table, oldKey, oldScopes, nil); err != nil {
+				return err
+			}
 		}
 		return nil
 	}
@@ -226,8 +260,24 @@ func (m *mapper) change(ctx context.Context, relID uint32, op journal.Op, oldTup
 	if err != nil {
 		return err
 	}
-	if oldOK && (!ok || oldKey != key || !sameStrings(oldScopes, scopes)) {
+	moved := oldOK && (!ok || oldKey != key || !sameStrings(oldScopes, scopes))
+	if moved {
 		m.pending = append(m.pending, journal.Entry{Table: table, Key: oldKey, Op: journal.Delete, Scopes: oldScopes})
+	}
+	if m.parents[table] && (moved || (oldTup != nil && !oldOK && ok)) {
+		// The parent's scope changed: its scopeFk children follow it. Devices
+		// that lost access drop them; devices that gained it receive them.
+		var gained []string
+		if ok {
+			gained = scopes
+		}
+		var lost []string
+		if oldOK {
+			lost = oldScopes
+		}
+		if err := m.revoke(ctx, table, key, lost, gained); err != nil {
+			return err
+		}
 	}
 	if !ok {
 		return nil
@@ -237,6 +287,29 @@ func (m *mapper) change(ctx context.Context, relID uint32, op journal.Op, oldTup
 		return err
 	}
 	m.pending = append(m.pending, journal.Entry{Table: table, Key: key, Op: op, Scopes: scopes, Version: ver})
+	return nil
+}
+
+// revoke is access revocation for the scopeFk children of one parent row:
+// every child gets a delete under the scope the parent had (lost) and an
+// upsert under the scope it has now (gained). Either may be nil. The
+// entries join the parent's own in the same transaction, so a device never
+// sees the parent move without its children.
+func (m *mapper) revoke(ctx context.Context, parent, key string, lost, gained []string) error {
+	for _, c := range m.children[parent] {
+		rows, err := m.src.ChildRows(ctx, c.table, c.fkCol, key)
+		if err != nil {
+			return fmt.Errorf("children of %s in %s: %w", parent, c.table, err)
+		}
+		for _, row := range rows {
+			if lost != nil {
+				m.pending = append(m.pending, journal.Entry{Table: c.table, Key: row.Key, Op: journal.Delete, Scopes: lost})
+			}
+			if gained != nil {
+				m.pending = append(m.pending, journal.Entry{Table: c.table, Key: row.Key, Op: journal.Update, Scopes: gained, Version: row.Version})
+			}
+		}
+	}
 	return nil
 }
 
@@ -251,7 +324,7 @@ func (m *mapper) stamp(t config.Table, vals map[string]any) (stamped []string, f
 		if v, ok := scope.Value(vals, fkCol); ok {
 			row[fkCol] = v
 		}
-		stamped, found, err = scope.StampVia(m.cfg, t, row, resolver{m.src})
+		stamped, found, err = scope.StampVia(m.cfg, t, row, resolver{src: m.src, gone: m.gone})
 		if err != nil {
 			return nil, false, fmt.Errorf("parent lookup for %s: %w", parent, err)
 		}

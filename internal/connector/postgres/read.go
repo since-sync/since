@@ -204,6 +204,22 @@ func (r *Reader) Fetch(ctx context.Context, table string, keys []string) ([]conn
 	return out, nil
 }
 
+// ChildRows returns every synced row of table whose fkCol holds parentKey,
+// for access revocation when a parent moves or is deleted. fkCol is
+// compared as text, like keys, so any key type matches.
+func (r *Reader) ChildRows(ctx context.Context, table, fkCol, parentKey string) ([]connector.Row, error) {
+	info := r.tables[table]
+	cols := r.Columns(table)
+	q := "SELECT " + strings.Join(quoteAll(cols, ""), ", ") + " FROM " + r.qualified(table) +
+		" WHERE " + pq.QuoteIdentifier(fkCol) + "::text = $1"
+	rows, err := r.db.QueryContext(ctx, q, parentKey)
+	if err != nil {
+		return nil, redact(err)
+	}
+	defer rows.Close()
+	return r.scanRows(rows, table, cols, info, 0)
+}
+
 // ParentScope implements connector.Reader with a small TTL cache, since the
 // same parent is looked up for every one of its children's changes.
 func (r *Reader) ParentScope(table, key string) (map[string]string, bool, error) {

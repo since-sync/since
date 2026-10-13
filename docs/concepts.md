@@ -34,8 +34,22 @@ A scope decides which rows a device receives and may write. It is a column, not 
 - A token carries at most one value per dimension. A user who works at two sites holds two tokens, or your app picks one site at a time.
 - A table without scope columns of its own reaches scope through a foreign key, one hop: `"scopeFk": { "employee_id": "employees" }`. A training record belongs to whichever site its employee does.
 - A row whose scope column is NULL is delivered to nobody.
-- When a row's scope changes (your back office moves a task from team red to team blue), red devices receive a delete for it and blue devices receive the row.
+- When a row's scope changes (your back office moves a task from team red to team blue), red devices receive a delete for it and blue devices receive the row. This is **access revocation**, and it covers the row's `scopeFk` children too: see below.
 - Devices cannot change scope columns. Moving a row between scopes is a server-side operation.
+
+### Access revocation
+
+When a device loses access to a row, it is told to drop it, together with everything that reaches scope through it. When a device gains access, it receives them all.
+
+| What happens in the database | Devices that lose access | Devices that gain access |
+| --- | --- | --- |
+| A work order moves from site 7 to site 8 | Site 7 receives deletes for the work order and every checklist item and part beneath it | Site 8 receives the work order and all of them |
+| A work order is deleted, its children by `ON DELETE CASCADE` | Every device that had it receives deletes for the work order and all its children | |
+| A work order is deleted and children remain (no cascade, no declared foreign key) | The orphaned children are deleted on every device that had them | |
+
+"Beneath it" means the tables that declare `scopeFk` to it, the ones whose scope is the parent's. A child with scope columns of its own (its own `site_id`) is not moved with the parent: it is where its own columns say, and moving it is your application's update.
+
+The child entries are written in the same journal transaction as the parent's, so no device ever sees a parent move without its children. The cost grows with the number of children of the row that moved, which is why `check-config` warns when a `scopeFk` column has no index.
 
 We recommend encrypting the scope claim (`auth.scopeCipher`) so tenant and site ids are not readable in a token sitting on a device. See [configuration](reference/configuration.md#scope-claim-encryption).
 
