@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sort"
 
 	"github.com/jackc/pglogrepl"
 
@@ -60,6 +61,7 @@ type mapper struct {
 	// the parent can no longer be looked up; their deletes are stamped
 	// from here.
 	gone    map[string]scope.Row
+	rank    map[string]int
 	pending []journal.Entry
 	inTx    bool
 	warned  map[string]bool
@@ -72,7 +74,7 @@ func newMapper(cfg *config.Config, schema string, tables map[string]config.Table
 	}
 	m := &mapper{cfg: cfg, schema: schema, tables: tables, src: src, log: log,
 		rels: map[uint32]*pglogrepl.RelationMessage{}, parents: map[string]bool{}, warned: map[string]bool{},
-		children: map[string][]childRef{}, gone: map[string]scope.Row{}}
+		children: map[string][]childRef{}, gone: map[string]scope.Row{}, rank: cfg.FKRanks(tables)}
 	for _, name := range cfg.TableNames() {
 		if fkCol, parent, ok := cfg.Tables[name].Fk(); ok {
 			m.parents[parent] = true
@@ -108,6 +110,13 @@ func (m *mapper) handle(ctx context.Context, msg pglogrepl.Message) ([]journal.E
 	case *pglogrepl.BeginMessage:
 		m.pending, m.inTx, m.gone = nil, true, map[string]scope.Row{}
 	case *pglogrepl.CommitMessage:
+		// Journal a transaction's entries in the order a device can apply
+		// them under foreign keys (a cascade's children deleted before
+		// their parent), so no page boundary can split them the wrong way.
+		sort.SliceStable(m.pending, func(a, b int) bool {
+			ea, eb := m.pending[a], m.pending[b]
+			return config.ApplyBefore(ea.Op == journal.Delete, m.rank[ea.Table], eb.Op == journal.Delete, m.rank[eb.Table])
+		})
 		entries := m.pending
 		m.pending, m.inTx, m.gone = nil, false, map[string]scope.Row{}
 		return entries, x.TransactionEndLSN, actCommit, nil

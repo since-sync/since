@@ -395,7 +395,7 @@ func TestMapAccessRevocation(t *testing.T) {
 	h.src.children = map[string][]connector.Row{"training_records/1": children}
 	entries, _, _ := h.tx(&pglogrepl.UpdateMessage{RelationID: 1, OldTupleType: 'O',
 		OldTuple: tuple("1", "42", "7", "Ana", "s", "n"), NewTuple: tuple("1", "42", "8", "Ana", "s", "n")})
-	want := "delete:c1:site_id:7,tenant_id:42 update:c1:site_id:8,tenant_id:42 delete:c2:site_id:7,tenant_id:42 update:c2:site_id:8,tenant_id:42"
+	want := "delete:c1:site_id:7,tenant_id:42 delete:c2:site_id:7,tenant_id:42 update:c1:site_id:8,tenant_id:42 update:c2:site_id:8,tenant_id:42"
 	if got := ops(entries, "training_records"); got != want {
 		t.Errorf("move:\n got %s\nwant %s", got, want)
 	}

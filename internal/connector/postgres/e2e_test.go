@@ -284,8 +284,9 @@ func TestE2EBootstrapThenIncremental(t *testing.T) {
 	if len(changes) != 2 {
 		t.Fatalf("site 7 should see 2 changes, got %v", changes)
 	}
-	up := changes[0].(map[string]any)
-	del := changes[1].(map[string]any)
+	// Deletes come before upserts within a page.
+	del := changes[0].(map[string]any)
+	up := changes[1].(map[string]any)
 	if up["op"] != "upsert" || up["key"].(map[string]any)["id"] != uid(1) || up["row"].(map[string]any)["first_name"] != "Ana" {
 		t.Errorf("upsert = %v", up)
 	}
@@ -829,5 +830,77 @@ func TestE2EPullCompressed(t *testing.T) {
 	}
 	if len(got["changes"].([]any)) != len(plain["changes"].([]any)) || got["cursor"] != plain["cursor"] {
 		t.Errorf("compressed page differs from plain: %v vs %v", got["cursor"], plain["cursor"])
+	}
+}
+
+// Pulls arrive in an order a device can apply under foreign keys, even
+// when the child table sorts before its parent by name: parents first in
+// the bootstrap, and within a page deletes of children before parents and
+// upserts of parents before children.
+func TestE2EPullAppliesUnderForeignKeys(t *testing.T) {
+	su := superDB(t, testDB(t))
+	for _, q := range []string{
+		`CREATE TABLE IF NOT EXISTS public.zz_orders (id uuid PRIMARY KEY, tenant_id int NOT NULL, site_id int NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS public.aa_lines (id uuid PRIMARY KEY, order_id uuid NOT NULL REFERENCES public.zz_orders (id) ON DELETE CASCADE, note text)`,
+		`CREATE INDEX IF NOT EXISTS aa_lines_order_id_idx ON public.aa_lines (order_id)`,
+		`CREATE INDEX IF NOT EXISTS zz_orders_scope_idx ON public.zz_orders (tenant_id, site_id)`,
+		`ALTER TABLE public.zz_orders REPLICA IDENTITY FULL`,
+		`ALTER TABLE public.aa_lines REPLICA IDENTITY FULL`,
+		`GRANT SELECT, INSERT, UPDATE ON public.zz_orders, public.aa_lines TO since_rw`,
+		`INSERT INTO public.zz_orders VALUES (u(400), 42, 7)`,
+		`INSERT INTO public.aa_lines VALUES (u(401), u(400), 'x'), (u(402), u(400), 'y')`,
+	} {
+		if _, err := su.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { su.Exec(`DROP TABLE public.aa_lines, public.zz_orders`) })
+
+	e := newE2EWith(t, `{
+  "mode": "pull-push",
+  "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
+  "defaults": { "scopes": { "tenant_id": true, "site_id": true } },
+  "tables": { "zz_orders": {}, "aa_lines": { "scopeFk": { "order_id": "zz_orders" } } }
+}`)
+	tok := e.token("tenant_id:42", "site_id:7")
+	order := func(body map[string]any) []string {
+		var out []string
+		for _, c := range body["changes"].([]any) {
+			ch := c.(map[string]any)
+			out = append(out, ch["op"].(string)+":"+ch["table"].(string))
+		}
+		return out
+	}
+
+	// Bootstrap: the parent table first, though "aa_lines" sorts before it.
+	_, body := e.do("GET", "/sync/pull", tok, nil)
+	if got := strings.Join(order(body), " "); got != "upsert:zz_orders upsert:aa_lines upsert:aa_lines" {
+		t.Errorf("bootstrap order = %s", got)
+	}
+	cursor := e.steady(tok)
+
+	// A cascade delete: the children's deletes come before the parent's.
+	h0, _ := e.store.Head(context.Background())
+	if _, err := su.Exec(`DELETE FROM public.zz_orders WHERE id = u(400)`); err != nil {
+		t.Fatal(err)
+	}
+	e.waitHead(h0, 3)
+	_, body = e.do("GET", "/sync/pull?cursor="+cursor, tok, nil)
+	if got := strings.Join(order(body), " "); got != "delete:aa_lines delete:aa_lines delete:zz_orders" {
+		t.Errorf("cascade order = %s", got)
+	}
+	// And across pages: one entry per page still never deletes the parent
+	// before its children.
+	var seen []string
+	for c := cursor; ; {
+		_, b := e.do("GET", "/sync/pull?limit=1&cursor="+c, tok, nil)
+		seen = append(seen, order(b)...)
+		c = b["cursor"].(string)
+		if b["more"] != true {
+			break
+		}
+	}
+	if got := strings.Join(seen, " "); got != "delete:aa_lines delete:aa_lines delete:zz_orders" {
+		t.Errorf("cascade order across pages = %s", got)
 	}
 }

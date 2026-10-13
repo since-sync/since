@@ -123,62 +123,7 @@ type Pusher struct {
 // NewPusher builds a Pusher. tables is the catalog's view, for primary keys
 // and column types.
 func NewPusher(cfg *config.Config, tables map[string]config.TableInfo, w connector.Writer, r connector.Reader, j journal.Store) *Pusher {
-	return &Pusher{cfg: cfg, tables: tables, writer: w, reader: r, journal: j, MaxChanges: 500, rank: fkRanks(cfg, tables)}
-}
-
-// fkRanks gives every configured table its depth in the foreign-key graph
-// between configured tables: 0 for a table that references none of them,
-// one more than its deepest parent otherwise. Edges come from scopeFk and
-// from the foreign keys the database declares. A cycle (two tables that
-// reference each other) leaves its tables at the depth reached so far,
-// which keeps the order of the request among them.
-func fkRanks(cfg *config.Config, tables map[string]config.TableInfo) map[string]int {
-	parents := map[string]map[string]bool{}
-	add := func(child, parent string) {
-		if child == parent {
-			return
-		}
-		if _, ok := cfg.Tables[parent]; !ok {
-			return
-		}
-		if parents[child] == nil {
-			parents[child] = map[string]bool{}
-		}
-		parents[child][parent] = true
-	}
-	for name, t := range cfg.Tables {
-		if _, parent, ok := t.Fk(); ok {
-			add(name, parent)
-		}
-		for _, fk := range tables[name].ForeignKeys {
-			add(name, fk.TargetTable)
-		}
-	}
-	rank := map[string]int{}
-	visiting := map[string]bool{}
-	var depth func(string) int
-	depth = func(t string) int {
-		if r, ok := rank[t]; ok {
-			return r
-		}
-		if visiting[t] {
-			return 0
-		}
-		visiting[t] = true
-		d := 0
-		for parent := range parents[t] {
-			if pd := depth(parent) + 1; pd > d {
-				d = pd
-			}
-		}
-		visiting[t] = false
-		rank[t] = d
-		return d
-	}
-	for name := range cfg.Tables {
-		depth(name)
-	}
-	return rank
+	return &Pusher{cfg: cfg, tables: tables, writer: w, reader: r, journal: j, MaxChanges: 500, rank: cfg.FKRanks(tables)}
 }
 
 // order returns the indexes of changes in the order they are decided:

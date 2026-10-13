@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -56,11 +57,13 @@ type Puller struct {
 	journal journal.Store
 	// MaxRows caps one page. Default 2000.
 	MaxRows int
+	// rank orders tables parents first along their foreign keys.
+	rank map[string]int
 }
 
 // NewPuller builds a Puller.
 func NewPuller(cfg *config.Config, tables map[string]config.TableInfo, r connector.Reader, j journal.Store) *Puller {
-	return &Puller{cfg: cfg, tables: tables, reader: r, journal: j, MaxRows: 2000}
+	return &Puller{cfg: cfg, tables: tables, reader: r, journal: j, MaxRows: 2000, rank: cfg.FKRanks(tables)}
 }
 
 // Check reports whether the journal holds anything after the cursor for
@@ -138,8 +141,12 @@ func (p *Puller) Pull(ctx context.Context, set scope.Set, cursor string, limit i
 // scopedTables lists the tables this set can receive anything from, in
 // name order, with the scope filter each one's snapshot needs.
 func (p *Puller) scopedTables(set scope.Set) []snapshotPlan {
+	// Parents before children, so a device enforcing foreign keys can
+	// apply every page as it arrives.
+	names := p.cfg.TableNames()
+	sort.SliceStable(names, func(a, b int) bool { return p.rank[names[a]] < p.rank[names[b]] })
 	var plans []snapshotPlan
-	for _, name := range p.cfg.TableNames() {
+	for _, name := range names {
 		t := p.cfg.Tables[name]
 		filterOn := t
 		if _, parent, isFk := t.Fk(); isFk {
@@ -235,6 +242,12 @@ func (p *Puller) incremental(ctx context.Context, set scope.Set, epoch string, s
 		}
 		res.Changes = append(res.Changes, p.change(row))
 	}
+	// Deletes before upserts, children deleted before parents and parents
+	// written before children, so a page applies under foreign keys.
+	sort.SliceStable(res.Changes, func(a, b int) bool {
+		ca, cb := res.Changes[a], res.Changes[b]
+		return config.ApplyBefore(ca.Op == "delete", p.rank[ca.Table], cb.Op == "delete", p.rank[cb.Table])
+	})
 	return res, nil
 }
 
