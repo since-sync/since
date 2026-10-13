@@ -300,6 +300,17 @@ func TestKeysFromConfig(t *testing.T) {
 	if _, err := KeysFromConfig("secret:0123456789abcdef0123456789abcdef"); err != nil {
 		t.Errorf("secret: %v", err)
 	}
+	// A hex secret is also valid base64; it must still be used as written.
+	hex := "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+	ks, err := KeysFromConfig("secret:" + hex)
+	if err != nil {
+		t.Fatalf("hex secret: %v", err)
+	}
+	hexIssuer := &issuer{secret: []byte(hex)}
+	v, _ := New("https://auth.example.com", "scope", ks, nil)
+	if _, err := v.Verify(hexIssuer.sign(t, "HS256", "", baseClaims([]string{"tenant:42"}))); err != nil {
+		t.Errorf("token signed with the hex string as written: %v", err)
+	}
 	if _, err := KeysFromConfig("secret:short"); err == nil {
 		t.Error("short secret should be refused")
 	}

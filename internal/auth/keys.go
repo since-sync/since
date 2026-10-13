@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"crypto/rsa"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -209,17 +208,16 @@ func (r *Remote) minRefresh() time.Duration {
 
 // KeysFromConfig builds the KeySource the auth config describes: an inline
 // key set when the value is a JSON document, a shared secret when it is
-// "hs256:" followed by base64 or a plain string, otherwise a URL to fetch.
+// "secret:" followed by the secret itself, otherwise a URL to fetch. The
+// secret is used byte for byte and never decoded: a hex string is also
+// valid base64, so guessing an encoding would silently change the key.
 func KeysFromConfig(jwks string) (KeySource, error) {
 	s := strings.TrimSpace(jwks)
 	switch {
 	case strings.HasPrefix(s, "{"):
 		return ParseJWKS([]byte(s))
-	case strings.HasPrefix(s, "hs256:"), strings.HasPrefix(s, "secret:"):
-		_, v, _ := strings.Cut(s, ":")
-		if b, err := base64.StdEncoding.DecodeString(v); err == nil && len(b) >= 32 {
-			return Secret(b), nil
-		}
+	case strings.HasPrefix(s, "secret:"):
+		v := strings.TrimPrefix(s, "secret:")
 		if len(v) < 32 {
 			return nil, errors.New("shared secret must be at least 32 bytes")
 		}

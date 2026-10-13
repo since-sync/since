@@ -166,8 +166,17 @@ func TestE2EAuth(t *testing.T) {
 	if code, _ := e.do("GET", "/sync/check", "not.a.token", nil); code != 401 {
 		t.Errorf("bad token: %d", code)
 	}
-	if code, body := e.do("GET", "/sync/check", e.token("site_id:7", "site_id:8", "tenant_id:42"), nil); code != 401 {
+	if code, body := e.do("GET", "/sync/check", e.token("site_id:7", "site_id:8", "tenant_id:42"), nil); code != 401 || body["detail"] != "token scope claim is invalid" {
 		t.Errorf("two sites in one token: %d %v", code, body)
+	}
+	// The reason is in the response, so a developer can see why.
+	expired := e.tokenWith(map[string]any{"exp": time.Now().Add(-time.Hour).Unix()}, "tenant_id:42")
+	if code, body := e.do("GET", "/sync/check", expired, nil); code != 401 || body["detail"] != "token has expired" {
+		t.Errorf("expired token: %d %v", code, body)
+	}
+	wrongIss := e.tokenWith(map[string]any{"iss": "https://auth.example.com/"}, "tenant_id:42")
+	if code, body := e.do("GET", "/sync/check", wrongIss, nil); code != 401 || body["detail"] != "token issuer does not match" {
+		t.Errorf("wrong issuer: %d %v", code, body)
 	}
 	if code, _ := e.do("GET", "/sync/check", e.token("tenant_id:42", "site_id:7"), nil); code != 200 {
 		t.Errorf("good token: %d", code)

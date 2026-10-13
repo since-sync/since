@@ -87,8 +87,13 @@ func (s *Server) auth(next func(http.ResponseWriter, *http.Request, *auth.Claims
 		}
 		claims, err := s.verifier.Verify(strings.TrimSpace(h[len("Bearer "):]))
 		if err != nil {
-			s.log.Debug("token rejected", "err", err)
-			fail(w, http.StatusUnauthorized, "unauthorized", "token is invalid")
+			reason, ok := tokenReason(err)
+			if !ok {
+				// Not the token's fault: the key set could not be fetched,
+				// for example. Every device is locked out, so say so loudly.
+				s.log.Error("token could not be verified", "err", err)
+			}
+			fail(w, http.StatusUnauthorized, "unauthorized", reason)
 			return
 		}
 		next(w, r, claims)
@@ -233,4 +238,24 @@ func ok(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	json.NewEncoder(w).Encode(v)
+}
+
+// tokenReasons are the verifier's verdicts on a token. The response says
+// which one applied, never the detail wrapped inside it: the signature is
+// checked first, so a caller without the key learns only that it is wrong.
+var tokenReasons = []error{
+	auth.ErrMalformed, auth.ErrAlgorithm, auth.ErrUnknownKey, auth.ErrSignature,
+	auth.ErrIssuer, auth.ErrExpired, auth.ErrNotYetValid,
+	auth.ErrScopeMissing, auth.ErrScopeInvalid, auth.ErrScopeCipher,
+}
+
+// tokenReason returns the reason to give a caller for a rejected token,
+// and false when the failure was the server's rather than the token's.
+func tokenReason(err error) (string, bool) {
+	for _, r := range tokenReasons {
+		if errors.Is(err, r) {
+			return r.Error(), true
+		}
+	}
+	return "token could not be verified", false
 }
