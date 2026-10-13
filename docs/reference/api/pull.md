@@ -60,7 +60,18 @@ Authorization: Bearer …
 | `changes[].version` | The row's [version](version.md). Store it with the row; push sends it back as `base`. |
 | `changes[].row` | Every synced column. Excluded columns never appear. |
 
-`limit` caps rows per page; the server caps a page at 2000 rows and may return fewer than asked. Tables marked `largeRows` (planned) will be paged on their own with fewer rows; the cursor carries that, and the client loop does not change.
+`limit` caps rows per page; the server caps a page at 2000 rows and may return fewer than asked.
+
+### Large rows
+
+The preview does not handle optimized transport. A page is limited by row count, never by size, and every row carries every synced column, so 500 rows with a 2 MB column each make a 1 GB page. There is no per-table paging for wide rows, no byte cap per page, and no attachment path.
+
+Until it lands:
+
+- `exclude` columns that hold files or blobs, and serve them from your own API by row key. Base64 blobs barely compress (about 1.9x), so compression does not rescue them.
+- Lower `limit` on devices that sync tables with long text or JSON columns.
+
+When optimized transport arrives, the cursor carries the paging and the client loop does not change.
 
 ### Compression
 

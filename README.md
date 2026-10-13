@@ -66,7 +66,9 @@ A whole configuration can be this small:
 - **A JWT issuer** you already use, or a shared secret for internal services.
 - **Persistent local or block storage** for the journal.
 
-Since is pre-release: the protocol is stable in shape and only grows, but expect rough edges.
+Since is a preview: the protocol is stable in shape and only grows, but expect rough edges.
+
+**Not in the preview: optimized transport for large rows.** Every row travels whole inside a JSON pull page, paged by row count only. There is no per-table paging for wide rows, no byte cap per page, and no separate path for files. A table with large columns (base64 images, scanned documents, long JSON bodies) can produce pages of hundreds of megabytes. Until this lands, `exclude` such columns from sync and fetch the files through your own API. See [Large rows](docs/reference/api/pull.md#large-rows).
 
 ## Build
 
