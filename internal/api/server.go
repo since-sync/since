@@ -130,7 +130,7 @@ func (s *Server) pull(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 		s.engineError(w, err)
 		return
 	}
-	ok(w, res)
+	okEncoded(w, r, res)
 }
 
 type pushRequest struct {
@@ -205,7 +205,7 @@ func (s *Server) push(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 			s.Observe.Push(o)
 		}
 	}
-	ok(w, pushResponse{Results: results, Cursor: req.Cursor})
+	okEncoded(w, r, pushResponse{Results: results, Cursor: req.Cursor})
 }
 
 func (s *Server) engineError(w http.ResponseWriter, err error) {

@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"github.com/klauspost/compress/zstd"
 	"io"
 	"log/slog"
 	"math/big"
@@ -796,4 +797,37 @@ func TestE2EAccessRevocationOnCascadeDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.waitFor(site7, c7, "delete", uid(310), uid(311), uid(312))
+}
+
+// A device that accepts zstd gets the same bootstrap page compressed.
+func TestE2EPullCompressed(t *testing.T) {
+	e := newE2E(t)
+	tok := e.token("tenant_id:42", "site_id:7")
+	_, plain := e.do("GET", "/sync/pull", tok, nil)
+
+	req, _ := http.NewRequest("GET", e.srv.URL+"/sync/pull", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Accept-Encoding", "zstd")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 || resp.Header.Get("Content-Encoding") != "zstd" {
+		t.Fatalf("status %d, Content-Encoding %q", resp.StatusCode, resp.Header.Get("Content-Encoding"))
+	}
+	d, err := zstd.NewReader(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	var got map[string]any
+	dec := json.NewDecoder(d)
+	dec.UseNumber()
+	if err := dec.Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got["changes"].([]any)) != len(plain["changes"].([]any)) || got["cursor"] != plain["cursor"] {
+		t.Errorf("compressed page differs from plain: %v vs %v", got["cursor"], plain["cursor"])
+	}
 }
