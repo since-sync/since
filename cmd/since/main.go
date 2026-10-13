@@ -176,6 +176,7 @@ func run(cfg *config.Config, db *config.Database, listen string, warnings []conf
 		return err
 	}
 	verifier.DeviceClaim = cfg.Auth.DeviceClaim
+	verifier.Audience = cfg.Auth.Audience
 
 	puller := engine.NewPuller(cfg, cat.Tables(), reader, store)
 	var pusher *engine.Pusher

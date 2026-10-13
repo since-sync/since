@@ -346,3 +346,31 @@ func TestDeviceClaim(t *testing.T) {
 		t.Errorf("token without the device claim = %q %v", c.Device, err)
 	}
 }
+
+func TestAudience(t *testing.T) {
+	i := newIssuer(t)
+	ks, _ := KeysFromConfig(string(i.jwks()))
+	v, _ := New("https://auth.example.com", "scope", ks, nil)
+	with := func(aud any) string {
+		c := baseClaims([]string{"tenant:42"})
+		if aud != nil {
+			c["aud"] = aud
+		}
+		return i.sign(t, "RS256", "rsa1", c)
+	}
+	// Without an audience configured, aud is not checked.
+	if _, err := v.Verify(with("other-app")); err != nil {
+		t.Errorf("no audience configured: %v", err)
+	}
+	v.Audience = "since"
+	for _, ok := range []any{"since", []any{"web", "since"}} {
+		if _, err := v.Verify(with(ok)); err != nil {
+			t.Errorf("aud %v: %v", ok, err)
+		}
+	}
+	for _, bad := range []any{"other-app", []any{"web"}, nil, 42.0} {
+		if _, err := v.Verify(with(bad)); !errors.Is(err, ErrAudience) {
+			t.Errorf("aud %v: got %v, want ErrAudience", bad, err)
+		}
+	}
+}

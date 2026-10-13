@@ -113,6 +113,10 @@ type Auth struct {
 	// trusted over the Since-Device header. It never affects what a token
 	// may read or write.
 	DeviceClaim string `json:"deviceClaim,omitempty"`
+	// Audience, when set, must appear in the token's "aud" claim (a string
+	// or an array). Set it when the issuer serves other applications too,
+	// so their tokens are not accepted here.
+	Audience string `json:"audience,omitempty"`
 }
 
 // ScopeCipher configures decryption of the scope claim.

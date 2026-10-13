@@ -46,6 +46,7 @@ var (
 	ErrUnknownKey   = errors.New("token key id is not in the key set")
 	ErrSignature    = errors.New("token signature is invalid")
 	ErrIssuer       = errors.New("token issuer does not match")
+	ErrAudience     = errors.New("token audience does not match")
 	ErrExpired      = errors.New("token has expired")
 	ErrNotYetValid  = errors.New("token is not yet valid")
 	ErrScopeMissing = errors.New("token has no scope claim")
@@ -75,6 +76,8 @@ type Verifier struct {
 	cipher     cipher.AEAD
 	// DeviceClaim, when set, names the claim read into Claims.Device.
 	DeviceClaim string
+	// Audience, when set, must appear in the token's aud claim.
+	Audience string
 	// Leeway tolerates clock skew on exp and nbf. Default 60s.
 	Leeway time.Duration
 	// Now is overridable for tests.
@@ -159,6 +162,9 @@ func (v *Verifier) Verify(token string) (*Claims, error) {
 	}
 	if c.Issuer != v.issuer {
 		return nil, fmt.Errorf("%w: got %q", ErrIssuer, c.Issuer)
+	}
+	if v.Audience != "" && !hasAudience(raw["aud"], v.Audience) {
+		return nil, ErrAudience
 	}
 	now := v.Now()
 	exp, ok := numericDate(raw["exp"])
@@ -384,4 +390,20 @@ func curveFor(crv string) (elliptic.Curve, bool) {
 		return elliptic.P521(), true
 	}
 	return nil, false
+}
+
+// hasAudience reports whether an aud claim (a string, or an array of
+// strings) names want.
+func hasAudience(aud any, want string) bool {
+	switch a := aud.(type) {
+	case string:
+		return a == want
+	case []any:
+		for _, x := range a {
+			if s, ok := x.(string); ok && s == want {
+				return true
+			}
+		}
+	}
+	return false
 }

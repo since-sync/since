@@ -106,6 +106,9 @@ func (c *Config) validateAuth(v *ValidationError) {
 	if strings.TrimSpace(c.Auth.ScopeClaim) == "" {
 		v.add("auth.scopeClaim: must name a claim")
 	}
+	if a := c.Auth.Audience; a != strings.TrimSpace(a) {
+		v.add("auth.audience: must not be padded with whitespace")
+	}
 	if d := c.Auth.DeviceClaim; d != strings.TrimSpace(d) || (d != "" && d == c.Auth.ScopeClaim) {
 		v.add("auth.deviceClaim: must name a claim other than scopeClaim, without surrounding spaces")
 	}

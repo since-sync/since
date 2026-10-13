@@ -245,7 +245,7 @@ func ok(w http.ResponseWriter, v any) {
 // checked first, so a caller without the key learns only that it is wrong.
 var tokenReasons = []error{
 	auth.ErrMalformed, auth.ErrAlgorithm, auth.ErrUnknownKey, auth.ErrSignature,
-	auth.ErrIssuer, auth.ErrExpired, auth.ErrNotYetValid,
+	auth.ErrIssuer, auth.ErrAudience, auth.ErrExpired, auth.ErrNotYetValid,
 	auth.ErrScopeMissing, auth.ErrScopeInvalid, auth.ErrScopeCipher,
 }
 
