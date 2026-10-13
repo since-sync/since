@@ -121,7 +121,7 @@ catalog: ok
 {"level":"INFO","msg":"feed streaming","slot":"since","publication":"since_pub","from":"0/2751258"}
 ```
 
-The server created a replication slot and is following the database's changes. It keeps one file, `since.db`, the journal of which rows changed. Leave it running and open a second terminal (with the same `SINCE_JWT_SECRET`).
+It listens on port 8080; `--listen :9000` picks another. The server created a replication slot and is following the database's changes. It keeps one file, `since.db`, the journal of which rows changed. Leave it running and open a second terminal (with the same `SINCE_JWT_SECRET`).
 
 ## 6. Get a token
 

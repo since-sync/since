@@ -1,6 +1,8 @@
 -- The example database for docs/getting-started.md.
 -- Run as a superuser against an empty database:  psql -d todo -f setup.sql
 
+\set ON_ERROR_STOP on
+
 CREATE TABLE tasks (
   id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   team_id    text NOT NULL,

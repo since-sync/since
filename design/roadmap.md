@@ -14,7 +14,9 @@ Pull-only on Postgres is a legitimate product on its own, and it is the first mi
 
 **Observability.** Done: structured logs for every push problem, Prometheus counters on `/metrics`, and SMTP email (a report every hour to every day with server stats and push problems, plus immediate notices for feed outages, epoch rotations, a damaged journal, schema changes, and a nearly full disk). Later, if a support workflow needs it: a queryable rejection log (`since rejections`) and webhooks.
 
-**Decided, not built.** `largeRows` per-table paging and `pull?encoding=zstd` (requirements, Pull section). Multi-node: a load balancer in front, the journal moved into Postgres, one leader-elected feed consumer.
+**Built.** Response compression on pull and push through `Accept-Encoding` (zstd at its default level, else gzip), chosen from the [transport compression benchmarks](../docs/transport-compression-benchmarks.md); no level to configure.
+
+**Decided, not built.** `largeRows` per-table paging, or a byte cap per page, for tables with wide columns; the benchmarks show base64 blob columns barely compress, so they need their own path (requirements, Pull section). Multi-node: a load balancer in front, the journal moved into Postgres, one leader-elected feed consumer.
 
 **Status.** Milestone 1 is complete on PostgreSQL, including the logical-replication consumer; milestone 2's push engine is complete and tested. What runs today: `check-config` (both validation layers, Postgres and MongoDB catalogs), `serve` with JWT auth, the Postgres feed, paged bootstrap, incremental pull, and push with per-field merge, all end to end against PostgreSQL. Scope columns may be a jsonb path. Next: the TypeScript SDK (milestone 3).
 

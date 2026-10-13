@@ -22,6 +22,16 @@ If both are set, every `SYNC_DB_*` variable that is present overrides the value 
 
 Since never logs a password or a raw connection URL.
 
+## Command line
+
+| Command | Flags | Purpose |
+| --- | --- | --- |
+| `since serve` | `--config` (default `since.json`), `--listen` (default `:8080`) | Run the server. |
+| `since check-config` | `--config`, `--offline` | Validate the file and the database, then exit. `--offline` checks the file alone and needs no database variables. |
+| `since alert-test` | `--config` | Send one sample report through `alerts.email`. |
+| `since schema` | | Print the config file's JSON Schema. |
+| `since version` | | Print the build version. |
+
 ## The config file
 
 The file is JSON with `//` line comments allowed. Unknown fields are errors, so a typo cannot silently disable a table. Example:
@@ -79,7 +89,8 @@ This works with Kubernetes secrets, Vault Agent, Infisical, and AWS Secrets Mana
 | --- | --- | --- | --- |
 | `issuer` | http(s) URL | required | The expected `iss` claim. |
 | `jwks` | http(s) URL, JSON, or `secret:…` | required | Where to fetch the issuer's signing keys. A value that starts with `{` is taken as the key set itself, which is how a `file://` reference to a JWKS document is used. `secret:<at least 32 bytes>` verifies HS256 tokens with a shared secret, for internal issuers; use a `${ENV}` reference for the value. |
-| `scopeClaim` | string | `"scope"` | The claim carrying the scope array, for example `["tenant:42", "site:7"]`. At most one value per dimension. A single string is accepted as a one-entry array. |
+| `audience` | string | none | Optional. When set, the token's `aud` claim (a string or an array) must contain it. Set it when your issuer also issues tokens for other applications, so theirs are refused here. |
+| `scopeClaim` | string | `"scope"` | The claim carrying the scope array, for example `["tenant:42", "site:7"]`. At most one value per dimension. A single string is accepted as a one-entry array. OIDC providers put their own space-separated `scope` string (`"openid profile"`) in a claim of that name; if yours does, name a different claim, such as `since_scope`. |
 | `scopeCipher` | object | none | Optional. `{ "alg": "aes-256-gcm", "key": "${SCOPE_KEY}" }`. When set, the scope claim is ciphertext and is decrypted with this key; see [Scope claim encryption](#scope-claim-encryption). |
 | `deviceClaim` | claim name | none | Optional. A claim that identifies the device, such as `"did"`, so logs and alert reports can name the culprit. When the token carries it, it is used and the `Since-Device` header is ignored; otherwise the header is used, and logs mark which (`device_source`). It labels events only and never affects what a token may read or write. Device ids are cleaned to 64 characters of letters, digits and `- _ . :`. |
 
@@ -218,6 +229,10 @@ No email ever contains row values. When the server shuts down with problems not 
 | `disk-low` | The journal's disk has under 10% or under 1 GiB free. A full disk stops the feed. Fires once per crossing and again only after free space recovers above 15%. |
 
 `check-config` validates the block without sending anything; `since alert-test --config since.json` sends a sample report with live stats, to prove the settings work and show what the report looks like.
+
+### Compression
+
+Nothing to configure. Pull and push responses are compressed when the device's `Accept-Encoding` allows it (zstd preferred, then gzip); see [Compression](api/pull.md#compression) and [Sizing](../deployment.md#sizing).
 
 ## Validation
 

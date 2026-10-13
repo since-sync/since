@@ -62,7 +62,19 @@ Authorization: Bearer …
 
 `limit` caps rows per page; the server caps a page at 2000 rows and may return fewer than asked. Tables marked `largeRows` (planned) will be paged on their own with fewer rows; the cursor carries that, and the client loop does not change.
 
-`encoding=zstd` (planned) asks for a zstd-compressed body. Without it the body is plain JSON.
+### Compression
+
+Pull and push responses are compressed when the request allows it, with the standard `Accept-Encoding` header:
+
+| Request sends | Response |
+| --- | --- |
+| `Accept-Encoding: zstd` (alone or with others) | zstd, `Content-Encoding: zstd` |
+| `Accept-Encoding: gzip` (or `*`) | gzip, `Content-Encoding: gzip` |
+| nothing, or neither | plain JSON |
+
+A coding with `q=0` is refused. Responses carry `Vary: Accept-Encoding`. `check` is never compressed; it is a few bytes.
+
+Most HTTP clients already send `Accept-Encoding: gzip` and decode it transparently (browsers, OkHttp on Android, URLSession on iOS), so they get gzip without any code. Ask for zstd explicitly where the client can decode it: on ordinary rows it is about 9x smaller than plain JSON, against gzip's 6x. Columns holding base64 blobs barely compress with either; see [transport compression benchmarks](../../transport-compression-benchmarks.md).
 
 ## Bootstrap
 

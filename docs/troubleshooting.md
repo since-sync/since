@@ -46,7 +46,7 @@ Problems by where they show up: `check-config`, server startup, the server log, 
 | --- | --- |
 | `journal ... is accessible to group or others (mode 0644); run: chmod 600 ...` | Run the `chmod` shown. The journal holds keys and scopes and is private to the server. |
 | `... SQLite locking is unreliable there and corrupts silently; put the journal on local or block storage` | The journal is on NFS, SMB or a cluster filesystem. Move it to a local disk or a block volume (EBS, Persistent Disk, Azure Disk, a Docker volume). |
-| `journal is in use by another since server; waiting for it to stop` (warning) | Another server holds this journal. Expected during a rolling update; otherwise stop the other process, or give each server its own journal *and* its own `feed.slot`. |
+| `journal is in use by another since server; waiting for it to stop` (warning) | Another server holds this journal. The lock covers the journal's whole directory, not just the file. Expected during a rolling update; otherwise stop the other process, or give each server its own journal **directory** and its own `feed.slot`. |
 | `journal is on the container's own filesystem and is lost on every redeploy` (warning) | Mount a volume at the journal's directory (`/var/lib/since` in the image). See [Deployment](deployment.md#docker). |
 
 ### Auth
@@ -83,9 +83,10 @@ The response's `detail` says why the token was refused:
 | `token key id is not in the key set` | The token's `kid` is not in the issuer's key set, even after a refresh. | Check `auth.jwks` points at the issuer that signed the token. |
 | `token signature is invalid` | Signed with another key or secret. | With `secret:`, Since uses the secret byte for byte, never decoded from hex or base64: use the same string on both sides. With a URL, check it is your issuer's key set. |
 | `token algorithm is not allowed` | An RS or ES token against a shared secret, or HS against a key set. | Match `auth.jwks` to how your issuer signs. |
+| `token audience does not match` | `auth.audience` is set and the token's `aud` does not contain it: usually a token issued for another application. | Request a token for this audience from your issuer, or check the value of `auth.audience`. |
 | `token issuer does not match` | `iss` differs from `auth.issuer`. | They must be equal byte for byte, trailing slash included. |
 | `token has expired` | `exp` is in the past (60 seconds of clock skew are allowed). | Refresh the token before it expires. |
-| `token has no scope claim` / `token scope claim is invalid` | The claim named by `auth.scopeClaim` is missing, is not an array of `dimension:value` strings, or has two values for one dimension. | Fix the claim in your issuer. |
+| `token has no scope claim` / `token scope claim is invalid` (or an empty pull with a valid token) | The claim named by `auth.scopeClaim` is missing or malformed. With the default name `scope`, an OIDC provider's own space-separated `scope` string (`"openid profile"`) can be read in its place. | The claim named by `auth.scopeClaim` is missing, is not an array of `dimension:value` strings, or has two values for one dimension. | Fix the claim in your issuer. |
 | `token could not be verified` | The server could not check any token. | See the server log. |
 
 Decode the token with any JWT debugger to compare its claims with the config.
@@ -107,22 +108,41 @@ Decode the token with any JWT debugger to compare its claims with the config.
 
 ## Migrating to UUID keys
 
-Since needs a UUID primary key on every synced table. A table with an integer key can gain one while the integer stays for the code that uses it:
+Since needs a UUID primary key on every synced table, and a child that reaches scope through its parent (`scopeFk`) must reference that UUID key. The integer keys can stay for the code that uses them. For a parent `orders` with a child `order_items`:
 
 ```sql
 BEGIN;
-ALTER TABLE tasks ADD COLUMN uid uuid NOT NULL DEFAULT gen_random_uuid();
-ALTER TABLE tasks ADD CONSTRAINT tasks_id_key UNIQUE (id);
--- Drop each foreign key that references tasks(id) ...
-ALTER TABLE comments DROP CONSTRAINT comments_task_id_fkey;
-ALTER TABLE tasks DROP CONSTRAINT tasks_pkey;
-ALTER TABLE tasks ADD PRIMARY KEY (uid);
--- ... and re-create it, now against the unique integer.
-ALTER TABLE comments ADD CONSTRAINT comments_task_id_fkey FOREIGN KEY (task_id) REFERENCES tasks (id);
+-- 1. The parent gets a UUID key; the integer stays unique.
+ALTER TABLE orders ADD COLUMN uid uuid NOT NULL DEFAULT gen_random_uuid();
+ALTER TABLE orders ADD CONSTRAINT orders_id_key UNIQUE (id);
+
+-- 2. The child gets its own UUID key, and a UUID column for its parent filled from the integer.
+ALTER TABLE order_items ADD COLUMN uid uuid NOT NULL DEFAULT gen_random_uuid();
+ALTER TABLE order_items ADD COLUMN order_uid uuid;
+UPDATE order_items c SET order_uid = p.uid FROM orders p WHERE p.id = c.order_id;
+ALTER TABLE order_items ALTER COLUMN order_uid SET NOT NULL;
+
+-- 3. Swap the keys, and point the child at the parent's UUID.
+ALTER TABLE order_items DROP CONSTRAINT order_items_order_id_fkey;
+ALTER TABLE orders DROP CONSTRAINT orders_pkey;
+ALTER TABLE orders ADD PRIMARY KEY (uid);
+ALTER TABLE order_items DROP CONSTRAINT order_items_pkey;
+ALTER TABLE order_items ADD PRIMARY KEY (uid);
+ALTER TABLE order_items ADD CONSTRAINT order_items_order_uid_fkey FOREIGN KEY (order_uid) REFERENCES orders (uid);
+CREATE INDEX order_items_order_uid_idx ON order_items (order_uid);
+
+-- 4. Devices send only UUIDs, so the old integer link may be empty on rows they create.
+ALTER TABLE order_items ALTER COLUMN order_id DROP NOT NULL;
 COMMIT;
+
+-- The integer columns still fill from their sequences when Since inserts:
+GRANT USAGE ON SEQUENCE orders_id_seq, order_items_id_seq TO since;
 ```
 
-The integer keeps its sequence and stays unique, so existing queries and foreign keys work. Devices identify rows by `uid` and never send the integer; the database fills it in on insert. A synced table that reaches scope through this one (`scopeFk`) must reference the new UUID column.
+Then configure the child with `"scopeFk": { "order_uid": "orders" }`. `check-config` refuses a `scopeFk` whose foreign key references anything but the parent's primary key, because Since resolves scope by that key and the children would silently stop syncing.
+
+- **Without the sequence grant**, inserts fail with `permission denied for sequence`, reported to the device as `rejected`, reason `constraint`.
+- **Rows created on devices** have `order_uid` but no `order_id`. If existing code still joins on the integer, fill it with a trigger (`NEW.order_id := (SELECT id FROM orders WHERE uid = NEW.order_uid)`), or move that code to the UUID.
 
 ## Still stuck
 

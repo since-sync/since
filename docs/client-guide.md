@@ -191,6 +191,8 @@ e.base = e.pending ? e.server : undefined;
 | `excluded` | The app sent a column the server never syncs. |
 | `malformed` | A bug: a key that is not a UUID, an unknown column, a missing field. |
 
+Most rejections are permanent for the change as sent, but `constraint` can also come from the server's setup (a missing grant, a missing sequence permission). Keep the rejected values somewhere the user or a support tool can see them, rather than discarding them silently.
+
 `rejected` and `conflict` are also logged on the server with the device id and reported to operators (see [Monitoring](deployment.md#monitoring)), so a bug that only shows on some devices is visible without asking users for logs.
 
 ## Errors
@@ -203,9 +205,14 @@ e.base = e.pending ? e.server : undefined;
 | `503` | The database is unreachable. | Retry after `Retry-After` seconds. |
 | network error | No response. | Retry later with backoff. A push whose response was lost is safe to send again: rows already holding the values come back `applied` with nothing written. |
 
+## Compression
+
+Send `Accept-Encoding: zstd, gzip` if your HTTP stack can decode zstd, and `gzip` otherwise. Most stacks already ask for gzip and decode it for you. A page of ordinary rows shrinks about 9x with zstd and 6x with gzip, which matters on a metered link. See [Compression](reference/api/pull.md#compression).
+
 ## Tokens and device id
 
 - Use the JWT your app already gets from its auth provider. Since needs the issuer to put the scope claim in it, for example `"scope": ["team_id:red"]`. Ask for a fresh token before it expires; any request with an expired one gets `401`.
+- **When the token's scope changes** (the user switches site or team), clear the cursor and the local synced data, and sync: the next pull is a bootstrap of the new scope. The server cannot tell a new scope from an old cursor; a cursor kept across the switch silently misses the new scope's existing rows.
 - Send a `Since-Device` header with a random id the app generates on first launch and keeps. It only appears in the server's logs and operator reports, so a misbehaving device can be found. Do not use hardware ids. If your issuer can put a device claim in the token, configure `auth.deviceClaim` and the header is not needed.
 
 ## Checklist

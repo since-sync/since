@@ -12,6 +12,8 @@ Plus two for operators, without a token: `GET /healthz` (204 while the server ru
 
 Every response carries a `Since-Version` header with the server build. Paths are not versioned: the protocol only adds fields and never changes the meaning of existing ones, so a client ignores fields it does not know.
 
+Pull and push responses are compressed with zstd or gzip when the request's `Accept-Encoding` allows it; see [Compression](pull.md#compression).
+
 Errors are JSON: `{ "error": "<code>", "detail": "<human-readable>" }`, with the codes listed on each page.
 
 [Row versions](version.md) defines the `version` string for anyone who needs to compute one.

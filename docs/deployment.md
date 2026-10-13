@@ -10,7 +10,7 @@ The journal records which rows changed, never what they contain: table, primary 
 | --- | --- |
 | Permissions | The file is created `0600` in a `0700` directory. A journal that group or others can read is refused, with the `chmod` that fixes it. |
 | Integrity | SQLite's `quick_check` runs on start. A damaged journal is moved aside as `since.db.corrupt-<time>` for inspection and a fresh one starts. |
-| One writer | The server takes an exclusive lock on the journal directory and holds it while it runs. A second server pointed at the same journal waits, serving nothing and opening no database connections, until the first stops. |
+| One writer | The server takes an exclusive lock on the journal's directory (a `since.lock` file beside the journal) and holds it while it runs. Two servers need two directories, not just two file names. A second server pointed at the same journal waits, serving nothing and opening no database connections, until the first stops. |
 | Network filesystems | NFS, SMB, CIFS, and cluster filesystems are refused: SQLite's locking is not reliable there and corruption is silent. Use local or block storage. |
 | Containers | When the server runs in a container and the journal is on the container's own filesystem, it logs a warning on every start naming the volume to mount. |
 
@@ -46,6 +46,19 @@ Devices learn what happened to their pushes from the response, but a response ca
   `/metrics` needs no token. It exposes table names and counts, never keys or values; if that is too much for your network, keep the port private and let the load balancer route only `/sync/*` and `/healthz`.
 
 - **Email.** A scheduled report (server stats plus any push problems, sent every interval so its absence is itself an alert) and immediate notices over SMTP, configured under `alerts` ([configuration.md](reference/configuration.md#alerts)). For teams without a monitoring stack this is the whole story; teams with one can alert from `/metrics` instead and leave email off.
+
+## Sizing
+
+Since is light on CPU and memory; the database and the network set the limits.
+
+**Compression.** Pull and push responses are compressed when the device asks (`Accept-Encoding`), with zstd at its default level or gzip. There is no level to configure: higher zstd levels cost many times the CPU for a few percent less data. Measured on one machine, single core ([benchmarks](transport-compression-benchmarks.md)):
+
+| Payload | zstd compress | Decompress on the device | Size |
+| --- | --- | --- | --- |
+| A page of 2,000 ordinary rows (3.6 MB of JSON) | about 38 ms, 95 MB/s | about 30 ms | 9x smaller |
+| Rows dominated by a base64 blob column | about 640 MB/s | about 560 MB/s | about 1.9x smaller |
+
+Plan for about one core per 100 MB/s of ordinary pull traffic, which is more than most network links carry. Slower phones decompress several times slower than the test machine, still small next to downloading the uncompressed page. Blob columns barely compress at all; exclude them from sync and fetch them separately.
 
 ## Docker
 
