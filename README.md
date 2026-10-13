@@ -52,6 +52,7 @@ A whole configuration can be this small:
 | [Getting started](docs/getting-started.md) | Run Since against Postgres and sync your first rows with `curl`, in ten minutes. |
 | [Concepts](docs/concepts.md) | Scopes, cursors, versions, conflicts and deletes. |
 | [Client guide](docs/client-guide.md) | The sync loop for your app, with a runnable [TypeScript client](examples/client). |
+| [How push works](docs/how-push-works.md) | What the server does with a push: ordering, locking, writing, step by step. |
 | [Configuration](docs/reference/configuration.md) | Every field of the config file and environment. |
 | [API reference](docs/reference/api/) | [Pull and check](docs/reference/api/pull.md), [push](docs/reference/api/push.md), [row versions](docs/reference/api/version.md). |
 | [Deployment](docs/deployment.md) | Docker, Kubernetes, systemd, the journal, monitoring and alerts. |

@@ -76,6 +76,8 @@ A device pushes rows: the key, the values, and the `base` it pulled. It never sa
 | Row exists, `base` is its current version | `base` | Written: `applied` |
 | Row exists, has moved past `base` | `base` | Merged column by column: `merged` or `conflict` |
 
+Rows created offline that reference each other (a work order and its checklist, a downtime record and its root-cause analysis) can be pushed together in any order: the server writes parents before children, following `scopeFk` and the foreign keys your database declares. A relation with no declared foreign key is not known to Since, and those rows are written in the order sent. See [Transactions and ordering](reference/api/push.md#transactions-and-ordering).
+
 Because a retried push finds the row already holding its values, a device that lost a response simply sends the same changes again. There are no request ids.
 
 ## Keys are UUIDs

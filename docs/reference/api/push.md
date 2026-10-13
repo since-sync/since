@@ -187,7 +187,13 @@ Every write the server makes re-enters through the change feed and appears in th
 
 ## Transactions and ordering
 
-Changes are decided parents first: a table that references another configured table, through `scopeFk` or a foreign key the database declares, is decided after it. Among changes to the same table, or to tables at the same depth, the order sent is kept. So a device that creates a work order and its checklist offline can push both in one request, in whatever order its outbox holds them: the work order is written first, and the checklist's scope is checked against it inside the same transaction. Results always come back in the order the changes were sent.
+Changes are decided parents first: a table that references another configured table, through `scopeFk` or a foreign key the database declares, is decided after it. Among changes to the same table, or to tables at the same depth, the order sent is kept. So a device that creates a work order and its checklist offline can push both in one request, in whatever order its outbox holds them: the work order is written first, and the checklist's scope is checked against it inside the same transaction. The same holds for tables with scopes of their own, such as a downtime record and its root-cause analysis, as long as the database declares the foreign key between them. Results always come back in the order the changes were sent.
+
+Since learns the relations from the configuration and from the database's catalog when it starts ([How push works](../../how-push-works.md) walks through it step by step):
+
+- **Declare the foreign key.** A relation that exists only in application code (an `rca.downtime_id` column with no `REFERENCES`) is invisible to Since, and changes to those tables are decided in the order sent. The device must then send the parent before the child itself. Declaring the constraint is the fix, and it also stops orphan rows.
+- **Restart after adding one.** A foreign key added while the server runs is picked up on the next start.
+- **Cycles keep the order sent.** Two tables that reference each other have no parent; changes to them are decided in the order the device sent them.
 
 On PostgreSQL the whole push is one transaction: the rows it touches are read and locked with one query per table (keys in sorted order, so concurrent pushes cannot deadlock), each change is decided against the locked row, and the writes go to the database in a single round trip, each in its own savepoint. A write the database refuses is rolled back alone and reported in its result; the changes before and after it stand. Two changes to the same row in one push are applied one after the other, the second against the row the first produced.
 

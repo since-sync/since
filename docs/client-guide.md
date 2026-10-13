@@ -144,7 +144,7 @@ Always send `prev`. It is what lets the server tell a column only the device cha
 
 Send at most 500 changes per request, and do not send the next request until the results of the previous one are recorded. Results come back in the order the changes were sent.
 
-Order within a request does not matter: the server writes parent rows before the rows that reference them. Across requests it does. When an outbox holds more than 500 changes, put a new row in the same request as the new rows that reference it, or in an earlier one.
+Order within a request does not matter: the server writes parent rows before the rows that reference them, for relations it knows: `scopeFk` and foreign keys the database declares. A relation enforced only in application code is unknown to Since, so for those tables send the parent first yourself. Across requests order always matters. When an outbox holds more than 500 changes, put a new row in the same request as the new rows that reference it, or in an earlier one.
 
 ## Every push result
 
