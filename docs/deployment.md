@@ -55,7 +55,7 @@ Since is light on CPU and memory; the database and the network set the limits.
 
 | Payload | zstd compress | Decompress on the device | Size |
 | --- | --- | --- | --- |
-| A page of 2,000 ordinary rows (3.6 MB of JSON) | about 38 ms, 95 MB/s | about 30 ms | 9x smaller |
+| A page of 2,000 ordinary rows (3.6 MB of JSON) | about 38 ms, 95 MB/s | about 30 ms | 5x to 9x smaller (key-heavy rows nearer 5x) |
 | Rows dominated by a base64 blob column | about 640 MB/s | about 560 MB/s | about 1.9x smaller |
 
 Plan for about one core per 100 MB/s of ordinary pull traffic, which is more than most network links carry. Slower phones decompress several times slower than the test machine, still small next to downloading the uncompressed page. Blob columns barely compress at all; exclude them from sync and fetch them separately.

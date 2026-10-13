@@ -98,7 +98,7 @@ export SINCE_JWT_SECRET=$(openssl rand -hex 32)
 ```
 config examples/todo/since.json: ok
   mode: pull-push
-  auth: issuer https://auth.example.com, scope claim "scope"
+  auth: issuer https://auth.example.com, scope claim "scope", any audience (set auth.audience if this issuer serves other applications)
   journal: retention 72h
   feed: publication since_pub, slot since
   tables (1):
@@ -116,6 +116,7 @@ catalog: ok
 ```
 
 ```
+{"level":"WARN","msg":"auth.audience is not set: tokens this issuer mints for other applications are accepted; ..."}
 {"level":"INFO","msg":"since listening","addr":":8080","mode":"pull-push","tables":1,"journal":"since.db",...}
 {"level":"INFO","msg":"created replication slot","slot":"since","at":"0/2751258"}
 {"level":"INFO","msg":"feed streaming","slot":"since","publication":"since_pub","from":"0/2751258"}

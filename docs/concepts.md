@@ -129,6 +129,30 @@ Deletes travel one way: from the database to devices.
 
 This keeps one rule in place: a local `DELETE` on a device never destroys data on the server.
 
+To stop devices undoing a soft delete, make the column read-only to Since's database role with a column-level grant: grant `UPDATE` on the columns devices may change and leave `deleted_at` out. A push that changes it comes back `rejected` with reason `read-only`, naming the column; the rest of the push still applies. The same protects audit columns such as `updated_by`.
+
+## Who changed what
+
+Since writes to your database as its own role, but every push transaction carries who sent it, for your triggers to record:
+
+| Setting | Value |
+| --- | --- |
+| `current_setting('since.sub', true)` | The token's `sub` |
+| `current_setting('since.device', true)` | The device id (signed `auth.deviceClaim`, else the `Since-Device` header), or empty |
+| `current_setting('since.device_source', true)` | `token`, `header`, or empty |
+
+```sql
+CREATE FUNCTION stamp_editor() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  NEW.updated_by := coalesce(nullif(current_setting('since.sub', true), ''), current_user);
+  RETURN NEW;
+END $$;
+CREATE TRIGGER stamp_editor BEFORE INSERT OR UPDATE ON work_orders
+  FOR EACH ROW EXECUTE FUNCTION stamp_editor();
+```
+
+The settings last for the push's transaction only. Writes from anything else (your web app, `psql`) see them empty or NULL, so the trigger falls back to its own rule. Exclude such columns from sync, or protect them with a column-level grant, so a device cannot write them itself.
+
 ## The journal
 
 The journal is one SQLite file on the server, holding which rows changed and when. It is the only state Since keeps.

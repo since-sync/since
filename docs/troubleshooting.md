@@ -86,7 +86,7 @@ The response's `detail` says why the token was refused:
 | `token audience does not match` | `auth.audience` is set and the token's `aud` does not contain it: usually a token issued for another application. | Request a token for this audience from your issuer, or check the value of `auth.audience`. |
 | `token issuer does not match` | `iss` differs from `auth.issuer`. | They must be equal byte for byte, trailing slash included. |
 | `token has expired` | `exp` is in the past (60 seconds of clock skew are allowed). | Refresh the token before it expires. |
-| `token has no scope claim` / `token scope claim is invalid` (or an empty pull with a valid token) | The claim named by `auth.scopeClaim` is missing or malformed. With the default name `scope`, an OIDC provider's own space-separated `scope` string (`"openid profile"`) can be read in its place. | The claim named by `auth.scopeClaim` is missing, is not an array of `dimension:value` strings, or has two values for one dimension. | Fix the claim in your issuer. |
+| `token has no scope claim` / `token scope claim is invalid`, or an empty pull with a valid token | The claim named by `auth.scopeClaim` is missing, is not an array of `dimension:value` strings, or has two values for one dimension. With the default name `scope`, an OIDC provider's own space-separated `scope` string (`"openid profile"`) can be read in its place. | Fix the claim in your issuer, or set `auth.scopeClaim` to a claim of your own such as `since_scope`. |
 | `token could not be verified` | The server could not check any token. | See the server log. |
 
 Decode the token with any JWT debugger to compare its claims with the config.
@@ -108,41 +108,69 @@ Decode the token with any JWT debugger to compare its claims with the config.
 
 ## Migrating to UUID keys
 
-Since needs a UUID primary key on every synced table, and a child that reaches scope through its parent (`scopeFk`) must reference that UUID key. The integer keys can stay for the code that uses them. For a parent `orders` with a child `order_items`:
+Since needs a UUID primary key on every synced table, and a child that reaches scope through its parent (`scopeFk`) must reference that UUID key. The integer keys can stay, and code that only knows them keeps working. For a parent `orders`, a synced child `order_items`, and an unsynced table `invoices` that also references `orders`:
 
 ```sql
 BEGIN;
--- 1. The parent gets a UUID key; the integer stays unique.
-ALTER TABLE orders ADD COLUMN uid uuid NOT NULL DEFAULT gen_random_uuid();
-ALTER TABLE orders ADD CONSTRAINT orders_id_key UNIQUE (id);
-
--- 2. The child gets its own UUID key, and a UUID column for its parent filled from the integer.
+-- 1. UUID keys beside the integers. The integers stay unique.
+ALTER TABLE orders      ADD COLUMN uid uuid NOT NULL DEFAULT gen_random_uuid();
+ALTER TABLE orders      ADD CONSTRAINT orders_id_key UNIQUE (id);
 ALTER TABLE order_items ADD COLUMN uid uuid NOT NULL DEFAULT gen_random_uuid();
+ALTER TABLE order_items ADD CONSTRAINT order_items_id_key UNIQUE (id);
+
+-- 2. The child's UUID link to its parent, filled from the integer.
 ALTER TABLE order_items ADD COLUMN order_uid uuid;
 UPDATE order_items c SET order_uid = p.uid FROM orders p WHERE p.id = c.order_id;
-ALTER TABLE order_items ALTER COLUMN order_uid SET NOT NULL;
 
--- 3. Swap the keys, and point the child at the parent's UUID.
+-- 3. Drop every foreign key that references the old primary keys, synced
+--    table or not. Postgres ties them to the key's index, so they block step 4.
 ALTER TABLE order_items DROP CONSTRAINT order_items_order_id_fkey;
-ALTER TABLE orders DROP CONSTRAINT orders_pkey;
-ALTER TABLE orders ADD PRIMARY KEY (uid);
+ALTER TABLE invoices    DROP CONSTRAINT invoices_order_id_fkey;
+
+-- 4. Swap the primary keys.
+ALTER TABLE orders      DROP CONSTRAINT orders_pkey;
+ALTER TABLE orders      ADD PRIMARY KEY (uid);
 ALTER TABLE order_items DROP CONSTRAINT order_items_pkey;
 ALTER TABLE order_items ADD PRIMARY KEY (uid);
-ALTER TABLE order_items ADD CONSTRAINT order_items_order_uid_fkey FOREIGN KEY (order_uid) REFERENCES orders (uid);
+
+-- 5. Re-create the foreign keys, keeping their original ON DELETE actions.
+ALTER TABLE order_items ADD CONSTRAINT order_items_order_uid_fkey
+  FOREIGN KEY (order_uid) REFERENCES orders (uid) ON DELETE CASCADE;
+ALTER TABLE invoices ADD CONSTRAINT invoices_order_id_fkey
+  FOREIGN KEY (order_id) REFERENCES orders (id);
 CREATE INDEX order_items_order_uid_idx ON order_items (order_uid);
 
--- 4. Devices send only UUIDs, so the old integer link may be empty on rows they create.
+-- 6. Keep both links filled, whichever one a writer sets: devices send
+--    only the UUID, existing code may send only the integer.
 ALTER TABLE order_items ALTER COLUMN order_id DROP NOT NULL;
+CREATE FUNCTION order_items_link() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.order_uid IS NULL AND NEW.order_id IS NOT NULL THEN
+    SELECT uid INTO NEW.order_uid FROM orders WHERE id = NEW.order_id;
+  ELSIF NEW.order_id IS NULL AND NEW.order_uid IS NOT NULL THEN
+    SELECT id INTO NEW.order_id FROM orders WHERE uid = NEW.order_uid;
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER order_items_link BEFORE INSERT OR UPDATE ON order_items
+  FOR EACH ROW EXECUTE FUNCTION order_items_link();
+ALTER TABLE order_items ALTER COLUMN order_uid SET NOT NULL;
 COMMIT;
 
 -- The integer columns still fill from their sequences when Since inserts:
 GRANT USAGE ON SEQUENCE orders_id_seq, order_items_id_seq TO since;
 ```
 
-Then configure the child with `"scopeFk": { "order_uid": "orders" }`. `check-config` refuses a `scopeFk` whose foreign key references anything but the parent's primary key, because Since resolves scope by that key and the children would silently stop syncing.
+Then configure the child with `"scopeFk": { "order_uid": "orders" }`. To find every foreign key step 3 must cover:
 
-- **Without the sequence grant**, inserts fail with `permission denied for sequence`, reported to the device as `rejected`, reason `constraint`.
-- **Rows created on devices** have `order_uid` but no `order_id`. If existing code still joins on the integer, fill it with a trigger (`NEW.order_id := (SELECT id FROM orders WHERE uid = NEW.order_uid)`), or move that code to the UUID.
+```sql
+SELECT conrelid::regclass AS from_table, conname
+FROM pg_constraint WHERE contype = 'f' AND confrelid = 'orders'::regclass;
+```
+
+- `check-config` refuses a `scopeFk` whose foreign key references anything but the parent's primary key: Since resolves scope by that key, and the children would silently stop syncing.
+- Without the sequence grant, inserts fail with `permission denied for sequence`, reported to the device as `rejected`.
+- Tested end to end: an integer-only insert and a UUID-only insert through the Since role both end with both links filled, the cascade still deletes the children, and `invoices` still protects its orders.
 
 ## Still stuck
 

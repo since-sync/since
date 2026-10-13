@@ -94,6 +94,7 @@ private applyPage(page: PullPage): void {
 ```
 
 - **`upsert`** replaces *server*. Pending edits stay and still show on top.
+- Pages arrive in an order that applies under foreign keys (deletes children first, upserts parents first), so a local schema that enforces them needs no deferral. See [Apply order](reference/api/pull.md#apply-order).
 - **`delete`** removes the row and any pending edit for it. The row is gone on the server, and a push of it would come back `gone` anyway.
 - **`bootstrap: true`** pages are a snapshot. A device can show a progress state until a page arrives with `more: false`.
 
@@ -186,7 +187,7 @@ e.base = e.pending ? e.server : undefined;
 | `reason` | Usual cause in an app |
 | --- | --- |
 | `scope` | The row, or a new row's scope columns, are outside the token. Often a stale token after the user switched team or site. |
-| `read-only` | The table is `writable: false` or the server runs in `pull` mode. The app should not offer editing there. |
+| `read-only` | The table is `writable: false`, the server runs in `pull` mode, or the column is protected by a column-level grant (`detail` names it). The app should not offer editing there. |
 | `constraint` | The database refused the write: a unique, foreign key, check or not-null constraint. `detail` has the database's message. Fix the data and push again. |
 | `excluded` | The app sent a column the server never syncs. |
 | `malformed` | A bug: a key that is not a UUID, an unknown column, a missing field. |
@@ -207,7 +208,7 @@ Most rejections are permanent for the change as sent, but `constraint` can also 
 
 ## Compression
 
-Send `Accept-Encoding: zstd, gzip` if your HTTP stack can decode zstd, and `gzip` otherwise. Most stacks already ask for gzip and decode it for you. A page of ordinary rows shrinks about 9x with zstd and 6x with gzip, which matters on a metered link. See [Compression](reference/api/pull.md#compression).
+Send `Accept-Encoding: zstd, gzip` if your HTTP stack can decode zstd, and `gzip` otherwise. Most stacks already ask for gzip and decode it for you. Measured pages shrank 5x to 9x with zstd and somewhat less with gzip, depending on how much of each row is text rather than UUIDs and hashes. On a metered link that is the difference that matters. See [Compression](reference/api/pull.md#compression).
 
 ## Tokens and device id
 

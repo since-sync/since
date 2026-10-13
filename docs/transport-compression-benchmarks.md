@@ -1,6 +1,6 @@
 # Transport compression: benchmark notes
 
-A measurement pass for a future transport-compression feature. Pull responses are JSON; this compares gzip and zstd on real response payloads pulled from a customer-shaped dataset over the bootstrap and pull API, at several compression levels, for both compression and decompression. Nothing here is wired into the server yet; it is input to a design decision.
+A measurement pass for a future transport-compression feature. Pull responses are JSON; this compares gzip and zstd on real response payloads pulled from a customer-shaped dataset over the bootstrap and pull API, at several compression levels, for both compression and decompression. These measurements chose the design that is now built: pull and push responses are compressed with zstd at its default level when the client's `Accept-Encoding` allows it, gzip otherwise (see [Compression](reference/api/pull.md#compression)).
 
 ## What was measured
 
@@ -55,6 +55,6 @@ gzip only has an argument if a target client cannot decode zstd and needs the HT
 
 ## Open items this raises
 
-- No design yet for *where* compression plugs into the three sync calls (likely `Content-Encoding` negotiated via `Accept-Encoding`, with no protocol change otherwise).
+- Built: `Content-Encoding` negotiated through `Accept-Encoding` on pull and push, with no protocol change otherwise. A later run on a key-heavy dataset (48,014 rows, mostly UUIDs and short values) measured 5.0x for zstd and 4.7x for gzip, so the 9x above is the text-heavy end of the range.
 - The wide-blob-column problem is tracked separately from compression; see the large-column / attachment-style sync discussion.
 - These numbers are from one machine, one run each; they are useful for picking a direction, not for capacity planning.

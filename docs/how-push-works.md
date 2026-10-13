@@ -53,7 +53,7 @@ Each change remembers its position in the request.
 
 ### 3. Open one transaction and lock
 
-On PostgreSQL the whole push is one transaction. The server reads and locks every row the push names, one query per table:
+On PostgreSQL the whole push is one transaction. It starts by setting `since.sub`, `since.device` and `since.device_source` for that transaction only, so triggers can record who made each change ([Who changed what](concepts.md#who-changed-what)). The server reads and locks every row the push names, one query per table:
 
 ```sql
 SELECT ... FROM rcas            WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE;
@@ -88,7 +88,7 @@ SAVEPOINT s2; INSERT INTO rcas            (...) VALUES (...) RETURNING ...; RELE
 
 The database checks `rcas.downtime_id REFERENCES downtime_events` on the second insert and finds the row the first one wrote. `RETURNING` hands back each written row; the server hashes it into the row's new `version` and returns it as `row`.
 
-If the database refuses a write (a unique, foreign key, check or not-null constraint), only that savepoint is rolled back. That change comes back `rejected` with reason `constraint` and the database's message in `detail`; the other changes still stand.
+If the database refuses a write, only that savepoint is rolled back and the other changes still stand. A unique, foreign key, check or not-null violation comes back `rejected` with reason `constraint` and the database's message in `detail`. A column the role has no grant to write comes back `rejected` with reason `read-only`, naming the columns the change wrote.
 
 A second change to a row already written in this push is decided after that write lands, against the row it produced.
 

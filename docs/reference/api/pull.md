@@ -74,7 +74,7 @@ Pull and push responses are compressed when the request allows it, with the stan
 
 A coding with `q=0` is refused. Responses carry `Vary: Accept-Encoding`. `check` is never compressed; it is a few bytes.
 
-Most HTTP clients already send `Accept-Encoding: gzip` and decode it transparently (browsers, OkHttp on Android, URLSession on iOS), so they get gzip without any code. Ask for zstd explicitly where the client can decode it: on ordinary rows it is about 9x smaller than plain JSON, against gzip's 6x. Columns holding base64 blobs barely compress with either; see [transport compression benchmarks](../../transport-compression-benchmarks.md).
+Most HTTP clients already send `Accept-Encoding: gzip` and decode it transparently (browsers, OkHttp on Android, URLSession on iOS), so they get gzip without any code. Ask for zstd explicitly where the client can decode it. How much either saves depends on the rows: measured pages shrank 5x to 9x with zstd and 4.7x to 6x with gzip. Text-heavy rows sit at the high end; rows that are mostly UUIDs and version hashes, which are random, at the low end. Columns holding base64 blobs barely compress at all (about 1.9x); see [transport compression benchmarks](../../transport-compression-benchmarks.md).
 
 ## Bootstrap
 
@@ -90,6 +90,16 @@ The bootstrap reads only the source database, never the journal, so rows that ne
 ## Incremental
 
 The server reads journal entries after the cursor whose scopes the token covers, collapses them to the newest per row, fetches those rows from the source database by key, and returns them. Ten updates to one row are one `upsert`. A row that was changed and then deleted before the fetch is returned as a `delete`.
+
+### Apply order
+
+Every page can be applied in the order it arrives under foreign-key constraints:
+
+- The bootstrap reads parent tables before the tables that reference them (through `scopeFk` or a foreign key the database declares).
+- Within an incremental page, deletes come first, children before parents, then upserts, parents before children.
+- A cascade delete is journaled children first, so even a page boundary cannot deliver a parent's delete before its children's.
+
+A device that enforces foreign keys locally (Room does by default) can apply pages as they come.
 
 Rows are fetched live, so a client may receive a value newer than the journal entry that triggered it. That is intended: the journal says *which* rows, the database says *what* they contain.
 

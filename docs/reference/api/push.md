@@ -135,7 +135,7 @@ A `conflict`:
 | `reason` | When |
 | --- | --- |
 | `scope` | The row, or a new row's scope columns, fall outside the token's scope; or the change would alter a scope column. |
-| `read-only` | Table has `writable: false`, or the server runs in `pull` mode. |
+| `read-only` | Table has `writable: false`, the server runs in `pull` mode, or the change writes a column Since's database role has no grant to write (a column made read-only with a column-level grant; `detail` names the columns). |
 | `constraint` | The database refused the write (unique, foreign key, check, not-null). `detail` carries the database's message with values redacted. |
 | `excluded` | `values` names an excluded column. |
 | `malformed` | Missing or ill-typed field, a key that is not a UUID, or an unknown column. |
