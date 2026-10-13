@@ -31,7 +31,7 @@ The first change edits a row the device pulled. The second is a row the device c
 | Field | Type | Required | Meaning |
 | --- | --- | --- | --- |
 | `cursor` | string | yes | The device's current pull cursor. Lets the server report what the device has not yet received. |
-| `changes` | array | yes | Applied in order, at most 500 per request. A device with more sends several requests in order and does not send request N+1 until it has processed the results of N. Push is capped below pull because a pushed row is a transaction and a pulled row is a read. |
+| `changes` | array | yes | At most 500 per request, in any order: the server writes parents before children (see [Transactions and ordering](#transactions-and-ordering)). A device with more sends several requests in order and does not send request N+1 until it has processed the results of N. Push is capped below pull because a pushed row is a transaction and a pulled row is a read. |
 | `changes[].table` | string | yes | A configured table. |
 | `changes[].key` | object | yes | The primary key column and its UUID. A device mints the key of a row it creates. Any spelling is accepted (capitals, braces, no dashes); the server compares the canonical lowercase form. |
 | `changes[].values` | object | yes | The row's columns as the device has them: the edited columns, or the whole row. Columns that already hold the same value on the server are no-ops, so sending the whole row is fine. Scope columns may be sent but never changed. |
@@ -187,7 +187,9 @@ Every write the server makes re-enters through the change feed and appears in th
 
 ## Transactions and ordering
 
-Changes in one request are decided in the order sent. On PostgreSQL the whole push is one transaction: the rows it touches are read and locked with one query per table (keys in sorted order, so concurrent pushes cannot deadlock), each change is decided against the locked row, and the writes go to the database in a single round trip, each in its own savepoint. A write the database refuses is rolled back alone and reported in its result; the changes before and after it stand. Two changes to the same row in one push are applied one after the other, the second against the row the first produced.
+Changes are decided parents first: a table that references another configured table, through `scopeFk` or a foreign key the database declares, is decided after it. Among changes to the same table, or to tables at the same depth, the order sent is kept. So a device that creates a work order and its checklist offline can push both in one request, in whatever order its outbox holds them: the work order is written first, and the checklist's scope is checked against it inside the same transaction. Results always come back in the order the changes were sent.
+
+On PostgreSQL the whole push is one transaction: the rows it touches are read and locked with one query per table (keys in sorted order, so concurrent pushes cannot deadlock), each change is decided against the locked row, and the writes go to the database in a single round trip, each in its own savepoint. A write the database refuses is rolled back alone and reported in its result; the changes before and after it stand. Two changes to the same row in one push are applied one after the other, the second against the row the first produced.
 
 A device that needs several changes to land together models them as one row, or reconciles from the per-change results. Connectors that cannot batch apply each change in its own transaction, with the same results.
 

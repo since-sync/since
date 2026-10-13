@@ -631,3 +631,55 @@ func TestPushResultCarriesTheRow(t *testing.T) {
 	}
 	checkResultRow(t, h, "employees", uid(260), res)
 }
+
+// A device creates a parent and its child offline and pushes both, in
+// whichever order its outbox holds them. The parent is written first and
+// the child is checked against it inside the same transaction.
+func TestPushParentAndChildInOnePush(t *testing.T) {
+	h := newHarness(t)
+	cfg := testConfig(t, pushCfg)
+	paths := map[string]*engine.Pusher{
+		"batched":    h.pusher,
+		"sequential": engine.NewPusher(cfg, h.reader.tables, sequentialOnly{h.reader}, h.reader, nil),
+	}
+	n := int64(270)
+	for name, p := range paths {
+		parent, child := uid(n), uid(n+1)
+		n += 2
+		t.Cleanup(func() {
+			h.exec(`DELETE FROM training_records WHERE id = $1`, child)
+			h.exec(`DELETE FROM employees WHERE id = $1`, parent)
+		})
+		res := p.Push(h.ctx, h.site7, 0, []engine.PushChange{
+			// Child first, and the parent's key spelled in capitals.
+			{Table: "training_records", Key: map[string]any{"id": child},
+				Values: map[string]any{"employee_id": strings.ToUpper(parent), "course": "Lockout", "score": 90}},
+			{Table: "employees", Key: map[string]any{"id": parent},
+				Values: map[string]any{"tenant_id": 42, "site_id": 7, "first_name": "New"}},
+		})
+		if res[0].Status != engine.Applied || res[1].Status != engine.Applied {
+			t.Fatalf("%s: child then parent = %+v", name, res)
+		}
+		// Results stay in the order sent.
+		if res[0].Table != "training_records" || res[1].Table != "employees" {
+			t.Errorf("%s: results reordered: %s, %s", name, res[0].Table, res[1].Table)
+		}
+		var cnt int
+		h.db.QueryRow(`SELECT count(*) FROM training_records WHERE id = $1 AND employee_id = $2`, child, parent).Scan(&cnt)
+		if cnt != 1 {
+			t.Errorf("%s: child not written", name)
+		}
+	}
+
+	// A child of a new parent in another site is still refused.
+	parent, child := uid(280), uid(281)
+	defer h.exec(`DELETE FROM training_records WHERE id = $1`, child)
+	defer h.exec(`DELETE FROM employees WHERE id = $1`, parent)
+	res := h.pusher.Push(h.ctx, h.site7, 0, []engine.PushChange{
+		{Table: "employees", Key: map[string]any{"id": parent}, Values: map[string]any{"tenant_id": 42, "site_id": 8, "first_name": "Elsewhere"}},
+		{Table: "training_records", Key: map[string]any{"id": child}, Values: map[string]any{"employee_id": parent, "course": "x"}},
+	})
+	if res[0].Status != engine.Rejected || res[1].Status != engine.Rejected || res[1].Reason != engine.ReasonScope {
+		t.Errorf("child of an out-of-scope parent = %+v", res)
+	}
+}

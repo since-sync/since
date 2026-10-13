@@ -115,12 +115,84 @@ type Pusher struct {
 	journal journal.Store
 	// MaxChanges caps one request. Default 500.
 	MaxChanges int
+	// rank orders tables parents first along their foreign keys, so a
+	// push that creates a work order and its checklist works in any order.
+	rank map[string]int
 }
 
 // NewPusher builds a Pusher. tables is the catalog's view, for primary keys
 // and column types.
 func NewPusher(cfg *config.Config, tables map[string]config.TableInfo, w connector.Writer, r connector.Reader, j journal.Store) *Pusher {
-	return &Pusher{cfg: cfg, tables: tables, writer: w, reader: r, journal: j, MaxChanges: 500}
+	return &Pusher{cfg: cfg, tables: tables, writer: w, reader: r, journal: j, MaxChanges: 500, rank: fkRanks(cfg, tables)}
+}
+
+// fkRanks gives every configured table its depth in the foreign-key graph
+// between configured tables: 0 for a table that references none of them,
+// one more than its deepest parent otherwise. Edges come from scopeFk and
+// from the foreign keys the database declares. A cycle (two tables that
+// reference each other) leaves its tables at the depth reached so far,
+// which keeps the order of the request among them.
+func fkRanks(cfg *config.Config, tables map[string]config.TableInfo) map[string]int {
+	parents := map[string]map[string]bool{}
+	add := func(child, parent string) {
+		if child == parent {
+			return
+		}
+		if _, ok := cfg.Tables[parent]; !ok {
+			return
+		}
+		if parents[child] == nil {
+			parents[child] = map[string]bool{}
+		}
+		parents[child][parent] = true
+	}
+	for name, t := range cfg.Tables {
+		if _, parent, ok := t.Fk(); ok {
+			add(name, parent)
+		}
+		for _, fk := range tables[name].ForeignKeys {
+			add(name, fk.TargetTable)
+		}
+	}
+	rank := map[string]int{}
+	visiting := map[string]bool{}
+	var depth func(string) int
+	depth = func(t string) int {
+		if r, ok := rank[t]; ok {
+			return r
+		}
+		if visiting[t] {
+			return 0
+		}
+		visiting[t] = true
+		d := 0
+		for parent := range parents[t] {
+			if pd := depth(parent) + 1; pd > d {
+				d = pd
+			}
+		}
+		visiting[t] = false
+		rank[t] = d
+		return d
+	}
+	for name := range cfg.Tables {
+		depth(name)
+	}
+	return rank
+}
+
+// order returns the indexes of changes in the order they are decided:
+// parent tables before the tables that reference them, and the request's
+// own order among changes to the same table or tables of equal depth.
+func (p *Pusher) order(changes []PushChange) []int {
+	idx := make([]int, len(changes))
+	for i := range idx {
+		idx[i] = i
+	}
+	sort.SliceStable(idx, func(a, b int) bool {
+		return p.rank[changes[idx[a]].Table] < p.rank[changes[idx[b]].Table]
+	})
+	return idx
 }
 
 // Push applies the changes in order and returns one Result per change.
@@ -130,14 +202,15 @@ func (p *Pusher) Push(ctx context.Context, set scope.Set, cursor uint64, changes
 	if bw, ok := p.writer.(connector.BatchWriter); ok {
 		return p.pushBatch(ctx, bw, set, cursor, changes)
 	}
-	out := make([]Result, 0, len(changes))
-	for i, c := range changes {
+	out := make([]Result, len(changes))
+	for _, i := range p.order(changes) {
+		c := changes[i]
 		if i >= p.MaxChanges {
-			out = append(out, Result{Table: c.Table, Key: c.Key, Status: Rejected, Reason: ReasonTooMany,
-				Detail: fmt.Sprintf("over the limit of %d changes per request", p.MaxChanges)})
+			out[i] = Result{Table: c.Table, Key: c.Key, Status: Rejected, Reason: ReasonTooMany,
+				Detail: fmt.Sprintf("over the limit of %d changes per request", p.MaxChanges)}
 			continue
 		}
-		out = append(out, p.one(ctx, set, cursor, c))
+		out[i] = p.one(ctx, set, cursor, c)
 	}
 	return out
 }
@@ -167,6 +240,11 @@ func (p *Pusher) pushBatch(ctx context.Context, bw connector.BatchWriter, set sc
 	if len(todo) == 0 {
 		return out
 	}
+	// Parents first, so a child is decided after a parent it references
+	// in the same push.
+	sort.SliceStable(todo, func(a, b int) bool {
+		return p.rank[todo[a].c.Table] < p.rank[todo[b].c.Table]
+	})
 	unavailable := func(err error) []Result {
 		for _, pr := range todo {
 			out[pr.idx] = reject(pr.res, ReasonConstraint, "database unavailable: "+err.Error())
@@ -228,15 +306,26 @@ func (p *Pusher) pushBatch(ctx context.Context, bw connector.BatchWriter, set sc
 		writes, pending, dirty = nil, nil, map[string]bool{}
 		return nil
 	}
+	// A parent written earlier in this push is not committed yet, so it is
+	// invisible outside this transaction: a child's scope is read from it
+	// here instead.
+	local := func(table, key string) (connector.Row, bool) {
+		r, ok := rows[table][key]
+		return r, ok
+	}
 	for _, pr := range todo {
 		id := pr.c.Table + "\x00" + pr.key
-		if dirty[id] {
+		parentID := ""
+		if parent, key, ok := p.parentKey(pr); ok {
+			parentID = parent + "\x00" + key
+		}
+		if dirty[id] || dirty[parentID] {
 			if err := flush(); err != nil {
 				return unavailable(err)
 			}
 		}
 		current, exists := rows[pr.c.Table][pr.key]
-		res, w := p.decide(ctx, set, pr, current, exists)
+		res, w := p.decide(ctx, set, pr, current, exists, local)
 		if w == nil {
 			out[pr.idx] = res
 			continue
@@ -351,7 +440,7 @@ func (p *Pusher) one(ctx context.Context, set scope.Set, cursor uint64, c PushCh
 	if err != nil {
 		return reject(pr.res, ReasonConstraint, err.Error())
 	}
-	res, w := p.decide(ctx, set, pr, current, exists)
+	res, w := p.decide(ctx, set, pr, current, exists, nil)
 	if w == nil {
 		return res
 	}
@@ -374,7 +463,10 @@ func (p *Pusher) one(ctx context.Context, set scope.Set, cursor uint64, c PushCh
 // decide makes every choice for one change from the row as it stands,
 // and returns either the final result or the write to perform with the
 // result it will have once written (its Version filled in then).
-func (p *Pusher) decide(ctx context.Context, set scope.Set, pr prepared, current connector.Row, exists bool) (Result, *connector.Write) {
+//
+// local, when set, finds rows this push has already read or written, so a
+// new child can be checked against a parent created earlier in the push.
+func (p *Pusher) decide(ctx context.Context, set scope.Set, pr prepared, current connector.Row, exists bool, local func(table, key string) (connector.Row, bool)) (Result, *connector.Write) {
 	t, c, key, values, res := pr.t, pr.c, pr.key, pr.values, pr.res
 	info := p.tables[c.Table]
 	pk := info.PrimaryKey[0]
@@ -395,7 +487,7 @@ func (p *Pusher) decide(ctx context.Context, set scope.Set, pr prepared, current
 			res.Status = Gone
 			return res, nil
 		}
-		if err := p.insertScope(t, set, values); err != nil {
+		if err := p.insertScope(t, set, values, local); err != nil {
 			return reject(res, ReasonScope, err.Error()), nil
 		}
 		row := make(map[string]any, len(values)+1)
@@ -618,17 +710,31 @@ func parseTime(s string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-func (p *Pusher) insertScope(t config.Table, set scope.Set, values map[string]any) error {
+func (p *Pusher) insertScope(t config.Table, set scope.Set, values map[string]any, local func(table, key string) (connector.Row, bool)) error {
 	if fkCol, parent, isFk := t.Fk(); isFk {
 		v, ok := values[fkCol]
 		if !ok || v == nil {
 			return fmt.Errorf("%q is required: it carries the row's scope", fkCol)
 		}
-		ps, found, err := p.reader.ParentScope(parent, asString(v))
+		key, err := keyString(p.tables[parent], map[string]any{p.tables[parent].PrimaryKey[0]: v})
 		if err != nil {
-			return err
+			return fmt.Errorf("%s: %w", fkCol, err)
 		}
-		if !found || !scope.Matches(p.cfg.Tables[parent], set, scope.Row(ps)) {
+		var ps scope.Row
+		found := false
+		if local != nil {
+			if row, ok := local(parent, key); ok {
+				ps, found = scope.RowFrom(p.cfg.Tables[parent], map[string]any(row.Values)), true
+			}
+		}
+		if !found {
+			m, ok, err := p.reader.ParentScope(parent, key)
+			if err != nil {
+				return err
+			}
+			ps, found = scope.Row(m), ok
+		}
+		if !found || !scope.Matches(p.cfg.Tables[parent], set, ps) {
 			return fmt.Errorf("%s=%v is outside the token's scope", fkCol, v)
 		}
 		return nil
@@ -644,6 +750,24 @@ func (p *Pusher) insertScope(t config.Table, set scope.Set, values map[string]an
 		}
 	}
 	return nil
+}
+
+// parentKey returns the parent table and canonical key a scopeFk change
+// references, when it names one.
+func (p *Pusher) parentKey(pr prepared) (string, string, bool) {
+	fkCol, parent, isFk := pr.t.Fk()
+	if !isFk {
+		return "", "", false
+	}
+	v, ok := pr.values[fkCol]
+	if !ok || v == nil || len(p.tables[parent].PrimaryKey) == 0 {
+		return "", "", false
+	}
+	key, err := keyString(p.tables[parent], map[string]any{p.tables[parent].PrimaryKey[0]: v})
+	if err != nil {
+		return "", "", false
+	}
+	return parent, key, true
 }
 
 func (p *Pusher) rowInScope(t config.Table, set scope.Set, row connector.Row) (bool, error) {
