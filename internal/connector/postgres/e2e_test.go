@@ -986,7 +986,7 @@ func (r *Reader) pushWithoutActor(t *testing.T, ctx context.Context, id string) 
 	t.Helper()
 	set, _ := scope.Parse([]string{"tenant_id:42", "site_id:7"})
 	p := engine.NewPusher(r.cfg, r.tables, r, r, nil)
-	return string(p.Push(ctx, set, 0, []engine.PushChange{{Table: "aud_items", Key: map[string]any{"id": id},
+	return string(mustPush(t, p, ctx, set, 0, []engine.PushChange{{Table: "aud_items", Key: map[string]any{"id": id},
 		Values: map[string]any{"tenant_id": 42, "site_id": 7, "note": "internal"}}})[0].Status)
 }
 
@@ -1126,9 +1126,16 @@ func TestE2EDeletedRowStaysDeletedAfterRetention(t *testing.T) {
 	if code, body := e.do("POST", "/sync/push", tok, create); code != 200 {
 		t.Fatalf("push: %d %v", code, body)
 	}
-	head, _ := e.store.Head(context.Background())
 	e.reader.db.Exec(`DELETE FROM employees WHERE id = u(440)`)
-	e.waitHead(head, 1)
+	for i := 0; ; i++ {
+		if gone, _ := e.store.WasDeleted(context.Background(), "employees", uid(440)); gone {
+			break
+		}
+		if i == 300 {
+			t.Fatal("the delete was never journaled")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 
 	// Every entry past retention.
 	e.store.Append(context.Background(), []journal.Entry{{Table: "other", Key: "x", Op: journal.Insert, Scopes: []string{"tenant_id:1"}}}, journal.Position{})
@@ -1143,5 +1150,51 @@ func TestE2EDeletedRowStaysDeletedAfterRetention(t *testing.T) {
 	e.reader.db.QueryRow(`SELECT count(*) FROM employees WHERE id = u(440)`).Scan(&n)
 	if n != 0 {
 		t.Error("the deleted row came back")
+	}
+}
+
+// TestE2EPullNeverSendsRowsOutOfScope pages, one change at a time, through
+// edits made while a row still belonged to site 7 and then its move to site
+// 8. The journal entries are site 7's, but the rows are site 8's by the time
+// they are fetched: site 7 must get deletes, never the rows.
+func TestE2EPullNeverSendsRowsOutOfScope(t *testing.T) {
+	e := newE2E(t)
+	db := e.reader.db
+	emp, tr := uid(460), uid(461)
+	t.Cleanup(func() {
+		db.Exec(`DELETE FROM training_records WHERE employee_id = $1`, emp)
+		db.Exec(`DELETE FROM employees WHERE id = $1`, emp)
+	})
+	h0, _ := e.store.Head(context.Background())
+	db.Exec(`INSERT INTO employees (id, tenant_id, site_id, first_name) VALUES (u(460), 42, 7, 'Leaky')`)
+	db.Exec(`INSERT INTO training_records (id, employee_id, course) VALUES (u(461), u(460), 'Lockout')`)
+	e.waitHead(h0, 2)
+	site7 := e.token("tenant_id:42", "site_id:7")
+	cursor := e.steady(site7)
+
+	h1, _ := e.store.Head(context.Background())
+	db.Exec(`UPDATE employees SET notes = 'seen at 7' WHERE id = u(460)`)
+	db.Exec(`UPDATE training_records SET course = 'Lockout 2' WHERE id = u(461)`)
+	db.Exec(`UPDATE employees SET site_id = 8, notes = 'site 8 private' WHERE id = u(460)`)
+	e.waitHead(h1, 6) // two edits, then a delete and an upsert each for the move
+
+	last := map[string]string{}
+	for i := 0; i < 20; i++ {
+		_, page := e.do("GET", "/sync/pull?limit=1&cursor="+cursor, site7, nil)
+		for _, c := range page["changes"].([]any) {
+			ch := c.(map[string]any)
+			id := ch["key"].(map[string]any)["id"].(string)
+			if (id == emp || id == tr) && ch["op"] == "upsert" {
+				t.Errorf("site 7 received %s as it stands at site 8: %v", ch["table"], ch["row"])
+			}
+			last[id] = ch["op"].(string)
+		}
+		cursor = page["cursor"].(string)
+		if page["more"] != true {
+			break
+		}
+	}
+	if last[emp] != "delete" || last[tr] != "delete" {
+		t.Errorf("site 7 ends with employee %q, training record %q; want delete for both", last[emp], last[tr])
 	}
 }

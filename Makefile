@@ -2,8 +2,11 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 
 .PHONY: build test vet lint clean
 
+# cgo: the SQLite journal driver is C. The binary links the C library of the
+# build machine, so build on (or for) the system it will run on.
 build:
-	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o since ./cmd/since
+	CGO_ENABLED=1 go build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o since ./cmd/since
+	SINCE_JWT_SECRET=smoke-test-secret-smoke-test-secret ./since check-config --offline --config examples/todo/since.json >/dev/null
 
 test:
 	go test ./...

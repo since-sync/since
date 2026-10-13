@@ -317,6 +317,10 @@ func checkConfig(args []string) {
 	if !ok {
 		os.Exit(1)
 	}
+	if err := journalDriverCheck(); err != nil {
+		fmt.Fprintf(os.Stderr, "journal: %v\n", err)
+		os.Exit(1)
+	}
 
 	// The catalog check runs before the summary is printed: it drops the
 	// inherited defaults a table has no column for, so the summary shows
@@ -497,4 +501,18 @@ func describeAudience(aud string) string {
 		return "any audience (set auth.audience if this issuer serves other applications)"
 	}
 	return fmt.Sprintf("audience %q", aud)
+}
+
+// journalDriverCheck opens a journal in memory, so a binary that cannot
+// open one (built without cgo, which the SQLite driver needs) is caught by
+// check-config instead of at the first serve.
+func journalDriverCheck() error {
+	s, err := journal.OpenSQLite(":memory:")
+	if err != nil {
+		if strings.Contains(err.Error(), "CGO_ENABLED=0") {
+			return errors.New("this binary was built without cgo, which the SQLite journal needs; rebuild with CGO_ENABLED=1 (make build does)")
+		}
+		return err
+	}
+	return s.Close()
 }

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -79,7 +80,7 @@ func (h *harness) row(table, key string) (map[string]any, string) {
 
 func (h *harness) push(set scope.Set, c engine.PushChange) engine.Result {
 	h.t.Helper()
-	return h.pusher.Push(h.ctx, set, 0, []engine.PushChange{c})[0]
+	return mustPush(h.t, h.pusher, h.ctx, set, 0, []engine.PushChange{c})[0]
 }
 
 func str(p string) *string { return &p }
@@ -352,7 +353,7 @@ func TestPushEditToMissingRowIsGoneWithoutJournal(t *testing.T) {
 	cfg := testConfig(t, pushCfg)
 	p := engine.NewPusher(cfg, h.reader.tables, h.reader, h.reader, store)
 
-	res := p.Push(h.ctx, h.site7, 0, []engine.PushChange{{Table: "employees", Key: map[string]any{"id": uid(214)}, Base: str("h:pulled-long-ago"),
+	res := mustPush(t, p, h.ctx, h.site7, 0, []engine.PushChange{{Table: "employees", Key: map[string]any{"id": uid(214)}, Base: str("h:pulled-long-ago"),
 		Values: map[string]any{"tenant_id": 42, "site_id": 7, "first_name": "Ghost"}}})[0]
 	if res.Status != engine.Gone {
 		t.Fatalf("an edit to a missing row with an empty journal = %+v", res)
@@ -388,7 +389,7 @@ func TestPushRowDeletedOnServerIsGone(t *testing.T) {
 	}
 	// A device that edited its copy offline pushes. The edit does not
 	// bring the row back.
-	res := p.Push(h.ctx, h.site7, 0, []engine.PushChange{{Table: "employees", Key: map[string]any{"id": uid(212)}, Base: str("h:old"),
+	res := mustPush(t, p, h.ctx, h.site7, 0, []engine.PushChange{{Table: "employees", Key: map[string]any{"id": uid(212)}, Base: str("h:old"),
 		Values: map[string]any{"tenant_id": 42, "site_id": 7, "first_name": "Ghost"}, Prev: map[string]any{"first_name": "G"}}})[0]
 	if res.Status != engine.Gone {
 		t.Fatalf("an edit to a row deleted on the server = %+v", res)
@@ -401,7 +402,7 @@ func TestPushRowDeletedOnServerIsGone(t *testing.T) {
 
 	// A key the journal never saw deleted is a new row.
 	defer h.exec(`DELETE FROM employees WHERE id = u(213)`)
-	res = p.Push(h.ctx, h.site7, 0, []engine.PushChange{{Table: "employees", Key: map[string]any{"id": uid(213)},
+	res = mustPush(t, p, h.ctx, h.site7, 0, []engine.PushChange{{Table: "employees", Key: map[string]any{"id": uid(213)},
 		Values: map[string]any{"tenant_id": 42, "site_id": 7, "first_name": "New"}}})[0]
 	if res.Status != engine.Applied {
 		t.Fatalf("a new row = %+v", res)
@@ -487,7 +488,7 @@ func TestPushBatchIsolatesAFailedWrite(t *testing.T) {
 	_, b221 := h.row("training_records", uid(221))
 
 	// Three changes; the middle one breaks the score_range check.
-	res := h.pusher.Push(h.ctx, h.site7, 0, []engine.PushChange{
+	res := mustPush(t, h.pusher, h.ctx, h.site7, 0, []engine.PushChange{
 		{Table: "training_records", Key: map[string]any{"id": uid(220)}, Base: str(b220), Values: map[string]any{"score": 50}},
 		{Table: "training_records", Key: map[string]any{"id": uid(221)}, Base: str(b221), Values: map[string]any{"score": 500}},
 		{Table: "training_records", Key: map[string]any{"id": uid(222)}, Values: map[string]any{"employee_id": uid(1), "course": "new", "score": 70}},
@@ -519,7 +520,7 @@ func TestPushBatchSameRowTwice(t *testing.T) {
 	h := newHarness(t)
 	defer h.exec(`DELETE FROM employees WHERE id = u(230)`)
 	// Created and edited offline, both sent in one push.
-	res := h.pusher.Push(h.ctx, h.site7, 0, []engine.PushChange{
+	res := mustPush(t, h.pusher, h.ctx, h.site7, 0, []engine.PushChange{
 		{Table: "employees", Key: map[string]any{"id": uid(230)}, Values: map[string]any{"tenant_id": 42, "site_id": 7, "first_name": "Twice", "title": "Tech"}},
 		{Table: "employees", Key: map[string]any{"id": uid(230)}, Values: map[string]any{"title": "Lead"}},
 	})
@@ -533,7 +534,7 @@ func TestPushBatchSameRowTwice(t *testing.T) {
 		t.Errorf("second change without base = %+v", res[1])
 	}
 	base := res[0].Version
-	res = h.pusher.Push(h.ctx, h.site7, 0, []engine.PushChange{
+	res = mustPush(t, h.pusher, h.ctx, h.site7, 0, []engine.PushChange{
 		{Table: "employees", Key: map[string]any{"id": uid(230)}, Base: &base, Values: map[string]any{"title": "Lead"}},
 		{Table: "employees", Key: map[string]any{"id": uid(230)}, Base: &base, Values: map[string]any{"title": "Lead"}},
 	})
@@ -588,7 +589,7 @@ func TestPushSequentialPathStillWorks(t *testing.T) {
 	h.exec(`INSERT INTO employees (id, tenant_id, site_id, first_name, title) VALUES (u(250), 42, 7, 'S', 'Tech') ON CONFLICT (id) DO UPDATE SET title='Tech'`)
 	defer h.exec(`DELETE FROM employees WHERE id IN (u(250), u(251))`)
 	_, base := h.row("employees", uid(250))
-	res := p.Push(h.ctx, h.site7, 0, []engine.PushChange{
+	res := mustPush(t, p, h.ctx, h.site7, 0, []engine.PushChange{
 		{Table: "employees", Key: map[string]any{"id": uid(250)}, Base: str(base), Values: map[string]any{"title": "Lead"}},
 		{Table: "employees", Key: map[string]any{"id": uid(251)}, Values: map[string]any{"tenant_id": 42, "site_id": 7, "first_name": "New"}},
 	})
@@ -675,7 +676,7 @@ func TestPushParentAndChildInOnePush(t *testing.T) {
 			h.exec(`DELETE FROM training_records WHERE id = $1`, child)
 			h.exec(`DELETE FROM employees WHERE id = $1`, parent)
 		})
-		res := p.Push(h.ctx, h.site7, 0, []engine.PushChange{
+		res := mustPush(t, p, h.ctx, h.site7, 0, []engine.PushChange{
 			// Child first, and the parent's key spelled in capitals.
 			{Table: "training_records", Key: map[string]any{"id": child},
 				Values: map[string]any{"employee_id": strings.ToUpper(parent), "course": "Lockout", "score": 90}},
@@ -700,7 +701,7 @@ func TestPushParentAndChildInOnePush(t *testing.T) {
 	parent, child := uid(280), uid(281)
 	defer h.exec(`DELETE FROM training_records WHERE id = $1`, child)
 	defer h.exec(`DELETE FROM employees WHERE id = $1`, parent)
-	res := h.pusher.Push(h.ctx, h.site7, 0, []engine.PushChange{
+	res := mustPush(t, h.pusher, h.ctx, h.site7, 0, []engine.PushChange{
 		{Table: "employees", Key: map[string]any{"id": parent}, Values: map[string]any{"tenant_id": 42, "site_id": 8, "first_name": "Elsewhere"}},
 		{Table: "training_records", Key: map[string]any{"id": child}, Values: map[string]any{"employee_id": parent, "course": "x"}},
 	})
@@ -746,7 +747,7 @@ func TestPushOrdersByDeclaredForeignKey(t *testing.T) {
 	} {
 		su.Exec(`DELETE FROM public.rcas`)
 		su.Exec(`DELETE FROM public.downtime_events`)
-		res := p.Push(h.ctx, h.site7, 0, []engine.PushChange{
+		res := mustPush(t, p, h.ctx, h.site7, 0, []engine.PushChange{
 			{Table: "rcas", Key: map[string]any{"id": rca},
 				Values: map[string]any{"tenant_id": 42, "site_id": 7, "downtime_id": down, "finding": "bearing failure"}},
 			{Table: "downtime_events", Key: map[string]any{"id": down},
@@ -763,7 +764,7 @@ func TestPushOrdersByDeclaredForeignKey(t *testing.T) {
 	p := engine.NewPusher(cfg, cat.tables, r, r, nil)
 	su.Exec(`INSERT INTO public.downtime_events VALUES (u(292), 42, 8, 'other site')`)
 	for _, parent := range []string{uid(292), uid(293)} {
-		res := p.Push(h.ctx, h.site7, 0, []engine.PushChange{{Table: "rcas", Key: map[string]any{"id": uid(294)},
+		res := mustPush(t, p, h.ctx, h.site7, 0, []engine.PushChange{{Table: "rcas", Key: map[string]any{"id": uid(294)},
 			Values: map[string]any{"tenant_id": 42, "site_id": 7, "downtime_id": parent, "finding": "x"}}})
 		if res[0].Status != engine.Rejected || res[0].Reason != engine.ReasonScope || !strings.Contains(res[0].Detail, "no such downtime_events row in the token's scope") {
 			t.Errorf("RCA pointing at %s = %+v", parent, res[0])
@@ -774,9 +775,48 @@ func TestPushOrdersByDeclaredForeignKey(t *testing.T) {
 		rows, _ := r.Fetch(h.ctx, "rcas", []string{rca})
 		return rows[0].Values, rows[0].Version
 	}()
-	res := p.Push(h.ctx, h.site7, 0, []engine.PushChange{{Table: "rcas", Key: map[string]any{"id": rca}, Base: &base,
+	res := mustPush(t, p, h.ctx, h.site7, 0, []engine.PushChange{{Table: "rcas", Key: map[string]any{"id": rca}, Base: &base,
 		Values: map[string]any{"downtime_id": uid(292)}}})
 	if res[0].Status != engine.Rejected || res[0].Reason != engine.ReasonScope {
 		t.Errorf("RCA edited to point at another site = %+v", res[0])
+	}
+}
+
+// mustPush pushes and fails the test if the request as a whole fails.
+func mustPush(t testing.TB, p *engine.Pusher, ctx context.Context, set scope.Set, cursor uint64, changes []engine.PushChange) []engine.Result {
+	t.Helper()
+	res, err := p.Push(ctx, set, cursor, changes)
+	if err != nil {
+		t.Fatalf("push failed as a whole: %v", err)
+	}
+	return res
+}
+
+// TestPushDatabaseOutageFailsTheRequest: a database that cannot be reached
+// is never reported as a per-change rejection, which a device treats as
+// final and drops. The request fails as a whole and is sent again.
+func TestPushDatabaseOutageFailsTheRequest(t *testing.T) {
+	dbc := testDB(t)
+	cfg := testConfig(t, pushCfg)
+	cat, err := Open(context.Background(), dbc, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := NewReader(cat, cfg)
+	site7, _ := scope.Parse([]string{"tenant_id:42", "site_id:7"})
+	// The database goes away: pooled connections close and new ones
+	// cannot be made.
+	cat.Close()
+	cat.dsn = "postgres://since_rw@127.0.0.1:1/app?sslmode=disable&connect_timeout=2"
+	change := []engine.PushChange{{Table: "employees", Key: map[string]any{"id": uid(470)},
+		Values: map[string]any{"tenant_id": 42, "site_id": 7, "first_name": "Offline"}}}
+	for name, p := range map[string]*engine.Pusher{
+		"batched":    engine.NewPusher(cfg, cat.tables, r, r, nil),
+		"sequential": engine.NewPusher(cfg, cat.tables, sequentialOnly{r}, r, nil),
+	} {
+		res, err := p.Push(context.Background(), site7, 0, change)
+		if !errors.Is(err, engine.ErrUnavailable) || res != nil {
+			t.Errorf("%s: results %+v, err %v; want no results and ErrUnavailable", name, res, err)
+		}
 	}
 }

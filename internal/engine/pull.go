@@ -229,14 +229,25 @@ func (p *Puller) incremental(ctx context.Context, set scope.Set, epoch string, s
 		}
 		fetched[table] = m
 	}
+	visible, err := p.visible(ctx, set, fetched)
+	if err != nil {
+		return nil, err
+	}
 	for _, c := range changes {
 		if c.Op == journal.Delete {
 			res.Changes = append(res.Changes, Change{Table: c.Table, Key: p.keyMap(c.Table, c.Key), Op: "delete"})
 			continue
 		}
 		row, ok := fetched[c.Table][c.Key]
+		if ok && !visible[c.Table+"\x00"+c.Key] {
+			// The journal entry was in scope, but the row has since moved
+			// out of it (its own scope, or its parent's), and the entry
+			// saying so may be on a later page or not journaled yet. Never
+			// send a row the token cannot see now; the device drops it.
+			ok = false
+		}
 		if !ok {
-			// Changed, then deleted before we fetched it.
+			// Changed, then deleted or moved away before we fetched it.
 			res.Changes = append(res.Changes, Change{Table: c.Table, Key: p.keyMap(c.Table, c.Key), Op: "delete"})
 			continue
 		}
@@ -249,6 +260,49 @@ func (p *Puller) incremental(ctx context.Context, set scope.Set, epoch string, s
 		return config.ApplyBefore(ca.Op == "delete", p.rank[ca.Table], cb.Op == "delete", p.rank[cb.Table])
 	})
 	return res, nil
+}
+
+// visible checks each fetched row against the token's scope as the row
+// stands now, through its parent for a scopeFk table. Parents are read in
+// one query per parent table.
+func (p *Puller) visible(ctx context.Context, set scope.Set, fetched map[string]map[string]connector.Row) (map[string]bool, error) {
+	out := map[string]bool{}
+	parentKeys := map[string][]string{}
+	for table, rows := range fetched {
+		t := p.cfg.Tables[table]
+		fkCol, parent, isFk := t.Fk()
+		for key, r := range rows {
+			if !isFk {
+				out[table+"\x00"+key] = scope.Matches(t, set, scope.RowFrom(t, map[string]any(r.Values)))
+				continue
+			}
+			if v, ok := scope.Value(map[string]any(r.Values), fkCol); ok {
+				parentKeys[parent] = append(parentKeys[parent], v)
+			}
+		}
+	}
+	parentOK := map[string]bool{}
+	for parent, keys := range parentKeys {
+		rows, err := p.reader.Fetch(ctx, parent, keys)
+		if err != nil {
+			return nil, err
+		}
+		pt := p.cfg.Tables[parent]
+		for _, r := range rows {
+			parentOK[parent+"\x00"+r.Key] = scope.Matches(pt, set, scope.RowFrom(pt, map[string]any(r.Values)))
+		}
+	}
+	for table, rows := range fetched {
+		fkCol, parent, isFk := p.cfg.Tables[table].Fk()
+		if !isFk {
+			continue
+		}
+		for key, r := range rows {
+			v, ok := scope.Value(map[string]any(r.Values), fkCol)
+			out[table+"\x00"+key] = ok && parentOK[parent+"\x00"+v]
+		}
+	}
+	return out, nil
 }
 
 func (p *Puller) change(r connector.Row) Change {

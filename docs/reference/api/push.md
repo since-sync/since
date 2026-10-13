@@ -215,7 +215,7 @@ A device that needs several changes to land together models them as one row, or 
 | `409` | `cursor` is older than the journal's retention window, or from another journal epoch. The device bootstraps before pushing; see [pull.md](pull.md). |
 | `413` | Body over 4 MB, after decompression. |
 | `415` | `Content-Encoding` other than `zstd`, `gzip` or none. |
-| `503` | Source database unreachable. Safe to retry. |
+| `503` | The source database is unreachable, or failed for a reason unrelated to the changes (a dropped connection, a deadlock, a commit whose outcome is unknown). No result is returned and none is final: send the same request again after `Retry-After`. Changes that did land come back `applied` with nothing written. |
 
 Rate limiting belongs to the load balancer or gateway in front of Since.
 

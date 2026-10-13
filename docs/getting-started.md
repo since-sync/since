@@ -15,8 +15,10 @@ The files used here are in [`examples/todo`](../examples/todo).
 ```sh
 git clone https://github.com/since-sync/since
 cd since
-go build -o since ./cmd/since
+make build
 ```
+
+The build needs Go 1.24 or later and a C compiler (`gcc` or `clang`): the journal's SQLite driver uses cgo, so `CGO_ENABLED=0` produces a binary that cannot open its journal. `check-config` says so if that happens.
 
 ## 2. Prepare the database
 

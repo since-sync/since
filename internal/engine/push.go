@@ -141,10 +141,35 @@ func (p *Pusher) order(changes []PushChange) []int {
 	return idx
 }
 
+// ErrUnavailable is a push the source database could not take: a lost
+// connection, a failed lock, a commit that may or may not have landed. It
+// is never a per-change result, because a device treats those as final;
+// the whole request fails and the device sends it again, which is safe.
+var ErrUnavailable = errors.New("source database unavailable")
+
+type unavailableError struct{ err error }
+
+func (e unavailableError) Error() string        { return "source database unavailable: " + e.err.Error() }
+func (e unavailableError) Is(target error) bool { return target == ErrUnavailable }
+func (e unavailableError) Unwrap() error        { return e.err }
+
+func unavailable(err error) error {
+	if err == nil || errors.Is(err, ErrUnavailable) {
+		return err
+	}
+	return unavailableError{err}
+}
+
 // Push applies the changes in order and returns one Result per change.
 // cursor is the client's pull cursor. A connector that can batch gets the
 // whole push in one transaction; otherwise each change has its own.
-func (p *Pusher) Push(ctx context.Context, set scope.Set, cursor uint64, changes []PushChange) []Result {
+//
+// An error means the request as a whole could not be processed (see
+// ErrUnavailable). With a batching connector nothing was written, or the
+// commit's outcome is unknown; without one, changes before the failure
+// were committed. Either way the device sends the same request again and
+// gets the results it would have had.
+func (p *Pusher) Push(ctx context.Context, set scope.Set, cursor uint64, changes []PushChange) ([]Result, error) {
 	if bw, ok := p.writer.(connector.BatchWriter); ok {
 		return p.pushBatch(ctx, bw, set, cursor, changes)
 	}
@@ -156,9 +181,13 @@ func (p *Pusher) Push(ctx context.Context, set scope.Set, cursor uint64, changes
 				Detail: fmt.Sprintf("over the limit of %d changes per request", p.MaxChanges)}
 			continue
 		}
-		out[i] = p.one(ctx, set, cursor, c)
+		r, err := p.one(ctx, set, cursor, c)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = r
 	}
-	return out
+	return out, nil
 }
 
 // pushBatch applies a push in one transaction: every change is checked,
@@ -166,7 +195,7 @@ func (p *Pusher) Push(ctx context.Context, set scope.Set, cursor uint64, changes
 // change is decided in memory in order, and the writes go to the database
 // together. A change to a row an earlier change in the same push already
 // wrote is decided after that write lands, against the row it produced.
-func (p *Pusher) pushBatch(ctx context.Context, bw connector.BatchWriter, set scope.Set, cursor uint64, changes []PushChange) []Result {
+func (p *Pusher) pushBatch(ctx context.Context, bw connector.BatchWriter, set scope.Set, cursor uint64, changes []PushChange) ([]Result, error) {
 	out := make([]Result, len(changes))
 	var todo []prepared
 	for i, c := range changes {
@@ -184,23 +213,16 @@ func (p *Pusher) pushBatch(ctx context.Context, bw connector.BatchWriter, set sc
 		todo = append(todo, pr)
 	}
 	if len(todo) == 0 {
-		return out
+		return out, nil
 	}
 	// Parents first, so a child is decided after a parent it references
 	// in the same push.
 	sort.SliceStable(todo, func(a, b int) bool {
 		return p.rank[todo[a].c.Table] < p.rank[todo[b].c.Table]
 	})
-	unavailable := func(err error) []Result {
-		for _, pr := range todo {
-			out[pr.idx] = reject(pr.res, ReasonConstraint, "database unavailable: "+err.Error())
-		}
-		return out
-	}
-
 	b, err := bw.BeginBatch(ctx)
 	if err != nil {
-		return unavailable(err)
+		return nil, unavailable(err)
 	}
 	defer b.Rollback(ctx)
 
@@ -217,7 +239,7 @@ func (p *Pusher) pushBatch(ctx context.Context, bw connector.BatchWriter, set sc
 	for _, table := range sortedTableNames(keys) {
 		got, err := b.Lock(ctx, table, keys[table])
 		if err != nil {
-			return unavailable(err)
+			return nil, unavailable(err)
 		}
 		rows[table] = got
 	}
@@ -242,7 +264,11 @@ func (p *Pusher) pushBatch(ctx context.Context, bw connector.BatchWriter, set sc
 		for i, q := range pending {
 			r := results[i]
 			if r.Err != nil {
-				out[q.idx] = writeError(q.res, r.Err)
+				res, final := writeError(q.res, r.Err)
+				if !final {
+					return r.Err
+				}
+				out[q.idx] = res
 				continue
 			}
 			q.res.Version, q.res.Row = r.Row.Version, map[string]any(r.Row.Values)
@@ -267,11 +293,14 @@ func (p *Pusher) pushBatch(ctx context.Context, bw connector.BatchWriter, set sc
 		}
 		if mustFlush {
 			if err := flush(); err != nil {
-				return unavailable(err)
+				return nil, unavailable(err)
 			}
 		}
 		current, exists := rows[pr.c.Table][pr.key]
-		res, w := p.decide(ctx, set, pr, current, exists, local)
+		res, w, err := p.decide(ctx, set, pr, current, exists, local)
+		if err != nil {
+			return nil, unavailable(err)
+		}
 		if w == nil {
 			out[pr.idx] = res
 			continue
@@ -281,18 +310,15 @@ func (p *Pusher) pushBatch(ctx context.Context, bw connector.BatchWriter, set sc
 		dirty[id] = true
 	}
 	if err := flush(); err != nil {
-		return unavailable(err)
+		return nil, unavailable(err)
 	}
 	if err := b.Commit(ctx); err != nil {
-		// Nothing written in this push stands. Results that wrote are
-		// reported as not applied; decisions that wrote nothing hold.
-		for _, pr := range todo {
-			if out[pr.idx].Status == Applied && len(out[pr.idx].Applied) > 0 || out[pr.idx].Status == Merged && len(out[pr.idx].Applied) > 0 {
-				out[pr.idx] = reject(pr.res, ReasonConstraint, "database unavailable: commit failed: "+err.Error())
-			}
-		}
+		// The commit may or may not have landed. Either way the device
+		// sends the push again: whatever did land comes back applied with
+		// nothing written.
+		return nil, unavailable(err)
 	}
-	return out
+	return out, nil
 }
 
 func sortedTableNames(m map[string][]string) []string {
@@ -385,23 +411,26 @@ func (p *Pusher) prepare(ctx context.Context, cursor uint64, c PushChange) (prep
 
 // one applies a single change in its own transaction, for connectors that
 // cannot batch.
-func (p *Pusher) one(ctx context.Context, set scope.Set, cursor uint64, c PushChange) Result {
+func (p *Pusher) one(ctx context.Context, set scope.Set, cursor uint64, c PushChange) (Result, error) {
 	pr, done := p.prepare(ctx, cursor, c)
 	if done != nil {
-		return *done
+		return *done, nil
 	}
 	tx, err := p.writer.Begin(ctx)
 	if err != nil {
-		return reject(pr.res, ReasonConstraint, "database unavailable: "+err.Error())
+		return Result{}, unavailable(err)
 	}
 	defer tx.Rollback()
 	current, exists, err := tx.Get(ctx, c.Table, pr.key)
 	if err != nil {
-		return reject(pr.res, ReasonConstraint, err.Error())
+		return Result{}, unavailable(err)
 	}
-	res, w := p.decide(ctx, set, pr, current, exists, nil)
+	res, w, err := p.decide(ctx, set, pr, current, exists, nil)
+	if err != nil {
+		return Result{}, unavailable(err)
+	}
 	if w == nil {
-		return res
+		return res, nil
 	}
 	var row connector.Row
 	if w.Insert {
@@ -410,13 +439,17 @@ func (p *Pusher) one(ctx context.Context, set scope.Set, cursor uint64, c PushCh
 		row, err = tx.Update(ctx, w.Table, w.Key, w.Values)
 	}
 	if err != nil {
-		return writeError(res, err)
+		res, final := writeError(res, err)
+		if !final {
+			return Result{}, unavailable(err)
+		}
+		return res, nil
 	}
 	if err := tx.Commit(); err != nil {
-		return writeError(res, err)
+		return Result{}, unavailable(err)
 	}
 	res.Version, res.Row = row.Version, map[string]any(row.Values)
-	return res
+	return res, nil
 }
 
 // decide makes every choice for one change from the row as it stands,
@@ -425,7 +458,7 @@ func (p *Pusher) one(ctx context.Context, set scope.Set, cursor uint64, c PushCh
 //
 // local, when set, finds rows this push has already read or written, so a
 // new child can be checked against a parent created earlier in the push.
-func (p *Pusher) decide(ctx context.Context, set scope.Set, pr prepared, current connector.Row, exists bool, local func(table, key string) (connector.Row, bool)) (Result, *connector.Write) {
+func (p *Pusher) decide(ctx context.Context, set scope.Set, pr prepared, current connector.Row, exists bool, local func(table, key string) (connector.Row, bool)) (Result, *connector.Write, error) {
 	t, c, key, values, res := pr.t, pr.c, pr.key, pr.values, pr.res
 	info := p.tables[c.Table]
 	pk := info.PrimaryKey[0]
@@ -437,20 +470,30 @@ func (p *Pusher) decide(ctx context.Context, set scope.Set, pr prepared, current
 		// window can bring a deleted row back.
 		if c.Base != nil {
 			res.Status = Gone
-			return res, nil
+			return res, nil, nil
 		}
 		// No base: a new row, or a create the device is retrying after
 		// the server deleted it. The journal remembers deletes for the
 		// retention window.
-		if p.deletedOnServer(ctx, c.Table, key) {
+		deleted, err := p.deletedOnServer(ctx, c.Table, key)
+		if err != nil {
+			return res, nil, err
+		}
+		if deleted {
 			res.Status = Gone
-			return res, nil
+			return res, nil, nil
 		}
 		if err := p.insertScope(t, set, values, local); err != nil {
-			return reject(res, ReasonScope, err.Error()), nil
+			if errors.Is(err, ErrUnavailable) {
+				return res, nil, err
+			}
+			return reject(res, ReasonScope, err.Error()), nil, nil
 		}
 		if err := p.parentsInScope(c.Table, set, values, local); err != nil {
-			return reject(res, ReasonScope, err.Error()), nil
+			if errors.Is(err, ErrUnavailable) {
+				return res, nil, err
+			}
+			return reject(res, ReasonScope, err.Error()), nil, nil
 		}
 		// A column the database role may not insert is left to its default
 		// when the device sends it empty, and refused otherwise.
@@ -465,7 +508,7 @@ func (p *Pusher) decide(ctx context.Context, set scope.Set, pr prepared, current
 			}
 		}
 		if len(protected) > 0 {
-			return reject(res, ReasonReadOnly, readOnlyDetail(protected)), nil
+			return reject(res, ReasonReadOnly, readOnlyDetail(protected)), nil, nil
 		}
 		row := make(map[string]any, len(values)+1)
 		for col, v := range values {
@@ -473,17 +516,17 @@ func (p *Pusher) decide(ctx context.Context, set scope.Set, pr prepared, current
 		}
 		row[pk] = key
 		res.Status, res.Applied = Applied, sortedKeys(values)
-		return res, &connector.Write{Table: c.Table, Key: key, Insert: true, Values: row}
+		return res, &connector.Write{Table: c.Table, Key: key, Insert: true, Values: row}, nil
 	}
 
 	// The row exists. Outside the token's scope it is indistinguishable
 	// from a row the device may not touch.
 	inScope, err := p.rowInScope(t, set, current)
 	if err != nil {
-		return reject(res, ReasonConstraint, err.Error()), nil
+		return res, nil, unavailable(err)
 	}
 	if !inScope {
-		return reject(res, ReasonScope, "row is outside the token's scope"), nil
+		return reject(res, ReasonScope, "row is outside the token's scope"), nil, nil
 	}
 
 	// Columns that already hold the device's value need nothing. What
@@ -498,10 +541,10 @@ func (p *Pusher) decide(ctx context.Context, set scope.Set, pr prepared, current
 	// sends the whole row) but never change them.
 	for col := range changed {
 		if t.UsesScopeColumn(col) {
-			return reject(res, ReasonScope, fmt.Sprintf("scope column %q cannot be changed by a client", col)), nil
+			return reject(res, ReasonScope, fmt.Sprintf("scope column %q cannot be changed by a client", col)), nil, nil
 		}
 		if fkCol, _, isFk := t.Fk(); isFk && col == fkCol {
-			return reject(res, ReasonScope, fmt.Sprintf("%q carries this row's scope and cannot be changed by a client", fkCol)), nil
+			return reject(res, ReasonScope, fmt.Sprintf("%q carries this row's scope and cannot be changed by a client", fkCol)), nil, nil
 		}
 	}
 	var protected []string
@@ -511,16 +554,19 @@ func (p *Pusher) decide(ctx context.Context, set scope.Set, pr prepared, current
 		}
 	}
 	if len(protected) > 0 {
-		return reject(res, ReasonReadOnly, readOnlyDetail(protected)), nil
+		return reject(res, ReasonReadOnly, readOnlyDetail(protected)), nil, nil
 	}
 	if err := p.parentsInScope(c.Table, set, changed, local); err != nil {
-		return reject(res, ReasonScope, err.Error()), nil
+		if errors.Is(err, ErrUnavailable) {
+			return res, nil, err
+		}
+		return reject(res, ReasonScope, err.Error()), nil, nil
 	}
 	if len(changed) == 0 {
 		// Already there: a retry of a push that landed, or a device
 		// sending a row it never edited.
 		res.Status, res.Version, res.Row = Applied, current.Version, map[string]any(current.Values)
-		return res, nil
+		return res, nil, nil
 	}
 
 	switch {
@@ -528,12 +574,13 @@ func (p *Pusher) decide(ctx context.Context, set scope.Set, pr prepared, current
 		// The device never pulled this row, yet it exists and differs: the
 		// device's own insert that has since moved, or a device that lost
 		// its base. Nothing is written blind; it rebases on Current.
-		return conflictResult(res, current, diffFields(current.Values, changed)), nil
+		return conflictResult(res, current, diffFields(current.Values, changed)), nil, nil
 	case version.Equal(current.Version, *c.Base):
 		res.Status, res.Applied = Applied, sortedKeys(changed)
-		return res, &connector.Write{Table: c.Table, Key: key, Values: changed}
+		return res, &connector.Write{Table: c.Table, Key: key, Values: changed}, nil
 	}
-	return p.merge(t, c, key, current, changed, res)
+	res, w := p.merge(t, c, key, current, changed, res)
+	return res, w, nil
 }
 
 // merge resolves a change against a row that moved since the device's
@@ -622,12 +669,17 @@ func (p *Pusher) merge(t config.Table, c PushChange, key string, current connect
 // journal remembers a deleted key for journal.deletedKeyDays, long after
 // the entries themselves are pruned, so a create a device retries after a
 // week offline is still recognized. A journal that was lost forgets.
-func (p *Pusher) deletedOnServer(ctx context.Context, table, key string) bool {
+func (p *Pusher) deletedOnServer(ctx context.Context, table, key string) (bool, error) {
 	if p.journal == nil {
-		return false
+		return false, nil
 	}
 	deleted, err := p.journal.WasDeleted(ctx, table, key)
-	return err == nil && deleted
+	if err != nil {
+		// Unknown is not "not deleted": writing the row could bring back
+		// one the server deleted.
+		return false, unavailable(fmt.Errorf("journal: %w", err))
+	}
+	return deleted, nil
 }
 
 // ---- helpers ----
@@ -717,7 +769,7 @@ func (p *Pusher) insertScope(t config.Table, set scope.Set, values map[string]an
 		if !found {
 			m, ok, err := p.reader.ParentScope(parent, key)
 			if err != nil {
-				return err
+				return unavailable(err)
 			}
 			ps, found = scope.Row(m), ok
 		}
@@ -774,7 +826,7 @@ func (p *Pusher) parentsInScope(table string, set scope.Set, values map[string]a
 		if !found {
 			m, ok, err := p.reader.ParentScope(parent, key)
 			if err != nil {
-				return err
+				return unavailable(err)
 			}
 			ps, found = scope.Row(m), ok
 		}
@@ -902,19 +954,22 @@ func reject(r Result, reason Reason, detail string) Result {
 	return r
 }
 
-func writeError(r Result, err error) Result {
+func writeError(r Result, err error) (Result, bool) {
 	var ce *connector.ConstraintError
 	if errors.As(err, &ce) {
-		return reject(r, ReasonConstraint, ce.Detail)
+		return reject(r, ReasonConstraint, ce.Detail), true
 	}
 	// A column the database role may not write (a column-level grant
-	// leaves it out) is read-only to devices. Name the columns this change
-	// tried to write, since the database's message names only the table.
+	// leaves it out) is read-only to devices. Push checks the grants it
+	// read at startup first; this catches one granted away since.
 	var pe *connector.PermissionError
 	if errors.As(err, &pe) {
-		return reject(r, ReasonReadOnly, fmt.Sprintf("%s; this change writes %s", pe.Detail, strings.Join(r.Applied, ", ")))
+		return reject(r, ReasonReadOnly, fmt.Sprintf("%s; this change writes %s", pe.Detail, strings.Join(r.Applied, ", "))), true
 	}
-	return reject(r, ReasonConstraint, err.Error())
+	// Anything else (a dropped connection, a deadlock, a serialization
+	// failure) says nothing about the change itself: the request fails as
+	// a whole and is retried.
+	return r, false
 }
 
 func conflictResult(r Result, current connector.Row, diff []FieldOutcome) Result {

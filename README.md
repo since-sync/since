@@ -73,7 +73,7 @@ Since is a preview: the protocol is stable in shape and only grows, but expect r
 ## Build
 
 ```sh
-go build -o since ./cmd/since   # Go 1.24+, cgo for the SQLite journal
+make build                      # Go 1.24+ and a C compiler: the SQLite journal uses cgo
 ./since check-config --config since.json
 ./since serve --config since.json
 ```

@@ -196,7 +196,13 @@ func (s *Server) push(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 		source = ""
 	}
 	ctx := connector.WithActor(r.Context(), connector.Actor{Subject: c.Subject, Device: device, DeviceSource: source})
-	results := s.pusher.Push(ctx, c.Scope, seq, req.Changes)
+	results, err := s.pusher.Push(ctx, c.Scope, seq, req.Changes)
+	if err != nil {
+		// Nothing in the response is final: the device keeps its changes
+		// and sends the same push again.
+		s.engineError(w, err)
+		return
+	}
 	if s.Observe != nil {
 		for _, res := range results {
 			o := observe.PushOutcome{Table: res.Table, Status: string(res.Status), Reason: string(res.Reason),

@@ -107,7 +107,7 @@ The transaction commits and results go back **in the order the changes were sent
   ], "cursor": "c:9f3c1a07:128034" }
 ```
 
-If the commit itself fails, nothing in the push was written, and every change that would have written comes back `rejected` with a `database unavailable` detail. The device sends them again.
+If the database cannot be reached, or a lock, a write or the commit fails for a reason that says nothing about the change itself (a dropped connection, a deadlock), the whole request gets `503` and no results. Nothing in it is final, so the device keeps its changes and sends the same request again. A commit can fail after it actually landed; the retry then finds rows already holding the device's values and answers `applied` with nothing written.
 
 ### 8. Back to every device
 
