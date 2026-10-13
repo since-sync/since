@@ -72,6 +72,12 @@ interface Entry {
   pending?: Values;
 }
 
+// A push request as built, kept until its response arrives.
+interface InFlight {
+  batch: Entry[];
+  body: { cursor: string; changes: PushChange[] };
+}
+
 export interface Hooks {
   // Fresh token for each request. Return a cached one until it nears expiry.
   token(): Promise<string>;
@@ -102,6 +108,7 @@ const PUSH_LIMIT = 500;
 export class SinceClient {
   private cursor = "";
   private rows = new Map<string, Entry>();
+  private inflight?: InFlight;
   private readonly baseUrl: string;
   private readonly deviceId: string;
   private readonly hooks: Hooks;
@@ -185,17 +192,28 @@ export class SinceClient {
 
   // Returns whether anything was pushed.
   async pushAll(): Promise<boolean> {
+    // A push whose response never arrived goes out again exactly as it
+    // was sent, so the server can recognize it. Edits made since wait for
+    // the next request.
+    let pushed = false;
+    if (this.inflight) {
+      await this.send(this.inflight);
+      pushed = true;
+    }
     const outbox = [...this.rows.values()].filter((e) => e.pending);
     for (let i = 0; i < outbox.length; i += PUSH_LIMIT) {
       const batch = outbox.slice(i, i + PUSH_LIMIT);
-      const sent = batch.map((e) => toPush(e));
-      const res = await this.request<{ results: PushResult[] }>("POST", "/sync/push", {
-        cursor: this.cursor,
-        changes: sent,
-      });
-      res.results.forEach((r, n) => this.settle(batch[n], sent[n], r));
+      await this.send({ batch, body: { cursor: this.cursor, changes: batch.map((e) => toPush(e)) } });
+      pushed = true;
     }
-    return outbox.length > 0;
+    return pushed;
+  }
+
+  private async send(req: InFlight): Promise<void> {
+    this.inflight = req;
+    const res = await this.request<{ results: PushResult[] }>("POST", "/sync/push", req.body);
+    this.inflight = undefined;
+    res.results.forEach((r, n) => this.settle(req.batch[n], req.body.changes[n], r));
   }
 
   // Record what the server did with one change.
