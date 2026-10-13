@@ -184,6 +184,16 @@ func (c *Config) ValidateCatalog(cat Catalog, dialect IndexDialect) ([]Warning, 
 					v.addf("%s.scopeFk.%s: foreign key points at %q, not %q", p, col, fk.TargetTable, target)
 				case len(fk.Columns) > 1:
 					v.addf("%s.scopeFk.%s: foreign key is multi-column (%s); scopeFk needs a single-column key", p, col, strings.Join(fk.Columns, ", "))
+				default:
+					// Since resolves a child's scope by its parent's primary
+					// key. A key that references another unique column (the
+					// old integer id after a UUID migration) would match
+					// nothing, and the children would silently stop syncing.
+					if pinfo, ok := cat.Table(target); ok && len(pinfo.PrimaryKey) == 1 &&
+						(len(fk.TargetColumns) != 1 || fk.TargetColumns[0] != pinfo.PrimaryKey[0]) {
+						v.addf("%s.scopeFk.%s: foreign key references %s(%s), not its primary key %q; point it at %s(%s)",
+							p, col, target, strings.Join(fk.TargetColumns, ", "), pinfo.PrimaryKey[0], target, pinfo.PrimaryKey[0])
+					}
 				}
 			}
 			if !hasIndexPrefix(info, []string{col}) {

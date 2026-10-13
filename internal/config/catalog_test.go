@@ -122,6 +122,14 @@ func TestCatalogForeignKey(t *testing.T) {
 		_, problems := catalogProblems(t, cfg, cat)
 		wantProblem(t, problems, `tables.training_records.scopeFk.employee_id: foreign key points at "people", not "employees"`)
 	})
+	t.Run("references a column other than the primary key", func(t *testing.T) {
+		cat := goodCatalog()
+		tr := cat.tables["training_records"]
+		tr.ForeignKeys = []ForeignKey{{Columns: []string{"employee_id"}, TargetTable: "employees", TargetColumns: []string{"legacy_id"}}}
+		cat.tables["training_records"] = tr
+		_, problems := catalogProblems(t, cfg, cat)
+		wantProblem(t, problems, `tables.training_records.scopeFk.employee_id: foreign key references employees(legacy_id), not its primary key "id"`)
+	})
 	t.Run("no constraint", func(t *testing.T) {
 		cat := goodCatalog()
 		tr := cat.tables["training_records"]

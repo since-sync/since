@@ -310,6 +310,17 @@ func checkConfig(args []string) {
 		os.Exit(1)
 	}
 
+	// The catalog check runs before the summary is printed: it drops the
+	// inherited defaults a table has no column for, so the summary shows
+	// only what applies to each table.
+	var (
+		warnings []config.Warning
+		catErr   error
+	)
+	if !*offline {
+		warnings, catErr = catalogCheck(cfg, db)
+	}
+
 	fmt.Printf("config %s: ok\n", *configPath)
 	fmt.Printf("  mode: %s\n", cfg.Mode)
 	fmt.Printf("  auth: issuer %s, scope claim %q\n", cfg.Auth.Issuer, cfg.Auth.ScopeClaim)
@@ -351,8 +362,8 @@ func checkConfig(args []string) {
 		fmt.Println("catalog checks skipped (--offline)")
 		return
 	}
-	warnings, ok := validateCatalog(cfg, db, false)
-	if !ok {
+	if catErr != nil {
+		fmt.Fprintf(os.Stderr, "since: %v\n", catErr)
 		os.Exit(1)
 	}
 	if len(warnings) == 0 {
@@ -369,33 +380,7 @@ func checkConfig(args []string) {
 // problem and returns ok=false on any; warnings are returned for the
 // caller to print (check-config) or log (serve).
 func validateCatalog(cfg *config.Config, db *config.Database, logWarnings bool) ([]config.Warning, bool) {
-	ctx := context.Background()
-	var cat config.Catalog
-	var dialect config.IndexDialect
-	var closeFn func() error
-
-	switch db.Type {
-	case config.Postgres:
-		pg, err := postgres.Open(ctx, db, cfg)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "since: database: %v\n", err)
-			return nil, false
-		}
-		cat, dialect, closeFn = pg, pg.IndexStatement, pg.Close
-	case config.MongoDB:
-		mg, closer, err := mongodb.Open(ctx, db, cfg)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "since: database: %v\n", err)
-			return nil, false
-		}
-		cat, dialect, closeFn = mg, mongodb.IndexStatement, closer
-	default:
-		fmt.Fprintf(os.Stderr, "since: catalog checks for %s are not implemented yet; the file passed its own checks\n", db.Type)
-		return nil, true
-	}
-	defer closeFn()
-
-	warnings, err := cfg.ValidateCatalog(cat, dialect)
+	warnings, err := catalogCheck(cfg, db)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "since: %v\n", err)
 		return warnings, false
@@ -406,6 +391,36 @@ func validateCatalog(cfg *config.Config, db *config.Database, logWarnings bool) 
 		}
 	}
 	return warnings, true
+}
+
+// catalogCheck runs layer 2 against the live database and returns its
+// warnings, or every problem as one error.
+func catalogCheck(cfg *config.Config, db *config.Database) ([]config.Warning, error) {
+	ctx := context.Background()
+	var cat config.Catalog
+	var dialect config.IndexDialect
+	var closeFn func() error
+
+	switch db.Type {
+	case config.Postgres:
+		pg, err := postgres.Open(ctx, db, cfg)
+		if err != nil {
+			return nil, fmt.Errorf("database: %w", err)
+		}
+		cat, dialect, closeFn = pg, pg.IndexStatement, pg.Close
+	case config.MongoDB:
+		mg, closer, err := mongodb.Open(ctx, db, cfg)
+		if err != nil {
+			return nil, fmt.Errorf("database: %w", err)
+		}
+		cat, dialect, closeFn = mg, mongodb.IndexStatement, closer
+	default:
+		fmt.Fprintf(os.Stderr, "since: catalog checks for %s are not implemented yet; the file passed its own checks\n", db.Type)
+		return nil, nil
+	}
+	defer closeFn()
+
+	return cfg.ValidateCatalog(cat, dialect)
 }
 
 // describeResolution renders a policy on one line for check-config output.
