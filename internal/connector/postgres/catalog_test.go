@@ -173,6 +173,33 @@ func TestChangeFeedRequiresReplicationRole(t *testing.T) {
 	}
 }
 
+// On Amazon RDS and Aurora replication is granted by membership in
+// rds_replication, not by the role attribute. A stand-in role of that name
+// proves membership is accepted.
+func TestChangeFeedAcceptsRDSReplicationRole(t *testing.T) {
+	db := testDB(t)
+	su := superDB(t, db)
+	for _, q := range []string{
+		`DO $$ BEGIN CREATE ROLE rds_replication; EXCEPTION WHEN duplicate_object THEN NULL; END $$`,
+		`GRANT rds_replication TO since_ro`,
+	} {
+		if _, err := su.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { su.Exec(`REVOKE rds_replication FROM since_ro`) })
+
+	db.User = "since_ro"
+	cat, err := Open(context.Background(), db, testConfig(t, good))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+	if err := cat.ChangeFeed(); err != nil && strings.Contains(err.Error(), "replication connection") {
+		t.Errorf("a member of rds_replication should pass the replication check, got %v", err)
+	}
+}
+
 func TestDSNEscapesPassword(t *testing.T) {
 	d := &config.Database{Type: config.Postgres, Host: "h", Port: 5432, Name: "d", User: "u", Password: "p@ss w/rd#1", TLS: true}
 	dsn := DSN(d)

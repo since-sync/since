@@ -160,6 +160,8 @@ CREATE ROLE since_rw LOGIN PASSWORD 'x' REPLICATION;
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO since_ro, since_rw;
 GRANT USAGE ON SCHEMA hr TO since_ro, since_rw;
 GRANT SELECT ON ALL TABLES IN SCHEMA hr TO since_ro, since_rw;
+-- Since itself needs only INSERT and UPDATE; DELETE is here because the
+-- tests clean up the rows they create through this role.
 GRANT INSERT, UPDATE, DELETE ON employees, training_records, assets, hr.badges, work_orders TO since_rw;
 
 ALTER TABLE shift_types OWNER TO since_rw;

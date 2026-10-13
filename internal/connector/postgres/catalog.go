@@ -175,9 +175,9 @@ func (c *Catalog) IsGenerated(table, column string) bool {
 // CanWrite implements config.Catalog.
 func (c *Catalog) CanWrite(table string) bool {
 	var ok bool
+	// Push inserts and updates; it never deletes, so DELETE is not asked for.
 	q := `SELECT has_table_privilege($1, $2, 'INSERT')
-	         AND has_table_privilege($1, $2, 'UPDATE')
-	         AND has_table_privilege($1, $2, 'DELETE')`
+	         AND has_table_privilege($1, $2, 'UPDATE')`
 	if err := c.db.QueryRow(q, c.role, c.qualified(table)).Scan(&ok); err != nil {
 		return false
 	}
@@ -200,11 +200,16 @@ func (c *Catalog) ChangeFeed() error {
 	}
 
 	var canRepl bool
-	if err := c.db.QueryRow(`SELECT rolreplication OR rolsuper FROM pg_roles WHERE rolname = current_user`).Scan(&canRepl); err != nil {
+	// Amazon RDS and Aurora grant replication through membership in the
+	// rds_replication role rather than the REPLICATION attribute.
+	if err := c.db.QueryRow(`SELECT rolreplication OR rolsuper
+	         OR EXISTS (SELECT 1 FROM pg_roles r WHERE r.rolname = 'rds_replication'
+	                    AND pg_has_role(current_user, r.oid, 'member'))
+	       FROM pg_roles WHERE rolname = current_user`).Scan(&canRepl); err != nil {
 		return redact(err)
 	}
 	if !canRepl {
-		return fmt.Errorf("role %q cannot open a replication connection; run ALTER ROLE %s REPLICATION", c.role, pq.QuoteIdentifier(c.role))
+		return fmt.Errorf("role %q cannot open a replication connection; run ALTER ROLE %s REPLICATION (on Amazon RDS or Aurora: GRANT rds_replication TO %s)", c.role, pq.QuoteIdentifier(c.role), pq.QuoteIdentifier(c.role))
 	}
 
 	names := make([]string, 0, len(c.tables))

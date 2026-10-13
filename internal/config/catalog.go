@@ -236,7 +236,7 @@ func (c *Config) ValidateCatalog(cat Catalog, dialect IndexDialect) ([]Warning, 
 		}
 
 		if c.PushEnabled() && t.IsWritable() && !cat.CanWrite(name) {
-			v.addf("%s: the database role cannot write to this table; grant INSERT, UPDATE, DELETE or set writable: false", p)
+			v.addf("%s: the database role cannot write to this table; grant INSERT, UPDATE or set writable: false", p)
 		}
 	}
 
