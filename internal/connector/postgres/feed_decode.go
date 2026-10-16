@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"strconv"
@@ -29,8 +30,7 @@ func decodeText(text []byte, col config.Column) any {
 	case col.Type == "bytea":
 		return decodeBytea(s)
 	case col.Type == "json" || col.Type == "jsonb":
-		var j any
-		if err := json.Unmarshal(text, &j); err == nil {
+		if j, ok := decodeJSON(text); ok {
 			return j
 		}
 		return s
@@ -168,4 +168,17 @@ func tupleValues(rel *pglogrepl.RelationMessage, tuple *pglogrepl.TupleData, inf
 		}
 	}
 	return values, toasted
+}
+
+// decodeJSON decodes a json or jsonb value keeping numbers exact
+// (json.Number), so 12345678901234567890 is delivered and hashed as
+// stored rather than rounded through a float.
+func decodeJSON(b []byte) (any, bool) {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
+	var j any
+	if err := dec.Decode(&j); err != nil {
+		return nil, false
+	}
+	return j, true
 }

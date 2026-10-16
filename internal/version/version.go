@@ -246,6 +246,11 @@ func writeJSON(b *strings.Builder, v any) {
 		tag, s := Number(x)
 		_ = tag
 		b.Write(s)
+	case json.Number:
+		// Numbers inside json columns are decoded exactly, so a large one
+		// hashes as the database holds it, not as a float rounded it.
+		_, s := decimalString(string(x))
+		b.Write(s)
 	default:
 		eb, _ := json.Marshal(x)
 		b.Write(eb)

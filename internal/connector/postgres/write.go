@@ -131,7 +131,7 @@ func (t *pgTx) returning(ctx context.Context, q string, args []any, table string
 		return connector.Row{}, classify(err)
 	}
 	if len(got) == 0 {
-		return connector.Row{}, errors.New("write affected no row")
+		return connector.Row{}, connector.SkippedError
 	}
 	return got[0], nil
 }
@@ -166,21 +166,8 @@ func classify(err error) error {
 	}
 	var pe *pq.Error
 	if errors.As(err, &pe) {
-		switch pe.Code.Class() {
-		case "23": // integrity_constraint_violation
-			detail := pe.Message
-			// "Key (email)=(x@y) already exists." leaks the value; keep the column.
-			if i := strings.Index(detail, ")=("); i >= 0 {
-				if j := strings.Index(detail[i:], ")"); j >= 0 {
-					detail = detail[:i+1] + "=(…" + detail[i+j:]
-				}
-			}
-			return &connector.ConstraintError{Constraint: pe.Constraint, Detail: detail}
-		case "22": // data_exception (bad input syntax, out of range)
-			return &connector.ConstraintError{Constraint: pe.Code.Name(), Detail: pe.Message}
-		}
-		if pe.Code == "42501" { // insufficient_privilege
-			return &connector.PermissionError{Detail: pe.Message}
+		if r := pgRefusal(string(pe.Code), pe.Message, pe.Constraint, pe.Where); r != nil {
+			return r
 		}
 	}
 	return redact(err)

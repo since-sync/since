@@ -92,7 +92,15 @@ SAVEPOINT s2; INSERT INTO rcas            (...) VALUES (...) RETURNING ...; RELE
 
 The database checks `rcas.downtime_id REFERENCES downtime_events` on the second insert and finds the row the first one wrote. `RETURNING` hands back each written row; the server hashes it into the row's new `version` and returns it as `row`.
 
-If the database refuses a write, only that savepoint is rolled back and the other changes still stand. A unique, foreign key, check or not-null violation comes back `rejected` with reason `constraint` and the database's message in `detail`. A column the role has no grant to write comes back `rejected` with reason `read-only`, naming the columns the change wrote.
+If the database refuses a write, only that savepoint is rolled back and the other changes still stand:
+
+- A unique, foreign key, check or not-null violation, a value of the wrong type, or anything a trigger or function raises (a plain `RAISE EXCEPTION` included) comes back `rejected` with reason `constraint` and the database's message in `detail`. A trigger that returns `NULL` and so skips the row comes back the same way, saying so.
+- A column the role has no grant to write comes back `rejected` with reason `read-only`.
+- A row-level security policy that refuses the row comes back `rejected` with reason `scope`.
+
+The device sees the database's message, which may quote its own values. Logs and operator reports never do: they carry the constraint, the SQLSTATE and where it was raised.
+
+Errors that say nothing about the change (a lost connection, a deadlock or serialization failure, a lock or statement timeout, a server shutting down) fail the whole push with `503` instead, and nothing in it is final.
 
 A second change to a row already written in this push is decided after that write lands, against the row it produced.
 

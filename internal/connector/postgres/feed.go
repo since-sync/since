@@ -42,6 +42,9 @@ type Feed struct {
 	// DownAlert is how long the feed must be disconnected before it is
 	// reported as down. Default 2 minutes; short blips are normal.
 	DownAlert time.Duration
+	// progressed is when the feed last journaled a transaction or advanced
+	// its position; Run uses it to tell a recovery from a failure loop.
+	progressed time.Time
 }
 
 // NewFeed builds a Feed over an open catalog and reader.
@@ -86,12 +89,19 @@ func (f *Feed) Run(ctx context.Context) error {
 	var downSince time.Time
 	alerted := false
 	for {
-		streamed, err := f.session(ctx)
+		began := time.Now()
+		_, err := f.session(ctx)
 		f.Observe.FeedState(false)
 		if ctx.Err() != nil {
 			return nil
 		}
-		if streamed || downSince.IsZero() {
+		// Only a session that moved the feed forward (journaled a
+		// transaction or advanced its position) ends an outage. One that
+		// starts streaming and then fails on the same transaction every
+		// time, a revoked grant say, is still down: the alert must fire
+		// and the backoff must grow.
+		progressed := f.progressed.After(began)
+		if progressed || downSince.IsZero() {
 			downSince, alerted = time.Now(), false
 		}
 		if !alerted && time.Since(downSince) >= f.DownAlert {
@@ -104,14 +114,13 @@ func (f *Feed) Run(ctx context.Context) error {
 		if errors.As(err, &fatal) || (first && errors.As(err, &setup)) {
 			return err
 		}
-		// A session that reached streaming ran long enough to matter, so
-		// the outage it is reconnecting from is a fresh one: start the
-		// next reconnect at MinBackoff instead of carrying forward a
-		// delay grown during an earlier, unrelated run of failures. A
-		// session that never got that far (it stalled or failed while
-		// still connecting) does not reset the delay, however long it
-		// took to fail.
-		backoff = nextBackoff(streamed, backoff, f.MinBackoff, f.MaxBackoff)
+		// A session that made progress ran long enough to matter, so the
+		// outage it is reconnecting from is a fresh one: start the next
+		// reconnect at MinBackoff instead of carrying forward a delay grown
+		// during an earlier, unrelated run of failures. A session that made
+		// none (it failed while connecting, or on its first transaction)
+		// does not reset the delay, however long it took to fail.
+		backoff = nextBackoff(progressed, backoff, f.MinBackoff, f.MaxBackoff)
 		f.log.Error("feed disconnected; reconnecting", "err", redact(err), "in", backoff)
 		select {
 		case <-ctx.Done():
@@ -213,6 +222,7 @@ func (f *Feed) session(ctx context.Context) (streamed bool, err error) {
 						return streamed, &fatalError{fmt.Errorf("journal: %w", err)}
 					}
 					acked = pos
+					f.progressed = time.Now()
 				}
 				if pk.ReplyRequested {
 					if err := ack(false); err != nil {
@@ -239,6 +249,7 @@ func (f *Feed) session(ctx context.Context) (streamed bool, err error) {
 					}
 					f.Observe.FeedEntries(len(entries))
 					acked = pos
+					f.progressed = time.Now()
 					if err := ack(false); err != nil {
 						return streamed, err
 					}

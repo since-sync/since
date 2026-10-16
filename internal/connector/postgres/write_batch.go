@@ -130,7 +130,7 @@ func (b *pgBatch) Apply(ctx context.Context, writes []connector.Write) ([]connec
 				i := start + n/3
 				w := writes[i]
 				if len(res.Rows) != 1 {
-					results[i].Err = errors.New("write affected no row")
+					results[i].Err = connector.SkippedError
 				} else {
 					results[i].Row = b.decodeRow(w.Table, b.r.Columns(w.Table), b.r.tables[w.Table], res.Rows[0])
 				}
@@ -236,19 +236,8 @@ func textParam(v any, col config.Column) []byte {
 // classifyPg turns a refused write into a ConstraintError, redacting the
 // value a unique violation would otherwise echo.
 func classifyPg(pe *pgconn.PgError) error {
-	switch {
-	case strings.HasPrefix(pe.Code, "23"): // integrity_constraint_violation
-		detail := pe.Message
-		if i := strings.Index(detail, ")=("); i >= 0 {
-			if j := strings.Index(detail[i:], ")"); j >= 0 {
-				detail = detail[:i+1] + "=(…" + detail[i+j:]
-			}
-		}
-		return &connector.ConstraintError{Constraint: pe.ConstraintName, Detail: detail}
-	case strings.HasPrefix(pe.Code, "22"): // data_exception
-		return &connector.ConstraintError{Constraint: pe.Code, Detail: pe.Message}
-	case pe.Code == "42501": // insufficient_privilege
-		return &connector.PermissionError{Detail: pe.Message}
+	if err := pgRefusal(pe.Code, pe.Message, pe.ConstraintName, pe.Where); err != nil {
+		return err
 	}
 	return redact(pe)
 }

@@ -50,12 +50,18 @@ type Reader interface {
 	ParentScope(table, key string) (map[string]string, bool, error)
 }
 
-// ConstraintError is a write the database refused: unique, foreign key,
-// check, or not-null. Detail is the database's message with values
-// redacted where the connector can.
+// ConstraintError is a write the database refused for a reason that is
+// about the change itself: a unique, foreign key, check or not-null
+// constraint, a value of the wrong type, or a trigger that raised an
+// error or skipped the row. Retrying the same change cannot succeed.
+//
+// Detail is for the device that sent the change: the database's message,
+// which may quote values from that change. LogDetail is for logs and
+// operator reports and never contains row values.
 type ConstraintError struct {
 	Constraint string
 	Detail     string
+	LogDetail  string
 }
 
 func (e *ConstraintError) Error() string { return "constraint " + e.Constraint + ": " + e.Detail }
@@ -69,6 +75,22 @@ type PermissionError struct {
 }
 
 func (e *PermissionError) Error() string { return "permission: " + e.Detail }
+
+// PolicyError is a write a row-level security policy refused: the row as
+// written would not be visible to Since's role. It is a scope refusal.
+type PolicyError struct {
+	Detail string
+}
+
+func (e *PolicyError) Error() string { return "policy: " + e.Detail }
+
+// SkippedError is a write the database accepted but did not perform: a
+// BEFORE trigger returned NULL, or a policy hides the row from an update.
+var SkippedError = &ConstraintError{
+	Constraint: "skipped",
+	Detail:     "the database skipped this write: a trigger returned NULL, or a row-level security policy hides the row",
+	LogDetail:  "the database skipped this write: a trigger returned NULL, or a row-level security policy hides the row",
+}
 
 // Writer is the write side of a connector: everything push needs.
 type Writer interface {

@@ -74,9 +74,10 @@ A changed scope column, or a changed `scopeFk` column, is `rejected` with reason
 
 **Merge.** For each column the device would change:
 
-1. If the server's current value equals the device's `prev` for it, only the device changed it: write the device's value.
-2. Otherwise both sides changed it, or the device sent no `prev`: the column's rule decides, or the table's strategy when it has none. A `reject` rule on any column means nothing from this change is written; the result is `conflict` with the colliding columns in `diff`.
-3. The surviving columns are written in one statement. The result is `merged`, with `applied` and `overridden`. If every column went to the server, nothing is written and the result is still `merged`, so the device learns the current version and what it lost.
+1. If the device's value equals its own `prev`, the device did not edit the column (it sent the whole row): whatever the server holds stands, and the column is not written, merged, or checked as a write.
+2. If the server's current value equals the device's `prev` for it, only the device changed it: write the device's value.
+3. Otherwise both sides changed it, or the device sent no `prev`: the column's rule decides, or the table's strategy when it has none. A `reject` rule on any column means nothing from this change is written; the result is `conflict` with the colliding columns in `diff`.
+4. The surviving columns are written in one statement. The result is `merged`, with `applied` and `overridden`. If every column went to the server, nothing is written and the result is still `merged`, so the device learns the current version and what it lost.
 
 The journal holds no row data, so the server never reconstructs the row at `base`; `prev` carries exactly the history the merge needs.
 
@@ -140,9 +141,9 @@ A `conflict`:
 
 | `reason` | When |
 | --- | --- |
-| `scope` | The row, or a new row's scope columns, fall outside the token's scope; a parent the row references is missing or outside it; or the change would alter a scope column. |
+| `scope` | The row, or a new row's scope columns, fall outside the token's scope; a parent the row references is missing or outside it; the change would alter a scope column; or a row-level security policy refused it. |
 | `read-only` | Table has `writable: false`, the server runs in `pull` mode, or the change writes a column Since's database role has no grant to insert or update (a column made read-only with a column-level grant; `detail` names only those columns). |
-| `constraint` | The database refused the write (unique, foreign key, check, not-null). `detail` carries the database's message with values redacted. |
+| `constraint` | The database refused the write: a unique, foreign key, check or not-null constraint, a value of the wrong type, or a trigger or function that raised an error or skipped the row. `detail` carries the database's message (unique and foreign key values redacted). |
 | `excluded` | `values` names an excluded column. |
 | `malformed` | Missing or ill-typed field, a key that is not a UUID, or an unknown column. |
 | `too-many` | Over 500 changes. The request is processed up to the limit; the rest carry this reason. |
@@ -208,8 +209,8 @@ A device that needs several changes to land together models them as one row, or 
 
 | Status | When |
 | --- | --- |
-| `400` | Body is not valid JSON, lacks `cursor` or `changes`, or carries a `cursor` this server never issued. |
-| `401` | Token missing, expired, bad signature, or more than one value per scope dimension. |
+| `400` | Body is not valid JSON, lacks `changes`, has a field push does not know (`detail` names it), or carries a `cursor` this server never issued. |
+| `401` | Token missing, expired, bad signature, more than one value per scope dimension, a scope dimension no table uses, or a scope value of the wrong type for its column. `detail` names which. |
 | `403` | Server runs in `pull` mode. |
 | `409` | `cursor` is older than the journal's retention window, or from another journal epoch. The device bootstraps before pushing; see [pull.md](pull.md). |
 | `413` | Body over 4 MB, after decompression. |

@@ -120,7 +120,7 @@ Rows are fetched live, so a client may receive a value newer than the journal en
 | --- | --- | --- |
 | `400` | `bad-cursor` | A cursor this server did not issue. |
 | `400` | `bad-request` | `limit` is not a positive integer. |
-| `401` | `unauthorized` | Token missing, expired, bad signature, wrong issuer, no scope claim, or more than one value per scope dimension. `detail` names which, for example `token has expired`. |
+| `401` | `unauthorized` | Token missing, expired, bad signature, wrong issuer, no scope claim, more than one value per scope dimension, a scope dimension no table uses, or a scope value of the wrong type for its column. `detail` names which, for example `token has expired` or `token scope team_id:"red" is not a uuid, the type of team_id`. |
 | `409` | `cursor-too-old` | The cursor predates the journal's retention window, or carries an epoch the journal no longer has. Pull with no cursor to bootstrap. |
 | `503` | `unavailable` | The source database is unreachable. `Retry-After` is set. |
 

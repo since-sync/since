@@ -101,6 +101,9 @@ type Result struct {
 	Diff       []FieldOutcome `json:"diff,omitempty"`
 	Reason     Reason         `json:"reason,omitempty"`
 	Detail     string         `json:"detail,omitempty"`
+	// LogDetail, when set, replaces Detail in logs and operator reports:
+	// Detail may quote values the device sent, LogDetail never does.
+	LogDetail string `json:"-"`
 	// Missed lists the journal sequences for this row after the client's
 	// cursor, so a client can see it was behind before it even pulls.
 	Missed []uint64 `json:"missed,omitempty"`
@@ -530,11 +533,27 @@ func (p *Pusher) decide(ctx context.Context, set scope.Set, pr prepared, current
 
 	// Columns that already hold the device's value need nothing. What
 	// remains is what the device would change.
+	//
+	// A column whose value equals the device's own prev was not edited by
+	// the device: it is the row as the device last saw it, sent along with
+	// the whole row. Whatever the server holds now stands; it is neither
+	// written, merged, nor checked as a write.
 	changed := map[string]any{}
 	for col, v := range values {
-		if !sameValue(current.Values[col], v) {
-			changed[col] = v
+		if sameValue(current.Values[col], v) {
+			continue
 		}
+		if prev, ok := c.Prev[col]; ok && c.Base != nil && sameValue(prev, v) {
+			continue
+		}
+		changed[col] = v
+	}
+	if len(changed) > 0 && c.Base == nil {
+		// The device never pulled this row, yet it exists and differs: the
+		// device's own insert that has since moved (or that the database
+		// rewrote on the way in), or a device that lost its base. Nothing
+		// is written blind; it rebases on Current.
+		return conflictResult(res, current, diffFields(current.Values, changed)), nil, nil
 	}
 	// Scope is the server's: a device may send the scope columns (it often
 	// sends the whole row) but never change them.
@@ -568,13 +587,7 @@ func (p *Pusher) decide(ctx context.Context, set scope.Set, pr prepared, current
 		return res, nil, nil
 	}
 
-	switch {
-	case c.Base == nil:
-		// The device never pulled this row, yet it exists and differs: the
-		// device's own insert that has since moved, or a device that lost
-		// its base. Nothing is written blind; it rebases on Current.
-		return conflictResult(res, current, diffFields(current.Values, changed)), nil, nil
-	case version.Equal(current.Version, *c.Base):
+	if version.Equal(current.Version, *c.Base) {
 		res.Status, res.Applied = Applied, sortedKeys(changed)
 		return res, &connector.Write{Table: c.Table, Key: key, Values: changed}, nil
 	}
@@ -925,7 +938,13 @@ func reject(r Result, reason Reason, detail string) Result {
 func writeError(r Result, err error) (Result, bool) {
 	var ce *connector.ConstraintError
 	if errors.As(err, &ce) {
-		return reject(r, ReasonConstraint, ce.Detail), true
+		res := reject(r, ReasonConstraint, ce.Detail)
+		res.LogDetail = ce.LogDetail
+		return res, true
+	}
+	var po *connector.PolicyError
+	if errors.As(err, &po) {
+		return reject(r, ReasonScope, "a row-level security policy refused this write: "+po.Detail), true
 	}
 	// A column the database role may not write (a column-level grant
 	// leaves it out) is read-only to devices. Push checks the grants it

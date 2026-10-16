@@ -168,15 +168,53 @@ func TestPushRejectRuleReturnsConflict(t *testing.T) {
 	_, base := h.row("employees", uid(204))
 	h.exec(`UPDATE employees SET active = false WHERE id = u(204)`)
 
-	// active collides and its rule is reject → nothing written, even title.
+	// active collides (no prev, so both sides count as changing it) and
+	// its rule is reject → nothing written, even title.
 	res := h.push(h.site7, engine.PushChange{Table: "employees", Key: map[string]any{"id": uid(204)}, Base: str(base),
-		Values: map[string]any{"active": true, "title": "Lead"}, Prev: map[string]any{"active": true, "title": "Tech"}})
+		Values: map[string]any{"active": true, "title": "Lead"}, Prev: map[string]any{"title": "Tech"}})
 	if res.Status != engine.Conflict || len(res.Diff) != 1 || res.Diff[0].Field != "active" || res.Current == nil {
 		t.Fatalf("result = %+v", res)
 	}
 	vals, _ := h.row("employees", uid(204))
 	if vals["title"] != "Tech" || vals["active"] != false {
 		t.Errorf("conflict must write nothing; row = %v", vals)
+	}
+
+	// The whole row sent with its prev: active equals the device's prev, so
+	// the device did not edit it. The office's false stands, the reject
+	// rule never fires, and the title edit lands.
+	res = h.push(h.site7, engine.PushChange{Table: "employees", Key: map[string]any{"id": uid(204)}, Base: str(base),
+		Values: map[string]any{"active": true, "title": "Lead"}, Prev: map[string]any{"active": true, "title": "Tech"}})
+	if res.Status != engine.Merged || strings.Join(res.Applied, ",") != "title" || len(res.Overridden) != 0 {
+		t.Fatalf("untouched column = %+v", res)
+	}
+	if vals, _ := h.row("employees", uid(204)); vals["title"] != "Lead" || vals["active"] != false {
+		t.Errorf("row = %v", vals)
+	}
+}
+
+// TestPushUntouchedColumnsStand: under the client strategy, a whole-row
+// push must not write back the stale value of a column the device never
+// edited, nor trip a read-only check on it.
+func TestPushUntouchedColumnsStand(t *testing.T) {
+	h := newHarness(t)
+	h.exec(`INSERT INTO employees (id, tenant_id, site_id, first_name, notes, pay_rate) VALUES (u(206), 42, 7, 'E', 'n', 10) ON CONFLICT (id) DO UPDATE SET notes='n', pay_rate=10, first_name='E'`)
+	defer h.exec(`DELETE FROM employees WHERE id = u(206)`)
+	before, base := h.row("employees", uid(206))
+	h.exec(`UPDATE employees SET notes = 'office' WHERE id = u(206)`)
+
+	values := map[string]any{}
+	for k, v := range before {
+		values[k] = v
+	}
+	values["first_name"] = "Eve"
+	res := h.push(h.site7, engine.PushChange{Table: "employees", Key: map[string]any{"id": uid(206)}, Base: str(base),
+		Values: values, Prev: before})
+	if res.Status != engine.Merged || strings.Join(res.Applied, ",") != "first_name" || len(res.Overridden) != 0 {
+		t.Fatalf("result = %+v", res)
+	}
+	if vals, _ := h.row("employees", uid(206)); vals["notes"] != "office" || vals["first_name"] != "Eve" {
+		t.Errorf("row = %v", vals)
 	}
 }
 
@@ -417,7 +455,6 @@ func TestPushRowDeletedOnServerIsGone(t *testing.T) {
 	}
 }
 
-
 func TestPushScopeByPath(t *testing.T) {
 	h := newHarness(t)
 	t1, _ := scope.Parse([]string{"team._id:t1"})
@@ -556,7 +593,7 @@ func TestPushBatchVersionMatchesPullForEveryType(t *testing.T) {
 	defer h.exec(`DELETE FROM assets WHERE id = u(240)`)
 	res := h.push(t1, engine.PushChange{Table: "assets", Key: map[string]any{"id": uid(240)}, Values: map[string]any{
 		"team": map[string]any{"_id": "t1", "name": "Team One"}, "name": "Every Type", "weight": 12.75,
-		"tags": []any{"x", map[string]any{"k": json.Number("1")}}, "created": "2026-10-12T14:30:00.123456-07:00",
+		"tags": []any{"x", map[string]any{"k": json.Number("1"), "big": json.Number("12345678901234567890")}}, "created": "2026-10-12T14:30:00.123456-07:00",
 		"blob": base64.StdEncoding.EncodeToString([]byte("\x00\x01binary")), "flag": true}})
 	if res.Status != engine.Applied {
 		t.Fatalf("insert = %+v", res)
@@ -567,6 +604,10 @@ func TestPushBatchVersionMatchesPullForEveryType(t *testing.T) {
 	}
 	if b, _ := vals["blob"].([]byte); string(b) != "\x00\x01binary" {
 		t.Errorf("blob stored as %q", vals["blob"])
+	}
+	// A number inside jsonb too large for a float arrives exactly.
+	if j, _ := json.Marshal(vals["tags"]); !strings.Contains(string(j), `"big":12345678901234567890`) {
+		t.Errorf("jsonb number rounded: %s", j)
 	}
 
 	// The row as pull sends it (JSON, so bytes as base64), pushed back

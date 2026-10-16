@@ -213,3 +213,34 @@ func (p *toggleProxy) up() {
 	}
 	p.t.Fatalf("proxy could not listen again: %v", err)
 }
+
+// TestFeedDownAlertFiresWhenEveryReconnectFailsAgain: the feed connects
+// and starts streaming each time, then fails on the same transaction (here
+// a revoked grant breaks the parent lookup for a scopeFk child). That is
+// an outage, not a run of brief drops: the alert fires.
+func TestFeedDownAlertFiresWhenEveryReconnectFailsAgain(t *testing.T) {
+	f := newFeedRun(t)
+	store := openStore(t)
+	su := superDB(t, f.dbc)
+	obs, done, cancel := f.startFeed(store, f.dbc, 2*time.Second)
+	defer f.exec(`DELETE FROM employees WHERE id = u(954)`)
+	defer f.exec(`DELETE FROM training_records WHERE id = u(955)`)
+	defer su.Exec(`GRANT SELECT ON employees TO since_rw`)
+
+	f.exec(`INSERT INTO employees (id, tenant_id, site_id, first_name) VALUES (u(954), 42, 7, 'Grant')`)
+	f.waitHead(store, 1)
+	if _, err := su.Exec(`REVOKE SELECT ON employees FROM since_rw`); err != nil {
+		t.Fatal(err)
+	}
+	su.Exec(`INSERT INTO training_records (id, employee_id, course) VALUES (u(955), u(954), 'Lockout')`)
+
+	f.waitFor(func() bool { return obs.Metrics().Value("since_critical_events_total", "kind", "feed-down") == 1 })
+
+	// Granted again, the feed catches up with nothing lost.
+	su.Exec(`GRANT SELECT ON employees TO since_rw`)
+	f.waitFor(func() bool {
+		es, _ := store.Since(context.Background(), "training_records", uid(955), 0)
+		return len(es) == 1
+	})
+	stopFeed(t, cancel, done, false)
+}

@@ -61,7 +61,7 @@ The key set URL is fetched when the first token arrives, not at startup. If it i
 
 | Log line | Meaning | Action |
 | --- | --- | --- |
-| `feed disconnected; reconnecting` | The replication connection dropped. It reconnects with backoff; pulls keep working from the journal. | None unless it persists. After 2 minutes down, a `feed-down` alert fires. |
+| `feed disconnected; reconnecting` | The replication connection dropped, or the feed keeps failing on the same transaction (a revoked grant, for example). It reconnects with backoff; pulls keep working from the journal. | None unless it persists. After 2 minutes without progress, a `feed-down` alert fires, including when every reconnect starts streaming and fails again. |
 | `feed cannot resume exactly; journal epoch rotated, every client will bootstrap` | The slot and journal disagreed: the slot was dropped, the journal was replaced, or WAL was removed. `why` says which. | Every device downloads its scope again. Find out why (a dropped slot, a restored journal, a redeploy without a volume) so it does not repeat. |
 | `configured table truncated; every client will bootstrap` | Someone ran `TRUNCATE` on a synced table. | None; devices resync. |
 | `table columns changed since startup; versions may differ from the reader until restart` | A synced table's columns changed while the server ran. | Restart the server. |
@@ -87,6 +87,8 @@ The response's `detail` says why the token was refused:
 | `token issuer does not match` | `iss` differs from `auth.issuer`. | They must be equal byte for byte, trailing slash included. |
 | `token has expired` | `exp` is in the past (60 seconds of clock skew are allowed). | Refresh the token before it expires. |
 | `token has no scope claim` / `token scope claim is invalid`, or an empty pull with a valid token | The claim named by `auth.scopeClaim` is missing, is not an array of `dimension:value` strings, or has two values for one dimension. With the default name `scope`, an OIDC provider's own space-separated `scope` string (`"openid profile"`) can be read in its place. | Fix the claim in your issuer, or set `auth.scopeClaim` to a claim of your own such as `since_scope`. |
+| `token scope dimension "x" is not a scope column of any table` | The token names a dimension none of the configured tables is scoped by, often a typo (`team:` for `team_id:`). The detail lists the server's dimensions. | Fix the claim in your issuer. |
+| `token scope x:"..." is not a uuid` (or `not a number`) | The value cannot be one of that column's values. | Fix the claim in your issuer. |
 | `token could not be verified` | The server could not check any token. | See the server log. |
 
 Decode the token with any JWT debugger to compare its claims with the config.

@@ -1039,7 +1039,7 @@ func TestE2EColumnGrantsProtectColumns(t *testing.T) {
 	code, body := e.do("POST", "/sync/push", tok, map[string]any{"cursor": cursor, "changes": []any{
 		// Undo the office's soft delete: refused.
 		map[string]any{"table": "prot_items", "key": map[string]any{"id": uid(420)}, "base": versions[uid(420)],
-			"prev": map[string]any{"deleted_at": nil}, "values": map[string]any{"deleted_at": nil}},
+			"values": map[string]any{"deleted_at": nil}},
 		// An edit to a writable column in the same push: applied.
 		map[string]any{"table": "prot_items", "key": map[string]any{"id": uid(421)}, "base": versions[uid(421)],
 			"prev": map[string]any{"note": "b"}, "values": map[string]any{"note": "b2"}},
@@ -1196,5 +1196,131 @@ func TestE2EPullNeverSendsRowsOutOfScope(t *testing.T) {
 	}
 	if last[emp] != "delete" || last[tr] != "delete" {
 		t.Errorf("site 7 ends with employee %q, training record %q; want delete for both", last[emp], last[tr])
+	}
+}
+
+// TestE2ETriggerRefusalsAreRejectedPerChange: a business rule enforced by a
+// trigger (plain RAISE EXCEPTION, or returning NULL to skip the row) and a
+// value of the wrong type refuse that one change. The rest of the push
+// still lands, the device is told why, and the logs never carry the
+// values involved.
+func TestE2ETriggerRefusalsAreRejectedPerChange(t *testing.T) {
+	su := superDB(t, testDB(t))
+	for _, q := range []string{
+		`DO $$ BEGIN CREATE TYPE trig_state AS ENUM ('open', 'done'); EXCEPTION WHEN duplicate_object THEN NULL; END $$`,
+		`CREATE TABLE IF NOT EXISTS public.trig_items (id uuid PRIMARY KEY, tenant_id int NOT NULL, site_id int NOT NULL,
+		   title text, state trig_state)`,
+		`ALTER TABLE public.trig_items REPLICA IDENTITY FULL`,
+		`GRANT SELECT, INSERT, UPDATE, DELETE ON public.trig_items TO since_rw`,
+		`CREATE OR REPLACE FUNCTION trig_items_rule() RETURNS trigger LANGUAGE plpgsql AS $$
+		 BEGIN
+		   IF NEW.title LIKE 'refuse%' THEN RAISE EXCEPTION 'cannot close without a meter reading (title=%)', NEW.title; END IF;
+		   IF NEW.title LIKE 'skip%' THEN RETURN NULL; END IF;
+		   RETURN NEW;
+		 END $$`,
+		`DROP TRIGGER IF EXISTS trig_items_rule ON public.trig_items`,
+		`CREATE TRIGGER trig_items_rule BEFORE INSERT OR UPDATE ON public.trig_items FOR EACH ROW EXECUTE FUNCTION trig_items_rule()`,
+	} {
+		if _, err := su.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { su.Exec(`DROP TABLE public.trig_items`) })
+	e := newE2EWith(t, `{
+  "mode": "pull-push",
+  "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
+  "defaults": { "scopes": { "tenant_id": true, "site_id": true } },
+  "tables": { "trig_items": {} }
+}`)
+	tok := e.token("tenant_id:42", "site_id:7")
+	cursor := e.steady(tok)
+	change := func(id int64, title string, state any) map[string]any {
+		return map[string]any{"table": "trig_items", "key": map[string]any{"id": uid(id)},
+			"values": map[string]any{"tenant_id": 42, "site_id": 7, "title": title, "state": state}}
+	}
+	code, body := e.do("POST", "/sync/push", tok, map[string]any{"cursor": cursor, "changes": []any{
+		change(480, "refuse SECRET-A", "open"),
+		change(481, "fine", "open"),
+		change(482, "skip SECRET-B", "open"),
+		change(483, "bad enum", "SECRET-C"),
+	}})
+	if code != 200 {
+		t.Fatalf("push: %d %v", code, body)
+	}
+	res := body["results"].([]any)
+	get := func(i int) map[string]any { return res[i].(map[string]any) }
+	if r := get(0); r["status"] != "rejected" || r["reason"] != "constraint" || !strings.Contains(fmt.Sprint(r["detail"]), "cannot close without a meter reading") {
+		t.Errorf("trigger exception = %v", r)
+	}
+	if r := get(1); r["status"] != "applied" {
+		t.Errorf("sibling change = %v", r)
+	}
+	if r := get(2); r["status"] != "rejected" || !strings.Contains(fmt.Sprint(r["detail"]), "skipped this write") {
+		t.Errorf("trigger skip = %v", r)
+	}
+	if r := get(3); r["status"] != "rejected" || r["reason"] != "constraint" {
+		t.Errorf("bad enum value = %v", r)
+	}
+	var n int
+	su.QueryRow(`SELECT count(*) FROM public.trig_items`).Scan(&n)
+	if n != 1 {
+		t.Errorf("%d rows written, want only the valid one", n)
+	}
+	logs := e.logs.String()
+	for _, secret := range []string{"SECRET-A", "SECRET-B", "SECRET-C"} {
+		if strings.Contains(logs, secret) {
+			t.Errorf("logs carry the value %s:\n%s", secret, logs)
+		}
+	}
+	if !strings.Contains(logs, "P0001") {
+		t.Errorf("logs do not say where the refusal came from:\n%s", logs)
+	}
+}
+
+// TestE2EBadScopeIsRejectedWithItsReason: a token whose scope cannot match
+// any table gets 401 naming the claim, on every endpoint, instead of an
+// empty sync or a "database unavailable" error from a failed query.
+func TestE2EBadScopeIsRejectedWithItsReason(t *testing.T) {
+	e := newE2E(t)
+	for _, c := range []struct {
+		scopes []string
+		want   string
+	}{
+		{[]string{"tenant_id:42", "site_id:red"}, `token scope site_id:"red" is not a number`},
+		{[]string{"tenant_id:42", "site:7"}, `token scope dimension "site" is not a scope column of any table`},
+	} {
+		tok := e.token(c.scopes...)
+		for _, req := range [][2]string{{"GET", "/sync/check?cursor="}, {"GET", "/sync/pull"}, {"POST", "/sync/push"}} {
+			var body any
+			if req[0] == "POST" {
+				body = map[string]any{"cursor": "", "changes": []any{}}
+			}
+			code, out := e.do(req[0], req[1], tok, body)
+			if code != 401 || !strings.Contains(fmt.Sprint(out["detail"]), c.want) {
+				t.Errorf("%v %s: %d %v", c.scopes, req[1], code, out)
+			}
+		}
+	}
+}
+
+// TestE2EPushRefusesUnknownFields: a field push does not know is refused
+// by name, never silently ignored.
+func TestE2EPushRefusesUnknownFields(t *testing.T) {
+	e := newE2E(t)
+	tok := e.token("tenant_id:42", "site_id:7")
+	for _, c := range []struct {
+		change map[string]any
+		want   string
+	}{
+		{map[string]any{"table": "employees", "key": map[string]any{"id": uid(1)}, "op": "delete", "values": map[string]any{"notes": "x"}}, `unknown field "op"`},
+		{map[string]any{"table": "employees", "key": map[string]any{"id": uid(1)}, "version": "h:x", "values": map[string]any{"notes": "x"}}, `send the version the device edited as "base"`},
+	} {
+		code, out := e.do("POST", "/sync/push", tok, map[string]any{"cursor": "", "changes": []any{c.change}})
+		if code != 400 || !strings.Contains(fmt.Sprint(out["detail"]), c.want) {
+			t.Errorf("%v: %d %v", c.change, code, out)
+		}
+	}
+	if code, out := e.do("POST", "/sync/push", tok, map[string]any{"cursor": "", "changes": []any{}, "extra": 1}); code != 400 {
+		t.Errorf("unknown top-level field: %d %v", code, out)
 	}
 }

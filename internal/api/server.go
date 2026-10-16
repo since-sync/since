@@ -96,6 +96,15 @@ func (s *Server) auth(next func(http.ResponseWriter, *http.Request, *auth.Claims
 			fail(w, http.StatusUnauthorized, "unauthorized", reason)
 			return
 		}
+		// A scope this server's tables cannot match is the issuer's
+		// mistake: say which claim, rather than sync nothing or fail a
+		// query and report the database down.
+		set, err := s.puller.CheckScope(claims.Scope)
+		if err != nil {
+			fail(w, http.StatusUnauthorized, "unauthorized", err.Error())
+			return
+		}
+		claims.Scope = set
 		next(w, r, claims)
 	}
 }
@@ -165,7 +174,19 @@ func (s *Server) push(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	var req pushRequest
 	dec := json.NewDecoder(strings.NewReader(string(body)))
 	dec.UseNumber()
+	// An unknown field is refused, not ignored: a guessed "op": "delete"
+	// silently becoming an update, or "version" sent for "base" silently
+	// becoming a create, is worse than an error that names it.
+	dec.DisallowUnknownFields()
 	if err := dec.Decode(&req); err != nil {
+		if name, ok := strings.CutPrefix(err.Error(), "json: unknown field "); ok {
+			hint := `a push is {"cursor", "changes"}; a change is {"table", "key", "values", "base", "prev"}`
+			if name == `"version"` {
+				hint = `send the version the device edited as "base"`
+			}
+			fail(w, http.StatusBadRequest, "bad-request", "unknown field "+name+": "+hint)
+			return
+		}
 		fail(w, http.StatusBadRequest, "bad-request", "body is not valid JSON: "+err.Error())
 		return
 	}
@@ -207,6 +228,9 @@ func (s *Server) push(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 		for _, res := range results {
 			o := observe.PushOutcome{Table: res.Table, Status: string(res.Status), Reason: string(res.Reason),
 				Detail: res.Detail, Subject: c.Subject, Device: device, DeviceSource: source}
+			if res.LogDetail != "" {
+				o.Detail = res.LogDetail
+			}
 			for _, v := range res.Key {
 				o.Key = fmt.Sprint(v)
 			}

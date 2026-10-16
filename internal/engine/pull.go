@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"math/big"
 	"sort"
 	"strconv"
 	"strings"
@@ -422,4 +423,57 @@ func (p *Puller) CheckCursor(ctx context.Context, cursor string) (uint64, error)
 		return 0, journal.ErrCursorTooOld
 	}
 	return seq, nil
+}
+
+// CheckScope checks a token's scope against the configured tables before
+// any query runs, and returns it with uuid values in canonical form (so a
+// token spelling a uuid in capitals matches the rows). A dimension no table
+// is scoped by, or a value that cannot be one of that column's values
+// (text where the column is a uuid or a number), is a token the issuer got
+// wrong: the caller answers 401 naming it, rather than an empty sync or a
+// failed query.
+func (p *Puller) CheckScope(set scope.Set) (scope.Set, error) {
+	kinds := map[string]map[config.Kind]bool{}
+	for name, t := range p.cfg.Tables {
+		for _, col := range t.ScopeColumns() {
+			if kinds[col] == nil {
+				kinds[col] = map[config.Kind]bool{}
+			}
+			if c, ok := p.tables[name].Columns[col]; ok {
+				kinds[col][c.Kind] = true
+			}
+		}
+	}
+	out := make(scope.Set, len(set))
+	dims := make([]string, 0, len(set))
+	for d := range set {
+		dims = append(dims, d)
+	}
+	sort.Strings(dims)
+	for _, dim := range dims {
+		ks, known := kinds[dim]
+		if !known {
+			names := make([]string, 0, len(kinds))
+			for k := range kinds {
+				names = append(names, k)
+			}
+			sort.Strings(names)
+			return nil, fmt.Errorf("token scope dimension %q is not a scope column of any table; this server's dimensions are %s", dim, strings.Join(names, ", "))
+		}
+		v := set[dim]
+		if ks[config.KindUUID] {
+			canon, err := canonicalID("uuid", v)
+			if err != nil {
+				return nil, fmt.Errorf("token scope %s:%q is not a uuid, the type of %s", dim, v, dim)
+			}
+			v = canon
+		}
+		if ks[config.KindNumber] {
+			if _, ok := new(big.Rat).SetString(v); !ok {
+				return nil, fmt.Errorf("token scope %s:%q is not a number, the type of %s", dim, v, dim)
+			}
+		}
+		out[dim] = v
+	}
+	return out, nil
 }

@@ -329,8 +329,7 @@ func normalize(v any, col config.Column) any {
 		case col.Type == "bytea":
 			return x
 		case col.Type == "json" || col.Type == "jsonb":
-			var j any
-			if err := json.Unmarshal(x, &j); err == nil {
+			if j, ok := decodeJSON(x); ok {
 				return j
 			}
 			return string(x)

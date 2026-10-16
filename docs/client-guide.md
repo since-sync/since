@@ -104,7 +104,7 @@ If the user edited the row again while the push was in flight, those edits stay;
 | --- | --- |
 | `scope` | The row, a new row's scope columns, or a parent it points at are outside the token. Often a stale token after the user switched team or site. |
 | `read-only` | The table is `writable: false`, the server runs in `pull` mode, or the column is protected by a column-level grant (`detail` names it). The app should not offer editing there. |
-| `constraint` | The database refused the write: a unique, foreign key, check or not-null constraint. `detail` has the database's message. Fix the data and push again. |
+| `constraint` | The database refused the write: a unique, foreign key, check or not-null constraint, a value of the wrong type, or a business rule enforced by a trigger. `detail` has the database's message, which can be shown to the user. Fix the data and push again. |
 | `excluded` | The app sent a column the server never syncs. |
 | `malformed` | A bug: a key that is not a UUID, an unknown column, a missing field, binary that is not base64. |
 
@@ -116,7 +116,7 @@ Most rejections are permanent for the change as sent, but `constraint` can also 
 
 | Status | Meaning | What the device does |
 | --- | --- | --- |
-| `401` | Token missing, expired, or invalid. | Refresh the token and retry. |
+| `401` | Token missing, expired, or invalid. `detail` says which, including a scope claim the server's tables cannot match. | Refresh the token and retry. A scope problem is the issuer's to fix. |
 | `409` `cursor-too-old` | The cursor expired, or the server's journal was replaced. | Clear the cursor and pull: the next pull is a bootstrap. Apply it as any page, keeping edits not yet sent with their `base` and `prev`, then push them. An edit to a row deleted meanwhile comes back `gone`. |
 | `413` | Push body over 4 MB after decompression. | Send fewer changes per request. |
 | `503` | The database is unreachable, or failed for a reason unrelated to the changes. No results; nothing in the request is final. | Keep the edits and send the same request again after `Retry-After` seconds. |
