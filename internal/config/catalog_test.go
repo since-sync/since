@@ -48,9 +48,9 @@ const twoTables = `{
   "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
   "tables": {
     "employees": { "scopes": { "tenant_id": true, "site_id": true }, "exclude": ["password_hash"],
-                   "conflictResolution": { "columns": { "notes": "append" } } },
+                   "conflictResolution": { "columns": { "notes": "client" } } },
     "training_records": { "scopeFk": { "employee_id": "employees" },
-                          "conflictResolution": { "columns": { "score": "max", "comment": "append", "taken_at": "max" } } }
+                          "conflictResolution": { "columns": { "score": "max", "comment": "reject", "taken_at": "max" } } }
   }
 }`
 
@@ -193,12 +193,10 @@ func TestCatalogCompositeIndexAnyOrder(t *testing.T) {
 
 func TestCatalogRuleTypes(t *testing.T) {
 	cfg := mustParse(t, strings.NewReplacer(
-		`"score": "max"`, `"score": "append"`,
-		`"comment": "append"`, `"comment": "sum"`,
+		`"comment": "reject"`, `"comment": "max"`,
 	).Replace(twoTables))
 	_, problems := catalogProblems(t, cfg, goodCatalog())
-	wantProblem(t, problems, `tables.training_records.conflictResolution.columns.score: "append" applies to string columns; this column is number`)
-	wantProblem(t, problems, `tables.training_records.conflictResolution.columns.comment: "sum" applies to number columns; this column is string`)
+	wantProblem(t, problems, `tables.training_records.conflictResolution.columns.comment: "max" applies to number and timestamp columns; this column is`)
 }
 
 func TestCatalogFeedAndGrants(t *testing.T) {

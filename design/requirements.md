@@ -134,7 +134,7 @@ The JSON file holds references, never secrets: `${ENV_VAR}` and `file:///path` a
     "employees": {
       "scopes": { "tenant_id": true, "site_id": true },
       "exclude": ["password_hash", "internal_notes"],
-      "conflictResolution": { "strategy": "server", "columns": { "notes": "append" } }
+      "conflictResolution": { "strategy": "server", "columns": { "notes": "client" } }
     },
     "training_records": {
       "scopeFk": { "employee_id": "employees" },
@@ -213,7 +213,7 @@ The server owns compare-and-set, versioning, and field-level merge. The full con
 
 **Version without touching the schema.** The hash of the row's synced columns is its version. No `updated_at`, no `version` column, no clocks.
 
-**Conflict resolution**, per table, usually set once in `defaults`. A strategy decides colliding columns without a rule: `server` (default, first sync to land), `client` (last sync to land), or `latest` (a timestamp column the developer names, including a `column.key` path into json). Column rules override it per column: `append`, `max`, `min`, `sum`, `reject`, or `server`/`client` to pin a side. Detection never uses a clock; only `latest` reads one, and only to decide. Rules that don't fit the column type, and a `latest` strategy without a usable timestamp column, fail validation.
+**Conflict resolution**, per table, usually set once in `defaults`. A strategy decides colliding columns without a rule: `server` (default, first sync to land), `client` (last sync to land), or `latest` (a timestamp column the developer names, including a `column.key` path into json). Column rules override it per column: `max`, `min`, `reject`, or `server`/`client` to pin a side. Every rule is idempotent, so a retried push is safe; there is no `sum` or `append`, because accumulating data is modeled as rows of its own (one row per part used, per note) and reconciled by the application. Detection never uses a clock; only `latest` reads one, and only to decide. Rules that don't fit the column type, and a `latest` strategy without a usable timestamp column, fail validation.
 
 | Outcome | Meaning |
 | --- | --- |

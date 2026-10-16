@@ -14,7 +14,7 @@
     "exclude": ["created_by", "updated_by"],
     // A push against a row that changed since the phone saw it: keep the
     // server's values, except notes, where both edits are kept.
-    "conflictResolution": { "strategy": "server", "columns": { "notes": "append" } }
+    "conflictResolution": { "strategy": "server", "columns": { "notes": "client" } }
   },
 
   "tables": {

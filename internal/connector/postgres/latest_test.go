@@ -147,16 +147,17 @@ func TestServerAndClientNeedNoClock(t *testing.T) {
 }
 
 func TestColumnRulesApplyUnderEveryStrategy(t *testing.T) {
-	// Whatever the strategy, notes keep both phones' text.
+	// Whatever the strategy, a column's own rule decides it: phone B's
+	// notes win under "client" even though its edit is the older one.
 	for _, res := range []string{
-		`{ "strategy": "server", "columns": { "notes": "append" } }`,
-		`{ "strategy": "latest", "timestamp": "edited_at", "columns": { "notes": "append" } }`,
+		`{ "strategy": "server", "columns": { "notes": "client" } }`,
+		`{ "strategy": "latest", "timestamp": "edited_at", "columns": { "notes": "client" } }`,
 	} {
 		h := newLatestHarness(t, res)
 		_, row := twoPhones(h,
 			map[string]any{"notes": "replaced pump", "edited_at": "2026-10-12T09:00:00Z"},
 			map[string]any{"notes": "checked seals", "edited_at": "2026-10-11T09:00:00Z"})
-		if row["notes"] != "replaced pump\nchecked seals" {
+		if row["notes"] != "checked seals" {
 			t.Errorf("%s: notes = %q", res, row["notes"])
 		}
 	}

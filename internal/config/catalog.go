@@ -286,17 +286,9 @@ func keyProblem(info TableInfo) string {
 
 func ruleFits(r Rule, c Column) string {
 	switch r {
-	case RuleAppend:
-		if c.Kind != KindString {
-			return fmt.Sprintf("%q applies to string columns; this column is %s", r, c.Type)
-		}
 	case RuleMax, RuleMin:
 		if c.Kind != KindNumber && c.Kind != KindTime {
 			return fmt.Sprintf("%q applies to number and timestamp columns; this column is %s", r, c.Type)
-		}
-	case RuleSum:
-		if c.Kind != KindNumber {
-			return fmt.Sprintf("%q applies to number columns; this column is %s", r, c.Type)
 		}
 	}
 	return ""

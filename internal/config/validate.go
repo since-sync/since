@@ -198,12 +198,9 @@ func (c *Config) validateDefaults(v *ValidationError) {
 		case col == "":
 			v.add("defaults.conflictResolution.columns: column name must not be empty")
 		case !knownRule(fr.Rule):
-			v.addf("defaults.conflictResolution.columns.%s: %q is not a rule; use one of %s", col, fr.Rule, joinRules())
+			v.addf("defaults.conflictResolution.columns.%s: %s", col, unknownRule(fr.Rule))
 		case d.Scopes[col]:
 			v.addf("defaults.conflictResolution.columns.%s: default scope column %q is never merged", col, col)
-		}
-		if fr.Sep != "" && fr.Rule != RuleAppend {
-			v.addf("defaults.conflictResolution.columns.%s: sep applies only to %q", col, RuleAppend)
 		}
 	}
 }
@@ -331,7 +328,7 @@ func (c *Config) validateConflict(v *ValidationError, p string, t Table) {
 		case col == "":
 			v.addf("%s.conflictResolution.columns: column name must not be empty", p)
 		case !knownRule(r.Rule):
-			v.addf("%s: %q is not a rule; use one of %s", fp, r.Rule, joinRules())
+			v.addf("%s: %s", fp, unknownRule(r.Rule))
 		case t.UsesScopeColumn(col):
 			v.addf("%s: scope column %q is never merged; clients cannot change it", fp, col)
 		case t.Excluded(col):
@@ -339,9 +336,6 @@ func (c *Config) validateConflict(v *ValidationError, p string, t Table) {
 		}
 		if _, isFk := t.ScopeFk[col]; isFk {
 			v.addf("%s: foreign key %q carries this table's scope; clients cannot change it", fp, col)
-		}
-		if r.Sep != "" && r.Rule != RuleAppend {
-			v.addf("%s: sep applies only to %q", fp, RuleAppend)
 		}
 	}
 }
@@ -396,6 +390,15 @@ func knownRule(r Rule) bool {
 		}
 	}
 	return false
+}
+
+// unknownRule explains a rule name that is not one, with a pointer for the
+// two that existed before (sum and append).
+func unknownRule(r Rule) string {
+	if r == "sum" || r == "append" {
+		return fmt.Sprintf("%q is not a rule: a retried push would apply it twice. Record what accumulates (parts used, notes added) as rows of its own and total them on the server; use one of %s for this column", r, joinRules())
+	}
+	return fmt.Sprintf("%q is not a rule; use one of %s", r, joinRules())
 }
 
 func joinRules() string {

@@ -46,27 +46,27 @@ const (
 	RuleServer Rule = "server"
 	// RuleClient writes the client's value.
 	RuleClient Rule = "client"
-	// RuleAppend writes current + separator + client. Strings only.
-	RuleAppend Rule = "append"
 	// RuleMax keeps the greater value. Numbers and timestamps.
 	RuleMax Rule = "max"
 	// RuleMin keeps the lesser value. Numbers and timestamps.
 	RuleMin Rule = "min"
-	// RuleSum writes current + (client − base). Numbers only.
-	RuleSum Rule = "sum"
 	// RuleReject writes nothing from the mutation and returns a conflict.
 	RuleReject Rule = "reject"
 )
 
 // Rules lists every valid Rule.
-var Rules = []Rule{RuleServer, RuleClient, RuleAppend, RuleMax, RuleMin, RuleSum, RuleReject}
+//
+// Every rule is idempotent: applying the same change twice leaves the row
+// as applying it once, so a push retried after a lost response is safe.
+// Data that accumulates (parts used, notes added) belongs in rows of its
+// own, which never conflict, rather than in a column rule that adds.
+var Rules = []Rule{RuleServer, RuleClient, RuleMax, RuleMin, RuleReject}
 
 // Defaults applied by Load when a field is omitted.
 const (
 	DefaultMode           = ModePull
 	DefaultScopeClaim     = "scope"
 	DefaultStrategy       = StrategyServer
-	DefaultAppendSep      = "\n"
 	DefaultRetentionHours = 168
 	DefaultDeletedKeyDays = 365
 	DefaultJournalPath    = "since.db"
@@ -186,12 +186,9 @@ type Resolution struct {
 	Columns map[string]FieldRule `json:"columns,omitempty"`
 }
 
-// FieldRule is a Rule with its options. In JSON it is the rule name, or
-// {"append": {"sep": " | "}} for an append with a custom separator.
+// FieldRule is the rule for one column. In JSON it is the rule name.
 type FieldRule struct {
 	Rule Rule
-	// Sep is the separator for RuleAppend. Default "\n".
-	Sep string
 }
 
 // Journal bounds the server's change journal.
@@ -385,36 +382,18 @@ func (c Resolution) MarshalJSON() ([]byte, error) {
 	return json.Marshal(raw(c))
 }
 
-// UnmarshalJSON accepts a rule name or {"append": {"sep": "..."}}.
+// UnmarshalJSON accepts a rule name.
 func (f *FieldRule) UnmarshalJSON(b []byte) error {
 	var s string
-	if err := json.Unmarshal(b, &s); err == nil {
-		*f = FieldRule{Rule: Rule(s)}
-		return nil
+	if err := json.Unmarshal(b, &s); err != nil {
+		return fmt.Errorf("a rule is a name such as %q", RuleClient)
 	}
-	var obj map[string]struct {
-		Sep *string `json:"sep"`
-	}
-	if err := json.Unmarshal(b, &obj); err != nil {
-		return fmt.Errorf("a rule is a name such as %q, or {\"append\": {\"sep\": \"...\"}}", RuleClient)
-	}
-	if len(obj) != 1 {
-		return fmt.Errorf("a rule object has exactly one key, the rule name")
-	}
-	for name, opts := range obj {
-		*f = FieldRule{Rule: Rule(name)}
-		if opts.Sep != nil {
-			f.Sep = *opts.Sep
-		}
-	}
+	*f = FieldRule{Rule: Rule(s)}
 	return nil
 }
 
-// MarshalJSON writes the rule name, or the object form when options are set.
+// MarshalJSON writes the rule name.
 func (f FieldRule) MarshalJSON() ([]byte, error) {
-	if f.Rule == RuleAppend && f.Sep != "" && f.Sep != DefaultAppendSep {
-		return json.Marshal(map[string]map[string]string{string(f.Rule): {"sep": f.Sep}})
-	}
 	return json.Marshal(string(f.Rule))
 }
 
@@ -485,12 +464,6 @@ func (c *Config) applyDefaults() {
 			}
 			t.Resolution.Columns[col] = r
 			t.inheritedRules[col] = true
-		}
-		for col, r := range t.Resolution.Columns {
-			if r.Rule == RuleAppend && r.Sep == "" {
-				r.Sep = DefaultAppendSep
-				t.Resolution.Columns[col] = r
-			}
 		}
 		if t.Writable == nil && d.Writable != nil {
 			w := *d.Writable

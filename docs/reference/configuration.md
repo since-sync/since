@@ -48,7 +48,7 @@ The file is JSON with `//` line comments allowed. Unknown fields are errors, so 
   "defaults": {
     "scopes": { "tenant_id": true, "site_id": true },
     "exclude": ["created_by", "updated_by"],
-    "conflictResolution": { "strategy": "server", "columns": { "notes": "append" } }
+    "conflictResolution": { "strategy": "server", "columns": { "notes": "client" } }
   },
   "tables": {
     "employees": { "exclude": ["password_hash"] },
@@ -147,7 +147,7 @@ The `scopeFk` column carries the row's scope, so clients cannot change it on upd
 "conflictResolution": {
   "strategy": "latest",               // server | client | latest
   "timestamp": "updated_at",          // required for latest; a column or column.key
-  "columns": { "notes": "append", "quantity": "sum", "approved": "reject" }
+  "columns": { "engine_hours": "max", "approved": "reject" }
 }
 ```
 
@@ -159,17 +159,17 @@ The `scopeFk` column carries the row's scope, so clients cannot change it on upd
 | `client` | The push: the last sync to land. | nothing |
 | `latest` | Whichever side's `timestamp` is later, compared as instants (time zones respected) or as numbers. RFC 3339 with or without a zone, a space instead of the `T`, and bare dates are all read; a time without a zone is UTC. Equal, missing, or unreadable on the push side keeps the server's row. | a timestamp column |
 
-None of the three knows which edit a person meant. Two phones offline with the same work order: `server` keeps whichever synced first, `client` whichever synced last, and `latest` whichever clock said later, which is only as good as the phones' clocks. A phone a day behind loses under `latest` even if its edit was newer, and the push result says so (`"rule": "latest (server updated_at is later)"`). Pick the strategy for the columns where any answer is acceptable, and give the columns that matter a rule that keeps both edits or asks the person.
+None of the three knows which edit a person meant. Two phones offline with the same work order: `server` keeps whichever synced first, `client` whichever synced last, and `latest` whichever clock said later, which is only as good as the phones' clocks. A phone a day behind loses under `latest` even if its edit was newer, and the push result says so (`"rule": "latest (server updated_at is later)"`). Pick the strategy for the columns where any answer is acceptable, and give the columns that matter a rule that pins them or asks the person.
 
 | Column rule | Behavior | Column types |
 | --- | --- | --- |
-| `append` | Current value, a separator, then the client's. Both edits survive. `{ "append": { "sep": " | " } }` sets the separator; default newline. | string |
-| `max` / `min` | Keep the greater / lesser. | number, timestamp |
-| `sum` | Current plus the client's change from what it last saw: server 10, client saw 10 and wrote 7, server meanwhile 20, result 17. Exact decimal arithmetic, so money and quantities add up to the cent. | number |
+| `max` / `min` | Keep the greater / lesser. An engine-hours meter reported as 23890 and 23885 keeps 23890. | number, timestamp |
 | `reject` | Write nothing from this push; return the current row and the differing columns so the app can ask the person. | any |
 | `server` / `client` | Pin one column to a side whatever the strategy. | any |
 
 Column rules apply under every strategy.
+
+**Every rule picks a value; none combines them.** Applying a rule twice gives the same row as applying it once, so a push retried after a lost response is always safe. Data that accumulates, such as parts consumed or notes added, is not a column two devices edit: record each one as a row of its own (a `parts_used` row per use, a `work_order_notes` row per note). Rows created on different devices never conflict, and totals are a query, or reconciliation your server runs.
 
 `check-config` verifies that a rule fits its column's type, and that the timestamp column exists, holds a timestamp or a number (or is a key in a json column), and is not a scope, foreign-key, or excluded column. The timestamp column cannot also have a column rule.
 
@@ -248,7 +248,7 @@ Validation has two layers, and a configuration is valid only when both pass. The
 - every table has exactly one of `scopes` and `scopeFk`;
 - every `scopeFk` target is a configured table that declares `scopes` (one hop);
 - no scope column or `scopeFk` column is excluded;
-- conflict rules match what is known of the column from the file (a `sum` on a column also listed in `exclude` is an error);
+- conflict rules match what is known of the column from the file (a `max` on a column also listed in `exclude` is an error);
 - `retentionHours` and `deletedKeyDays` are positive;
 - the database connection is complete and the type is supported (`check-config --offline` skips this when no connection variable is set).
 
@@ -257,7 +257,7 @@ Validation has two layers, and a configuration is valid only when both pass. The
 - every configured table exists in the schema and has a single-column UUID primary key (Postgres `uuid`, SQL Server `uniqueidentifier`, MongoDB `_id` as ObjectId or binary UUID); an integer, sequence, composite, or text key is an error;
 - every `scopes` column and every `exclude` column exists (a misspelled exclusion would otherwise leak the column forever);
 - every `scopeFk` column exists and, where the database declares foreign keys, its constraint points at the configured target table (a mismatch is an error; a schema with no declared foreign keys passes on the file's word);
-- conflict rules match the column's actual type (`append` on an integer is an error);
+- conflict rules match the column's actual type (`max` on a text column is an error);
 - the change feed is enabled and readable by the role: `wal_level=logical`, the `REPLICATION` attribute on the role, and the configured publication (`since_pub` by default) on Postgres; a replica set on MongoDB; `CHANGE_TRACKING` on SQL Server; row-format binlog on MySQL; on Postgres the configured publication must also include every configured table, with every column and no row filter, and must publish insert, update and delete, and every configured table needs `REPLICA IDENTITY FULL`;
 - in `pull-push` mode the role can write to every writable table.
 

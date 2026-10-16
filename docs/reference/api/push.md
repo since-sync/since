@@ -156,7 +156,7 @@ Configured per table, usually once under `defaults`. It applies only to columns 
   "conflictResolution": {
     "strategy": "latest",
     "timestamp": "edited_at",
-    "columns": { "notes": "append", "quantity": "sum", "status": "reject" }
+    "columns": { "engine_hours": "max", "status": "reject" }
   }
 }
 ```
@@ -172,10 +172,10 @@ A column with a rule uses the rule. Every other colliding column follows the str
 | Column rule | Behavior | Types |
 | --- | --- | --- |
 | `server` / `client` | Pin the column to one side whatever the strategy. | any |
-| `append` | Current value + separator + device value. Separator defaults to `"\n"`; configurable as `{"append": {"sep": " | "}}`. | string |
 | `max` / `min` | Keep the greater / lesser. | number, timestamp |
-| `sum` | Current + (device value − `prev`). Falls back to `server` when the device sent no `prev`. | number |
 | `reject` | Write nothing from this change. Return `conflict`. | any |
+
+Every rule picks one side's value or the larger or smaller of two, so the same change applied twice leaves the same row: a retry is always safe. Accumulating data (parts used, notes) belongs in rows of its own, not in a rule.
 
 `"conflictResolution": "client"` is shorthand for `{ "strategy": "client" }`. Rules that don't fit the column's type, and a `latest` strategy without a usable timestamp column, are config errors at startup.
 

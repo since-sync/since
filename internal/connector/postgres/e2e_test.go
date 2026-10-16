@@ -454,7 +454,7 @@ func TestE2EPushEchoAndStaleBase(t *testing.T) {
 
 	// The client, still holding the version from its push and the cursor
 	// from before the server write, pushes three fields. The journal names
-	// the missed sequence; title is pinned to client, notes appends, pay_rate
+	// the missed sequence; title and notes are pinned to client, pay_rate
 	// keeps the larger value.
 	r = push("m-2", pushed,
 		map[string]any{"title": "Foreman", "notes": "client note", "pay_rate": 33.00},
@@ -467,7 +467,7 @@ func TestE2EPushEchoAndStaleBase(t *testing.T) {
 	}
 	rows, _ := e.reader.Fetch(ctx, "employees", []string{uid(1)})
 	got := rows[0].Values
-	if got["title"] != "Foreman" || got["notes"] != "server note\nclient note" {
+	if got["title"] != "Foreman" || got["notes"] != "client note" {
 		t.Errorf("merged row = %v", got)
 	}
 	if fmt.Sprint(got["pay_rate"]) != "35.00" && fmt.Sprint(got["pay_rate"]) != "35" {

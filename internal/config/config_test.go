@@ -55,7 +55,7 @@ func TestLoadExample(t *testing.T) {
 	if emp.Resolution.Strategy != StrategyServer || !emp.IsWritable() {
 		t.Errorf("employees conflict=%+v writable=%v", emp.Resolution, emp.IsWritable())
 	}
-	if r := emp.RuleFor("notes"); r.Rule != RuleAppend || r.Sep != DefaultAppendSep {
+	if r := emp.RuleFor("notes"); r.Rule != RuleClient {
 		t.Errorf("employees notes rule = %+v", r)
 	}
 	if r := emp.RuleFor("title"); r.Rule != RuleServer {
@@ -246,8 +246,12 @@ func TestValidation(t *testing.T) {
 			[]string{`tables.t.conflictResolution.columns.a: scope column "a" is never merged`}},
 		{"rule on excluded column", `{` + auth + `,"tables":{"t":{"scopes":{"a":true},"exclude":["x"],"conflictResolution":{"columns":{"x":"max"}}}}}`,
 			[]string{`tables.t.conflictResolution.columns.x: column "x" is excluded`}},
-		{"sep on non-append", `{` + auth + `,"tables":{"t":{"scopes":{"a":true},"conflictResolution":{"columns":{"n":{"max":{"sep":","}}}}}}}`,
-			[]string{`tables.t.conflictResolution.columns.n: sep applies only to "append"`}},
+		{"rule object", `{` + auth + `,"tables":{"t":{"scopes":{"a":true},"conflictResolution":{"columns":{"n":{"max":{}}}}}}}`,
+			[]string{`a rule is a name such as "client"`}},
+		{"sum is not a rule", `{` + auth + `,"tables":{"t":{"scopes":{"a":true},"conflictResolution":{"columns":{"n":"sum"}}}}}`,
+			[]string{`tables.t.conflictResolution.columns.n: "sum" is not a rule: a retried push would apply it twice`, `rows of its own`}},
+		{"append is not a rule", `{` + auth + `,"tables":{"t":{"scopes":{"a":true},"conflictResolution":{"columns":{"n":"append"}}}}}`,
+			[]string{`"append" is not a rule`}},
 		{"unknown conflict key", `{` + auth + `,"tables":{"t":{"scopes":{"a":true},"conflictResolution":{"stratgy":"client"}}}}`,
 			[]string{`tables.t.conflictResolution: unknown field "stratgy" (did you mean "strategy"?)`}},
 		{"duplicate exclude", `{` + auth + `,"tables":{"t":{"scopes":{"a":true},"exclude":["x","x"]}}}`,
@@ -304,7 +308,7 @@ func TestConflictShorthands(t *testing.T) {
 	cfg := mustParse(t, `{`+auth+`,"tables":{
 	  "c":{"scopes":{"a":true},"conflictResolution":"client"},
 	  "t":{"scopes":{"a":true},"conflictResolution":{"strategy":"latest","timestamp":"updated_at"}},
-	  "o":{"scopes":{"a":true},"conflictResolution":{"columns":{"notes":{"append":{"sep":" | "}},"qty":"sum"}}}
+	  "o":{"scopes":{"a":true},"conflictResolution":{"columns":{"notes":"reject","qty":"max"}}}
 	}}`)
 	if cfg.Tables["c"].Resolution.Strategy != StrategyClient {
 		t.Errorf("client shorthand = %+v", cfg.Tables["c"].Resolution)
@@ -316,10 +320,10 @@ func TestConflictShorthands(t *testing.T) {
 	if o.Resolution.Strategy != StrategyServer {
 		t.Errorf("object policy = %+v", o.Resolution)
 	}
-	if r := o.RuleFor("notes"); r.Rule != RuleAppend || r.Sep != " | " {
+	if r := o.RuleFor("notes"); r.Rule != RuleReject {
 		t.Errorf("notes rule = %+v", r)
 	}
-	if r := o.RuleFor("qty"); r.Rule != RuleSum {
+	if r := o.RuleFor("qty"); r.Rule != RuleMax {
 		t.Errorf("qty rule = %+v", r)
 	}
 	if r := o.RuleFor("other"); r.Rule != RuleServer {

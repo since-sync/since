@@ -17,7 +17,7 @@ const withDefaults = `{
     "scopes": { "tenant_id": true, "site_id": true },
     "exclude": ["password_hash", "updated_by"],
     "conflictResolution": { "strategy": "client",
-                  "columns": { "notes": "append", "score": "max", "comment": "append" } },
+                  "columns": { "notes": "client", "score": "max", "comment": "reject" } },
     "writable": false
   },
   "tables": {
@@ -62,8 +62,8 @@ func TestDefaultsInherit(t *testing.T) {
 	if tr.IsWritable() {
 		t.Error("training_records should inherit writable false")
 	}
-	if r := tr.RuleFor("comment"); r.Rule != RuleAppend || r.Sep != DefaultAppendSep {
-		t.Errorf("inherited append should get the default separator: %+v", r)
+	if r := tr.RuleFor("comment"); r.Rule != RuleReject {
+		t.Errorf("inherited comment rule = %+v", r)
 	}
 }
 
@@ -116,7 +116,7 @@ func TestDefaultsValidation(t *testing.T) {
 		{`{ "scopes": { "tenant_id": true }, "exclude": ["tenant_id"] }`, "defaults.exclude: default scope column \"tenant_id\" cannot be excluded"},
 		{`{ "scopes": { "tenant_id": true }, "exclude": ["a", "a"] }`, "defaults.exclude: \"a\" is listed twice"},
 		{`{ "scopes": { "tenant_id": true }, "conflictResolution": { "strategy": "whatever" } }`, "defaults.conflictResolution.strategy: \"whatever\" is not a strategy"},
-		{`{ "scopes": { "tenant_id": true }, "conflictResolution": { "columns": { "x": { "max": { "sep": "," } } } } }`, "defaults.conflictResolution.columns.x: sep applies only to \"append\""},
+		{`{ "scopes": { "tenant_id": true }, "conflictResolution": { "columns": { "x": "sum" } } }`, "defaults.conflictResolution.columns.x: \"sum\" is not a rule"},
 		{`{ "bogus": true }`, `defaults: unknown field "bogus"`},
 		{`{}`, "tables.employees: declare scope columns (scopes) or a one-hop foreign key to a scoped table (scopeFk), or set defaults.scopes"},
 	}

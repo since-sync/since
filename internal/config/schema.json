@@ -276,38 +276,14 @@
       "enum": [
         "server",
         "client",
-        "append",
         "max",
         "min",
-        "sum",
         "reject"
       ],
-      "description": "server: keep the current value and report the client's. client: write the client's. append: current + separator + client (strings). max/min: keep the greater/lesser (numbers, timestamps). sum: current + the client's delta from its base (numbers). reject: write nothing from the push and return a conflict."
+      "description": "server: keep the current value and report the client's. client: write the client's. max/min: keep the greater/lesser (numbers, timestamps). reject: write nothing from the push and return a conflict. Every rule is safe to apply twice; record accumulating data (parts used, notes) as rows of its own."
     },
     "fieldRule": {
-      "oneOf": [
-        {
-          "$ref": "#/$defs/rule"
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "minProperties": 1,
-          "maxProperties": 1,
-          "properties": {
-            "append": {
-              "type": "object",
-              "additionalProperties": false,
-              "properties": {
-                "sep": {
-                  "type": "string",
-                  "description": "Separator between the current and the client's value. Default newline."
-                }
-              }
-            }
-          }
-        }
-      ]
+      "$ref": "#/$defs/rule"
     },
     "resolution": {
       "description": "How a push against a row that changed since the client saw it is resolved. Detection uses the row version, not a clock. An object, or a bare strategy name.",

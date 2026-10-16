@@ -66,7 +66,7 @@ const cfgSrc = `{
   "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
   "tables": {
     "employees": { "scopes": { "tenant_id": true, "site_id": true }, "exclude": ["password_hash"],
-                   "conflictResolution": { "columns": { "notes": "append", "pay_rate": "max" } } },
+                   "conflictResolution": { "columns": { "notes": "client", "pay_rate": "max" } } },
     "training_records": { "scopeFk": { "employee_id": "employees" },
                           "conflictResolution": { "columns": { "score": "max" } } },
     "shift_types": { "scopes": { "tenant_id": true }, "writable": false }
@@ -149,8 +149,7 @@ func TestUnknownColumnsAreTakenOnTheFilesWord(t *testing.T) {
 func TestKnownColumnsAreChecked(t *testing.T) {
 	src := strings.NewReplacer(
 		`"exclude": ["password_hash"]`, `"exclude": ["pasword_hash"]`,
-		`"pay_rate": "max"`, `"pay_rate": "append"`,
-		`"notes": "append"`, `"hired_on": "sum"`,
+		`"notes": "client"`, `"notes": "max"`,
 	).Replace(cfgSrc)
 	cat, cfg := load(t, goodSource(), src)
 	_, err := cfg.ValidateCatalog(cat, IndexStatement)
@@ -159,8 +158,7 @@ func TestKnownColumnsAreChecked(t *testing.T) {
 	}
 	for _, want := range []string{
 		`tables.employees.exclude: column "pasword_hash" does not exist`,
-		`tables.employees.conflictResolution.columns.pay_rate: "append" applies to string columns; this column is decimal`,
-		`tables.employees.conflictResolution.columns.hired_on: "sum" applies to number columns; this column is date`,
+		`tables.employees.conflictResolution.columns.notes: "max" applies to number and timestamp columns; this column is`,
 	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("missing %q in:\n%v", want, err)

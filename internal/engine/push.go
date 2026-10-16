@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/big"
 	"sort"
 	"strconv"
 	"strings"
@@ -616,17 +615,6 @@ func (p *Pusher) merge(t config.Table, c PushChange, key string, current connect
 				why = strategyNote
 			}
 			overridden = append(overridden, FieldOutcome{Field: col, Yours: yours, Current: cur, Rule: why})
-		case config.RuleAppend:
-			sep := rule.Sep
-			if sep == "" {
-				sep = config.DefaultAppendSep
-			}
-			merged := strings.TrimRight(asString(cur), "\n") + sep + asString(yours)
-			if asString(cur) == "" {
-				merged = asString(yours)
-			}
-			write[col] = merged
-			applied = append(applied, col)
 		case config.RuleMax, config.RuleMin:
 			winner, ok := pick(cur, yours, rule.Rule == config.RuleMax)
 			if !ok || sameValue(winner, cur) {
@@ -634,18 +622,6 @@ func (p *Pusher) merge(t config.Table, c PushChange, key string, current connect
 				continue
 			}
 			write[col] = winner
-			applied = append(applied, col)
-		case config.RuleSum:
-			if !hasPrev {
-				overridden = append(overridden, FieldOutcome{Field: col, Yours: yours, Current: cur, Rule: "sum (no prev)"})
-				continue
-			}
-			sum, ok := addDelta(cur, yours, prev)
-			if !ok {
-				overridden = append(overridden, FieldOutcome{Field: col, Yours: yours, Current: cur, Rule: string(rule.Rule)})
-				continue
-			}
-			write[col] = sum
 			applied = append(applied, col)
 		case config.RuleReject:
 			rejected = append(rejected, FieldOutcome{Field: col, Yours: yours, Current: cur})
@@ -1079,32 +1055,6 @@ func pick(cur, yours any, max bool) (any, bool) {
 	return cur, true
 }
 
-// addDelta returns cur + (yours - prev) in exact decimal arithmetic, with
-// as many decimal places as the most precise input, so quantities and
-// money add up to the cent.
-func addDelta(cur, yours, prev any) (any, bool) {
-	var parts [3]*big.Rat
-	scale := 0
-	for i, v := range []any{cur, yours, prev} {
-		if _, ok := toFloat(v); !ok {
-			return nil, false
-		}
-		s := strings.TrimSpace(asString(v))
-		r, ok := new(big.Rat).SetString(s)
-		if !ok {
-			return nil, false
-		}
-		parts[i] = r
-		if dot := strings.IndexByte(s, '.'); dot >= 0 && !strings.ContainsAny(s, "eE") {
-			if d := len(s) - dot - 1; d > scale {
-				scale = d
-			}
-		}
-	}
-	sum := new(big.Rat).Sub(parts[1], parts[2])
-	sum.Add(sum, parts[0])
-	return json.Number(sum.FloatString(scale)), true
-}
 
 func sortedKeys(m map[string]any) []string {
 	out := make([]string, 0, len(m))

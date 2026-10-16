@@ -11,7 +11,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/since-sync/since/internal/config"
 	"github.com/since-sync/since/internal/connector"
 	"github.com/since-sync/since/internal/engine"
 	"github.com/since-sync/since/internal/journal"
@@ -28,9 +27,9 @@ const pushCfg = `{
   "tables": {
     "employees": { "scopes": { "tenant_id": true, "site_id": true }, "exclude": ["password_hash"],
                    "conflictResolution": { "strategy": "server",
-                                 "columns": { "notes": "append", "title": "client", "pay_rate": "max", "active": "reject" } } },
+                                 "columns": { "notes": "client", "title": "client", "pay_rate": "max", "active": "reject" } } },
     "training_records": { "scopeFk": { "employee_id": "employees" },
-                          "conflictResolution": { "columns": { "score": "sum" } } },
+                          "conflictResolution": { "columns": { "score": "max" } } },
     "shift_types": { "scopes": { "tenant_id": true }, "writable": false },
     "assets": { "scopes": { "team._id": true } }
   }
@@ -141,7 +140,7 @@ func TestPushRulesOnCollision(t *testing.T) {
 	}
 	// first_name: default server strategy → overridden.
 	// title: client rule → applied.
-	// notes: append → "second\nthird".
+	// notes: client rule → "third".
 	// pay_rate: max(15, 12) → server's 15 stays, reported as overridden.
 	if strings.Join(res.Applied, ",") != "notes,title" {
 		t.Errorf("applied = %v", res.Applied)
@@ -157,7 +156,7 @@ func TestPushRulesOnCollision(t *testing.T) {
 		t.Errorf("pay_rate outcome = %+v", over["pay_rate"])
 	}
 	vals, _ := h.row("employees", uid(203))
-	if vals["first_name"] != "Bee" || vals["title"] != "Senior" || vals["notes"] != "second\nthird" || string(vals["pay_rate"].(json.Number)) != "15.00" {
+	if vals["first_name"] != "Bee" || vals["title"] != "Senior" || vals["notes"] != "third" || string(vals["pay_rate"].(json.Number)) != "15.00" {
 		t.Errorf("row after merge = %v", vals)
 	}
 }
@@ -274,23 +273,29 @@ func TestPushConstraintFailure(t *testing.T) {
 	}
 }
 
-func TestPushSumRule(t *testing.T) {
+// TestPushMergeRetryIsHarmless: a merge whose response was lost, sent
+// again unchanged, writes nothing the second time. Every rule is
+// idempotent, so the retry finds the row already holding the result.
+func TestPushMergeRetryIsHarmless(t *testing.T) {
 	h := newHarness(t)
 	id := "00000000-0000-0000-0000-000000000097"
-	h.exec(`INSERT INTO training_records (id, employee_id, course, score) VALUES ($1, u(1), 'sum', 10) ON CONFLICT (id) DO UPDATE SET score = 10`, id)
+	h.exec(`INSERT INTO training_records (id, employee_id, course, score) VALUES ($1, u(1), 'retry', 10) ON CONFLICT (id) DO UPDATE SET score = 10`, id)
 	defer h.exec(`DELETE FROM training_records WHERE id = $1`, id)
 	_, base := h.row("training_records", id)
-	h.exec(`UPDATE training_records SET score = 13 WHERE id = $1`, id) // +3 on the server
+	h.exec(`UPDATE training_records SET score = 13 WHERE id = $1`, id)
 
-	// Client adds +5 (10 → 15) against the old base: sum → 13 + 5 = 18.
-	res := h.push(h.site7, engine.PushChange{Table: "training_records", Key: map[string]any{"id": id}, Base: str(base),
-		Values: map[string]any{"score": 15}, Prev: map[string]any{"score": 10}})
-	if res.Status != engine.Merged {
-		t.Fatalf("sum = %+v", res)
+	change := engine.PushChange{Table: "training_records", Key: map[string]any{"id": id}, Base: str(base),
+		Values: map[string]any{"score": 15}, Prev: map[string]any{"score": 10}}
+	first := h.push(h.site7, change)
+	if first.Status != engine.Merged || strings.Join(first.Applied, ",") != "score" {
+		t.Fatalf("first = %+v", first)
 	}
-	vals, _ := h.row("training_records", id)
-	if vals["score"] != int64(18) {
-		t.Errorf("score = %v, want 18", vals["score"])
+	again := h.push(h.site7, change)
+	if again.Status != engine.Applied || len(again.Applied) != 0 || again.Version != first.Version {
+		t.Errorf("retry = %+v", again)
+	}
+	if vals, _ := h.row("training_records", id); vals["score"] != int64(15) {
+		t.Errorf("score = %v, want 15", vals["score"])
 	}
 }
 
@@ -412,7 +417,6 @@ func TestPushRowDeletedOnServerIsGone(t *testing.T) {
 	}
 }
 
-var _ = config.RuleSum
 
 func TestPushScopeByPath(t *testing.T) {
 	h := newHarness(t)

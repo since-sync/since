@@ -105,26 +105,3 @@ func TestPick(t *testing.T) {
 		}
 	}
 }
-
-func TestAddDeltaIsExact(t *testing.T) {
-	for _, c := range []struct {
-		cur, yours, prev any
-		want             string
-	}{
-		{json.Number("13"), json.Number("15"), json.Number("10"), "18"},
-		{json.Number("12.25"), json.Number("10.30"), json.Number("10.10"), "12.45"},
-		{json.Number("0.1"), json.Number("0.3"), json.Number("0.1"), "0.3"},
-		{json.Number("100"), json.Number("97"), json.Number("100"), "97"},
-		{json.Number("5"), json.Number("2"), json.Number("10"), "-3"},
-		{json.Number("1.005"), json.Number("2.5"), json.Number("2"), "1.505"},
-		{13.0, 15.0, 10.0, "18"},
-	} {
-		got, ok := addDelta(c.cur, c.yours, c.prev)
-		if !ok || asString(got) != c.want {
-			t.Errorf("addDelta(%v, %v, %v) = %v %v, want %s", c.cur, c.yours, c.prev, got, ok, c.want)
-		}
-	}
-	if _, ok := addDelta(json.Number("1"), "x", json.Number("1")); ok {
-		t.Error("a non-number cannot be summed")
-	}
-}
