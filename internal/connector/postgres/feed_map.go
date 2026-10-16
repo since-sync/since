@@ -25,6 +25,9 @@ type feedSource interface {
 	Fetch(ctx context.Context, table string, keys []string) ([]connector.Row, error)
 	// ChildRows returns the rows of table whose fkCol holds parentKey.
 	ChildRows(ctx context.Context, table, fkCol, parentKey string) ([]connector.Row, error)
+	// LiveColumns returns the table's columns as the database has them
+	// now (generated columns aside).
+	LiveColumns(table string) ([]string, error)
 }
 
 // childRef is a scopeFk table and the column that points at its parent.
@@ -195,24 +198,35 @@ func (m *mapper) checkSchema(r *pglogrepl.RelationMessage) {
 	if m.warned[key] {
 		return
 	}
-	live := make(map[string]bool, len(r.Columns))
-	for _, c := range r.Columns {
-		live[c.Name] = true
+	names := make([]string, len(r.Columns))
+	for i, c := range r.Columns {
+		names[i] = c.Name
 	}
-	if len(live) == len(info.Columns) {
-		same := true
-		for name := range info.Columns {
-			if !live[name] {
-				same = false
-				break
-			}
-		}
-		if same {
-			return
-		}
+	if sameColumns(names, info) {
+		return
+	}
+	// The message may describe the table as it was when old WAL was
+	// written: a server stopped, the table migrated, the server started,
+	// and the feed replays changes from before the migration. That is not
+	// drift. Only a table that differs now from what the server loaded is.
+	if live, err := m.src.LiveColumns(r.RelationName); err == nil && sameColumns(live, info) {
+		return
 	}
 	m.warned[key] = true
 	critical(m.obs, m.log, observe.SchemaChanged, "table columns changed since startup; versions may differ from the reader until restart", "table", r.RelationName)
+}
+
+// sameColumns reports whether names are exactly the catalog's columns.
+func sameColumns(names []string, info config.TableInfo) bool {
+	if len(names) != len(info.Columns) {
+		return false
+	}
+	for _, n := range names {
+		if _, ok := info.Columns[n]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // change builds the entries for one row change and appends them to the

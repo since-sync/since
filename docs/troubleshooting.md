@@ -36,6 +36,9 @@ Problems by where they show up: `check-config`, server startup, the server log, 
 | `role "since" cannot open a replication connection` | `ALTER ROLE since REPLICATION;`. On RDS and Aurora: `GRANT rds_replication TO since;`. |
 | `publication "since_pub" does not exist` | `CREATE PUBLICATION since_pub FOR ALL TABLES;`, or `FOR TABLE` with your synced tables. |
 | `publication "since_pub" does not include ...` | `ALTER PUBLICATION since_pub ADD TABLE ...;` |
+| `publication ... must publish insert, update, delete and truncate` | Without truncate, a `TRUNCATE` never reaches devices and they keep rows the table no longer has. | Run the `ALTER PUBLICATION` statement in the message. |
+| `replication slot ... belongs to database ...` | Another database on the same server already has a slot of that name, often a second environment using the defaults. | Set `feed.slot` (and `feed.publication`) to names of their own. |
+| `the database role cannot use schema ...` / `cannot read this table` | Since's role lacks `USAGE` on the schema or `SELECT` on the table; every pull of it would fail. | Run the `GRANT` statement in the message. |
 | `publication ... filters rows of ...` / `does not publish every column of ...` | Since needs every row and column of a synced table. Remove the `WHERE` clause or column list. Use `exclude` to keep columns off devices. |
 | `deletes and scope changes can only be stamped from the old row, which needs REPLICA IDENTITY FULL` | `ALTER TABLE ... REPLICA IDENTITY FULL;` for each synced table. |
 | `partitioned table(s) ... are not supported by the feed yet` | Configure the partitions as tables, or wait for partitioned-table support. |

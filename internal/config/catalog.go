@@ -80,6 +80,13 @@ type Warner interface {
 	Warnings() []Warning
 }
 
+// ReadChecker is implemented by catalogs that can tell whether the role
+// may read a table at all: schema usage and SELECT. Without it the server
+// would start and fail every pull.
+type ReadChecker interface {
+	CanRead(table string) error
+}
+
 // GeneratedColumn is implemented by catalogs that track database-generated
 // columns, which are never synced and so never appear in TableInfo.Columns.
 // ValidateCatalog consults it only to give a clearer message when such a
@@ -243,6 +250,12 @@ func (c *Config) ValidateCatalog(cat Catalog, dialect IndexDialect) ([]Warning, 
 			}
 		}
 
+		if rc, ok := cat.(ReadChecker); ok {
+			if err := rc.CanRead(name); err != nil {
+				v.addf("%s: %v", p, err)
+				continue
+			}
+		}
 		if c.PushEnabled() && t.IsWritable() && !cat.CanWrite(name) {
 			v.addf("%s: the database role cannot write to this table; grant INSERT, UPDATE or set writable: false", p)
 		}

@@ -246,7 +246,7 @@ func run(cfg *config.Config, db *config.Database, listen string, warnings []conf
 	if cfg.Auth.Audience == "" {
 		log.Warn("auth.audience is not set: tokens this issuer mints for other applications are accepted; set it if the issuer serves more than this app")
 	}
-	log.Info("since listening", "addr", listen, "mode", cfg.Mode, "tables", len(cfg.Tables), "journal", cfg.Journal.Path, "db", db.String(),
+	log.Info("since listening", "addr", listen, "mode", cfg.Mode, "tables", len(cfg.Tables), "journal", cfg.Journal.Path, "db", describeDB(cfg, db),
 		"slot", cfg.Feed.Slot, "publication", cfg.Feed.Publication)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
@@ -368,7 +368,7 @@ func checkConfig(args []string) {
 		fmt.Println(line)
 	}
 	if db != nil {
-		fmt.Printf("database: %s\n", db)
+		fmt.Printf("database: %s\n", describeDB(cfg, db))
 	}
 	if *offline {
 		fmt.Println("catalog checks skipped (--offline)")
@@ -515,4 +515,12 @@ func journalDriverCheck() error {
 		return err
 	}
 	return s.Close()
+}
+
+// describeDB is the connection as the server uses it: the schema the
+// config names wins over the environment's.
+func describeDB(cfg *config.Config, db *config.Database) string {
+	shown := *db
+	shown.Schema = cfg.SchemaOr(db.Schema)
+	return shown.String()
 }

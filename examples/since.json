@@ -13,7 +13,7 @@
     "scopes": { "tenant_id": true, "site_id": true },
     "exclude": ["created_by", "updated_by"],
     // A push against a row that changed since the phone saw it: keep the
-    // server's values, except notes, where both edits are kept.
+    // server's values, except notes, where the phone's edit wins.
     "conflictResolution": { "strategy": "server", "columns": { "notes": "client" } }
   },
 

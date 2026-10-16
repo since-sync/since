@@ -26,6 +26,16 @@ type fakeSource struct {
 	// err, when set, is what ParentScope returns instead of a lookup
 	// result, simulating a transient database failure.
 	err error
+	// live maps a table to its columns as the database has them now; a
+	// table not listed cannot be looked up.
+	live map[string][]string
+}
+
+func (f *fakeSource) LiveColumns(table string) ([]string, error) {
+	if cols, ok := f.live[table]; ok {
+		return cols, nil
+	}
+	return nil, errors.New("not available")
 }
 
 func (f *fakeSource) ParentScope(table, key string) (map[string]string, bool, error) {
@@ -340,6 +350,25 @@ func TestMapSchemaDriftLoggedOncePerTable(t *testing.T) {
 	}
 	if n := strings.Count(buf.String(), "table columns changed since startup"); n != 1 {
 		t.Errorf("a second message for the same table must not log again, got %d: %s", n, buf.String())
+	}
+}
+
+// A stop, a migration and a start: the feed replays changes written
+// before the migration, described by the old columns. The table matches
+// what the server loaded, so this is not drift.
+func TestMapNoDriftWhenReplayingOlderWAL(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&buf, nil))
+	cfg := testConfig(t, mapCfg)
+	src := &fakeSource{parents: map[string]map[string]string{}, fetched: map[string]connector.Row{},
+		live: map[string][]string{"employees": {"id", "tenant_id", "site_id", "first_name", "password_hash", "notes"}}}
+	m := newMapper(cfg, "public", mapTables, src, log)
+	old := rel(1, "employees", "id", "tenant_id", "site_id", "first_name", "password_hash")
+	if _, _, _, err := m.handle(context.Background(), old); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(buf.String(), "table columns changed since startup") {
+		t.Errorf("replayed WAL from before a migration reported as drift: %s", buf.String())
 	}
 }
 

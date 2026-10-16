@@ -172,7 +172,7 @@ func TestE2EAuth(t *testing.T) {
 	if code, _ := e.do("GET", "/sync/check", "not.a.token", nil); code != 401 {
 		t.Errorf("bad token: %d", code)
 	}
-	if code, body := e.do("GET", "/sync/check", e.token("site_id:7", "site_id:8", "tenant_id:42"), nil); code != 401 || body["detail"] != "token scope claim is invalid" {
+	if code, body := e.do("GET", "/sync/check", e.token("site_id:7", "site_id:8", "tenant_id:42"), nil); code != 401 || !strings.Contains(fmt.Sprint(body["detail"]), `token scope claim is invalid: scope carries more than one value for a dimension: site_id has "7" and "8"`) {
 		t.Errorf("two sites in one token: %d %v", code, body)
 	}
 	// The reason is in the response, so a developer can see why.

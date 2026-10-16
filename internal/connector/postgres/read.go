@@ -386,3 +386,26 @@ func colType(info config.TableInfo, col string) string {
 	}
 	return "text"
 }
+
+// LiveColumns returns the table's columns as the database has them now,
+// leaving out dropped and generated columns as the catalog does.
+func (r *Reader) LiveColumns(table string) ([]string, error) {
+	rows, err := r.db.Query(`
+	    SELECT a.attname FROM pg_attribute a
+	    JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+	    WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = ''`,
+		r.cat.schema, table)
+	if err != nil {
+		return nil, redact(err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}

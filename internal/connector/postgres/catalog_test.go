@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/lib/pq"
 
@@ -312,8 +313,55 @@ func TestChangeFeedRequiresUpdateAndDelete(t *testing.T) {
 	su := superDB(t, db)
 	cat.Publication = tempPublication(t, su, "FOR ALL TABLES WITH (publish = 'insert')")
 	err = cat.ChangeFeed()
-	if err == nil || !strings.Contains(err.Error(), "must publish insert, update and delete") {
+	if err == nil || !strings.Contains(err.Error(), "must publish insert, update, delete and truncate") || !strings.Contains(err.Error(), "'insert, update, delete, truncate'") {
 		t.Errorf("expected a publish-ops error, got %v", err)
+	}
+}
+
+// TestChangeFeedRefusesAnotherDatabasesSlot: a slot of the configured name
+// that belongs to another database is someone else's.
+func TestChangeFeedRefusesAnotherDatabasesSlot(t *testing.T) {
+	db := testDB(t)
+	cfg := testConfig(t, good)
+	cat, err := Open(context.Background(), db, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+	other := *db
+	other.Name = "postgres"
+	su := superDB(t, &other)
+	slot := fmt.Sprintf("since_other_%d", time.Now().UnixNano())
+	if _, err := su.Exec(`SELECT pg_create_logical_replication_slot($1, 'pgoutput')`, slot); err != nil {
+		t.Fatal(err)
+	}
+	defer su.Exec(`SELECT pg_drop_replication_slot($1)`, slot)
+	cat.Slot = slot
+	if err := cat.ChangeFeed(); err == nil || !strings.Contains(err.Error(), `belongs to database "postgres"`) {
+		t.Errorf("expected a slot-ownership error, got %v", err)
+	}
+}
+
+// TestCanReadNamesTheMissingGrant: a role without SELECT is caught by
+// check-config, with the statement that fixes it.
+func TestCanReadNamesTheMissingGrant(t *testing.T) {
+	db := testDB(t)
+	cfg := testConfig(t, good)
+	cat, err := Open(context.Background(), db, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+	su := superDB(t, db)
+	if _, err := su.Exec(`REVOKE SELECT ON shift_types FROM since_rw`); err != nil {
+		t.Fatal(err)
+	}
+	defer su.Exec(`GRANT SELECT ON shift_types TO since_rw`)
+	if err := cat.CanRead("shift_types"); err == nil || !strings.Contains(err.Error(), "GRANT SELECT ON") {
+		t.Errorf("CanRead = %v", err)
+	}
+	if err := cat.CanRead("employees"); err != nil {
+		t.Errorf("employees: %v", err)
 	}
 }
 
@@ -327,7 +375,7 @@ func TestChangeFeedRequiresTableInPublication(t *testing.T) {
 	defer cat.Close()
 
 	su := superDB(t, db)
-	cat.Publication = tempPublication(t, su, `FOR TABLE employees, training_records, assets WITH (publish = 'insert, update, delete')`)
+	cat.Publication = tempPublication(t, su, `FOR TABLE employees, training_records, assets WITH (publish = 'insert, update, delete, truncate')`)
 	err = cat.ChangeFeed()
 	if err == nil || !strings.Contains(err.Error(), `does not include "public"."shift_types"`) || !strings.Contains(err.Error(), "ADD TABLE") {
 		t.Errorf("expected a missing-table error naming shift_types and ADD TABLE, got %v", err)
@@ -344,7 +392,7 @@ func TestChangeFeedRejectsRowFilter(t *testing.T) {
 	defer cat.Close()
 
 	su := superDB(t, db)
-	cat.Publication = tempPublication(t, su, `FOR TABLE shift_types WHERE (tenant_id > 0) WITH (publish = 'insert, update, delete')`)
+	cat.Publication = tempPublication(t, su, `FOR TABLE shift_types WHERE (tenant_id > 0) WITH (publish = 'insert, update, delete, truncate')`)
 	err = cat.ChangeFeed()
 	if err == nil || !strings.Contains(err.Error(), "filters rows") || !strings.Contains(err.Error(), "shift_types") || !strings.Contains(err.Error(), "WHERE") {
 		t.Errorf("expected a row-filter error naming shift_types and a WHERE-clause fix, got %v", err)
@@ -361,7 +409,7 @@ func TestChangeFeedRejectsPartialColumnList(t *testing.T) {
 	defer cat.Close()
 
 	su := superDB(t, db)
-	cat.Publication = tempPublication(t, su, `FOR TABLE shift_types (id, tenant_id) WITH (publish = 'insert, update, delete')`)
+	cat.Publication = tempPublication(t, su, `FOR TABLE shift_types (id, tenant_id) WITH (publish = 'insert, update, delete, truncate')`)
 	err = cat.ChangeFeed()
 	if err == nil || !strings.Contains(err.Error(), "does not publish every column") || !strings.Contains(err.Error(), "name") {
 		t.Errorf("expected a missing-column error naming the \"name\" column, got %v", err)
@@ -385,7 +433,7 @@ func TestChangeFeedRejectsPartitionedTable(t *testing.T) {
 	if _, err := su.Exec(`ALTER TABLE evts REPLICA IDENTITY FULL`); err != nil {
 		t.Fatal(err)
 	}
-	pub := tempPublication(t, su, `FOR TABLE evts WITH (publish = 'insert, update, delete')`)
+	pub := tempPublication(t, su, `FOR TABLE evts WITH (publish = 'insert, update, delete, truncate')`)
 
 	cfg := testConfig(t, `{
   "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },

@@ -865,3 +865,21 @@ func TestPushDatabaseOutageFailsTheRequest(t *testing.T) {
 		}
 	}
 }
+
+// TestPushRefusesValuesOfTheWrongKind: a JSON boolean or number sent for a
+// text column is refused, not stored as its text.
+func TestPushRefusesValuesOfTheWrongKind(t *testing.T) {
+	h := newHarness(t)
+	for _, v := range []any{true, json.Number("123")} {
+		res := h.push(h.site7, engine.PushChange{Table: "employees", Key: map[string]any{"id": uid(207)},
+			Values: map[string]any{"tenant_id": 42, "site_id": 7, "first_name": v}})
+		if res.Status != engine.Rejected || res.Reason != engine.ReasonMalformed || !strings.Contains(res.Detail, `column "first_name" is text`) {
+			t.Errorf("%v = %+v", v, res)
+		}
+	}
+	res := h.push(h.site7, engine.PushChange{Table: "employees", Key: map[string]any{"id": uid(207)},
+		Values: map[string]any{"tenant_id": 42, "site_id": 7, "first_name": "ok", "active": "yes"}})
+	if res.Status != engine.Rejected || !strings.Contains(res.Detail, `column "active" is boolean`) {
+		t.Errorf("string for a boolean = %+v", res)
+	}
+}

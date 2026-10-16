@@ -30,7 +30,7 @@ The first change edits a row the device pulled. The second is a row the device c
 
 | Field | Type | Required | Meaning |
 | --- | --- | --- | --- |
-| `cursor` | string | yes | The device's current pull cursor. Lets the server report what the device has not yet received. |
+| `cursor` | string | yes | The device's current pull cursor, or `""` before its first pull. Lets the server report what the device has not yet received. |
 | `changes` | array | yes | At most 500 per request, in any order: the server writes parents before children (see [Transactions and ordering](#transactions-and-ordering)). A device with more sends several requests in order and does not send request N+1 until it has processed the results of N. Push is capped below pull because a pushed row is a transaction and a pulled row is a read. |
 | `changes[].table` | string | yes | A configured table. |
 | `changes[].key` | object | yes | The primary key column and its UUID. A device mints the key of a row it creates. Any spelling is accepted (capitals, braces, no dashes); the server compares the canonical lowercase form. |

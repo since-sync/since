@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"sort"
 	"strconv"
 	"strings"
@@ -980,6 +981,9 @@ func diffFields(current version.Row, set map[string]any) []FieldOutcome {
 // columns as text. A time that does not parse is left as text for the
 // database to judge.
 func wireValue(info config.TableInfo, col string, v any) (any, error) {
+	if err := kindFits(info.Columns[col], col, v); err != nil {
+		return nil, err
+	}
 	s, ok := v.(string)
 	if !ok {
 		return v, nil
@@ -997,6 +1001,53 @@ func wireValue(info config.TableInfo, col string, v any) (any, error) {
 		}
 	}
 	return v, nil
+}
+
+// kindFits refuses a JSON value that cannot be a value of the column, so
+// true or 123 is never stored as the text "true" or "123" by accident.
+// Null fits any column; json columns and columns of unknown type take any
+// value, and the database has the last word on the rest.
+func kindFits(c config.Column, col string, v any) error {
+	bad := false
+	switch x := v.(type) {
+	case bool:
+		bad = c.Kind != config.KindBool && c.Kind != config.KindJSON && c.Kind != config.KindUnknown
+	case json.Number, float64:
+		switch c.Kind {
+		case config.KindString, config.KindUUID, config.KindBinary, config.KindBool:
+			bad = true
+		}
+	case string:
+		switch c.Kind {
+		case config.KindBool:
+			bad = true
+		case config.KindNumber:
+			_, ok := new(big.Rat).SetString(strings.TrimSpace(x))
+			bad = !ok
+		}
+	case map[string]any, []any:
+		bad = c.Kind != config.KindJSON && c.Kind != config.KindUnknown
+	}
+	if bad {
+		return fmt.Errorf("column %q is %s; %s is not one of its values", col, c.Type, jsonKind(v))
+	}
+	return nil
+}
+
+func jsonKind(v any) string {
+	switch v.(type) {
+	case string:
+		return "a string"
+	case bool:
+		return "a boolean"
+	case json.Number, float64:
+		return "a number"
+	case map[string]any:
+		return "an object"
+	case []any:
+		return "an array"
+	}
+	return fmt.Sprintf("%T", v)
 }
 
 func sameValue(a, b any) bool {

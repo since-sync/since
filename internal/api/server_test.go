@@ -14,6 +14,11 @@ func TestTokenReason(t *testing.T) {
 	if !ok || got != "token issuer does not match" {
 		t.Errorf("issuer = %q %v", got, ok)
 	}
+	// A claim problem says which claim.
+	got, _ = tokenReason(fmt.Errorf("%w: exp is required", auth.ErrMalformed))
+	if got != "token is malformed: exp is required" {
+		t.Errorf("missing exp = %q", got)
+	}
 	// A server-side failure is reported as the server's, without detail.
 	got, ok = tokenReason(fmt.Errorf("jwks: fetching jwks: %w", errors.New("dial tcp: connection refused")))
 	if ok || got != "token could not be verified" {

@@ -287,6 +287,13 @@ var tokenReasons = []error{
 // tokenReason returns the reason to give a caller for a rejected token,
 // and false when the failure was the server's rather than the token's.
 func tokenReason(err error) (string, bool) {
+	// A malformed or invalid scope claim is only reported with its detail
+	// after the signature held (the verifier wraps detail only then), and
+	// the detail is about the token's own claims: "exp is required", "two
+	// values for team_id". It tells the issuer exactly what to fix.
+	if errors.Is(err, auth.ErrMalformed) || errors.Is(err, auth.ErrScopeInvalid) {
+		return err.Error(), true
+	}
 	for _, r := range tokenReasons {
 		if errors.Is(err, r) {
 			return r.Error(), true

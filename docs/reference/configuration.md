@@ -184,7 +184,7 @@ Column rules apply under every strategy.
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `publication` | identifier | `since_pub` | The Postgres publication the feed reads. It must include every configured table and publish insert, update and delete. |
+| `publication` | identifier | `since_pub` | The Postgres publication the feed reads. It must include every configured table and publish insert, update, delete and truncate (the default for a new publication). |
 | `slot` | identifier | `since` | The replication slot Since owns. Created on first start; never share it between servers. |
 
 ### `alerts`
@@ -257,7 +257,8 @@ Validation has two layers, and a configuration is valid only when both pass. The
 - every `scopes` column and every `exclude` column exists (a misspelled exclusion would otherwise leak the column forever);
 - every `scopeFk` column exists and, where the database declares foreign keys, its constraint points at the configured target table (a mismatch is an error; a schema with no declared foreign keys passes on the file's word);
 - conflict rules name columns that exist;
-- the change feed is enabled and readable by the role: `wal_level=logical`, the `REPLICATION` attribute on the role, and the configured publication (`since_pub` by default) on Postgres; a replica set on MongoDB; `CHANGE_TRACKING` on SQL Server; row-format binlog on MySQL; on Postgres the configured publication must also include every configured table, with every column and no row filter, and must publish insert, update and delete, and every configured table needs `REPLICA IDENTITY FULL`;
+- the change feed is enabled and readable by the role: `wal_level=logical`, the `REPLICATION` attribute on the role, and the configured publication (`since_pub` by default) on Postgres; a replica set on MongoDB; `CHANGE_TRACKING` on SQL Server; row-format binlog on MySQL; on Postgres the configured publication must also include every configured table, with every column and no row filter, and must publish insert, update, delete and truncate, every configured table needs `REPLICA IDENTITY FULL`, and a replication slot of the configured name, if one exists, must belong to this database;
+- the role can use the schema and read every configured table (`USAGE` and `SELECT`);
 - in `pull-push` mode the role can write to every writable table.
 
 Layer 2 also produces warnings, which never block: a scope column or `scopeFk` column without an index, reported with the `CREATE INDEX` statement for that database ready to paste.

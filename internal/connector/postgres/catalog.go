@@ -32,7 +32,9 @@ type Catalog struct {
 	// Publication is the logical-replication publication the feed reads,
 	// from the config's feed section.
 	Publication string
-	tables      map[string]config.TableInfo
+	// Slot is the replication slot the feed uses, from the config.
+	Slot   string
+	tables map[string]config.TableInfo
 	role        string
 	// generated names the generated columns of each table, by table then
 	// column. They are never in tables[name].Columns (Postgres never puts
@@ -87,6 +89,7 @@ func Open(ctx context.Context, d *config.Database, cfg *config.Config) (*Catalog
 	}
 	c := &Catalog{db: db, schema: cfg.SchemaOr(d.Schema), role: d.User, tables: map[string]config.TableInfo{}, generated: map[string]map[string]bool{}, dsn: DSN(d)}
 	c.Publication = cfg.Feed.Publication
+	c.Slot = cfg.Feed.Slot
 	if err := c.load(ctx, cfg.TableNames()); err != nil {
 		db.Close()
 		return nil, err
@@ -172,6 +175,26 @@ func (c *Catalog) IsGenerated(table, column string) bool {
 	return c.generated[table][column]
 }
 
+// CanRead implements config.ReadChecker: the role needs USAGE on the
+// schema and SELECT on the table, or every pull of it fails.
+func (c *Catalog) CanRead(table string) error {
+	var usage bool
+	if err := c.db.QueryRow(`SELECT has_schema_privilege($1, $2, 'USAGE')`, c.role, c.schema).Scan(&usage); err != nil {
+		return redact(err)
+	}
+	if !usage {
+		return fmt.Errorf("the database role cannot use schema %q; run GRANT USAGE ON SCHEMA %s TO %s", c.schema, pq.QuoteIdentifier(c.schema), pq.QuoteIdentifier(c.role))
+	}
+	var sel bool
+	if err := c.db.QueryRow(`SELECT has_table_privilege($1, $2, 'SELECT')`, c.role, c.qualified(table)).Scan(&sel); err != nil {
+		return redact(err)
+	}
+	if !sel {
+		return fmt.Errorf("the database role cannot read this table; run GRANT SELECT ON %s TO %s", c.qualified(table), pq.QuoteIdentifier(c.role))
+	}
+	return nil
+}
+
 // CanWrite implements config.Catalog.
 func (c *Catalog) CanWrite(table string) bool {
 	var ok bool
@@ -225,16 +248,41 @@ func (c *Catalog) ChangeFeed() error {
 		quoted[i] = c.qualified(n)
 	}
 
-	var pubInsert, pubUpdate, pubDelete bool
-	err := c.db.QueryRow(`SELECT pubinsert, pubupdate, pubdelete FROM pg_publication WHERE pubname = $1`, c.Publication).
-		Scan(&pubInsert, &pubUpdate, &pubDelete)
+	var pubInsert, pubUpdate, pubDelete, pubTruncate bool
+	err := c.db.QueryRow(`SELECT pubinsert, pubupdate, pubdelete, pubtruncate FROM pg_publication WHERE pubname = $1`, c.Publication).
+		Scan(&pubInsert, &pubUpdate, &pubDelete, &pubTruncate)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return fmt.Errorf("publication %q does not exist; run CREATE PUBLICATION %s FOR TABLE %s", c.Publication, c.Publication, strings.Join(quoted, ", "))
 	case err != nil:
 		return redact(err)
-	case !pubInsert || !pubUpdate || !pubDelete:
-		return fmt.Errorf("publication %q must publish insert, update and delete; run ALTER PUBLICATION %s SET (publish = 'insert, update, delete')", c.Publication, c.Publication)
+	case !pubInsert || !pubUpdate || !pubDelete || !pubTruncate:
+		// Truncate too: without it a TRUNCATE never reaches the feed and
+		// devices keep rows the table no longer has.
+		return fmt.Errorf("publication %q must publish insert, update, delete and truncate; run ALTER PUBLICATION %s SET (publish = 'insert, update, delete, truncate')", c.Publication, c.Publication)
+	}
+
+	// A slot of the same name in another database belongs to something
+	// else: two servers would fight over it.
+	if c.Slot != "" {
+		var slotDB, plugin sql.NullString
+		err := c.db.QueryRow(`SELECT database, plugin FROM pg_replication_slots WHERE slot_name = $1`, c.Slot).Scan(&slotDB, &plugin)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+		case err != nil:
+			return redact(err)
+		default:
+			var here string
+			if err := c.db.QueryRow(`SELECT current_database()`).Scan(&here); err != nil {
+				return redact(err)
+			}
+			if slotDB.String != here {
+				return fmt.Errorf("replication slot %q belongs to database %q, not %q; set feed.slot to a name of its own", c.Slot, slotDB.String, here)
+			}
+			if plugin.String != "pgoutput" {
+				return fmt.Errorf("replication slot %q uses plugin %q, not pgoutput; set feed.slot to a name of its own", c.Slot, plugin.String)
+			}
+		}
 	}
 
 	// A partitioned table is checked before publication membership: by
