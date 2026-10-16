@@ -615,14 +615,6 @@ func (p *Pusher) merge(t config.Table, c PushChange, key string, current connect
 				why = strategyNote
 			}
 			overridden = append(overridden, FieldOutcome{Field: col, Yours: yours, Current: cur, Rule: why})
-		case config.RuleMax, config.RuleMin:
-			winner, ok := pick(cur, yours, rule.Rule == config.RuleMax)
-			if !ok || sameValue(winner, cur) {
-				overridden = append(overridden, FieldOutcome{Field: col, Yours: yours, Current: cur, Rule: string(rule.Rule)})
-				continue
-			}
-			write[col] = winner
-			applied = append(applied, col)
 		case config.RuleReject:
 			rejected = append(rejected, FieldOutcome{Field: col, Yours: yours, Current: cur})
 		}
@@ -1032,29 +1024,6 @@ func toFloat(v any) (float64, bool) {
 	}
 	return 0, false
 }
-
-func pick(cur, yours any, max bool) (any, bool) {
-	if tc, ok := cur.(time.Time); ok {
-		ty, ok := parseTime(asString(yours))
-		if !ok {
-			return nil, false
-		}
-		if (max && ty.After(tc)) || (!max && ty.Before(tc)) {
-			return ty, true
-		}
-		return tc, true
-	}
-	fc, ok1 := toFloat(cur)
-	fy, ok2 := toFloat(yours)
-	if !ok1 || !ok2 {
-		return nil, false
-	}
-	if (max && fy > fc) || (!max && fy < fc) {
-		return yours, true
-	}
-	return cur, true
-}
-
 
 func sortedKeys(m map[string]any) []string {
 	out := make([]string, 0, len(m))

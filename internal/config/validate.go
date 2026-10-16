@@ -393,10 +393,13 @@ func knownRule(r Rule) bool {
 }
 
 // unknownRule explains a rule name that is not one, with a pointer for the
-// two that existed before (sum and append).
+// rules that existed before (sum, append, max, min).
 func unknownRule(r Rule) string {
-	if r == "sum" || r == "append" {
+	switch r {
+	case "sum", "append":
 		return fmt.Sprintf("%q is not a rule: a retried push would apply it twice. Record what accumulates (parts used, notes added) as rows of its own and total them on the server; use one of %s for this column", r, joinRules())
+	case "max", "min":
+		return fmt.Sprintf("%q is not a rule: Since picks a side and never judges values. Choose %s, or apply the logic in your application", r, joinRules())
 	}
 	return fmt.Sprintf("%q is not a rule; use one of %s", r, joinRules())
 }

@@ -50,7 +50,7 @@ const twoTables = `{
     "employees": { "scopes": { "tenant_id": true, "site_id": true }, "exclude": ["password_hash"],
                    "conflictResolution": { "columns": { "notes": "client" } } },
     "training_records": { "scopeFk": { "employee_id": "employees" },
-                          "conflictResolution": { "columns": { "score": "max", "comment": "reject", "taken_at": "max" } } }
+                          "conflictResolution": { "columns": { "score": "server", "comment": "reject", "taken_at": "server" } } }
   }
 }`
 
@@ -191,12 +191,12 @@ func TestCatalogCompositeIndexAnyOrder(t *testing.T) {
 	}
 }
 
-func TestCatalogRuleTypes(t *testing.T) {
+func TestCatalogRuleColumns(t *testing.T) {
 	cfg := mustParse(t, strings.NewReplacer(
-		`"comment": "reject"`, `"comment": "max"`,
+		`"comment": "reject"`, `"commentary": "reject"`,
 	).Replace(twoTables))
 	_, problems := catalogProblems(t, cfg, goodCatalog())
-	wantProblem(t, problems, `tables.training_records.conflictResolution.columns.comment: "max" applies to number and timestamp columns; this column is`)
+	wantProblem(t, problems, `tables.training_records.conflictResolution.columns.commentary: column does not exist`)
 }
 
 func TestCatalogFeedAndGrants(t *testing.T) {

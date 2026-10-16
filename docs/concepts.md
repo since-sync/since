@@ -115,9 +115,9 @@ Colliding columns follow the table's `conflictResolution`, usually set once in `
 | `client` | The device's value. |
 | `latest` | Whichever side has the later `timestamp` column, a column you name, such as `updated_at`. |
 
-Per-column rules override the strategy: `max` and `min` (an engine-hours meter keeps the higher reading), `server` and `client` to pin one column, and `reject` to refuse the whole change and hand the decision to the user. See [conflict resolution](reference/configuration.md#conflict-resolution).
+Per-column rules override the strategy: `server` and `client` pin one column to a side, and `reject` refuses the whole change and hands the decision to the user. See [conflict resolution](reference/configuration.md#conflict-resolution).
 
-Conflict resolution picks between values; it never adds them up. What accumulates, such as parts consumed or notes added, is recorded as rows of its own: one `parts_used` row per use. Rows created on different devices never conflict, and the totals are your server's to reconcile.
+Conflict resolution picks a side; it never alters data or judges values (which meter reading is right, how many parts were used). That logic stays in your application. What accumulates, such as parts consumed or notes added, is recorded as rows of its own: one `parts_used` row per use. Rows created on different devices never conflict, and the totals are your server's to reconcile.
 
 Whatever wins, the device's losing values come back in the result (`overridden`, or `diff` on a `conflict`). Nothing a device sends is dropped silently.
 

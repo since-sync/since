@@ -27,9 +27,9 @@ const pushCfg = `{
   "tables": {
     "employees": { "scopes": { "tenant_id": true, "site_id": true }, "exclude": ["password_hash"],
                    "conflictResolution": { "strategy": "server",
-                                 "columns": { "notes": "client", "title": "client", "pay_rate": "max", "active": "reject" } } },
+                                 "columns": { "notes": "client", "title": "client", "pay_rate": "server", "active": "reject" } } },
     "training_records": { "scopeFk": { "employee_id": "employees" },
-                          "conflictResolution": { "columns": { "score": "max" } } },
+                          "conflictResolution": { "columns": { "score": "client" } } },
     "shift_types": { "scopes": { "tenant_id": true }, "writable": false },
     "assets": { "scopes": { "team._id": true } }
   }
@@ -141,7 +141,7 @@ func TestPushRulesOnCollision(t *testing.T) {
 	// first_name: default server strategy → overridden.
 	// title: client rule → applied.
 	// notes: client rule → "third".
-	// pay_rate: max(15, 12) → server's 15 stays, reported as overridden.
+	// pay_rate: server rule → server's 15 stays, reported as overridden.
 	if strings.Join(res.Applied, ",") != "notes,title" {
 		t.Errorf("applied = %v", res.Applied)
 	}
@@ -152,7 +152,7 @@ func TestPushRulesOnCollision(t *testing.T) {
 	if over["first_name"].Rule != "server" || over["first_name"].Yours != "Ben" || over["first_name"].Current != "Bee" {
 		t.Errorf("first_name outcome = %+v", over["first_name"])
 	}
-	if over["pay_rate"].Rule != "max" {
+	if over["pay_rate"].Rule != "server" {
 		t.Errorf("pay_rate outcome = %+v", over["pay_rate"])
 	}
 	vals, _ := h.row("employees", uid(203))

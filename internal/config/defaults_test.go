@@ -17,7 +17,7 @@ const withDefaults = `{
     "scopes": { "tenant_id": true, "site_id": true },
     "exclude": ["password_hash", "updated_by"],
     "conflictResolution": { "strategy": "client",
-                  "columns": { "notes": "client", "score": "max", "comment": "reject" } },
+                  "columns": { "notes": "client", "score": "server", "comment": "reject" } },
     "writable": false
   },
   "tables": {
@@ -48,7 +48,7 @@ func TestDefaultsInherit(t *testing.T) {
 	if r := emp.RuleFor("notes"); r.Rule != RuleServer || emp.Inherited("notes") {
 		t.Errorf("table's own notes rule must win: %+v inherited=%v", r, emp.Inherited("notes"))
 	}
-	if r := emp.RuleFor("score"); r.Rule != RuleMax || !emp.Inherited("score") {
+	if r := emp.RuleFor("score"); r.Rule != RuleServer || !emp.Inherited("score") {
 		t.Errorf("score should be inherited max: %+v", r)
 	}
 	if !emp.IsWritable() {
@@ -81,7 +81,7 @@ func TestDefaultsPrunedAgainstCatalog(t *testing.T) {
 	if _, has := tr.Resolution.Columns["notes"]; has {
 		t.Error("inherited rule for a missing column should be pruned")
 	}
-	if r := tr.RuleFor("score"); r.Rule != RuleMax {
+	if r := tr.RuleFor("score"); r.Rule != RuleServer {
 		t.Errorf("inherited rule for an existing column must stay: %+v", r)
 	}
 	// employees has notes and password_hash but no score or comment.

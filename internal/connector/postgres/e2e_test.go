@@ -455,7 +455,7 @@ func TestE2EPushEchoAndStaleBase(t *testing.T) {
 	// The client, still holding the version from its push and the cursor
 	// from before the server write, pushes three fields. The journal names
 	// the missed sequence; title and notes are pinned to client, pay_rate
-	// keeps the larger value.
+	// follows the default server strategy.
 	r = push("m-2", pushed,
 		map[string]any{"title": "Foreman", "notes": "client note", "pay_rate": 33.00},
 		map[string]any{"title": "Supervisor", "notes": "", "pay_rate": 31.50}, cursor)
@@ -471,7 +471,7 @@ func TestE2EPushEchoAndStaleBase(t *testing.T) {
 		t.Errorf("merged row = %v", got)
 	}
 	if fmt.Sprint(got["pay_rate"]) != "35.00" && fmt.Sprint(got["pay_rate"]) != "35" {
-		t.Errorf("pay_rate = %v, want the server's larger 35.00", got["pay_rate"])
+		t.Errorf("pay_rate = %v, want the server's 35.00", got["pay_rate"])
 	}
 	overridden, _ := r["overridden"].([]any)
 	if len(overridden) != 1 || overridden[0].(map[string]any)["field"] != "pay_rate" {

@@ -244,12 +244,14 @@ func TestValidation(t *testing.T) {
 			[]string{`tables.t.conflictResolution.columns.n: "biggest" is not a rule`}},
 		{"rule on scope column", `{` + auth + `,"tables":{"t":{"scopes":{"a":true},"conflictResolution":{"columns":{"a":"client"}}}}}`,
 			[]string{`tables.t.conflictResolution.columns.a: scope column "a" is never merged`}},
-		{"rule on excluded column", `{` + auth + `,"tables":{"t":{"scopes":{"a":true},"exclude":["x"],"conflictResolution":{"columns":{"x":"max"}}}}}`,
+		{"rule on excluded column", `{` + auth + `,"tables":{"t":{"scopes":{"a":true},"exclude":["x"],"conflictResolution":{"columns":{"x":"client"}}}}}`,
 			[]string{`tables.t.conflictResolution.columns.x: column "x" is excluded`}},
 		{"rule object", `{` + auth + `,"tables":{"t":{"scopes":{"a":true},"conflictResolution":{"columns":{"n":{"max":{}}}}}}}`,
 			[]string{`a rule is a name such as "client"`}},
 		{"sum is not a rule", `{` + auth + `,"tables":{"t":{"scopes":{"a":true},"conflictResolution":{"columns":{"n":"sum"}}}}}`,
 			[]string{`tables.t.conflictResolution.columns.n: "sum" is not a rule: a retried push would apply it twice`, `rows of its own`}},
+		{"max is not a rule", `{` + auth + `,"tables":{"t":{"scopes":{"a":true},"conflictResolution":{"columns":{"n":"max"}}}}}`,
+			[]string{`"max" is not a rule: Since picks a side and never judges values`}},
 		{"append is not a rule", `{` + auth + `,"tables":{"t":{"scopes":{"a":true},"conflictResolution":{"columns":{"n":"append"}}}}}`,
 			[]string{`"append" is not a rule`}},
 		{"unknown conflict key", `{` + auth + `,"tables":{"t":{"scopes":{"a":true},"conflictResolution":{"stratgy":"client"}}}}`,
@@ -308,7 +310,7 @@ func TestConflictShorthands(t *testing.T) {
 	cfg := mustParse(t, `{`+auth+`,"tables":{
 	  "c":{"scopes":{"a":true},"conflictResolution":"client"},
 	  "t":{"scopes":{"a":true},"conflictResolution":{"strategy":"latest","timestamp":"updated_at"}},
-	  "o":{"scopes":{"a":true},"conflictResolution":{"columns":{"notes":"reject","qty":"max"}}}
+	  "o":{"scopes":{"a":true},"conflictResolution":{"columns":{"notes":"reject","qty":"client"}}}
 	}}`)
 	if cfg.Tables["c"].Resolution.Strategy != StrategyClient {
 		t.Errorf("client shorthand = %+v", cfg.Tables["c"].Resolution)
@@ -323,7 +325,7 @@ func TestConflictShorthands(t *testing.T) {
 	if r := o.RuleFor("notes"); r.Rule != RuleReject {
 		t.Errorf("notes rule = %+v", r)
 	}
-	if r := o.RuleFor("qty"); r.Rule != RuleMax {
+	if r := o.RuleFor("qty"); r.Rule != RuleClient {
 		t.Errorf("qty rule = %+v", r)
 	}
 	if r := o.RuleFor("other"); r.Rule != RuleServer {
@@ -340,7 +342,7 @@ func TestConflictShorthands(t *testing.T) {
 	wantError(t, `{`+auth+`,"tables":{"r":{"scopes":{"a":true},"conflictResolution":"latest"}}}`, Resolver{},
 		"tables.r.conflictResolution.timestamp: required for the latest strategy")
 	// The timestamp column decides; it cannot also have a column rule.
-	wantError(t, `{`+auth+`,"tables":{"r":{"scopes":{"a":true},"conflictResolution":{"strategy":"latest","timestamp":"t","columns":{"t":"max"}}}}}`, Resolver{},
+	wantError(t, `{`+auth+`,"tables":{"r":{"scopes":{"a":true},"conflictResolution":{"strategy":"latest","timestamp":"t","columns":{"t":"client"}}}}}`, Resolver{},
 		"the timestamp column decides the strategy and cannot also have a column rule")
 }
 

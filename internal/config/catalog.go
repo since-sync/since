@@ -219,17 +219,10 @@ func (c *Config) ValidateCatalog(cat Catalog, dialect IndexDialect) ([]Warning, 
 			})
 		}
 
-		// Column rules must fit the column's type.
+		// Column rules must name real columns.
 		for _, col := range sortedFieldRules(t.Resolution.Columns) {
-			ci, ok := info.Columns[col]
-			if !ok {
-				if known {
-					v.addf("%s.conflictResolution.columns.%s: column does not exist", p, col)
-				}
-				continue
-			}
-			if msg := ruleFits(t.Resolution.Columns[col].Rule, ci); msg != "" {
-				v.addf("%s.conflictResolution.columns.%s: %s", p, col, msg)
+			if _, ok := info.Columns[col]; !ok && known {
+				v.addf("%s.conflictResolution.columns.%s: column does not exist", p, col)
 			}
 		}
 
@@ -280,16 +273,6 @@ func keyProblem(info TableInfo) string {
 	}
 	if c.Kind != KindUUID {
 		return fmt.Sprintf("primary key %q is %s; %s", col, c.Type, fix)
-	}
-	return ""
-}
-
-func ruleFits(r Rule, c Column) string {
-	switch r {
-	case RuleMax, RuleMin:
-		if c.Kind != KindNumber && c.Kind != KindTime {
-			return fmt.Sprintf("%q applies to number and timestamp columns; this column is %s", r, c.Type)
-		}
 	}
 	return ""
 }

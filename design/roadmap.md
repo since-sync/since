@@ -10,7 +10,7 @@ Pull-only on Postgres is a legitimate product on its own, and it is the first mi
 | 3: Level 2 SDK | TypeScript SDK core plus the first adapter: apply, capture, echo suppression, outbox, conflict events | Round-trip from a real client app with near-zero developer mapping code. |
 | 4: MongoDB | Second connector, change streams, resume tokens | Same test suite passes on Mongo. |
 | 5: MySQL, SQL Server | Tier 2 connectors; on-demand polling for Change Tracking | Same test suite passes. |
-| Later | Row cache per table, per-role precedence rules, SSE hint, revocation endpoint, shared journal for multi-node, cloud identity auth, JS scope hook, more adapters, pure-Go SQLite driver for a static binary, JWE tokens | Driven by a user's numbers, not speculation. |
+| Later | Row cache per table, per-role precedence rules, resolver functions (developer code that decides a colliding column from both values, like another engine's custom conflict resolvers), SSE hint, revocation endpoint, shared journal for multi-node, cloud identity auth, JS scope hook, more adapters, pure-Go SQLite driver for a static binary, JWE tokens | Driven by a user's numbers, not speculation. |
 
 **Observability.** Done: structured logs for every push problem, Prometheus counters on `/metrics`, and SMTP email (a report every hour to every day with server stats and push problems, plus immediate notices for feed outages, epoch rotations, a damaged journal, schema changes, and a nearly full disk). Later, if a support workflow needs it: a queryable rejection log (`since rejections`) and webhooks.
 

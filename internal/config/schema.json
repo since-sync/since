@@ -276,11 +276,9 @@
       "enum": [
         "server",
         "client",
-        "max",
-        "min",
         "reject"
       ],
-      "description": "server: keep the current value and report the client's. client: write the client's. max/min: keep the greater/lesser (numbers, timestamps). reject: write nothing from the push and return a conflict. Every rule is safe to apply twice; record accumulating data (parts used, notes) as rows of its own."
+      "description": "server: keep the current value and report the client's. client: write the client's. reject: write nothing from the push and return a conflict. Rules pick a side and never judge or alter values."
     },
     "fieldRule": {
       "$ref": "#/$defs/rule"

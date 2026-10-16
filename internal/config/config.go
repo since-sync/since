@@ -46,21 +46,18 @@ const (
 	RuleServer Rule = "server"
 	// RuleClient writes the client's value.
 	RuleClient Rule = "client"
-	// RuleMax keeps the greater value. Numbers and timestamps.
-	RuleMax Rule = "max"
-	// RuleMin keeps the lesser value. Numbers and timestamps.
-	RuleMin Rule = "min"
 	// RuleReject writes nothing from the mutation and returns a conflict.
 	RuleReject Rule = "reject"
 )
 
 // Rules lists every valid Rule.
 //
-// Every rule is idempotent: applying the same change twice leaves the row
-// as applying it once, so a push retried after a lost response is safe.
-// Data that accumulates (parts used, notes added) belongs in rows of its
-// own, which never conflict, rather than in a column rule that adds.
-var Rules = []Rule{RuleServer, RuleClient, RuleMax, RuleMin, RuleReject}
+// Every rule picks one side, or neither, and never looks at what the
+// values mean: Since does not alter data. Applying the same change twice
+// leaves the row as applying it once, so a retried push is safe. Domain
+// logic (keep the higher meter reading, total the parts used) belongs to
+// the application; data that accumulates is recorded as rows of its own.
+var Rules = []Rule{RuleServer, RuleClient, RuleReject}
 
 // Defaults applied by Load when a field is omitted.
 const (
