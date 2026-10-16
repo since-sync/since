@@ -54,8 +54,12 @@ func TestSnapshotScopedAndPaged(t *testing.T) {
 	if n, ok := row.Values["pay_rate"].(json.Number); !ok || string(n) != "40.00" {
 		t.Errorf("pay_rate = %T %v (numeric must arrive as exact decimal text)", row.Values["pay_rate"], row.Values["pay_rate"])
 	}
-	if d, ok := row.Values["hired_on"].(time.Time); !ok || d.Hour() != 0 || d.Location() != time.UTC {
+	// A date column is a calendar day: it travels as "2023-06-01", so a
+	// device in any time zone shows the same day.
+	if d, ok := row.Values["hired_on"].(version.Date); !ok || time.Time(d).Hour() != 0 {
 		t.Errorf("hired_on = %T %v", row.Values["hired_on"], row.Values["hired_on"])
+	} else if j, _ := json.Marshal(d); string(j) != `"2023-06-01"` {
+		t.Errorf("hired_on travels as %s", j)
 	}
 	if !strings.HasPrefix(row.Version, "h:") {
 		t.Errorf("version = %q", row.Version)

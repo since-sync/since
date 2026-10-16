@@ -33,6 +33,7 @@ Devices learn what happened to their pushes from the response, but a response ca
 | `since_http_requests_total{route,code}` | `check`, `pull`, `push` responses. |
 | `since_feed_up` | 1 while the change feed is streaming. |
 | `since_feed_entries_total` | Journal entries appended by the feed. |
+| `since_feed_slot_retained_bytes` | WAL the replication slot holds back on the database server, sampled every 30 seconds. It grows while the feed is down or behind. |
 | `since_critical_events_total{kind}` | Feed down or stopped, epoch rotations, damaged journal, schema changes, disk low. |
 | `since_warnings_total` | Warnings such as missing indexes. |
 | `since_alert_emails_total{result}` | Alert emails sent and failed. |

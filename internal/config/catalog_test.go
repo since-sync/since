@@ -225,7 +225,7 @@ func TestCatalogRequiresUUIDKey(t *testing.T) {
 		want string
 	}{
 		{"integer key", TableInfo{Columns: cols("id", "number"), PrimaryKey: []string{"id"}},
-			`tables.employees: primary key "id" is number; Since requires a single-column UUID primary key on every synced table`},
+			`tables.employees: primary key "id" is number; Since requires a single-column UUID primary key on every table devices write; set writable: false if devices only read it`},
 		{"composite key", TableInfo{Columns: cols("site", "uuid", "badge", "uuid"), PrimaryKey: []string{"site", "badge"}},
 			"tables.employees: primary key is composite (site, badge)"},
 		{"no key", TableInfo{Columns: cols("id", "uuid")},
@@ -249,6 +249,23 @@ func TestCatalogRequiresUUIDKey(t *testing.T) {
 		_, problems := catalogProblems(t, cfg, cat)
 		if !strings.Contains(strings.Join(problems, "\n"), c.want) {
 			t.Errorf("%s: want %q in\n%s", c.name, c.want, strings.Join(problems, "\n"))
+		}
+	}
+}
+
+// TestReadOnlyTableMayKeepItsKey: devices never create rows in a table
+// they only read, so an integer key is fine there; a composite one is not.
+func TestReadOnlyTableMayKeepItsKey(t *testing.T) {
+	cfg := mustParse(t, strings.Replace(twoTables, `"exclude": ["password_hash"],`, `"exclude": ["password_hash"], "writable": false,`, 1))
+	cat := goodCatalog()
+	emp := cat.tables["employees"]
+	emp.PrimaryKey = []string{"id"}
+	emp.Columns["id"] = Column{Kind: KindNumber, Type: "bigint"}
+	cat.tables["employees"] = emp
+	_, problems := catalogProblems(t, cfg, cat)
+	for _, p := range problems {
+		if strings.Contains(p, "primary key") {
+			t.Errorf("a read-only table with an integer key: %s", p)
 		}
 	}
 }

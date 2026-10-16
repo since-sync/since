@@ -47,7 +47,7 @@ A string that looks like a number is still a string (tag 4). `"10"` and `10` are
 
 ## Timestamps
 
-Converted to UTC before formatting, so the same instant hashes the same whatever zone the driver attached. Date-only columns are timestamps at midnight UTC. Time-only columns are strings in `HH:MM:SS[.fraction]`.
+Converted to UTC before formatting, so the same instant hashes the same whatever zone the driver attached. Date-only columns hash as timestamps at midnight UTC; on the wire they are plain dates (`"2026-10-20"`), which hash the same. Time-only columns are strings in `HH:MM:SS[.fraction]`.
 
 ## Per-database notes
 

@@ -345,7 +345,7 @@ func normalize(v any, col config.Column) any {
 		return x
 	case time.Time:
 		if col.Type == "date" {
-			return time.Date(x.Year(), x.Month(), x.Day(), 0, 0, 0, 0, time.UTC)
+			return version.Date(time.Date(x.Year(), x.Month(), x.Day(), 0, 0, 0, 0, time.UTC))
 		}
 		return x
 	}

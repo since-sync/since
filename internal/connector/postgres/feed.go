@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -88,6 +89,7 @@ func (f *Feed) Run(ctx context.Context) error {
 	backoff := f.MinBackoff
 	var downSince time.Time
 	alerted := false
+	go f.watchSlot(ctx, 30*time.Second)
 	for {
 		began := time.Now()
 		_, err := f.session(ctx)
@@ -276,9 +278,19 @@ func (f *Feed) startPosition(ctx context.Context, conn *pgconn.PgConn) (pglogrep
 	if err != nil {
 		return 0, &fatalError{err}
 	}
-	slotLSN, haveSlot, err := slotState(ctx, conn, slot)
+	slotLSN, haveSlot, lost, err := slotState(ctx, conn, slot)
 	if err != nil {
 		return 0, err
+	}
+	if lost {
+		// Postgres invalidated the slot (it held more WAL than
+		// max_slot_wal_keep_size allows): it can never stream again. Drop
+		// it and start over as if it had been dropped.
+		if err := pglogrepl.DropReplicationSlot(ctx, conn, slot, pglogrepl.DropReplicationSlotOptions{}); err != nil {
+			return 0, &setupError{fmt.Errorf("drop invalidated replication slot %q: %w", slot, redact(err))}
+		}
+		f.log.Warn("dropped invalidated replication slot", "slot", slot)
+		haveSlot = false
 	}
 	create := func() (pglogrepl.LSN, error) {
 		res, err := pglogrepl.CreateReplicationSlot(ctx, conn, slot, "pgoutput", pglogrepl.CreateReplicationSlotOptions{Mode: pglogrepl.LogicalReplication})
@@ -321,7 +333,11 @@ func (f *Feed) startPosition(ctx context.Context, conn *pgconn.PgConn) (pglogrep
 		}
 		return slotLSN, nil
 	default: // !haveSlot && havePos
-		if err := rotate("the replication slot was dropped; changes since " + pos.Pos + " are lost"); err != nil {
+		why := "the replication slot was dropped; changes since " + pos.Pos + " are lost"
+		if lost {
+			why = "the replication slot was invalidated by max_slot_wal_keep_size; changes since " + pos.Pos + " are lost"
+		}
+		if err := rotate(why); err != nil {
 			return 0, err
 		}
 		return create()
@@ -329,18 +345,53 @@ func (f *Feed) startPosition(ctx context.Context, conn *pgconn.PgConn) (pglogrep
 }
 
 // slotState reads the slot's confirmed flush LSN over the replication
-// connection, which accepts simple queries.
-func slotState(ctx context.Context, conn *pgconn.PgConn, slot string) (pglogrepl.LSN, bool, error) {
-	results, err := conn.Exec(ctx, "SELECT confirmed_flush_lsn FROM pg_replication_slots WHERE slot_name = "+pq.QuoteLiteral(slot)).ReadAll()
+// connection, which accepts simple queries, and whether Postgres has
+// invalidated it (wal_status lost).
+func slotState(ctx context.Context, conn *pgconn.PgConn, slot string) (lsn pglogrepl.LSN, have, lost bool, err error) {
+	results, err := conn.Exec(ctx, "SELECT confirmed_flush_lsn, wal_status FROM pg_replication_slots WHERE slot_name = "+pq.QuoteLiteral(slot)).ReadAll()
 	if err != nil {
-		return 0, false, redact(err)
+		return 0, false, false, redact(err)
 	}
 	if len(results) == 0 || len(results[0].Rows) == 0 {
-		return 0, false, nil
+		return 0, false, false, nil
 	}
-	lsn, err := pglogrepl.ParseLSN(string(results[0].Rows[0][0]))
+	row := results[0].Rows[0]
+	if string(row[1]) == "lost" {
+		return 0, true, true, nil
+	}
+	lsn, err = pglogrepl.ParseLSN(string(row[0]))
 	if err != nil {
-		return 0, false, err
+		return 0, false, false, err
 	}
-	return lsn, true, nil
+	return lsn, true, false, nil
+}
+
+// watchSlot reports, every interval until ctx ends, how much WAL the slot
+// holds back on the database server. A feed that is down or slow makes
+// Postgres keep WAL for it; left alone that fills the database's disk or,
+// with max_slot_wal_keep_size set, gets the slot invalidated.
+func (f *Feed) watchSlot(ctx context.Context, every time.Duration) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	warned := ""
+	for {
+		var retained sql.NullInt64
+		var status sql.NullString
+		err := f.cat.db.QueryRowContext(ctx, `SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)::bigint, wal_status
+		    FROM pg_replication_slots WHERE slot_name = $1`, f.cfg.Feed.Slot).Scan(&retained, &status)
+		if err == nil {
+			f.Observe.SlotRetained(float64(retained.Int64))
+			if s := status.String; (s == "unreserved" || s == "lost") && s != warned {
+				warned = s
+				critical(f.Observe, f.log, observe.SlotAtRisk, "the replication slot is "+s+": it holds more WAL than max_slot_wal_keep_size allows", "slot", f.cfg.Feed.Slot, "retained bytes", retained.Int64)
+			} else if s != "unreserved" && s != "lost" {
+				warned = ""
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
 }

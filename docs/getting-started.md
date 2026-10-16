@@ -52,7 +52,7 @@ ALTER TABLE tasks REPLICA IDENTITY FULL;
 
 | Line | Why |
 | --- | --- |
-| `id uuid PRIMARY KEY` | Every synced table needs a single-column UUID key. Devices create rows offline and mint the key themselves. See [Concepts](concepts.md#keys-are-uuids). |
+| `id uuid PRIMARY KEY` | Every table devices write needs a single-column UUID key. Devices create rows offline and mint the key themselves. See [Concepts](concepts.md#keys-are-uuids). |
 | `team_id` | The scope column. A token for team `red` sees only `red` rows. |
 | `REPLICATION`, `SELECT` | Since reads the change feed and fetches rows. On RDS and Aurora use `GRANT rds_replication TO since` instead of the attribute. |
 | `INSERT, UPDATE` | Only for tables devices write to. Since never deletes. |

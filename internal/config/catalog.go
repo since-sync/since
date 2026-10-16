@@ -143,7 +143,7 @@ func (c *Config) ValidateCatalog(cat Catalog, dialect IndexDialect) ([]Warning, 
 			v.addf("%s: table does not exist in the configured schema", p)
 			continue
 		}
-		if msg := keyProblem(info); msg != "" {
+		if msg := keyProblem(info, c.PushEnabled() && c.Tables[name].IsWritable()); msg != "" {
 			v.addf("%s: %s", p, msg)
 		}
 
@@ -265,11 +265,17 @@ func (c *Config) ValidateCatalog(cat Catalog, dialect IndexDialect) ([]Warning, 
 }
 
 // keyProblem enforces Since's one hard requirement on a table: a
-// single-column UUID primary key. Devices create rows offline and must be
-// able to mint their keys without asking the server, and a UUID key means
-// a row has one identity everywhere, so nothing is ever renumbered.
-func keyProblem(info TableInfo) string {
-	const fix = "Since requires a single-column UUID primary key on every synced table"
+// single-column primary key, a UUID wherever devices write. Devices create
+// rows offline and must be able to mint their keys without asking the
+// server, and a UUID key means a row has one identity everywhere, so
+// nothing is ever renumbered. A table devices only read (writable false,
+// or a pull-only server) may keep any single-column key: no device ever
+// mints one.
+func keyProblem(info TableInfo, writable bool) string {
+	fix := "Since requires a single-column primary key on every synced table"
+	if writable {
+		fix = "Since requires a single-column UUID primary key on every table devices write; set writable: false if devices only read it"
+	}
 	switch {
 	case len(info.PrimaryKey) == 0:
 		return "table has no primary key; " + fix
@@ -284,7 +290,7 @@ func keyProblem(info TableInfo) string {
 		}
 		return fmt.Sprintf("primary key column %q is not readable; %s", col, fix)
 	}
-	if c.Kind != KindUUID {
+	if writable && c.Kind != KindUUID {
 		return fmt.Sprintf("primary key %q is %s; %s", col, c.Type, fix)
 	}
 	return ""

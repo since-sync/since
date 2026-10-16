@@ -129,6 +129,8 @@ func reduce(v any) (byte, []byte) {
 		return 5, x
 	case time.Time:
 		return 6, []byte(formatTime(x))
+	case Date:
+		return 6, []byte(formatTime(time.Time(x)))
 	case *time.Time:
 		if x == nil {
 			return 0, nil
@@ -288,3 +290,17 @@ func sameValue(a, b any) bool {
 	tb, vb := reduce(b)
 	return ta == tb && string(va) == string(vb)
 }
+
+// Date is the value of a date column: a calendar day with no time of day
+// and no zone. It travels as "2026-10-20", so a device in any time zone
+// shows the day the database holds. It hashes exactly as the midnight-UTC
+// timestamp it was before, so versions do not depend on the JSON form.
+type Date time.Time
+
+// MarshalJSON writes the day as "2006-01-02".
+func (d Date) MarshalJSON() ([]byte, error) {
+	return []byte(`"` + time.Time(d).UTC().Format("2006-01-02") + `"`), nil
+}
+
+// String is the day as "2006-01-02".
+func (d Date) String() string { return time.Time(d).UTC().Format("2006-01-02") }

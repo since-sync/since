@@ -96,6 +96,8 @@ func whatItMeans(k Kind) string {
 		return "The damaged file was kept for inspection and a fresh journal started, which also rotates the epoch: every device bootstraps."
 	case DiskLow:
 		return "When the disk is full the journal cannot be written and the feed stops. Free space, or move the journal to a larger volume; the journal itself is bounded by retention, so check what else is on the disk."
+	case SlotAtRisk:
+		return "Postgres is keeping WAL for Since's replication slot beyond max_slot_wal_keep_size. If it invalidates the slot, the server recreates it and rotates the epoch, so every device downloads its scope again. Find out why the feed is behind (see feed-down) or raise the limit."
 	case SchemaChanged:
 		return "Rows of this table may hash differently from what devices hold until the server restarts with the new catalog, so some pushes can come back as conflicts. Restart Since after a schema change, and run since check-config first."
 	}

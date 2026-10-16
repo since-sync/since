@@ -221,7 +221,8 @@ No email ever contains row values. When the server shuts down with problems not 
 
 | Event | When |
 | --- | --- |
-| `feed-down` | The change feed has been disconnected for 2 minutes. |
+| `feed-down` | The change feed has made no progress for 2 minutes: disconnected, or failing on the same transaction at every reconnect. |
+| `slot-at-risk` | The replication slot holds more WAL than `max_slot_wal_keep_size` allows (`unreserved`), or Postgres has invalidated it (`lost`). |
 | `feed-stopped` | The feed hit an error it cannot retry and the server is exiting. |
 | `epoch-rotated` | The journal started a new epoch; every device will download its scope again. |
 | `journal-damaged` | The journal failed its integrity check and was replaced. |
@@ -253,7 +254,7 @@ Validation has two layers, and a configuration is valid only when both pass. The
 
 **Layer 2: the file against the catalog.** Connects with the configured role and reads metadata only; it never reads rows.
 
-- every configured table exists in the schema and has a single-column UUID primary key (Postgres `uuid`, SQL Server `uniqueidentifier`, MongoDB `_id` as ObjectId or binary UUID); an integer, sequence, composite, or text key is an error;
+- every configured table exists in the schema and has a single-column primary key; on a table devices write it must be a UUID (Postgres `uuid`, SQL Server `uniqueidentifier`, MongoDB `_id` as ObjectId or binary UUID), while a table devices only read (`writable: false`, or a `pull` server) may keep an integer or text key; a composite key is always an error;
 - every `scopes` column and every `exclude` column exists (a misspelled exclusion would otherwise leak the column forever);
 - every `scopeFk` column exists and, where the database declares foreign keys, its constraint points at the configured target table (a mismatch is an error; a schema with no declared foreign keys passes on the file's word);
 - conflict rules name columns that exist;

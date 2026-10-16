@@ -1324,3 +1324,55 @@ func TestE2EPushRefusesUnknownFields(t *testing.T) {
 		t.Errorf("unknown top-level field: %d %v", code, out)
 	}
 }
+
+// TestE2EReadOnlyTableWithIntegerKey: a lookup table devices only read may
+// keep its serial key. It bootstraps page by page, its changes arrive,
+// and a push to it is refused as read-only.
+func TestE2EReadOnlyTableWithIntegerKey(t *testing.T) {
+	su := superDB(t, testDB(t))
+	for _, q := range []string{
+		`CREATE TABLE IF NOT EXISTS public.int_lookup (id bigserial PRIMARY KEY, tenant_id int NOT NULL, name text)`,
+		`ALTER TABLE public.int_lookup REPLICA IDENTITY FULL`,
+		`GRANT SELECT ON public.int_lookup TO since_rw`,
+		`INSERT INTO public.int_lookup (id, tenant_id, name) VALUES (1, 42, 'a'), (2, 42, 'b'), (10, 42, 'c'), (3, 43, 'other')`,
+	} {
+		if _, err := su.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { su.Exec(`DROP TABLE public.int_lookup`) })
+	e := newE2EWith(t, `{
+  "mode": "pull-push",
+  "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
+  "tables": { "int_lookup": { "scopes": { "tenant_id": true }, "writable": false } }
+}`)
+	tok := e.token("tenant_id:42")
+	var keys []string
+	cursor := ""
+	for i := 0; i < 10; i++ {
+		_, page := e.do("GET", "/sync/pull?limit=1&cursor="+cursor, tok, nil)
+		for _, c := range page["changes"].([]any) {
+			keys = append(keys, fmt.Sprint(c.(map[string]any)["key"].(map[string]any)["id"]))
+		}
+		cursor = page["cursor"].(string)
+		if page["more"] != true {
+			break
+		}
+	}
+	if strings.Join(keys, ",") != "1,2,10" {
+		t.Fatalf("bootstrap keys = %v, want 1,2,10 in key order", keys)
+	}
+	head, _ := e.store.Head(context.Background())
+	su.Exec(`UPDATE public.int_lookup SET name = 'b2' WHERE id = 2`)
+	e.waitHead(head, 1)
+	_, page := e.do("GET", "/sync/pull?cursor="+cursor, tok, nil)
+	ch := page["changes"].([]any)
+	if len(ch) != 1 || ch[0].(map[string]any)["row"].(map[string]any)["name"] != "b2" {
+		t.Errorf("incremental = %v", ch)
+	}
+	_, body := e.do("POST", "/sync/push", tok, map[string]any{"cursor": cursor, "changes": []any{map[string]any{
+		"table": "int_lookup", "key": map[string]any{"id": "2"}, "values": map[string]any{"name": "x"}}}})
+	if r := body["results"].([]any)[0].(map[string]any); r["reason"] != "read-only" {
+		t.Errorf("push to a read-only table = %v", r)
+	}
+}

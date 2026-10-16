@@ -523,10 +523,12 @@ func uid(n int64) string {
 	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
 }
 
-// tenants has an integer key. Configuring it must fail catalog validation
-// with the requirement stated, not surface later as a push problem.
+// tenants has an integer key. Configuring it for writes must fail catalog
+// validation with the requirement stated, not surface later as a push
+// problem.
 func TestIntegerKeyTableIsRefused(t *testing.T) {
 	cfg := testConfig(t, `{
+  "mode": "pull-push",
   "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
   "tables": { "tenants": { "scopes": { "id": true } } }
 }`)

@@ -35,7 +35,7 @@ type Catalog struct {
 	// Slot is the replication slot the feed uses, from the config.
 	Slot   string
 	tables map[string]config.TableInfo
-	role        string
+	role   string
 	// generated names the generated columns of each table, by table then
 	// column. They are never in tables[name].Columns (Postgres never puts
 	// them in the WAL before version 18, so Since never syncs them), but

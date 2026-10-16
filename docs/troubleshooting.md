@@ -20,7 +20,7 @@ Problems by where they show up: `check-config`, server startup, the server log, 
 | Message | Fix |
 | --- | --- |
 | `table does not exist in the configured schema` | Check the name, and the schema: top-level `schema` in the file, else `SYNC_DB_SCHEMA`, else `public`. |
-| `primary key "id" is integer; Since requires a single-column UUID primary key on every synced table` | Devices mint keys offline, so keys must be UUIDs. See [Migrating to UUID keys](#migrating-to-uuid-keys). |
+| `primary key "id" is integer; Since requires a single-column UUID primary key on every table devices write` | Devices mint keys offline, so keys must be UUIDs where they create rows. If devices only read the table, set `writable: false` and keep the key. Otherwise see [Migrating to UUID keys](#migrating-to-uuid-keys). |
 | `primary key is composite (...)` | Add a single `uuid` key column and make the old key a unique constraint. |
 | `table has no primary key` | Add one: `ALTER TABLE t ADD COLUMN id uuid PRIMARY KEY DEFAULT gen_random_uuid();` |
 | `exclude: column "..." does not exist; a misspelled exclusion would leak the column` | Fix the spelling. An exclusion that names nothing would let the real column sync. |

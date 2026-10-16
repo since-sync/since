@@ -78,7 +78,15 @@ Each edited or created row becomes one change:
   "values": { "done": true } }
 ```
 
-Send values in the form pull delivered them: binary columns as base64, times as RFC 3339 text. A row pulled and pushed back unchanged writes nothing.
+Send values in the form pull delivered them. A row pulled and pushed back unchanged writes nothing.
+
+| Column type | Arrives as | Notes |
+| --- | --- | --- |
+| timestamp | RFC 3339 text, `"2026-10-20T14:30:00.123Z"` | |
+| date | `"2026-10-20"` | A calendar day, the same in every time zone. Parsing it with `new Date(...)` in JavaScript makes it midnight UTC, which a phone west of UTC shows as the day before; keep it as text or parse it as a local date. |
+| numeric, decimal | a JSON number with every digit, `123456789012345678.91` | Many JSON parsers (JavaScript's `JSON.parse`, Python's `json`) round numbers beyond about 15 significant digits. For money or large values use a parser that keeps the text (a big-decimal reviver, `json.loads(..., parse_float=Decimal)`, `UseNumber` in Go), or push only the columns the user edited. |
+| bytea, binary | standard base64 | |
+| json, jsonb | the JSON value itself | Numbers inside are exact too. |
 
 Always send `prev` with an edit. It is what lets the server tell a column only the device changed (written without contest) from a column both sides changed (decided by your conflict rules). Without it, every differing column is treated as a collision.
 
@@ -106,7 +114,7 @@ If the user edited the row again while the push was in flight, those edits stay;
 | `read-only` | The table is `writable: false`, the server runs in `pull` mode, or the column is protected by a column-level grant (`detail` names it). The app should not offer editing there. |
 | `constraint` | The database refused the write: a unique, foreign key, check or not-null constraint, a value of the wrong type, or a business rule enforced by a trigger. `detail` has the database's message, which can be shown to the user. Fix the data and push again. |
 | `excluded` | The app sent a column the server never syncs. |
-| `malformed` | A bug: a key that is not a UUID, an unknown column, a missing field, binary that is not base64. |
+| `malformed` | A bug: a key that is not a UUID, an unknown column, a missing field, binary that is not base64, or a value of the wrong kind for the column (a boolean for a text column). |
 
 Most rejections are permanent for the change as sent, but `constraint` can also come from the server's setup (a missing grant, a missing sequence permission). Keep the rejected values somewhere the user or a support tool can see them, rather than discarding them silently.
 
@@ -134,7 +142,7 @@ Send `Accept-Encoding: zstd, gzip` if your HTTP stack can decode zstd, and `gzip
 
 ## Checklist
 
-- [ ] Every synced table has a UUID primary key, minted on the device for new rows.
+- [ ] Every table the app writes has a UUID primary key, minted on the device for new rows.
 - [ ] Pull pages and their cursor are applied in one local transaction.
 - [ ] Each row's `version` is kept; an edit sends the version it was made from as `base`, with `prev` for the edited columns.
 - [ ] A pull never overwrites edits not yet acknowledged, nor moves their `base`.

@@ -96,9 +96,13 @@ Because a retried push finds the row already holding its values, a device that l
 
 ## Keys are UUIDs
 
-Every synced table needs a single-column UUID primary key. A device creates rows while offline and must give each one an identity that will never collide and never be renumbered. A UUID minted on the device is that identity, from the moment the row is created to every later edit. Integer and sequence keys cannot work offline, and `check-config` refuses them.
+Every table devices write needs a single-column UUID primary key. A device creates rows while offline and must give each one an identity that will never collide and never be renumbered. A UUID minted on the device is that identity, from the moment the row is created to every later edit. Integer and sequence keys cannot work offline, and `check-config` refuses them on writable tables. A table devices only read (`writable: false`: asset types, checklist templates) may keep its integer or text key, since no device ever creates a row there; devices receive the key as a string.
 
 Mint version 4 or version 7 UUIDs on the device (`crypto.randomUUID()` in a browser or Node, `UUID()` in Swift, `UUID.randomUUID()` on Android). Any spelling is accepted on push; the server answers with the lowercase dashed form.
+
+**One row per user (settings, preferences).** Two devices of the same user, each creating the row offline with a random key, make two rows, and a unique constraint on `user_id` rejects the second. Derive the key instead: a version 5 UUID of the user id, the same on every device. The second create then finds the first and merges or comes back `conflict`, like any concurrent edit.
+
+**A table scoped by its own key (teams).** Scope columns are dimensions by name, so a `teams` table whose key is `id` would need tokens carrying `id:<team>`. Give it a `team_id` column holding the same value (a default or trigger that copies `id`; a generated column is not synced) and scope it by `team_id` like every other table.
 
 ## Conflicts
 
@@ -151,7 +155,13 @@ Since writes to your database as its own role, but every push transaction carrie
 ```sql
 CREATE FUNCTION stamp_editor() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-  NEW.updated_by := coalesce(nullif(current_setting('since.sub', true), ''), current_user);
+  -- Only Since's own sessions set since.sub for a device; any other
+  -- session could set it too, so trust it only from Since's role.
+  IF current_user = 'since' AND nullif(current_setting('since.sub', true), '') IS NOT NULL THEN
+    NEW.updated_by := current_setting('since.sub', true);
+  ELSE
+    NEW.updated_by := current_user;
+  END IF;
   RETURN NEW;
 END $$;
 CREATE TRIGGER stamp_editor BEFORE INSERT OR UPDATE ON work_orders

@@ -42,7 +42,7 @@ Two failures recur. Nobody owns the write path end to end, so conflict detection
 - Cross-scope queries on the client. One token syncs one scope set, by design.
 - Watching or inspecting application data. The server reads rows only when a client asks for them.
 - a document store as a source database.
-- **Tables keyed by integers, sequences, composite or text keys.** Every synced table needs a single-column UUID primary key. Devices mint keys offline; a server-assigned key would mean renumbering rows on the device after every push, and a mapping the journal could never lose. One identity everywhere is the simpler contract.
+- **Writable tables keyed by integers, sequences, composite or text keys.** Every table devices write needs a single-column UUID primary key; read-only tables may keep any single-column key. Devices mint keys offline; a server-assigned key would mean renumbering rows on the device after every push, and a mapping the journal could never lose. One identity everywhere is the simpler contract.
 
 ## Core principles
 

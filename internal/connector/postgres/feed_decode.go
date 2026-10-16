@@ -11,6 +11,8 @@ import (
 	"github.com/jackc/pglogrepl"
 
 	"github.com/since-sync/since/internal/config"
+
+	"github.com/since-sync/since/internal/version"
 )
 
 // decodeText converts one pgoutput text value into the Go value the
@@ -48,7 +50,7 @@ func decodeText(text []byte, col config.Column) any {
 		return json.Number(s)
 	case col.Type == "date":
 		if d, err := time.Parse("2006-01-02", s); err == nil {
-			return d
+			return version.Date(d)
 		}
 		return s
 	case col.Kind == config.KindTime:

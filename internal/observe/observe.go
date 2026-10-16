@@ -32,6 +32,10 @@ const (
 	// SchemaChanged: a configured table's columns changed under a running
 	// server.
 	SchemaChanged Kind = "schema-changed"
+	// SlotAtRisk: the replication slot holds more WAL than
+	// max_slot_wal_keep_size allows (unreserved), or Postgres invalidated
+	// it (lost).
+	SlotAtRisk Kind = "slot-at-risk"
 	// DiskLow: the disk holding the journal is nearly full; a full disk
 	// stops the feed.
 	DiskLow Kind = "disk-low"
@@ -227,6 +231,15 @@ func (o *Observer) FeedState(up bool) {
 		v = 1
 	}
 	o.metrics.Set("since_feed_up", v)
+}
+
+// SlotRetained records how many bytes of WAL the replication slot holds
+// back on the database server.
+func (o *Observer) SlotRetained(bytes float64) {
+	if o == nil {
+		return
+	}
+	o.metrics.Set("since_feed_slot_retained_bytes", bytes)
 }
 
 // FeedEntries counts journal entries the feed appended.
