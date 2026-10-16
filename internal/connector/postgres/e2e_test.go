@@ -1376,3 +1376,56 @@ func TestE2EReadOnlyTableWithIntegerKey(t *testing.T) {
 		t.Errorf("push to a read-only table = %v", r)
 	}
 }
+
+// TestE2ERevocationOfManyChildrenKeepsParentOrder moves a parent with more
+// children than one revocation page holds. Every child is revoked and
+// granted, and the journal keeps the order a device applies under foreign
+// keys: the site that gains them gets the parent before its children, the
+// site that loses them gets the children's deletes before the parent's.
+func TestE2ERevocationOfManyChildrenKeepsParentOrder(t *testing.T) {
+	e := newE2E(t)
+	db := e.reader.db
+	const n = 2*childPage + 300
+	t.Cleanup(func() {
+		db.Exec(`DELETE FROM training_records WHERE employee_id = u(490)`)
+		db.Exec(`DELETE FROM employees WHERE id = u(490)`)
+	})
+	h0, _ := e.store.Head(context.Background())
+	db.Exec(`INSERT INTO employees (id, tenant_id, site_id, first_name) VALUES (u(490), 42, 7, 'Many')`)
+	if _, err := db.Exec(`INSERT INTO training_records (id, employee_id, course)
+	    SELECT gen_random_uuid(), u(490), 'c' || g FROM generate_series(1, $1) g`, n); err != nil {
+		t.Fatal(err)
+	}
+	e.waitHead(h0, n+1)
+	h1, _ := e.store.Head(context.Background())
+	db.Exec(`UPDATE employees SET site_id = 8 WHERE id = u(490)`)
+	e.waitHead(h1, 2*(n+1))
+
+	order := func(scopes ...string) (parent int, firstChild, lastChild int, children int) {
+		set, _ := scope.Parse(scopes)
+		changes, _, _, err := e.store.After(context.Background(), h1, journal.ScopeKeysFor(e.reader.cfg, set), 3*n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parent, firstChild, lastChild = -1, -1, -1
+		for i, c := range changes {
+			switch c.Table {
+			case "employees":
+				parent = i
+			case "training_records":
+				if firstChild < 0 {
+					firstChild = i
+				}
+				lastChild = i
+				children++
+			}
+		}
+		return
+	}
+	if p, first, _, k := order("tenant_id:42", "site_id:8"); k != n || p < 0 || p > first {
+		t.Errorf("gaining site: parent at %d, first child at %d, %d children of %d", p, first, k, n)
+	}
+	if p, _, last, k := order("tenant_id:42", "site_id:7"); k != n || p < last {
+		t.Errorf("losing site: parent delete at %d, last child delete at %d, %d children of %d", p, last, k, n)
+	}
+}

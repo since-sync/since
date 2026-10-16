@@ -23,8 +23,9 @@ type feedSource interface {
 	ParentScope(table, key string) (map[string]string, bool, error)
 	Invalidate(table, key string)
 	Fetch(ctx context.Context, table string, keys []string) ([]connector.Row, error)
-	// ChildRows returns the rows of table whose fkCol holds parentKey.
-	ChildRows(ctx context.Context, table, fkCol, parentKey string) ([]connector.Row, error)
+	// ChildRows calls each with the rows of table whose fkCol holds
+	// parentKey, a page at a time.
+	ChildRows(ctx context.Context, table, fkCol, parentKey string, each func([]connector.Row) error) error
 	// LiveColumns returns the table's columns as the database has them
 	// now (generated columns aside).
 	LiveColumns(table string) ([]string, error)
@@ -348,17 +349,19 @@ func (m *mapper) change(ctx context.Context, relID uint32, op journal.Op, oldTup
 // sees the parent move without its children.
 func (m *mapper) revoke(ctx context.Context, parent, key string, lost, gained []string) error {
 	for _, c := range m.children[parent] {
-		rows, err := m.src.ChildRows(ctx, c.table, c.fkCol, key)
+		err := m.src.ChildRows(ctx, c.table, c.fkCol, key, func(rows []connector.Row) error {
+			for _, row := range rows {
+				if lost != nil {
+					m.pending = append(m.pending, journal.Entry{Table: c.table, Key: row.Key, Op: journal.Delete, Scopes: lost})
+				}
+				if gained != nil {
+					m.pending = append(m.pending, journal.Entry{Table: c.table, Key: row.Key, Op: journal.Update, Scopes: gained, Version: row.Version})
+				}
+			}
+			return nil
+		})
 		if err != nil {
 			return fmt.Errorf("children of %s in %s: %w", parent, c.table, err)
-		}
-		for _, row := range rows {
-			if lost != nil {
-				m.pending = append(m.pending, journal.Entry{Table: c.table, Key: row.Key, Op: journal.Delete, Scopes: lost})
-			}
-			if gained != nil {
-				m.pending = append(m.pending, journal.Entry{Table: c.table, Key: row.Key, Op: journal.Update, Scopes: gained, Version: row.Version})
-			}
 		}
 	}
 	return nil

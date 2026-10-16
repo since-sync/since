@@ -45,8 +45,11 @@ func (f *fakeSource) ParentScope(table, key string) (map[string]string, bool, er
 	p, ok := f.parents[table+"/"+key]
 	return p, ok, nil
 }
-func (f *fakeSource) ChildRows(_ context.Context, table, fkCol, parentKey string) ([]connector.Row, error) {
-	return f.children[table+"/"+parentKey], nil
+func (f *fakeSource) ChildRows(_ context.Context, table, fkCol, parentKey string, each func([]connector.Row) error) error {
+	if rows := f.children[table+"/"+parentKey]; len(rows) > 0 {
+		return each(rows)
+	}
+	return nil
 }
 func (f *fakeSource) Invalidate(table, key string) {
 	f.invalidated = append(f.invalidated, table+"/"+key)

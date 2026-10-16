@@ -263,8 +263,9 @@ func TestKeyLookupsUseIndexes(t *testing.T) {
 	if _, ok, err := r.ParentScope("idx_parents", key); err != nil || !ok {
 		t.Fatalf("parent scope: %v %v", err, ok)
 	}
-	if rows, err := r.ChildRows(ctx, "idx_children", "parent_id", key); err != nil || len(rows) != 1 {
-		t.Fatalf("child rows: %v %d", err, len(rows))
+	var n int
+	if err := r.ChildRows(ctx, "idx_children", "parent_id", key, func(rows []connector.Row) error { n += len(rows); return nil }); err != nil || n != 1 {
+		t.Fatalf("child rows: %v %d", err, n)
 	}
 
 	// A backend reports its statistics when it exits; an idle one waits

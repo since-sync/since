@@ -204,20 +204,47 @@ func (r *Reader) Fetch(ctx context.Context, table string, keys []string) ([]conn
 	return out, nil
 }
 
-// ChildRows returns every synced row of table whose fkCol holds parentKey,
-// for access revocation when a parent moves or is deleted. The key is cast
-// to fkCol's type, so an index on fkCol serves the lookup.
-func (r *Reader) ChildRows(ctx context.Context, table, fkCol, parentKey string) ([]connector.Row, error) {
+// childPage bounds how many child rows revocation holds in memory at once.
+const childPage = 1000
+
+// ChildRows calls each with every synced row of table whose fkCol holds
+// parentKey, for access revocation when a parent moves or is deleted. Rows
+// come a page at a time in primary key order, so a work order with tens of
+// thousands of checklist items never sits in memory whole. The key is
+// cast to fkCol's type, so an index on fkCol serves the lookup.
+func (r *Reader) ChildRows(ctx context.Context, table, fkCol, parentKey string, each func([]connector.Row) error) error {
 	info := r.tables[table]
 	cols := r.Columns(table)
-	q := "SELECT " + strings.Join(quoteAll(cols, ""), ", ") + " FROM " + r.qualified(table) +
+	pk := info.PrimaryKey[0]
+	base := "SELECT " + strings.Join(quoteAll(cols, ""), ", ") + " FROM " + r.qualified(table) +
 		" WHERE " + pq.QuoteIdentifier(fkCol) + " = $1::" + colType(info, fkCol)
-	rows, err := r.db.QueryContext(ctx, q, parentKey)
-	if err != nil {
-		return nil, redact(err)
+	after := ""
+	for {
+		q, args := base, []any{parentKey}
+		if after != "" {
+			q += " AND " + pq.QuoteIdentifier(pk) + " > $2::" + colType(info, pk)
+			args = append(args, after)
+		}
+		q += fmt.Sprintf(" ORDER BY %s LIMIT %d", pq.QuoteIdentifier(pk), childPage)
+		rows, err := r.db.QueryContext(ctx, q, args...)
+		if err != nil {
+			return redact(err)
+		}
+		page, err := r.scanRows(rows, table, cols, info, childPage)
+		rows.Close()
+		if err != nil {
+			return err
+		}
+		if len(page) > 0 {
+			if err := each(page); err != nil {
+				return err
+			}
+			after = page[len(page)-1].Key
+		}
+		if len(page) < childPage {
+			return nil
+		}
 	}
-	defer rows.Close()
-	return r.scanRows(rows, table, cols, info, 0)
 }
 
 // ParentScope implements connector.Reader with a small TTL cache, since the
