@@ -328,10 +328,12 @@ func checkConfig(args []string) {
 	var (
 		warnings []config.Warning
 		catErr   error
+		tables   map[string]config.TableInfo
 	)
 	if !*offline {
-		warnings, catErr = catalogCheck(cfg, db)
+		warnings, tables, catErr = catalogCheckTables(cfg, db)
 	}
+	parents := cfg.Parents(tables)
 
 	fmt.Printf("config %s: ok\n", *configPath)
 	fmt.Printf("  mode: %s\n", cfg.Mode)
@@ -360,6 +362,11 @@ func checkConfig(args []string) {
 			} else {
 				notes = append(notes, "read-only")
 			}
+		}
+		if ps := parents[name]; len(ps) > 0 {
+			// The order every page applies in, from the schema: this
+			// table's rows come after these tables' rows.
+			notes = append(notes, "after "+strings.Join(ps, ", "))
 		}
 		line := "    " + name + ": " + scope
 		if len(notes) > 0 {
@@ -408,6 +415,13 @@ func validateCatalog(cfg *config.Config, db *config.Database, logWarnings bool) 
 // catalogCheck runs layer 2 against the live database and returns its
 // warnings, or every problem as one error.
 func catalogCheck(cfg *config.Config, db *config.Database) ([]config.Warning, error) {
+	w, _, err := catalogCheckTables(cfg, db)
+	return w, err
+}
+
+// catalogCheckTables runs the catalog check and also returns what the
+// catalog says about each configured table, for the summary.
+func catalogCheckTables(cfg *config.Config, db *config.Database) ([]config.Warning, map[string]config.TableInfo, error) {
 	ctx := context.Background()
 	var cat config.Catalog
 	var dialect config.IndexDialect
@@ -417,22 +431,29 @@ func catalogCheck(cfg *config.Config, db *config.Database) ([]config.Warning, er
 	case config.Postgres:
 		pg, err := postgres.Open(ctx, db, cfg)
 		if err != nil {
-			return nil, fmt.Errorf("database: %w", err)
+			return nil, nil, fmt.Errorf("database: %w", err)
 		}
 		cat, dialect, closeFn = pg, pg.IndexStatement, pg.Close
 	case config.MongoDB:
 		mg, closer, err := mongodb.Open(ctx, db, cfg)
 		if err != nil {
-			return nil, fmt.Errorf("database: %w", err)
+			return nil, nil, fmt.Errorf("database: %w", err)
 		}
 		cat, dialect, closeFn = mg, mongodb.IndexStatement, closer
 	default:
 		fmt.Fprintf(os.Stderr, "since: catalog checks for %s are not implemented yet; the file passed its own checks\n", db.Type)
-		return nil, nil
+		return nil, nil, nil
 	}
 	defer closeFn()
 
-	return cfg.ValidateCatalog(cat, dialect)
+	w, err := cfg.ValidateCatalog(cat, dialect)
+	tables := map[string]config.TableInfo{}
+	for _, name := range cfg.TableNames() {
+		if info, ok := cat.Table(name); ok {
+			tables[name] = info
+		}
+	}
+	return w, tables, err
 }
 
 // describeResolution renders a policy on one line for check-config output.

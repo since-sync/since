@@ -112,6 +112,8 @@ Every page can be applied in the order it arrives under foreign-key constraints:
 
 A device that enforces foreign keys locally (Room does by default) can apply pages as they come.
 
+The order comes from the schema Since reads at startup, never from row values: `scopeFk` in the config and the foreign keys the database declares between configured tables. A relation the database does not declare is unknown to Since, and its tables arrive in name order. Declare the foreign key, and restart. `check-config` lists each table's position in the order, so a relation that is missing shows before a device ever syncs.
+
 Rows are fetched live, so a client may receive a value newer than the journal entry that triggered it. That is intended: the journal says *which* rows, the database says *what* they contain.
 
 ## Errors
