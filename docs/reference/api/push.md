@@ -38,7 +38,7 @@ There is no operation field, no version and no client-made id. There is no delet
 
 ## Strategies
 
-Each writable table names one strategy, and for `latest` its timestamp column:
+Each writable table has one strategy, `latest` unless it names another. `latest` needs the table's timestamp column:
 
 ```json
 "work_orders": { "conflictResolution": { "strategy": "latest", "timestamp": "updated_at" } }

@@ -141,7 +141,7 @@ The `scopeFk` column carries the row's scope, so clients cannot change it on upd
 
 ### Conflict resolution
 
-A device pushes each row whole. When a row with that key already exists and differs from the pushed row, the table's strategy decides whether the pushed row is written. A new key is inserted under every strategy, and a row identical to the database's is `applied` with nothing written under every strategy. Every table devices write in `pull-push` mode must name a strategy, in the table or in `defaults`; there is no default.
+A device pushes each row whole. When a row with that key already exists and differs from the pushed row, the table's strategy decides whether the pushed row is written. A new key is inserted under every strategy, and a row identical to the database's is `applied` with nothing written under every strategy. The default strategy is `latest`, so every table devices write in `pull-push` mode names its timestamp column, in the table or in `defaults`, unless it sets `client` or `create-only`.
 
 ```jsonc
 "conflictResolution": {

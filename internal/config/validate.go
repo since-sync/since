@@ -292,14 +292,20 @@ func (c *Config) validateConflict(v *ValidationError, p string, t Table) {
 	res := t.Resolution
 	writable := c.PushEnabled() && t.IsWritable()
 	switch {
-	case res.Strategy == "" && writable:
-		v.addf("%s.conflictResolution.strategy: required for a table devices write; use latest (with a timestamp column), client or create-only", p)
 	case res.Strategy == "server" && !t.inheritedStrategy:
 		v.addf("%s.conflictResolution.strategy: %q was replaced; use latest (the later timestamp wins), client or create-only (devices never change existing rows)", p, res.Strategy)
 	case res.Strategy != "" && !knownStrategy(res.Strategy) && !t.inheritedStrategy:
 		v.addf("%s.conflictResolution.strategy: %q is not a strategy; use one of %s", p, res.Strategy, joinStrategies())
 	}
-	if res.Strategy == StrategyLatest && res.Timestamp == "" && !(t.inheritedStrategy && c.Defaults.Resolution.Timestamp == "") {
+	switch {
+	case res.Strategy != StrategyLatest || res.Timestamp != "":
+	case t.defaultStrategy:
+		// Only a table devices write needs the default's timestamp.
+		if !writable {
+			break
+		}
+		v.addf("%s.conflictResolution.timestamp: required: latest is the default strategy and compares the edit time; name the date or time column that carries it, or choose client or create-only", p)
+	case !(t.inheritedStrategy && c.Defaults.Resolution.Timestamp == ""):
 		v.addf("%s.conflictResolution.timestamp: required for the latest strategy; name the date or time column that carries the edit time", p)
 	}
 	if ts := res.Timestamp; ts != "" {

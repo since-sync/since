@@ -89,8 +89,8 @@ func TestDefaults(t *testing.T) {
 		t.Errorf("retentionHours = %d", cfg.Journal.RetentionHours)
 	}
 	emp := cfg.Tables["employees"]
-	// No strategy is assumed: a table devices write must name one.
-	if emp.Resolution.Strategy != "" || !emp.IsWritable() {
+	// latest is the default strategy.
+	if emp.Resolution.Strategy != StrategyLatest || !emp.IsWritable() {
 		t.Errorf("conflict=%+v writable=%v", emp.Resolution, emp.IsWritable())
 	}
 	if _, _, ok := emp.Fk(); ok {
@@ -240,7 +240,7 @@ func TestValidation(t *testing.T) {
 		{"server was replaced", `{` + auth + `,"tables":{"t":{"scopes":{"a":true},"conflictResolution":"server"}}}`,
 			[]string{`tables.t.conflictResolution.strategy: "server" was replaced; use latest`}},
 		{"strategy required for writes", `{"mode":"pull-push",` + auth + `,"tables":{"t":{"scopes":{"a":true}}}}`,
-			[]string{`tables.t.conflictResolution.strategy: required for a table devices write`}},
+			[]string{`tables.t.conflictResolution.timestamp: required: latest is the default strategy`}},
 		{"unknown conflict key", `{` + auth + `,"tables":{"t":{"scopes":{"a":true},"conflictResolution":{"stratgy":"client"}}}}`,
 			[]string{`tables.t.conflictResolution: unknown field "stratgy" (did you mean "strategy"?)`}},
 		{"duplicate exclude", `{` + auth + `,"tables":{"t":{"scopes":{"a":true},"exclude":["x","x"]}}}`,

@@ -45,6 +45,7 @@ var Strategies = []Strategy{StrategyLatest, StrategyClient, StrategyCreateOnly}
 // Defaults applied by Load when a field is omitted.
 const (
 	DefaultMode           = ModePull
+	DefaultStrategy       = StrategyLatest
 	DefaultScopeClaim     = "scope"
 	DefaultRetentionHours = 168
 	DefaultDeletedKeyDays = 365
@@ -186,6 +187,8 @@ type Table struct {
 	// the table took from defaults, so a mistake there is reported once,
 	// under defaults, and not again for every table.
 	inheritedStrategy, inheritedTimestamp bool
+	// defaultStrategy marks a strategy neither the table nor defaults set.
+	defaultStrategy bool
 }
 
 // Resolution is a table's conflict policy for a push against a row that
@@ -436,6 +439,11 @@ func (c *Config) applyDefaults() {
 		if t.Resolution.Strategy == "" && d.Resolution.Strategy != "" {
 			t.Resolution.Strategy = d.Resolution.Strategy
 			t.inheritedStrategy = true
+		}
+		if t.Resolution.Strategy == "" {
+			// The default strategy compares the edit time.
+			t.Resolution.Strategy = DefaultStrategy
+			t.defaultStrategy = true
 		}
 		if t.Resolution.Timestamp == "" && d.Resolution.Timestamp != "" {
 			t.Resolution.Timestamp = d.Resolution.Timestamp

@@ -107,7 +107,7 @@ Mint version 4 or version 7 UUIDs on the device (`crypto.randomUUID()` in a brow
 
 ## Conflicts
 
-Each writable table names one strategy in `conflictResolution`, usually set once in `defaults`. It decides what happens when a device pushes a row that already exists and differs from the database's:
+Each writable table has one strategy in `conflictResolution`, usually set once in `defaults`; it is `latest` unless the table names another. It decides what happens when a device pushes a row that already exists and differs from the database's:
 
 | Strategy | The pushed row |
 | --- | --- |
