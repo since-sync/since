@@ -1,10 +1,11 @@
-// Package connector defines the contract every database connector implements:
-// consume the native change feed into journal entries, introspect the catalog
-// (primary keys, scope columns, foreign keys, indexes), run scoped snapshot
-// and fetch-by-id queries, and apply pushed writes inside a transaction.
+// Package connector defines the internal API every database connector
+// implements (Connector, in api.go): introspect the catalog (primary keys,
+// scope columns, foreign keys, indexes), run scoped snapshot and
+// fetch-by-key queries, apply pushed writes inside a transaction, and decode
+// the native change stream into row events for the shared feed mapper.
 //
-// The sync engine contains no database-specific logic; all of it lives in a
-// connector.
+// The engine, the feed mapper and the server contain no database-specific
+// logic, and connectors contain nothing else.
 package connector
 
 import (

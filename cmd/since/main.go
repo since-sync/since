@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -20,8 +21,10 @@ import (
 	"github.com/since-sync/since/internal/api"
 	"github.com/since-sync/since/internal/auth"
 	"github.com/since-sync/since/internal/config"
-	"github.com/since-sync/since/internal/connector/mongodb"
-	"github.com/since-sync/since/internal/connector/postgres"
+	"github.com/since-sync/since/internal/connector"
+	// Connectors register themselves for their database type.
+	_ "github.com/since-sync/since/internal/connector/mongodb"
+	_ "github.com/since-sync/since/internal/connector/postgres"
 	"github.com/since-sync/since/internal/engine"
 	"github.com/since-sync/since/internal/journal"
 	"github.com/since-sync/since/internal/observe"
@@ -111,10 +114,6 @@ func run(cfg *config.Config, db *config.Database, listen string, warnings []conf
 		obs.Warning(w.String())
 	}
 
-	if db.Type != config.Postgres {
-		return fmt.Errorf("serve supports postgres today; %s is catalog-only", db.Type)
-	}
-
 	// The journal is guarded before anything connects: a server waiting
 	// for another to release it (a rolling update) holds no database
 	// connections and serves nothing, so it is not ready until it owns
@@ -128,12 +127,13 @@ func run(cfg *config.Config, db *config.Database, listen string, warnings []conf
 	}
 	defer guard.Release()
 
-	cat, err := postgres.Open(ctx, db, cfg)
+	// The database settings' type picks the connector; everything below
+	// calls only the connector API.
+	conn, err := connector.Open(ctx, db, cfg)
 	if err != nil {
 		return err
 	}
-	defer cat.Close()
-	reader := postgres.NewReader(cat, cfg)
+	defer conn.Close()
 
 	store, err := journal.OpenSQLite(cfg.Journal.Path)
 	if err != nil {
@@ -178,13 +178,15 @@ func run(cfg *config.Config, db *config.Database, listen string, warnings []conf
 	verifier.DeviceClaim = cfg.Auth.DeviceClaim
 	verifier.Audience = cfg.Auth.Audience
 
-	puller := engine.NewPuller(cfg, cat.Tables(), reader, store)
+	feed, err := conn.Feed(store, obs, log)
+	if err != nil {
+		return fmt.Errorf("the %s connector cannot follow changes: %w", db.Type, err)
+	}
+	puller := engine.NewPuller(cfg, conn.Tables(), conn, store)
 	var pusher *engine.Pusher
 	if cfg.PushEnabled() {
-		pusher = engine.NewPusher(cfg, cat.Tables(), reader, reader, store)
+		pusher = engine.NewPusher(cfg, conn.Tables(), conn, conn, store)
 	}
-	feed := postgres.NewFeed(cat, cfg, db, reader, store, log)
-	feed.Observe = obs
 	apiServer := api.New(cfg, verifier, puller, pusher, log)
 	apiServer.Version = version
 	apiServer.Observe = obs
@@ -422,38 +424,17 @@ func catalogCheck(cfg *config.Config, db *config.Database) ([]config.Warning, er
 // catalogCheckTables runs the catalog check and also returns what the
 // catalog says about each configured table, for the summary.
 func catalogCheckTables(cfg *config.Config, db *config.Database) ([]config.Warning, map[string]config.TableInfo, error) {
-	ctx := context.Background()
-	var cat config.Catalog
-	var dialect config.IndexDialect
-	var closeFn func() error
-
-	switch db.Type {
-	case config.Postgres:
-		pg, err := postgres.Open(ctx, db, cfg)
-		if err != nil {
-			return nil, nil, fmt.Errorf("database: %w", err)
-		}
-		cat, dialect, closeFn = pg, pg.IndexStatement, pg.Close
-	case config.MongoDB:
-		mg, closer, err := mongodb.Open(ctx, db, cfg)
-		if err != nil {
-			return nil, nil, fmt.Errorf("database: %w", err)
-		}
-		cat, dialect, closeFn = mg, mongodb.IndexStatement, closer
-	default:
+	if !slices.Contains(connector.Types(), string(db.Type)) {
 		fmt.Fprintf(os.Stderr, "since: catalog checks for %s are not implemented yet; the file passed its own checks\n", db.Type)
 		return nil, nil, nil
 	}
-	defer closeFn()
-
-	w, err := cfg.ValidateCatalog(cat, dialect)
-	tables := map[string]config.TableInfo{}
-	for _, name := range cfg.TableNames() {
-		if info, ok := cat.Table(name); ok {
-			tables[name] = info
-		}
+	conn, err := connector.Open(context.Background(), db, cfg)
+	if err != nil {
+		return nil, nil, fmt.Errorf("database: %w", err)
 	}
-	return w, tables, err
+	defer conn.Close()
+	w, err := cfg.ValidateCatalog(conn, conn.IndexStatement)
+	return w, conn.Tables(), err
 }
 
 // describeResolution renders a policy on one line for check-config output.

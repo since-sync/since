@@ -311,8 +311,8 @@ func TestMapScopeFkParentLookupErrorPropagates(t *testing.T) {
 	if err == nil {
 		t.Fatal("a parent lookup error must propagate, not be swallowed as no-scope")
 	}
-	if len(h.m.pending) != 0 {
-		t.Errorf("no entry must be appended for a row whose scope lookup failed: %v", h.m.pending)
+	if len(h.m.Pending()) != 0 {
+		t.Errorf("no entry must be appended for a row whose scope lookup failed: %v", h.m.Pending())
 	}
 }
 
@@ -488,7 +488,7 @@ func TestMapChildDeleteReachesEarlierParentScopes(t *testing.T) {
 	}
 	defer store.Close()
 	h := newMapHarness(t)
-	h.m.history = store
+	h.m.History = store
 	h.src.parents["employees/1"] = map[string]string{"tenant_id": "42", "site_id": "8"}
 
 	// The move, journaled with no children found.
