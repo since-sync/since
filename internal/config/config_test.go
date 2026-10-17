@@ -211,6 +211,8 @@ func TestValidation(t *testing.T) {
 			[]string{`auth.issuer: "auth.example.com" must be an http(s) URL`, `auth.jwks: "ftp://x/y" must be an http(s) URL`}},
 		{"empty scope claim", `{` + auth[:len(auth)-2] + `,"scopeClaim":" "},"tables":{"t":{"scopes":{"a":true}}}}`,
 			[]string{"auth.scopeClaim: must name a claim"}},
+		{"negative page cap", `{` + auth + `,"pull":{"maxRows":-1},"tables":{"t":{"scopes":{"a":true}}}}`,
+			[]string{"pull.maxRows: must be a positive number of rows, got -1"}},
 		{"no tables", `{` + auth + `,"tables":{}}`,
 			[]string{"tables: at least one table is required"}},
 		{"neither scopes nor via", `{` + auth + `,"tables":{"t":{}}}`,

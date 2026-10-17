@@ -75,6 +75,26 @@ type Config struct {
 	// Connections bounds the connections Since opens to the source
 	// database.
 	Connections Connections `json:"connections"`
+	// Pull bounds pull's pages.
+	Pull Pull `json:"pull"`
+}
+
+// Pull bounds pull's pages.
+type Pull struct {
+	// MaxRows caps the rows one page carries, whatever limit a client
+	// asks for. Default 2000.
+	MaxRows int `json:"maxRows,omitempty"`
+}
+
+// DefaultPullMaxRows is the page cap when the configuration sets none.
+const DefaultPullMaxRows = 2000
+
+// MaxRowsOr returns the page cap, or the default.
+func (p Pull) MaxRowsOr() int {
+	if p.MaxRows > 0 {
+		return p.MaxRows
+	}
+	return DefaultPullMaxRows
 }
 
 // Connections bounds Since's connections to the source database. Each pool

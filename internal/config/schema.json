@@ -190,6 +190,19 @@
         }
       }
     },
+    "pull": {
+      "description": "Bounds on pull pages.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "maxRows": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 2000,
+          "description": "The most rows one pull page carries, whatever limit a client asks for."
+        }
+      }
+    },
     "alerts": {
       "description": "Operator notifications for what devices cannot see: push rejections, conflicts, overridden values, and events that affect every device.",
       "type": "object",

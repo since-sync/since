@@ -153,7 +153,8 @@ func typeError(err error) error {
 // Known field names per object. Unknown fields are reported with their path
 // and a suggestion, which encoding/json alone cannot do.
 var (
-	rootKeys     = []string{"mode", "schema", "auth", "defaults", "tables", "journal", "feed", "alerts", "connections"}
+	rootKeys     = []string{"mode", "schema", "auth", "defaults", "tables", "journal", "feed", "alerts", "connections", "pull"}
+	pullKeys     = []string{"maxRows"}
 	connKeys     = []string{"read", "write"}
 	alertsKeys   = []string{"email"}
 	emailKeys    = []string{"smtp", "from", "to", "digestMinutes"}
@@ -188,6 +189,9 @@ func checkShape(root map[string]any) error {
 	}
 	if c, ok := root["connections"].(map[string]any); ok {
 		v.unknownFields("connections", c, connKeys)
+	}
+	if c, ok := root["pull"].(map[string]any); ok {
+		v.unknownFields("pull", c, pullKeys)
 	}
 	if a, ok := root["alerts"].(map[string]any); ok {
 		v.unknownFields("alerts", a, alertsKeys)

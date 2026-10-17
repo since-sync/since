@@ -11,7 +11,7 @@ A cursor is an opaque string the server issues and the client stores. Clients ne
 | Shape | Meaning |
 | --- | --- |
 | `c:<e>:<n>` | Steady state: the client has everything up to journal position *n* of journal epoch *e*. |
-| `b:<e>:<P>:<i>:<k>` | Bootstrap in progress under epoch *e*, pinned at journal position *P*, resuming table *i* after key *k*. |
+| `b:<e>:<J>:<i>:<k>` | Bootstrap in progress under epoch *e*, caught up to journal position *J*, the snapshot resuming table *i* after key *k*. |
 
 The epoch identifies the journal's lifetime. It changes when the journal file is replaced or when the server's change feed could not resume exactly where it left off, and every cursor issued before the change answers `409 cursor-too-old`. The client reacts the same way as to retention: pull with no cursor and bootstrap.
 
@@ -60,7 +60,7 @@ Authorization: Bearer …
 | `changes[].version` | The row's [version](version.md). A device may store it or ignore it; push never takes it. |
 | `changes[].row` | Every synced column. Excluded columns never appear. |
 
-`limit` caps rows per page; the server caps a page at 2000 rows and may return fewer than asked.
+`limit` caps rows per page; the server caps a page at `pull.maxRows` rows (2000 unless the [configuration](../configuration.md) says otherwise) and may return fewer than asked.
 
 ### Large rows
 
@@ -91,16 +91,18 @@ Most HTTP clients already send `Accept-Encoding: gzip` and decode it transparent
 
 A pull with no cursor:
 
-1. The server notes the journal head, **P**, before reading a single row.
-2. It snapshots every table the token can see, parents before children (see [Apply order](#apply-order)), by primary key, `limit` rows at a time. Each page returns a bootstrap cursor; the client stores it like any other, so an interrupted bootstrap resumes at the same table and key rather than starting over.
-3. The final page has `more: false` and a steady cursor `c:<e>:P`.
-4. The client's next pull is incremental from P and delivers everything that changed since, exactly as any later pull does.
+1. The server notes the journal head, **J**, before reading a single row.
+2. It snapshots every table the token can see, parents before children (see [Apply order](#apply-order)), by primary key, `limit` rows at a time.
+3. Each page also carries **catch-up**: what changed since J among the rows the snapshot has already sent, in an earlier page or in this one. A change to a row the snapshot has not reached yet is left out, since the snapshot reads that row as it stands when it gets there. Catch-up and snapshot rows go out in one page, ordered like any other page (see [Apply order](#apply-order)), and the page moves J forward.
+4. When more than a page has changed since J, the page carries catch-up alone and the snapshot waits for it. The snapshot never runs ahead of changes the device has not seen.
+5. Each page returns a bootstrap cursor; the client stores it like any other, so an interrupted bootstrap resumes at the same table, key and journal position rather than starting over.
+6. The page that finishes the snapshot has `more: false` and a steady cursor `c:<e>:J`. The client's next pull is incremental from there, exactly as any later pull.
 
-Each snapshot page carries each row once. A row that changes during the bootstrap may arrive twice, in the snapshot and again in the incremental pages. Applying an upsert twice is harmless.
+A row that changes during the bootstrap may arrive twice, in the snapshot and again in catch-up. Applying an upsert twice is harmless.
 
-**Known limitation of the preview.** Rows are read live, a page at a time, so a snapshot page can hold a row newer than the pass over its parent's table. A parent and child created while a device is part way through its first sync (a work order and its checklist) can therefore arrive child first: the child in the snapshot, the parent only in the incremental pages that follow. A device that enforces foreign keys locally may refuse the child until its parent arrives.
+Before reading the journal, each page waits briefly (up to about two seconds) for the change feed to record what the database had committed when the snapshot was read. A parent and child created during the first sync (a work order and its checklist) therefore arrive in the same page, parent first. Only when the feed lags further than that can the parent arrive one page after its child.
 
-Retention must exceed the bootstrap's duration: the steady cursor it ends with points at P.
+A bootstrap under heavy write load spends more of its pages on catch-up. If it cannot keep up within the journal's retention, its cursor answers `409 cursor-too-old` and the device starts over.
 
 ## Incremental
 
@@ -110,11 +112,11 @@ The server reads journal entries after the cursor whose scopes the token covers,
 
 Pages are ordered to apply under foreign-key constraints in the order they arrive:
 
-- The bootstrap reads parent tables before the tables that reference them (through `scopeFk` or a foreign key the database declares). Rows created during the bootstrap are the exception: see the known limitation in [Bootstrap](#bootstrap).
-- Within an incremental page, deletes come first, children before parents, then upserts, parents before children.
+- The bootstrap reads parent tables before the tables that reference them (through `scopeFk` or a foreign key the database declares).
+- Within a page, deletes come first, children before parents, then upserts, parents before children.
 - A cascade delete is journaled children first, so even a page boundary cannot deliver a parent's delete before its children's.
 
-A device that enforces foreign keys locally (Room does by default) can apply pages as they come, apart from that bootstrap limitation.
+A device that enforces foreign keys locally (Room does by default) can apply pages as they come. To be safe in the rare case a page still holds a child ahead of its parent (a lagging feed during the first sync), apply each page in one transaction with foreign-key checks deferred to its commit: in SQLite, `PRAGMA defer_foreign_keys = ON` at the start of the transaction.
 
 The order comes from the schema Since reads at startup, never from row values: `scopeFk` in the config and the foreign keys the database declares between configured tables. A relation the database does not declare is unknown to Since, and its tables arrive in name order. Declare the foreign key, and restart. `check-config` lists each table's position in the order, so a relation that is missing shows before a device ever syncs.
 

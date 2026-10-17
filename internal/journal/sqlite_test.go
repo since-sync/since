@@ -187,6 +187,28 @@ func TestPruneAndCursorTooOld(t *testing.T) {
 	}
 }
 
+// An entry stamped earlier than the one before it (the clock moved back)
+// is not pruned out of the middle of the journal: a cursor before it
+// would pass the too-old check and miss it.
+func TestPruneKeepsAPrefixAfterTheClockMovedBack(t *testing.T) {
+	s := open(t)
+	ctx := context.Background()
+	old := time.Now().Add(-100 * time.Hour)
+	s.Append(ctx, []Entry{
+		{Table: "t", Key: "1", Op: Insert, Scopes: site7, Version: "h:1", At: old},
+		{Table: "t", Key: "2", Op: Insert, Scopes: site7, Version: "h:2"},
+		{Table: "t", Key: "3", Op: Insert, Scopes: site7, Version: "h:3", At: old},
+		{Table: "t", Key: "4", Op: Insert, Scopes: site7, Version: "h:4"},
+	}, Position{})
+	if n, err := s.Prune(ctx, time.Now().Add(-72*time.Hour)); err != nil || n != 1 {
+		t.Fatalf("pruned %d, %v; want only entry 1", n, err)
+	}
+	c, _, _, err := s.After(ctx, 1, []string{ScopeKey(site7)}, 10)
+	if err != nil || len(c) != 3 {
+		t.Errorf("cursor 1: %v %v, want entries 2, 3 and 4", c, err)
+	}
+}
+
 func TestScopeKeysFor(t *testing.T) {
 	cfg := &config.Config{Tables: map[string]config.Table{
 		"employees":        {Scopes: map[string]bool{"tenant_id": true, "site_id": true}},

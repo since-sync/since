@@ -70,6 +70,20 @@ type FeedRunner interface {
 	Run(ctx context.Context) error
 }
 
+// FeedClock is implemented by a connector that can tell whether its change
+// feed has journaled everything the database committed up to a moment.
+// First-sync pages use it to wait, briefly, for the feed to catch up with
+// the snapshot they just read, so a row created during the sync arrives
+// in the same page as the rows that refer to it. Optional: without it,
+// such a row arrives one page later.
+type FeedClock interface {
+	// StreamPosition returns the database's change-stream position now.
+	StreamPosition(ctx context.Context) (string, error)
+	// FeedReached reports whether the feed's position stored in the
+	// journal has reached pos, and the stored position itself.
+	FeedReached(ctx context.Context, store journal.Store, pos string) (bool, string, error)
+}
+
 // ErrNotImplemented is returned by a connector method its database does not
 // support yet.
 var ErrNotImplemented = errors.New("not implemented by this connector yet")

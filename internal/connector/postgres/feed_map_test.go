@@ -411,16 +411,6 @@ func TestMapNoDriftFromGeneratedColumn(t *testing.T) {
 // Access revocation, as the mapper sees it.
 func TestMapAccessRevocation(t *testing.T) {
 	children := []connector.Row{{Table: "training_records", Key: "c1", Version: "h:c1"}, {Table: "training_records", Key: "c2", Version: "h:c2"}}
-	ops := func(es []journal.Entry, table string) string {
-		var out []string
-		for _, e := range es {
-			if e.Table == table {
-				out = append(out, string(e.Op)+":"+e.Key+":"+strings.Join(e.Scopes, ","))
-			}
-		}
-		return strings.Join(out, " ")
-	}
-
 	// A parent moves: each child loses the old site and gains the new one,
 	// in the parent's transaction, with its version.
 	h := newMapHarness(t)
@@ -507,4 +497,47 @@ func TestMapChildDeleteReachesEarlierParentScopes(t *testing.T) {
 	if strings.Join(got, " ") != want {
 		t.Errorf("child delete:\n got %s\nwant %s", strings.Join(got, " "), want)
 	}
+}
+
+// TestMapRestoredParentGrantsItsChildren: a parent deleted without its
+// children cascading, then inserted again under the same key. The delete
+// revoked the children on every device; the insert grants them again.
+func TestMapRestoredParentGrantsItsChildren(t *testing.T) {
+	store, err := journal.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	h := newMapHarness(t)
+	h.m.History = store
+	h.src.children = map[string][]connector.Row{"training_records/6": {{Table: "training_records", Key: "c7", Version: "v"}}}
+
+	deleted, _, _ := h.tx(&pglogrepl.DeleteMessage{RelationID: 1, OldTupleType: 'O', OldTuple: tuple("6", "42", "7", "Mo", "s", "n")})
+	if _, err := store.Append(context.Background(), deleted, journal.Position{}); err != nil {
+		t.Fatal(err)
+	}
+	entries, _, _ := h.tx(&pglogrepl.InsertMessage{RelationID: 1, Tuple: tuple("6", "42", "7", "Mo", "s", "n")})
+	if got := ops(entries, "training_records"); got != "update:c7:site_id:7,tenant_id:42" {
+		t.Errorf("restored parent's children: %q", got)
+	}
+
+	// A parent inserted for the first time looks up no children.
+	h = newMapHarness(t)
+	h.m.History = store
+	h.src.children = map[string][]connector.Row{"training_records/9": {{Table: "training_records", Key: "c9"}}}
+	entries, _, _ = h.tx(&pglogrepl.InsertMessage{RelationID: 1, Tuple: tuple("9", "42", "7", "New", "s", "n")})
+	if got := ops(entries, "training_records"); got != "" {
+		t.Errorf("new parent: %q", got)
+	}
+}
+
+// ops renders a table's entries as op:key:scopes.
+func ops(es []journal.Entry, table string) string {
+	var out []string
+	for _, e := range es {
+		if e.Table == table {
+			out = append(out, string(e.Op)+":"+e.Key+":"+strings.Join(e.Scopes, ","))
+		}
+	}
+	return strings.Join(out, " ")
 }

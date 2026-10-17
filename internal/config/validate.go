@@ -66,6 +66,10 @@ func (c *Config) Validate() error {
 		v.addf("journal.retentionHours: must be a positive number of hours, got %d", c.Journal.RetentionHours)
 	}
 
+	if c.Pull.MaxRows < 0 {
+		v.addf("pull.maxRows: must be a positive number of rows, got %d; omit it for the default of %d", c.Pull.MaxRows, DefaultPullMaxRows)
+	}
+
 	for _, f := range []struct{ name, val string }{{"publication", c.Feed.Publication}, {"slot", c.Feed.Slot}} {
 		if !pgIdentifier.MatchString(f.val) {
 			v.addf("feed.%s: %q is not a Postgres identifier; use lowercase letters, digits and underscores", f.name, f.val)

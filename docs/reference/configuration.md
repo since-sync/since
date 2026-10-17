@@ -84,6 +84,7 @@ This works with Kubernetes secrets, Vault Agent, Infisical, and AWS Secrets Mana
 | `journal` | object | `{}` | Bounds on the change journal. |
 | `feed` | object | `{}` | The change-feed objects on the source database. |
 | `connections` | object | `{}` | Caps on connections to the source database. |
+| `pull` | object | `{}` | Bounds on pull pages. |
 | `alerts` | object | `{}` | Operator email. |
 
 ### `auth`
@@ -191,6 +192,18 @@ On a Postgres that other applications or other Since servers share, give each Si
 | `write` | 1 to 500 | `10` | Connections pushes write through, one per push in progress. |
 
 Each is a cap. A request that finds every connection busy waits for one, so a reconnect storm after a site outage cannot exhaust the database's `max_connections`. The replication connection is one more. Budget `read + write + 1` per Since server against `max_connections`.
+
+### `pull`
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `maxRows` | positive integer | `2000` | The most rows one pull page carries, whatever `limit` a client asks for. |
+
+```jsonc
+"pull": { "maxRows": 5000 }
+```
+
+A larger page means fewer round trips on a first sync and a larger response to hold in memory, on the server and the device. Pages are capped by row count, not size; see [Large rows](api/pull.md#large-rows).
 
 ### `alerts`
 

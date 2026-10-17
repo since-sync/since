@@ -275,8 +275,15 @@ func (s *SQLite) Position(ctx context.Context, connector string) (Position, bool
 
 // Prune implements Store.
 func (s *SQLite) Prune(ctx context.Context, cutoff time.Time) (int64, error) {
+	// Prune a prefix of seq, up to the first entry still within retention:
+	// the too-old check compares a cursor with the oldest seq held, so a
+	// gap left inside the journal (an entry stamped earlier than the one
+	// before it, after the clock moved back) would lose it unnoticed. The
+	// newest entry always stays, so Head survives an idle journal.
 	res, err := s.db.ExecContext(ctx, `
-		DELETE FROM entries WHERE at < ? AND seq < (SELECT COALESCE(MAX(seq), 0) FROM entries)`, cutoff.UnixNano())
+		DELETE FROM entries WHERE seq < COALESCE(
+			(SELECT MIN(seq) FROM entries WHERE at >= ?),
+			(SELECT MAX(seq) FROM entries))`, cutoff.UnixNano())
 	if err != nil {
 		return 0, err
 	}

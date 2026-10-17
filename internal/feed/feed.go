@@ -311,6 +311,20 @@ func (m *Mapper) Apply(ctx context.Context, c Change) error {
 	if moved {
 		m.pending = append(m.pending, journal.Entry{Table: table, Key: oldKey, Op: journal.Delete, Scopes: oldScopes})
 	}
+	if m.parents[table] && c.Old == nil && c.Op == journal.Insert && ok {
+		// A parent inserted under a key it had before (deleted, then
+		// restored, without its children cascading): the children still in
+		// the database were revoked with the delete and are granted again.
+		restored, err := m.restored(ctx, table, key)
+		if err != nil {
+			return err
+		}
+		if restored {
+			if err := m.revoke(ctx, table, key, nil, scopes); err != nil {
+				return err
+			}
+		}
+	}
 	if m.parents[table] && (moved || (c.Old != nil && !oldOK && ok)) {
 		// The parent's scope changed: its scopeFk children follow it.
 		// Devices that lost access drop them; devices that gained it
@@ -364,6 +378,22 @@ func (m *Mapper) revoke(ctx context.Context, parent, key string, lost, gained []
 		}
 	}
 	return nil
+}
+
+// restored reports whether a parent's key was deleted before, in this
+// transaction or within the journal's memory of deleted keys.
+func (m *Mapper) restored(ctx context.Context, table, key string) (bool, error) {
+	if _, ok := m.gone[table+"\x00"+key]; ok {
+		return true, nil
+	}
+	if m.History == nil {
+		return false, nil
+	}
+	gone, err := m.History.WasDeleted(ctx, table, key)
+	if err != nil {
+		return false, fmt.Errorf("journal deleted keys of %s: %w", table, err)
+	}
+	return gone, nil
 }
 
 // parentScopes returns each distinct scope a parent row was journaled

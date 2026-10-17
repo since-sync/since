@@ -1407,11 +1407,10 @@ func TestE2ERevocationOfManyChildrenKeepsParentOrder(t *testing.T) {
 
 // TestE2EFirstSyncKeepsParentFirstForRowsCreatedDuringIt: a work order and
 // its checklist created while a device is part way through its first sync,
-// after the parent table has been read. The snapshot stands as of the
-// first sync's starting point, so both arrive through the cursor pages,
-// parent first, as they would on any later pull.
+// after the parent table has been read. The parent arrives through the
+// first sync's catch-up, since the snapshot has passed its table, and
+// before its child.
 func TestE2EFirstSyncKeepsParentFirstForRowsCreatedDuringIt(t *testing.T) {
-	t.Skip("open decision: with first-sync pages no longer carrying parents, a parent and child created while a device is part way through its first sync can arrive child first")
 	e := newE2E(t)
 	db := e.reader.db
 	t.Cleanup(func() {

@@ -55,8 +55,8 @@ Apply each page and store its cursor **in one local transaction**. If the app is
 
 - **`upsert`** is the row as it stands now. Store it. If the user has an edit to that row not yet acknowledged, keep the local row: the push sends it and the table's strategy decides.
 - **`delete`** removes the row, and any edit to it not yet sent. The row is gone on the server, and a push of it would come back `gone` anyway.
-- Pages arrive in an order that applies under foreign keys (deletes children first, upserts parents first), so a local schema that enforces them needs no deferral, apart from the bootstrap limitation below. See [Apply order](reference/api/pull.md#apply-order).
-- **`bootstrap: true`** pages are a snapshot. A device can show a progress state until a page arrives with `more: false`. A row changed during the first sync may arrive twice; applying it again is harmless. In the preview, a parent and a child created while a device is part way through its first sync can arrive child first (see [Bootstrap](reference/api/pull.md#bootstrap)).
+- Pages arrive in an order that applies under foreign keys (deletes children first, upserts parents first). See [Apply order](reference/api/pull.md#apply-order). If your local schema enforces them, defer the checks to the end of each page's transaction anyway: in SQLite, run `PRAGMA defer_foreign_keys = ON` at its start. It costs nothing, and it covers the rare first-sync page that holds a child ahead of its parent.
+- **`bootstrap: true`** pages are a snapshot. A device can show a progress state until a page arrives with `more: false`. A row changed during the first sync may arrive twice; applying it again is harmless. See [Bootstrap](reference/api/pull.md#bootstrap).
 
 ## Create, edit, delete
 

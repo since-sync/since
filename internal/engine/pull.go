@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/since-sync/since/internal/config"
@@ -23,11 +24,11 @@ import (
 //
 //	c:<epoch>:<seq>                      steady state: the journal epoch and
 //	                                      the journal position reached
-//	b:<epoch>:<P>:<table index>:<lastKey> bootstrap in progress: snapshot
-//	                                      pinned at journal position P of
-//	                                      that epoch, resuming table i after
-//	                                      lastKey (base64url, empty for the
-//	                                      start)
+//	b:<epoch>:<J>:<table index>:<lastKey> first sync in progress: caught
+//	                                      up to journal position J of that
+//	                                      epoch, the snapshot resuming table
+//	                                      i after lastKey (base64url, empty
+//	                                      for the start)
 const (
 	cursorSteady    = "c:"
 	cursorBootstrap = "b:"
@@ -59,7 +60,7 @@ type Puller struct {
 	tables  map[string]config.TableInfo
 	reader  connector.Reader
 	journal journal.Store
-	// MaxRows caps one page. Default 2000.
+	// MaxRows caps one page: the configuration's pull.maxRows, default 2000.
 	MaxRows int
 	// rank orders tables parents first along their foreign keys.
 	rank map[string]int
@@ -67,7 +68,7 @@ type Puller struct {
 
 // NewPuller builds a Puller.
 func NewPuller(cfg *config.Config, tables map[string]config.TableInfo, r connector.Reader, j journal.Store) *Puller {
-	return &Puller{cfg: cfg, tables: tables, reader: r, journal: j, MaxRows: 2000, rank: cfg.FKRanks(tables)}
+	return &Puller{cfg: cfg, tables: tables, reader: r, journal: j, MaxRows: cfg.Pull.MaxRowsOr(), rank: cfg.FKRanks(tables)}
 }
 
 // Check reports whether the journal holds anything after the cursor for
@@ -108,10 +109,10 @@ func (p *Puller) Check(ctx context.Context, set scope.Set, cursor string) (bool,
 }
 
 // Pull returns the next page for the cursor. An empty cursor starts a
-// bootstrap: the journal position is pinned, every scoped table is
-// snapshotted in pages, and the final page hands back a steady cursor at
-// the pinned position so the incremental pulls that follow deliver
-// whatever changed during the snapshot.
+// first sync: every scoped table is snapshotted in pages, each page also
+// carrying what changed since the last among rows already sent, and the
+// final page hands back a steady cursor for the incremental pulls that
+// follow.
 func (p *Puller) Pull(ctx context.Context, set scope.Set, cursor string, limit int) (*PullResult, error) {
 	if limit <= 0 || limit > p.MaxRows {
 		limit = p.MaxRows
@@ -134,11 +135,14 @@ func (p *Puller) Pull(ctx context.Context, set scope.Set, cursor string, limit i
 		if err := checkScope(cursor, set); err != nil {
 			return nil, err
 		}
-		epoch, pin, idx, lastKey, err := parseBootstrap(cursor)
+		epoch, j, idx, lastKey, err := parseBootstrap(cursor)
 		if err != nil {
 			return nil, err
 		}
-		return p.bootstrap(ctx, set, epoch, pin, idx, lastKey, limit)
+		if err := p.notAhead(ctx, j); err != nil {
+			return nil, err
+		}
+		return p.bootstrap(ctx, set, epoch, j, idx, lastKey, limit)
 	default:
 		if err := p.checkEpoch(ctx, cursor); err != nil {
 			return nil, err
@@ -185,49 +189,202 @@ type snapshotPlan struct {
 	cols, vals []string
 }
 
-func (p *Puller) bootstrap(ctx context.Context, set scope.Set, epoch string, pin uint64, idx int, lastKey string, limit int) (*PullResult, error) {
+// bootstrap serves one first-sync page. The cursor carries the snapshot's
+// position (table idx, after lastKey) and J, the journal position the
+// pages have caught up to; J starts at the journal head when the first
+// sync starts.
+//
+// Each page reads the next snapshot rows, then the journal from J to its
+// head (catch-up). A journal entry matters only for a row the snapshot has
+// already passed, in an earlier page or in this one: a row the snapshot
+// has not reached yet will be read as it stands then, so its entry is
+// dropped. Catch-up and snapshot rows go out together, parents first, and
+// a row in both keeps its catch-up copy, read later. When the journal
+// holds more than a page since J, the page carries catch-up alone, cut by
+// journal position, and the snapshot waits: snapshot rows must never pass
+// rows whose changes the device has not seen. The first sync ends when the
+// snapshot does, with a steady cursor at J.
+func (p *Puller) bootstrap(ctx context.Context, set scope.Set, epoch string, j uint64, idx int, lastKey string, limit int) (*PullResult, error) {
 	plans := p.scopedTables(set)
-	res := &PullResult{Bootstrap: true, Changes: []Change{}}
-	for idx < len(plans) && len(res.Changes) < limit {
-		plan := plans[idx]
-		rows, last, more, err := p.reader.Snapshot(ctx, plan.table, plan.cols, plan.vals, lastKey, limit-len(res.Changes))
+	planIdx := make(map[string]int, len(plans))
+	for i, plan := range plans {
+		planIdx[plan.table] = i
+	}
+	scopeKeys := journal.ScopeKeysFor(p.cfg, set)
+
+	// More than a page of changes since J: this page is catch-up only,
+	// against the position the previous page left, and the snapshot waits.
+	catchUpOnly := func(entries []journal.Change, next uint64) (*PullResult, error) {
+		kept := passedEntries(entries, planIdx, idx, lastKey != "", len(plans))
+		changes, err := p.resolve(ctx, set, kept)
 		if err != nil {
 			return nil, err
 		}
-		for _, r := range rows {
-			res.Changes = append(res.Changes, p.change(r))
-		}
-		if more {
-			res.Cursor = encodeBootstrap(epoch, pin, idx, last)
-			res.More = true
-			return res, nil
-		}
-		idx++
-		lastKey = ""
+		p.order(changes)
+		return &PullResult{Bootstrap: true, Changes: changes, Cursor: encodeBootstrap(epoch, next, idx, lastKey), More: true}, nil
 	}
-	if idx < len(plans) {
-		res.Cursor = encodeBootstrap(epoch, pin, idx, "")
-		res.More = true
-		return res, nil
+	if entries, next, more, err := p.journal.After(ctx, j, scopeKeys, limit); err != nil {
+		return nil, err
+	} else if more {
+		return catchUpOnly(entries, next)
 	}
-	// Snapshot complete: hand over the pinned position. The client's next
-	// pull is incremental from P and picks up everything that moved.
-	res.Cursor = encodeSteady(epoch, pin)
-	res.More = false
-	return res, nil
-}
 
-func (p *Puller) incremental(ctx context.Context, set scope.Set, epoch string, seq uint64, limit int) (*PullResult, error) {
-	changes, next, more, err := p.journal.After(ctx, seq, journal.ScopeKeysFor(p.cfg, set), limit)
+	// The stream position before the snapshot read, for the feed wait.
+	clock, _ := p.reader.(connector.FeedClock)
+	var streamPos string
+	if clock != nil {
+		if pos, err := clock.StreamPosition(ctx); err == nil {
+			streamPos = pos
+		}
+	}
+
+	// The snapshot's next rows.
+	var snap []connector.Row
+	sIdx, sKey := idx, lastKey
+	partial := lastKey != ""
+	for sIdx < len(plans) && len(snap) < limit {
+		plan := plans[sIdx]
+		rows, last, more, err := p.reader.Snapshot(ctx, plan.table, plan.cols, plan.vals, sKey, limit-len(snap))
+		if err != nil {
+			return nil, err
+		}
+		snap = append(snap, rows...)
+		if more {
+			sKey, partial = last, true
+			break
+		}
+		sIdx++
+		sKey, partial = "", false
+	}
+
+	if streamPos != "" {
+		p.waitFeed(ctx, clock, streamPos)
+	}
+
+	// Catch-up from J, read after the snapshot so it covers every change
+	// the snapshot may have missed.
+	entries, next, more, err := p.journal.After(ctx, j, scopeKeys, limit)
 	if err != nil {
 		return nil, err
 	}
-	res := &PullResult{Cursor: encodeSteady(epoch, next), More: more, Changes: []Change{}}
+	if more {
+		return catchUpOnly(entries, next)
+	}
 
+	kept := passedEntries(entries, planIdx, sIdx, partial, len(plans))
+	if room := limit - len(kept); len(snap) > room {
+		// Catch-up takes its share first; the snapshot resumes after the
+		// last row it sends, and catch-up is filtered again to that
+		// position.
+		if room < 0 {
+			room = 0
+		}
+		snap = snap[:room]
+		if len(snap) > 0 {
+			last := snap[len(snap)-1]
+			sIdx, sKey, partial = planIdx[last.Table], last.Key, true
+		} else {
+			sIdx, sKey, partial = idx, lastKey, lastKey != ""
+		}
+		kept = passedEntries(entries, planIdx, sIdx, partial, len(plans))
+	}
+	changes, err := p.resolve(ctx, set, kept)
+	if err != nil {
+		return nil, err
+	}
+	caught := make(map[string]bool, len(kept))
+	for _, e := range kept {
+		caught[e.Table+"\x00"+e.Key] = true
+	}
+	for _, r := range snap {
+		if !caught[r.Table+"\x00"+r.Key] {
+			changes = append(changes, p.change(r))
+		}
+	}
+	p.order(changes)
+
+	res := &PullResult{Bootstrap: true, Changes: changes}
+	if sIdx >= len(plans) {
+		// Snapshot complete: the device holds every row as of J or later,
+		// and incremental pulls from J deliver whatever moved since.
+		res.Cursor = encodeSteady(epoch, next)
+		return res, nil
+	}
+	res.Cursor = encodeBootstrap(epoch, next, sIdx, sKey)
+	res.More = true
+	return res, nil
+}
+
+// passedEntries keeps the journal entries for rows the snapshot has
+// passed: tables before idx, and table idx itself when the snapshot is
+// partway through it (its passed and unread rows are not told apart, so
+// an unread row may arrive twice, never zero times). A table outside the
+// plan is kept.
+func passedEntries(entries []journal.Change, planIdx map[string]int, idx int, partial bool, n int) []journal.Change {
+	var out []journal.Change
+	for _, e := range entries {
+		i, ok := planIdx[e.Table]
+		if !ok || idx >= n || i < idx || (partial && i == idx) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// waitFeed waits, briefly, for the change feed to journal what the
+// database had committed at pos. It gives up after feedWait, or sooner
+// when the feed's position stops moving: a stream position ahead of the
+// feed's with nothing arriving is WAL the feed has no use for.
+func (p *Puller) waitFeed(ctx context.Context, clock connector.FeedClock, pos string) {
+	deadline := time.Now().Add(feedWait)
+	last, still := "", time.Now()
+	for {
+		reached, stored, err := clock.FeedReached(ctx, p.journal, pos)
+		if err != nil || reached {
+			return
+		}
+		if stored != last {
+			last, still = stored, time.Now()
+		}
+		if time.Now().After(deadline) || time.Since(still) > feedIdle {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(feedPoll):
+		}
+	}
+}
+
+// Feed wait bounds.
+var (
+	feedWait = 2 * time.Second
+	feedIdle = 250 * time.Millisecond
+	feedPoll = 20 * time.Millisecond
+)
+
+func (p *Puller) incremental(ctx context.Context, set scope.Set, epoch string, seq uint64, limit int) (*PullResult, error) {
+	entries, next, more, err := p.journal.After(ctx, seq, journal.ScopeKeysFor(p.cfg, set), limit)
+	if err != nil {
+		return nil, err
+	}
+	changes, err := p.resolve(ctx, set, entries)
+	if err != nil {
+		return nil, err
+	}
+	p.order(changes)
+	return &PullResult{Cursor: encodeSteady(epoch, next), More: more, Changes: changes}, nil
+}
+
+// resolve turns journal entries into changes: each live row as it stands
+// now, and a delete for a row that is gone or out of the token's scope.
+func (p *Puller) resolve(ctx context.Context, set scope.Set, entries []journal.Change) ([]Change, error) {
+	out := []Change{}
 	// Group live rows to fetch by table; deletes need no fetch.
 	byTable := map[string][]string{}
 	order := []string{}
-	for _, c := range changes {
+	for _, c := range entries {
 		if c.Op == journal.Delete {
 			continue
 		}
@@ -252,9 +409,9 @@ func (p *Puller) incremental(ctx context.Context, set scope.Set, epoch string, s
 	if err != nil {
 		return nil, err
 	}
-	for _, c := range changes {
+	for _, c := range entries {
 		if c.Op == journal.Delete {
-			res.Changes = append(res.Changes, Change{Table: c.Table, Key: p.keyMap(c.Table, c.Key), Op: "delete"})
+			out = append(out, Change{Table: c.Table, Key: p.keyMap(c.Table, c.Key), Op: "delete"})
 			continue
 		}
 		row, ok := fetched[c.Table][c.Key]
@@ -267,18 +424,23 @@ func (p *Puller) incremental(ctx context.Context, set scope.Set, epoch string, s
 		}
 		if !ok {
 			// Changed, then deleted or moved away before we fetched it.
-			res.Changes = append(res.Changes, Change{Table: c.Table, Key: p.keyMap(c.Table, c.Key), Op: "delete"})
+			out = append(out, Change{Table: c.Table, Key: p.keyMap(c.Table, c.Key), Op: "delete"})
 			continue
 		}
-		res.Changes = append(res.Changes, p.change(row))
+		out = append(out, p.change(row))
 	}
-	// Deletes before upserts, children deleted before parents and parents
-	// written before children, so a page applies under foreign keys.
-	sort.SliceStable(res.Changes, func(a, b int) bool {
-		ca, cb := res.Changes[a], res.Changes[b]
+	return out, nil
+}
+
+// order sorts a page so it applies under foreign keys: deletes before
+// upserts, children deleted before parents and parents written before
+// children. The sort is stable, so within a table catch-up rows stay
+// ahead of snapshot rows.
+func (p *Puller) order(changes []Change) {
+	sort.SliceStable(changes, func(a, b int) bool {
+		ca, cb := changes[a], changes[b]
 		return config.ApplyBefore(ca.Op == "delete", p.rank[ca.Table], cb.Op == "delete", p.rank[cb.Table])
 	})
-	return res, nil
 }
 
 // visible checks each fetched row against the token's scope as the row
@@ -361,17 +523,17 @@ func parseSteady(c string) (epoch string, seq uint64, err error) {
 	return epoch, seq, nil
 }
 
-func encodeBootstrap(epoch string, pin uint64, idx int, lastKey string) string {
-	return fmt.Sprintf("%s%s:%d:%d:%s", cursorBootstrap, epoch, pin, idx, base64.RawURLEncoding.EncodeToString([]byte(lastKey)))
+func encodeBootstrap(epoch string, j uint64, idx int, lastKey string) string {
+	return fmt.Sprintf("%s%s:%d:%d:%s", cursorBootstrap, epoch, j, idx, base64.RawURLEncoding.EncodeToString([]byte(lastKey)))
 }
 
-func parseBootstrap(c string) (epoch string, pin uint64, idx int, lastKey string, err error) {
+func parseBootstrap(c string) (epoch string, j uint64, idx int, lastKey string, err error) {
 	parts := strings.SplitN(c[len(cursorBootstrap):], ":", 4)
 	if len(parts) != 4 || parts[0] == "" {
 		return "", 0, 0, "", ErrBadCursor
 	}
 	epoch = parts[0]
-	if pin, err = strconv.ParseUint(parts[1], 10, 64); err != nil {
+	if j, err = strconv.ParseUint(parts[1], 10, 64); err != nil {
 		return "", 0, 0, "", ErrBadCursor
 	}
 	if idx, err = strconv.Atoi(parts[2]); err != nil || idx < 0 {
@@ -381,7 +543,7 @@ func parseBootstrap(c string) (epoch string, pin uint64, idx int, lastKey string
 	if err != nil {
 		return "", 0, 0, "", ErrBadCursor
 	}
-	return epoch, pin, idx, string(b), nil
+	return epoch, j, idx, string(b), nil
 }
 
 // epochOf extracts the epoch from either cursor shape.
