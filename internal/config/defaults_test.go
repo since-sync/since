@@ -161,3 +161,21 @@ func TestDefaultsStrategyMistakeReportedOnce(t *testing.T) {
 		t.Errorf("missing default timestamp should be reported once: %v", err)
 	}
 }
+
+// "scopes": false delivers a reference table to every token. It ignores
+// the default scopes and is read-only, whatever defaults.writable says.
+func TestScopesFalse(t *testing.T) {
+	src := strings.Replace(withDefaults, `"defaults": {`, `"defaults": { "writable": true,`, 1)
+	src = strings.Replace(src, `} },
+    "writable": false`, `} }`, 1)
+	src = strings.Replace(src, `"training_records":`, `"statuses": { "scopes": false }, "training_records":`, 1)
+	cfg := mustParse(t, src)
+	st := cfg.Tables["statuses"]
+	if !st.Unscoped || len(st.Scopes) != 0 || st.IsWritable() {
+		t.Errorf("statuses = unscoped %v, scopes %v, writable %v", st.Unscoped, st.Scopes, st.IsWritable())
+	}
+	wantError(t, strings.Replace(src, `{ "scopes": false }`, `{ "scopes": false, "writable": true }`, 1), Resolver{},
+		`tables.statuses: "scopes": false delivers the table to every token, so devices may never write it; remove "writable": true`)
+	wantError(t, strings.Replace(src, `{ "scopes": false }`, `{ "scopes": false, "scopeFk": { "x": "employees" } }`, 1), Resolver{},
+		`tables.statuses: "scopes": false delivers the table to every token; it cannot also declare scopeFk`)
+}

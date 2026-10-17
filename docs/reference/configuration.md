@@ -132,12 +132,11 @@ Each table reaches scope one of two ways: it has scope columns of its own (`scop
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `scopes` | object of `column: true` | none | The columns that count as scope. A row is delivered only when every listed column matches the token. A table that lists only `tenant_id` matches on tenant and ignores site. A scope may be a one-level path into a json or jsonb column, written `column.key`, for example `"team._id": true`. The dimension clients carry in tokens is the full path (`team._id:<value>`). The column is delivered whole; only the key is compared. |
+| `scopes` | object of `column: true` | none | The columns that count as scope. A row is delivered only when every listed column matches the token. A table that lists only `tenant_id` matches on tenant and ignores site. A scope may be a one-level path into a json or jsonb column, written `column.key`, for example `"team._id": true`. The dimension clients carry in tokens is the full path (`team._id:<value>`). The column is delivered whole; only the key is compared. `false` delivers the whole table to every valid token, whatever its scope: for reference data such as statuses, units or a part catalog. Use it with care: nothing in the table is private. Such a table ignores `defaults.scopes`, cannot declare `scopeFk`, and is read-only to devices (`writable` defaults to `false`, and `true` is refused). Any key type is allowed. |
 | `scopeFk` | one entry `{ column: table }` | none | Reach scope through a foreign key, one hop: the column on this table and the configured table it points at, for example `{ "employee_id": "employees" }`. The target must declare `scopes` itself. The file states the relationship so it reads on its own; the catalog check then confirms the database agrees. |
 | `exclude` | array of column names | `[]` | Columns never delivered. All other columns sync. Scope columns, the `scopeFk` column, and the primary key cannot be excluded. |
 | `conflictResolution` | object, or a strategy name | `"server"` | How a push against a row that changed since the client saw it is resolved. See [Conflict resolution](#conflict-resolution). Only consulted in `pull-push` mode. |
 | `writable` | boolean | `true` | `false` marks reference data that never accepts client writes, whatever the mode. |
-| `shared` | boolean | `false` | `true` marks a reference table every token receives in full (statuses, units, a part catalog). It declares neither `scopes` nor `scopeFk`, ignores `defaults.scopes`, and requires `"writable": false`. Any key type is allowed. |
 
 The `scopeFk` column carries the row's scope, so clients cannot change it on update; moving a child row to a parent in another site is a server-side operation.
 

@@ -250,16 +250,23 @@
       ],
       "properties": {
         "scopes": {
-          "description": "Columns that count as scope for this table. A row is delivered only when every listed column matches the token.",
-          "type": "object",
-          "minProperties": 1,
-          "propertyNames": {
-            "minLength": 1,
-            "pattern": "^[^.]+(\\.[^.]+)?$"
-          },
-          "additionalProperties": {
-            "const": true
-          }
+          "description": "Columns that count as scope for this table. A row is delivered only when every listed column matches the token. false delivers the whole table to every token and makes it read-only.",
+          "oneOf": [
+            {
+              "type": "object",
+              "minProperties": 1,
+              "propertyNames": {
+                "minLength": 1,
+                "pattern": "^[^.]+(\\.[^.]+)?$"
+              },
+              "additionalProperties": {
+                "const": true
+              }
+            },
+            {
+              "const": false
+            }
+          ]
         },
         "scopeFk": {
           "description": "Reach scope through one foreign key, stated in full: the column on this table mapped to the configured table it points at, e.g. {\"employee_id\": \"employees\"}. That table must declare scopes itself (one hop at most).",
@@ -281,10 +288,6 @@
             "type": "string",
             "minLength": 1
           }
-        },
-        "shared": {
-          "type": "boolean",
-          "description": "A read-only reference table every token receives in full. Declares no scope and requires writable: false."
         },
         "writable": {
           "description": "Set false for reference tables that must never accept client writes.",

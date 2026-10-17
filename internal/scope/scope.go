@@ -70,7 +70,7 @@ type Row map[string]string
 // configuration: every declared scope column must be present on the row,
 // present in the set, and equal.
 func Matches(t config.Table, set Set, row Row) bool {
-	if t.Shared {
+	if t.Unscoped {
 		return true
 	}
 	cols := t.ScopeColumns()
@@ -87,17 +87,17 @@ func Matches(t config.Table, set Set, row Row) bool {
 	return true
 }
 
-// SharedStamp is the journal stamp of a shared table's rows: every token
-// covers it.
-const SharedStamp = "*"
+// EveryoneStamp is the journal stamp of an unscoped table's rows
+// ("scopes": false): every token covers it.
+const EveryoneStamp = "*"
 
 // Stamp returns the scope entries to record on a journal entry for the row,
 // or false when the row has a NULL in a scope column and is therefore
 // never deliverable. The entries are the row's own values for the declared
 // columns, in canonical form.
 func Stamp(t config.Table, row Row) ([]string, bool) {
-	if t.Shared {
-		return []string{SharedStamp}, true
+	if t.Unscoped {
+		return []string{EveryoneStamp}, true
 	}
 	cols := t.ScopeColumns()
 	if len(cols) == 0 {
@@ -120,7 +120,7 @@ func Stamp(t config.Table, row Row) ([]string, bool) {
 // not stamp are not constraints.
 func Covers(set Set, stamped []string) bool {
 	for _, e := range stamped {
-		if e == SharedStamp {
+		if e == EveryoneStamp {
 			continue
 		}
 		dim, val, ok := strings.Cut(e, ":")
@@ -173,7 +173,7 @@ func StampVia(cfg *config.Config, child config.Table, row Row, r Resolver) ([]st
 // table declares, in which case the query would match nothing and should
 // not be issued.
 func Filter(t config.Table, set Set) (cols []string, vals []string, ok bool) {
-	if t.Shared {
+	if t.Unscoped {
 		return nil, nil, true
 	}
 	for _, col := range t.ScopeColumns() {

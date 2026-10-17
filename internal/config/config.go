@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -192,10 +193,9 @@ type Table struct {
 	// Writable is false for tables that never accept client writes. Omitted
 	// means true; use IsWritable.
 	Writable *bool `json:"writable,omitempty"`
-	// Shared marks a read-only reference table every token receives in
-	// full: statuses, units, part catalogs. It declares no scope and
-	// requires writable: false.
-	Shared bool `json:"shared,omitempty"`
+	// Unscoped is "scopes": false: a reference table every token receives
+	// in full (statuses, units, part catalogs). It is never writable.
+	Unscoped bool `json:"-"`
 
 	// inheritedExclude holds default exclusions the table did not state
 	// itself. They are dropped for columns the table lacks (see
@@ -396,6 +396,35 @@ func (j Journal) DeletedKeyRetention() time.Duration {
 	return time.Duration(j.DeletedKeyDays) * 24 * time.Hour
 }
 
+// UnmarshalJSON reads a table, where "scopes" is either the object of
+// scope columns or false for a table every token receives.
+func (t *Table) UnmarshalJSON(b []byte) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	unscoped := false
+	if s, ok := raw["scopes"]; ok && strings.TrimSpace(string(s)) == "false" {
+		unscoped = true
+		delete(raw, "scopes")
+		b, _ = json.Marshal(raw)
+	}
+	type plain Table
+	var p plain
+	if err := json.Unmarshal(b, &p); err != nil {
+		return err
+	}
+	*t = Table(p)
+	t.Unscoped = unscoped
+	if unscoped && t.Writable == nil {
+		// An unscoped table is read-only unless the file says otherwise,
+		// and saying otherwise is refused by validation.
+		f := false
+		t.Writable = &f
+	}
+	return nil
+}
+
 // UnmarshalJSON accepts the object form or a bare strategy name.
 func (c *Resolution) UnmarshalJSON(b []byte) error {
 	var s string
@@ -460,7 +489,7 @@ func (c *Config) applyDefaults() {
 	}
 	d := c.Defaults
 	for name, t := range c.Tables {
-		if !t.Shared && len(t.Scopes) == 0 && len(t.ScopeFk) == 0 && len(d.Scopes) > 0 {
+		if !t.Unscoped && len(t.Scopes) == 0 && len(t.ScopeFk) == 0 && len(d.Scopes) > 0 {
 			t.Scopes = make(map[string]bool, len(d.Scopes))
 			for col, on := range d.Scopes {
 				t.Scopes[col] = on

@@ -213,11 +213,11 @@ func (c *Config) validateTable(v *ValidationError, name string, t Table) {
 
 	hasScopes, hasFk := len(t.Scopes) > 0, len(t.ScopeFk) > 0
 	switch {
-	case t.Shared && (hasScopes || hasFk):
-		v.addf("%s: a shared table is delivered to every token and declares neither scopes nor scopeFk", p)
-	case t.Shared && t.IsWritable():
-		v.addf("%s: a shared table is read-only to devices; set \"writable\": false", p)
-	case t.Shared:
+	case t.Unscoped && hasFk:
+		v.addf("%s: \"scopes\": false delivers the table to every token; it cannot also declare scopeFk", p)
+	case t.Unscoped && t.IsWritable():
+		v.addf("%s: \"scopes\": false delivers the table to every token, so devices may never write it; remove \"writable\": true", p)
+	case t.Unscoped:
 	case hasScopes && hasFk:
 		v.addf("%s: declare either scopes or scopeFk, not both", p)
 	case !hasScopes && !hasFk && len(c.Defaults.Scopes) == 0:

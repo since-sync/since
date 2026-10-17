@@ -47,7 +47,7 @@ func TestMapChildOfParentInSameTransaction(t *testing.T) {
 }
 
 // retestSchema: teams own projects, tasks reach scope through projects,
-// comments reference tasks with a team of their own; statuses are a shared
+// comments reference tasks with a team of their own; statuses are an unscoped
 // lookup with an integer key; an orders table carries a protected column,
 // a guarded trigger, a numeric that can hold NaN, a date, and an integer
 // foreign key.
@@ -91,7 +91,7 @@ func retestSchema(t *testing.T) *e2e {
   "mode": "pull-push",
   "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
   "tables": {
-    "rt_statuses": { "shared": true, "writable": false },
+    "rt_statuses": { "scopes": false },
     "rt_projects": { "scopes": { "team_id": true } },
     "rt_tasks": { "scopeFk": { "project_id": "rt_projects" } },
     "rt_comments": { "scopes": { "team_id": true } }
@@ -113,7 +113,7 @@ func TestE2ERetestFindings(t *testing.T) {
 	red := e.token("team_id:" + uid(1))
 	blue := e.token("team_id:" + uid(2))
 
-	t.Run("shared table reaches every token, NaN encodes", func(t *testing.T) {
+	t.Run("unscoped table reaches every token, NaN encodes", func(t *testing.T) {
 		for _, tok := range []string{red, blue} {
 			got, seen := map[string]int{}, map[string]bool{}
 			for c := ""; ; {

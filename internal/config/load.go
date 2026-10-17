@@ -162,7 +162,7 @@ var (
 	cipherKeys   = []string{"alg", "key"}
 	journalKeys  = []string{"retentionHours", "deletedKeyDays", "path"}
 	feedKeys     = []string{"publication", "slot"}
-	tableKeys    = []string{"scopes", "scopeFk", "exclude", "conflictResolution", "writable", "shared"}
+	tableKeys    = []string{"scopes", "scopeFk", "exclude", "conflictResolution", "writable"}
 	conflictKeys = []string{"strategy", "timestamp", "columns"}
 )
 
