@@ -27,8 +27,9 @@ import (
 //	b:<epoch>:<J>:<table index>:<lastKey> first sync in progress: caught
 //	                                      up to journal position J of that
 //	                                      epoch, the snapshot resuming table
-//	                                      i after lastKey (base64url, empty
-//	                                      for the start)
+//	                                      i after lastKey (base64url; empty
+//	                                      for the start, "~" for an empty
+//	                                      key)
 const (
 	cursorSteady    = "c:"
 	cursorBootstrap = "b:"
@@ -43,7 +44,7 @@ type Change struct {
 	Key     map[string]any `json:"key"`
 	Op      string         `json:"op"` // "upsert" or "delete"
 	Version string         `json:"version,omitempty"`
-	Row     map[string]any `json:"row,omitempty"`
+	Row     Wire           `json:"row,omitempty"`
 }
 
 // PullResult is one page.
@@ -129,7 +130,7 @@ func (p *Puller) Pull(ctx context.Context, set scope.Set, cursor string, limit i
 		if err != nil {
 			return nil, err
 		}
-		return p.bootstrap(ctx, set, cursorEpoch(epoch, set), head, 0, "", limit)
+		return p.bootstrap(ctx, set, cursorEpoch(epoch, set), head, 0, nil, limit)
 	case strings.HasPrefix(cursor, cursorBootstrap):
 		if err := p.checkEpoch(ctx, cursor); err != nil {
 			return nil, err
@@ -206,7 +207,7 @@ type snapshotPlan struct {
 // journal position, and the snapshot waits: snapshot rows must never pass
 // rows whose changes the device has not seen. The first sync ends when the
 // snapshot does, with a steady cursor at J.
-func (p *Puller) bootstrap(ctx context.Context, set scope.Set, epoch string, j uint64, idx int, lastKey string, limit int) (*PullResult, error) {
+func (p *Puller) bootstrap(ctx context.Context, set scope.Set, epoch string, j uint64, idx int, lastKey *string, limit int) (*PullResult, error) {
 	plans := p.scopedTables(set)
 	planIdx := make(map[string]int, len(plans))
 	for i, plan := range plans {
@@ -217,7 +218,7 @@ func (p *Puller) bootstrap(ctx context.Context, set scope.Set, epoch string, j u
 	// More than a page of changes since J: this page is catch-up only,
 	// against the position the previous page left, and the snapshot waits.
 	catchUpOnly := func(entries []journal.Change, next uint64) (*PullResult, error) {
-		kept := passedEntries(entries, planIdx, idx, lastKey != "", len(plans))
+		kept := passedEntries(entries, planIdx, idx, lastKey != nil, len(plans))
 		changes, err := p.resolve(ctx, set, kept)
 		if err != nil {
 			return nil, err
@@ -243,7 +244,7 @@ func (p *Puller) bootstrap(ctx context.Context, set scope.Set, epoch string, j u
 	// The snapshot's next rows.
 	var snap []connector.Row
 	sIdx, sKey := idx, lastKey
-	partial := lastKey != ""
+	partial := lastKey != nil
 	for sIdx < len(plans) && len(snap) < limit {
 		plan := plans[sIdx]
 		rows, last, more, err := p.reader.Snapshot(ctx, plan.table, plan.cols, plan.vals, sKey, limit-len(snap))
@@ -252,11 +253,11 @@ func (p *Puller) bootstrap(ctx context.Context, set scope.Set, epoch string, j u
 		}
 		snap = append(snap, rows...)
 		if more {
-			sKey, partial = last, true
+			sKey, partial = &last, true
 			break
 		}
 		sIdx++
-		sKey, partial = "", false
+		sKey, partial = nil, false
 	}
 
 	if streamPos != "" {
@@ -284,9 +285,9 @@ func (p *Puller) bootstrap(ctx context.Context, set scope.Set, epoch string, j u
 		snap = snap[:room]
 		if len(snap) > 0 {
 			last := snap[len(snap)-1]
-			sIdx, sKey, partial = planIdx[last.Table], last.Key, true
+			sIdx, sKey, partial = planIdx[last.Table], &last.Key, true
 		} else {
-			sIdx, sKey, partial = idx, lastKey, lastKey != ""
+			sIdx, sKey, partial = idx, lastKey, lastKey != nil
 		}
 		kept = passedEntries(entries, planIdx, sIdx, partial, len(plans))
 	}
@@ -489,7 +490,7 @@ func (p *Puller) visible(ctx context.Context, set scope.Set, fetched map[string]
 }
 
 func (p *Puller) change(r connector.Row) Change {
-	return Change{Table: r.Table, Key: p.keyMap(r.Table, r.Key), Op: "upsert", Version: r.Version, Row: map[string]any(r.Values)}
+	return Change{Table: r.Table, Key: p.keyMap(r.Table, r.Key), Op: "upsert", Version: r.Version, Row: Wire(r.Values)}
 }
 
 func (p *Puller) keyMap(table, key string) map[string]any {
@@ -525,27 +526,46 @@ func parseSteady(c string) (epoch string, seq uint64, err error) {
 	return epoch, seq, nil
 }
 
-func encodeBootstrap(epoch string, j uint64, idx int, lastKey string) string {
-	return fmt.Sprintf("%s%s:%d:%d:%s", cursorBootstrap, epoch, j, idx, base64.RawURLEncoding.EncodeToString([]byte(lastKey)))
+// encodeBootstrap writes the snapshot's position: nothing at the start of
+// a table, "~" after a row whose key is empty, the key in base64url
+// otherwise.
+func encodeBootstrap(epoch string, j uint64, idx int, lastKey *string) string {
+	k := ""
+	switch {
+	case lastKey == nil:
+	case *lastKey == "":
+		k = "~"
+	default:
+		k = base64.RawURLEncoding.EncodeToString([]byte(*lastKey))
+	}
+	return fmt.Sprintf("%s%s:%d:%d:%s", cursorBootstrap, epoch, j, idx, k)
 }
 
-func parseBootstrap(c string) (epoch string, j uint64, idx int, lastKey string, err error) {
+func parseBootstrap(c string) (epoch string, j uint64, idx int, lastKey *string, err error) {
 	parts := strings.SplitN(c[len(cursorBootstrap):], ":", 4)
 	if len(parts) != 4 || parts[0] == "" {
-		return "", 0, 0, "", ErrBadCursor
+		return "", 0, 0, nil, ErrBadCursor
 	}
 	epoch = parts[0]
 	if j, err = strconv.ParseUint(parts[1], 10, 64); err != nil {
-		return "", 0, 0, "", ErrBadCursor
+		return "", 0, 0, nil, ErrBadCursor
 	}
 	if idx, err = strconv.Atoi(parts[2]); err != nil || idx < 0 {
-		return "", 0, 0, "", ErrBadCursor
+		return "", 0, 0, nil, ErrBadCursor
+	}
+	switch parts[3] {
+	case "":
+		return epoch, j, idx, nil, nil
+	case "~":
+		empty := ""
+		return epoch, j, idx, &empty, nil
 	}
 	b, err := base64.RawURLEncoding.DecodeString(parts[3])
 	if err != nil {
-		return "", 0, 0, "", ErrBadCursor
+		return "", 0, 0, nil, ErrBadCursor
 	}
-	return epoch, j, idx, string(b), nil
+	k := string(b)
+	return epoch, j, idx, &k, nil
 }
 
 // epochOf extracts the epoch from either cursor shape.

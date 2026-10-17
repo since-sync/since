@@ -80,14 +80,33 @@ func (b *pgBatch) Rollback(ctx context.Context) error {
 // Lock implements connector.Batch: one SELECT ... FOR UPDATE for every key
 // of the table, in key order.
 func (b *pgBatch) Lock(ctx context.Context, table string, keys []string) (map[string]connector.Row, error) {
+	return b.read(ctx, table, keys, "FOR UPDATE")
+}
+
+// Share implements connector.Batch with FOR SHARE: a concurrent change to
+// the row (its scope moving) waits for this push to finish, and pushes
+// sharing a parent do not wait for each other.
+func (b *pgBatch) Share(ctx context.Context, table string, keys []string) (map[string]connector.Row, error) {
+	return b.read(ctx, table, keys, "FOR SHARE")
+}
+
+func (b *pgBatch) read(ctx context.Context, table string, keys []string, lock string) (map[string]connector.Row, error) {
 	info := b.r.tables[table]
 	cols := b.r.Columns(table)
 	pk := pq.QuoteIdentifier(info.PrimaryKey[0])
+	keyType := info.Columns[info.PrimaryKey[0]].Type
+	if keyType == "" {
+		keyType = "uuid"
+	}
 	sorted := append([]string(nil), keys...)
 	sort.Strings(sorted)
 	q := "SELECT " + strings.Join(quoteAll(cols, ""), ", ") + " FROM " + b.r.qualified(table) +
-		" WHERE " + pk + " = ANY($1::uuid[]) ORDER BY " + pk + " FOR UPDATE"
-	arr := []byte("{" + strings.Join(sorted, ",") + "}")
+		" WHERE " + pk + " = ANY($1::" + keyType + "[]) ORDER BY " + pk + " " + lock
+	quoted := make([]string, len(sorted))
+	for i, k := range sorted {
+		quoted[i] = `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(k) + `"`
+	}
+	arr := []byte("{" + strings.Join(quoted, ",") + "}")
 	res := b.pc.ExecParams(ctx, q, [][]byte{arr}, nil, nil, nil).Read()
 	if res.Err != nil {
 		b.bad = true

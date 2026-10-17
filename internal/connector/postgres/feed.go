@@ -312,9 +312,22 @@ func (f *Feed) startPosition(ctx context.Context, conn *pgconn.PgConn) (pglogrep
 		critical(f.Observe, f.log, observe.EpochRotated, "feed cannot resume exactly; journal epoch rotated, every client will bootstrap", "why", why, "epoch", epoch)
 		return nil
 	}
+	// A slot decodes only what commits after its consistent point, and
+	// creating one waits for every transaction open at that moment. A
+	// device that bootstraps meanwhile reads rows the slot will never
+	// report changes to, so the epoch turns after the slot exists, never
+	// before: every cursor issued while it was being created answers 409
+	// and that device bootstraps again.
 	switch {
 	case !haveSlot && !havePos:
-		return create()
+		lsn, err := create()
+		if err != nil {
+			return 0, err
+		}
+		if _, err := f.store.RotateEpoch(ctx); err != nil {
+			return 0, &fatalError{err}
+		}
+		return lsn, nil
 	case haveSlot && havePos:
 		start, err := pglogrepl.ParseLSN(pos.Pos)
 		if err != nil {
@@ -337,10 +350,14 @@ func (f *Feed) startPosition(ctx context.Context, conn *pgconn.PgConn) (pglogrep
 		if lost {
 			why = "the replication slot was invalidated by max_slot_wal_keep_size; changes since " + pos.Pos + " are lost"
 		}
+		lsn, err := create()
+		if err != nil {
+			return 0, err
+		}
 		if err := rotate(why); err != nil {
 			return 0, err
 		}
-		return create()
+		return lsn, nil
 	}
 }
 

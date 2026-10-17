@@ -36,10 +36,10 @@ type Row struct {
 // Reader is the read side of a connector: everything pull needs.
 type Reader interface {
 	// Snapshot returns up to limit rows of table within the scope filter,
-	// ordered by primary key, starting after afterKey ("" for the first
-	// page). more is true when rows remain. For a scopeFk table the filter
+	// ordered by primary key, starting after the key after points at (nil
+	// for the first page; an empty key is a key). more is true when rows remain. For a scopeFk table the filter
 	// applies to the parent and the query joins through the foreign key.
-	Snapshot(ctx context.Context, table string, scopeCols, scopeVals []string, afterKey string, limit int) (rows []Row, lastKey string, more bool, err error)
+	Snapshot(ctx context.Context, table string, scopeCols, scopeVals []string, after *string, limit int) (rows []Row, lastKey string, more bool, err error)
 
 	// Fetch returns the current rows for the given keys. Keys that no
 	// longer exist are simply absent from the result.
@@ -127,6 +127,11 @@ type Batch interface {
 	// that exist, by key. Keys are locked in sorted order, so two pushes
 	// touching the same rows cannot deadlock.
 	Lock(ctx context.Context, table string, keys []string) (map[string]Row, error)
+	// Share reads the rows with the given keys under a share lock and
+	// returns those that exist, by key: rows a change depends on but does
+	// not write, such as the parent a scopeFk child takes its scope from.
+	// The rows cannot change until the transaction ends.
+	Share(ctx context.Context, table string, keys []string) (map[string]Row, error)
 	// Apply executes the writes in order. Each runs in its own savepoint:
 	// a write the database refuses is rolled back alone and reported in
 	// its result, and the others stand. Results align with writes.

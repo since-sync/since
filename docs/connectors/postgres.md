@@ -14,7 +14,7 @@ For writable tables it also checks what every create needs: `INSERT` on the prim
 
 **Errors from triggers.** An error a trigger or function raises is about the change, whatever SQLSTATE it chose: the change comes back `rejected`, reason `constraint`, with the message, and the rest of the push applies. Only the codes that are transient wherever they arise (`40001`, `40P01`, `55P03`, `57014`, connection, shutdown, resource and internal errors) fail the push as a whole. Logs carry the SQLSTATE, the constraint and the function, never the message, which may quote the row.
 
-**Types.** Arrays travel as the database's array literal text (`{a,"b c"}`). `numeric` `NaN` and the infinities, and `money`, travel as strings. A `timestamp with time zone` carries the offset the database renders; a `timestamp` without one is read as UTC and marked `Z`.
+**Types.** Arrays travel as the database's array literal text (`{a,"b c"}`). `NaN` and the infinities, in `numeric` or floating-point columns, and `money`, travel as strings; push takes them back in the same form. A `timestamp with time zone` carries the offset the database renders; a `timestamp` without one is read as UTC and marked `Z`.
 
 **Generated columns** are never synced: Postgres leaves them out of the WAL before version 18. Devices that need the value compute it, or read a plain column your database keeps up to date.
 

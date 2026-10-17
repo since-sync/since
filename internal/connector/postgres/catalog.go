@@ -72,6 +72,9 @@ func DSN(d *config.Database) string {
 	} else {
 		q.Set("sslmode", "disable")
 	}
+	// Named, so a DBA can tell Since's sessions apart in pg_stat_activity;
+	// a connection parameter of the same name overrides it.
+	q.Set("application_name", "since")
 	for k, v := range d.Params {
 		q.Set(k, v)
 	}

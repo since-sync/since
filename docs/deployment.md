@@ -158,7 +158,7 @@ spec:
 ```
 
 - **Storage class:** block storage (EBS, Persistent Disk, Azure Disk). Not EFS, Filestore, or Azure Files; those are network filesystems and the server refuses them.
-- **Size:** the journal grows with change rate times retention, never with table size. Each entry takes about 190 bytes with its indexes, so 1 GiB holds about five million entries: a week of retention at eight changes a second.
+- **Size:** the journal grows with change rate times retention, never with table size. Each entry takes about 230 bytes with its indexes, so 1 GiB holds about four and a half million entries: a week of retention at seven changes a second.
 - **More replicas do not help yet.** One journal has one writer. A second pod on the same volume waits; a second pod with its own volume would be a second server with its own epoch. Horizontal scaling (a shared journal in Postgres and one elected feed consumer) is planned.
 - **Rolling updates** work with a Deployment too, as long as the volume can attach to the new pod: the new pod waits for the lock, is not ready while it waits, and takes over when the old pod stops. With `ReadWriteOnce` volumes on most clouds, use `strategy: Recreate` on a Deployment, or the StatefulSet above.
 

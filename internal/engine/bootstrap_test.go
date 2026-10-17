@@ -35,3 +35,18 @@ func TestPassedEntries(t *testing.T) {
 		}
 	}
 }
+
+func TestBootstrapCursorTellsStartFromEmptyKey(t *testing.T) {
+	empty, k := "", "a:b/c"
+	for _, last := range []*string{nil, &empty, &k} {
+		c := encodeBootstrap("e.t", 7, 2, last)
+		epoch, j, idx, got, err := parseBootstrap(c)
+		if err != nil || epoch != "e.t" || j != 7 || idx != 2 {
+			t.Fatalf("%s: %v %v %v %v", c, epoch, j, idx, err)
+		}
+		switch {
+		case last == nil && got != nil, last != nil && (got == nil || *got != *last):
+			t.Errorf("%s: decoded %v, want %v", c, got, last)
+		}
+	}
+}

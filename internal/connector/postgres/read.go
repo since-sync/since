@@ -73,7 +73,7 @@ func quoteAll(cols []string, prefix string) []string {
 }
 
 // Snapshot implements connector.Reader.
-func (r *Reader) Snapshot(ctx context.Context, table string, scopeCols, scopeVals []string, afterKey string, limit int) ([]connector.Row, string, bool, error) {
+func (r *Reader) Snapshot(ctx context.Context, table string, scopeCols, scopeVals []string, after *string, limit int) ([]connector.Row, string, bool, error) {
 	t, ok := r.cfg.Tables[table]
 	if !ok {
 		return nil, "", false, fmt.Errorf("table %q is not configured", table)
@@ -112,10 +112,10 @@ func (r *Reader) Snapshot(ctx context.Context, table string, scopeCols, scopeVal
 	}
 
 	// Keyset pagination on the primary key, composite keys via row comparison.
-	if afterKey != "" {
-		parts := connector.SplitKey(afterKey)
+	if after != nil {
+		parts := connector.SplitKey(*after)
 		if len(parts) != len(pk) {
-			return nil, "", false, fmt.Errorf("afterKey has %d parts, primary key has %d", len(parts), len(pk))
+			return nil, "", false, fmt.Errorf("after has %d parts, primary key has %d", len(parts), len(pk))
 		}
 		ph := make([]string, len(parts))
 		for i, p := range parts {

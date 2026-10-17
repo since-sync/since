@@ -86,7 +86,7 @@ Send values in the form pull delivered them. A row pulled and pushed back unchan
 | timestamp (without time zone) | RFC 3339 text with `Z`, `"2026-10-20T14:30:00.123Z"` | The column has no zone; Since reads it as UTC and marks it so. |
 | date | `"2026-10-20"` | A calendar day, the same in every time zone. Parsing it with `new Date(...)` in JavaScript makes it midnight UTC, which a phone west of UTC shows as the day before; keep it as text or parse it as a local date. Push takes `YYYY-MM-DD` only: `toISOString()` of a local midnight is the day before in UTC, so it is refused rather than stored a day off. |
 | bigint, numeric, decimal | a JSON number with every digit, `9007199254740993`, `123456789012345678.91` | Many JSON parsers (JavaScript's `JSON.parse` and `response.json()`, Python's `json` for decimals) round numbers beyond about 15 significant digits. Use a parser that keeps them exact (`json-bigint` or `lossless-json` in JavaScript, `json.loads(..., parse_float=Decimal)` in Python, `UseNumber` in Go). A rounded value pushed back overwrites the exact one. |
-| NaN, Infinity in a numeric | the string `"NaN"`, `"Infinity"` | JSON has no such numbers. |
+| NaN, Infinity in a numeric or floating-point column | the string `"NaN"`, `"Infinity"`, `"-Infinity"` | JSON has no such numbers. Send it back the same way. |
 | array | the database's array literal as text, `"{a,\"b c\"}"` | Not a JSON array; push it back in the same form. |
 | bytea, binary | standard base64 | |
 | json, jsonb | the JSON value itself | Numbers inside are exact too. |

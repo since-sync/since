@@ -55,7 +55,10 @@ CREATE TABLE IF NOT EXISTS meta (
 func OpenSQLite(path string) (*SQLite, error) {
 	dsn := path
 	if path != ":memory:" {
-		dsn = "file:" + path + "?_journal_mode=WAL&_busy_timeout=5000&_synchronous=NORMAL&_foreign_keys=on"
+		// Write transactions take the write lock when they begin, so one
+		// waits its turn (busy timeout) rather than failing at once when
+		// it upgrades from reading to writing while another writes.
+		dsn = "file:" + path + "?_journal_mode=WAL&_busy_timeout=5000&_synchronous=NORMAL&_foreign_keys=on&_txlock=immediate"
 	} else {
 		dsn = "file::memory:?cache=shared"
 	}
@@ -318,15 +321,36 @@ func (s *SQLite) Prune(ctx context.Context, cutoff time.Time) (int64, error) {
 	// gap left inside the journal (an entry stamped earlier than the one
 	// before it, after the clock moved back) would lose it unnoticed. The
 	// newest entry always stays, so Head survives an idle journal.
-	res, err := s.db.ExecContext(ctx, `
-		DELETE FROM entries WHERE seq < COALESCE(
+	//
+	// It deletes in batches, each its own short transaction, so the change
+	// feed's appends never wait long for the write lock.
+	var bound uint64
+	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(
 			(SELECT MIN(seq) FROM entries WHERE at >= ?),
-			(SELECT MAX(seq) FROM entries))`, cutoff.UnixNano())
-	if err != nil {
+			(SELECT MAX(seq) FROM entries), 0)`, cutoff.UnixNano()).Scan(&bound); err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	var total int64
+	for {
+		oldest, err := s.Oldest(ctx)
+		if err != nil {
+			return total, err
+		}
+		if oldest == 0 || oldest >= bound {
+			return total, nil
+		}
+		hi := min(bound, oldest+pruneBatch)
+		res, err := s.db.ExecContext(ctx, `DELETE FROM entries WHERE seq < ?`, hi)
+		if err != nil {
+			return total, err
+		}
+		n, _ := res.RowsAffected()
+		total += n
+	}
 }
+
+// pruneBatch bounds the rows one pruning transaction deletes.
+const pruneBatch = 5000
 
 // WasDeleted implements Store.
 func (s *SQLite) WasDeleted(ctx context.Context, table, key string) (bool, error) {
@@ -340,11 +364,19 @@ func (s *SQLite) WasDeleted(ctx context.Context, table, key string) (bool, error
 
 // PruneDeletedKeys implements Store.
 func (s *SQLite) PruneDeletedKeys(ctx context.Context, cutoff time.Time) (int64, error) {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM deleted_keys WHERE at < ?`, cutoff.UnixNano())
-	if err != nil {
-		return 0, err
+	var total int64
+	for {
+		res, err := s.db.ExecContext(ctx, `DELETE FROM deleted_keys WHERE (tbl, key) IN
+			(SELECT tbl, key FROM deleted_keys WHERE at < ? LIMIT ?)`, cutoff.UnixNano(), pruneBatch)
+		if err != nil {
+			return total, err
+		}
+		n, _ := res.RowsAffected()
+		total += n
+		if n < pruneBatch {
+			return total, nil
+		}
 	}
-	return res.RowsAffected()
 }
 
 // Epoch implements Store.

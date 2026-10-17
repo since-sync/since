@@ -43,7 +43,7 @@ func (c *Connector) IndexStatement(collection string, keys []string) string {
 func (c *Connector) Close() error { return c.close() }
 
 // Snapshot is not implemented yet.
-func (c *Connector) Snapshot(context.Context, string, []string, []string, string, int) ([]connector.Row, string, bool, error) {
+func (c *Connector) Snapshot(context.Context, string, []string, []string, *string, int) ([]connector.Row, string, bool, error) {
 	return nil, "", false, connector.ErrNotImplemented
 }
 

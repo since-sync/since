@@ -74,13 +74,13 @@ type Result struct {
 	// Row is the row as it now stands, every synced column, on applied:
 	// the same values a pull of this version delivers, so the device holds
 	// the full row without waiting for the echo.
-	Row map[string]any `json:"row,omitempty"`
+	Row Wire `json:"row,omitempty"`
 	// Applied lists the columns written.
 	Applied []string `json:"applied,omitempty"`
 	// Current is the database's row on conflict.
-	Current map[string]any `json:"current,omitempty"`
-	Reason  Reason         `json:"reason,omitempty"`
-	Detail  string         `json:"detail,omitempty"`
+	Current Wire   `json:"current,omitempty"`
+	Reason  Reason `json:"reason,omitempty"`
+	Detail  string `json:"detail,omitempty"`
 	// LogDetail, when set, replaces Detail in logs and operator reports:
 	// Detail may quote values the device sent, LogDetail never does.
 	LogDetail string `json:"-"`
@@ -257,19 +257,61 @@ func (p *Pusher) pushBatch(ctx context.Context, bw connector.BatchWriter, set sc
 				out[q.idx] = res
 				continue
 			}
-			q.res.Version, q.res.Row = r.Row.Version, map[string]any(r.Row.Values)
+			q.res.Version, q.res.Row = r.Row.Version, Wire(r.Row.Values)
 			out[q.idx] = q.res
 			rows[writes[i].Table][writes[i].Key] = r.Row
 		}
 		writes, pending, dirty = nil, nil, map[string]bool{}
 		return nil
 	}
-	// A parent written earlier in this push is not committed yet, so it is
-	// invisible outside this transaction: a child's scope is read from it
-	// here instead.
-	local := func(table, key string) (connector.Row, bool) {
-		r, ok := rows[table][key]
-		return r, ok
+	// A scopeFk child's scope is its parent's, read here in the push's own
+	// transaction under a share lock: a parent written earlier in this push
+	// is visible, and a parent's scope cannot move between the check and
+	// the commit. A cached or committed-elsewhere read could let a token
+	// write a child under a parent that has just left its scope.
+	parentKeys := map[string][]string{}
+	for _, pr := range todo {
+		fkCol, parent, isFk := pr.t.Fk()
+		if !isFk {
+			continue
+		}
+		vals := []map[string]any{pr.values}
+		if cur, ok := rows[pr.c.Table][pr.key]; ok {
+			vals = append(vals, map[string]any(cur.Values))
+		}
+		pinfo := p.tables[parent]
+		for _, v := range vals {
+			fv, ok := v[fkCol]
+			if !ok || fv == nil || len(pinfo.PrimaryKey) != 1 {
+				continue
+			}
+			k, err := keyString(pinfo, map[string]any{pinfo.PrimaryKey[0]: fv})
+			if err != nil {
+				continue
+			}
+			if _, locked := rows[parent][k]; !locked && !seen[parent+"\x00"+k] {
+				seen[parent+"\x00"+k] = true
+				parentKeys[parent] = append(parentKeys[parent], k)
+			}
+		}
+	}
+	shared := map[string]map[string]connector.Row{}
+	for _, table := range sortedTableNames(parentKeys) {
+		got, err := b.Share(ctx, table, parentKeys[table])
+		if err != nil {
+			return nil, unavailable(err)
+		}
+		shared[table] = got
+	}
+	local := func(table, key string) (connector.Row, bool, bool) {
+		if r, ok := rows[table][key]; ok {
+			return r, true, true
+		}
+		if r, ok := shared[table][key]; ok {
+			return r, true, true
+		}
+		// Locked or share-read in this transaction and not there.
+		return connector.Row{}, false, seen[table+"\x00"+key]
 	}
 	for _, pr := range todo {
 		id := pr.c.Table + "\x00" + pr.key
@@ -423,7 +465,7 @@ func (p *Pusher) one(ctx context.Context, set scope.Set, cursor uint64, c PushCh
 	if err := tx.Commit(); err != nil {
 		return Result{}, unavailable(err)
 	}
-	res.Version, res.Row = row.Version, map[string]any(row.Values)
+	res.Version, res.Row = row.Version, Wire(row.Values)
 	return res, nil
 }
 
@@ -433,7 +475,7 @@ func (p *Pusher) one(ctx context.Context, set scope.Set, cursor uint64, c PushCh
 //
 // local, when set, finds rows this push has already read or written, so a
 // new child can be checked against a parent created earlier in the push.
-func (p *Pusher) decide(ctx context.Context, set scope.Set, pr prepared, current connector.Row, exists bool, local func(table, key string) (connector.Row, bool)) (Result, *connector.Write, error) {
+func (p *Pusher) decide(ctx context.Context, set scope.Set, pr prepared, current connector.Row, exists bool, local lookup) (Result, *connector.Write, error) {
 	t, c, key, values, res := pr.t, pr.c, pr.key, pr.values, pr.res
 	info := p.tables[c.Table]
 	pk := info.PrimaryKey[0]
@@ -482,7 +524,7 @@ func (p *Pusher) decide(ctx context.Context, set scope.Set, pr prepared, current
 
 	// The row exists. Outside the token's scope it is indistinguishable
 	// from a row the device may not touch.
-	inScope, err := p.rowInScope(ctx, t, set, current)
+	inScope, err := p.rowInScope(ctx, t, set, current, local)
 	if err != nil {
 		return res, nil, unavailable(err)
 	}
@@ -500,7 +542,7 @@ func (p *Pusher) decide(ctx context.Context, set scope.Set, pr prepared, current
 	if len(changed) == 0 {
 		// Already there: a retry of a push that landed, or a row the
 		// device never changed. Applied under every strategy.
-		res.Status, res.Version, res.Row = Applied, current.Version, map[string]any(current.Values)
+		res.Status, res.Version, res.Row = Applied, current.Version, Wire(current.Values)
 		return res, nil, nil
 	}
 
@@ -611,7 +653,7 @@ func parseTime(s string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-func (p *Pusher) insertScope(ctx context.Context, t config.Table, set scope.Set, values map[string]any, local func(table, key string) (connector.Row, bool)) error {
+func (p *Pusher) insertScope(ctx context.Context, t config.Table, set scope.Set, values map[string]any, local lookup) error {
 	if fkCol, parent, isFk := t.Fk(); isFk {
 		v, ok := values[fkCol]
 		if !ok || v == nil {
@@ -647,7 +689,7 @@ func (p *Pusher) insertScope(ctx context.Context, t config.Table, set scope.Set,
 // the token's scope: through its own scope columns, or, for a scopeFk
 // table, through its parent. A row created earlier in the same push counts
 // (local). A lookup that failed is ErrUnavailable.
-func (p *Pusher) parentVisible(ctx context.Context, table, key string, set scope.Set, local func(table, key string) (connector.Row, bool), depth int) (bool, error) {
+func (p *Pusher) parentVisible(ctx context.Context, table, key string, set scope.Set, local lookup, depth int) (bool, error) {
 	if depth > len(p.cfg.Tables) {
 		return false, nil
 	}
@@ -657,8 +699,13 @@ func (p *Pusher) parentVisible(ctx context.Context, table, key string, set scope
 	}
 	var vals map[string]any
 	if local != nil {
-		if row, ok := local(table, key); ok {
+		row, ok, known := local(table, key)
+		switch {
+		case ok:
 			vals = map[string]any(row.Values)
+		case known:
+			// Read in this push's transaction and not there.
+			return false, nil
 		}
 	}
 	if fkCol, grand, isFk := pt.Fk(); isFk {
@@ -700,6 +747,10 @@ func (p *Pusher) parentVisible(ctx context.Context, table, key string, set scope
 	}
 	return scope.Matches(pt, set, ps), nil
 }
+
+// lookup returns a row read in the push's transaction: exists says
+// whether it is there, known whether it was read at all.
+type lookup func(table, key string) (row connector.Row, exists, known bool)
 
 // parentError names a parent the change cannot use. A missing parent and
 // one outside the token's scope read the same, so the answer does not
@@ -745,7 +796,7 @@ func (p *Pusher) parentIDs(pr prepared) []string {
 	return ids
 }
 
-func (p *Pusher) rowInScope(ctx context.Context, t config.Table, set scope.Set, row connector.Row) (bool, error) {
+func (p *Pusher) rowInScope(ctx context.Context, t config.Table, set scope.Set, row connector.Row, local lookup) (bool, error) {
 	if fkCol, parent, isFk := t.Fk(); isFk {
 		v := row.Values[fkCol]
 		if v == nil {
@@ -755,7 +806,7 @@ func (p *Pusher) rowInScope(ctx context.Context, t config.Table, set scope.Set, 
 		if err != nil {
 			return false, nil
 		}
-		return p.parentVisible(ctx, parent, key, set, nil, 0)
+		return p.parentVisible(ctx, parent, key, set, local, 0)
 	}
 	return scope.Matches(t, set, scope.RowFrom(t, map[string]any(row.Values))), nil
 }
@@ -846,7 +897,7 @@ func writeError(r Result, err error) (Result, bool) {
 }
 
 func conflictResult(r Result, current connector.Row) Result {
-	r.Status, r.Version, r.Current = Conflict, current.Version, map[string]any(current.Values)
+	r.Status, r.Version, r.Current = Conflict, current.Version, Wire(current.Values)
 	return r
 }
 
@@ -931,8 +982,10 @@ func kindFits(c config.Column, col string, v any) error {
 		case config.KindBool:
 			bad = true
 		case config.KindNumber:
+			// A number as text, or NaN and the infinities as pull delivers
+			// them, so a row sent back unchanged is accepted.
 			_, ok := new(big.Rat).SetString(strings.TrimSpace(x))
-			bad = !ok
+			bad = !ok && !nonFinite(x)
 		}
 	case map[string]any, []any:
 		bad = c.Kind != config.KindJSON && c.Kind != config.KindUnknown
@@ -941,6 +994,15 @@ func kindFits(c config.Column, col string, v any) error {
 		return fmt.Errorf("column %q is %s; %s is not one of its values", col, c.Type, jsonKind(v))
 	}
 	return nil
+}
+
+// nonFinite reports whether s is NaN or an infinity as pull spells them.
+func nonFinite(s string) bool {
+	switch s {
+	case "NaN", "Infinity", "-Infinity":
+		return true
+	}
+	return false
 }
 
 func jsonKind(v any) string {

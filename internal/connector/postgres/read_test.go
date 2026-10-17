@@ -28,14 +28,14 @@ func TestSnapshotScopedAndPaged(t *testing.T) {
 	ctx := context.Background()
 
 	// Site 7 of tenant 42 holds employees 1 and 2.
-	rows, last, more, err := r.Snapshot(ctx, "employees", []string{"site_id", "tenant_id"}, []string{"7", "42"}, "", 1)
+	rows, last, more, err := r.Snapshot(ctx, "employees", []string{"site_id", "tenant_id"}, []string{"7", "42"}, nil, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(rows) != 1 || rows[0].Key != uid(1) || !more || last != uid(1) {
 		t.Fatalf("page1: keys=%s more=%v last=%s", keysOf(rows), more, last)
 	}
-	rows, last, more, err = r.Snapshot(ctx, "employees", []string{"site_id", "tenant_id"}, []string{"7", "42"}, last, 10)
+	rows, last, more, err = r.Snapshot(ctx, "employees", []string{"site_id", "tenant_id"}, []string{"7", "42"}, &last, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,17 +66,17 @@ func TestSnapshotScopedAndPaged(t *testing.T) {
 	}
 
 	// Tenant 43 sees only its own employee; a wrong site sees nothing.
-	rows, _, _, _ = r.Snapshot(ctx, "employees", []string{"site_id", "tenant_id"}, []string{"9", "43"}, "", 10)
+	rows, _, _, _ = r.Snapshot(ctx, "employees", []string{"site_id", "tenant_id"}, []string{"9", "43"}, nil, 10)
 	if keysOf(rows) != uid(4) {
 		t.Errorf("tenant 43 keys = %s", keysOf(rows))
 	}
-	rows, _, _, _ = r.Snapshot(ctx, "employees", []string{"site_id", "tenant_id"}, []string{"9", "42"}, "", 10)
+	rows, _, _, _ = r.Snapshot(ctx, "employees", []string{"site_id", "tenant_id"}, []string{"9", "42"}, nil, 10)
 	if len(rows) != 0 {
 		t.Errorf("site 9 is not tenant 42's; got %s", keysOf(rows))
 	}
 
 	// Tenant-only table.
-	rows, _, _, _ = r.Snapshot(ctx, "shift_types", []string{"tenant_id"}, []string{"42"}, "", 10)
+	rows, _, _, _ = r.Snapshot(ctx, "shift_types", []string{"tenant_id"}, []string{"42"}, nil, 10)
 	if keysOf(rows) != uid(1)+","+uid(2) {
 		t.Errorf("shift_types for tenant 42 = %s", keysOf(rows))
 	}
@@ -86,7 +86,7 @@ func TestSnapshotThroughForeignKey(t *testing.T) {
 	r := openReader(t)
 	ctx := context.Background()
 	// training_records reaches scope through employees. Site 7 → employees 1, 2 → records 1, 2.
-	rows, _, _, err := r.Snapshot(ctx, "training_records", []string{"site_id", "tenant_id"}, []string{"7", "42"}, "", 10)
+	rows, _, _, err := r.Snapshot(ctx, "training_records", []string{"site_id", "tenant_id"}, []string{"7", "42"}, nil, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +96,7 @@ func TestSnapshotThroughForeignKey(t *testing.T) {
 	if rows[0].Values["employee_id"] != uid(1) || rows[0].Values["score"] != int64(91) {
 		t.Errorf("values = %v", rows[0].Values)
 	}
-	rows, _, _, _ = r.Snapshot(ctx, "training_records", []string{"site_id", "tenant_id"}, []string{"8", "42"}, "", 10)
+	rows, _, _, _ = r.Snapshot(ctx, "training_records", []string{"site_id", "tenant_id"}, []string{"8", "42"}, nil, 10)
 	if keysOf(rows) != "00000000-0000-0000-0000-000000000003" {
 		t.Errorf("site 8 training records = %s", keysOf(rows))
 	}
@@ -120,7 +120,7 @@ func TestFetchByKey(t *testing.T) {
 		t.Errorf("fetched keys = %v", got)
 	}
 	// A fetched row's version equals its snapshot version.
-	snap, _, _, _ := r.Snapshot(ctx, "employees", []string{"site_id", "tenant_id"}, []string{"7", "42"}, "", 10)
+	snap, _, _, _ := r.Snapshot(ctx, "employees", []string{"site_id", "tenant_id"}, []string{"7", "42"}, nil, 10)
 	byKey := map[string]string{}
 	for _, row := range snap {
 		byKey[row.Key] = row.Version
@@ -171,7 +171,7 @@ func TestVersionStableAcrossReads(t *testing.T) {
 func TestSnapshotAndParentScopeByPath(t *testing.T) {
 	r := openReader(t)
 	ctx := context.Background()
-	rows, _, more, err := r.Snapshot(ctx, "assets", []string{"team._id"}, []string{"t1"}, "", 10)
+	rows, _, more, err := r.Snapshot(ctx, "assets", []string{"team._id"}, []string{"t1"}, nil, 10)
 	if err != nil {
 		t.Fatal(err)
 	}

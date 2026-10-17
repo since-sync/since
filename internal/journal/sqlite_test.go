@@ -3,6 +3,7 @@ package journal
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -228,6 +229,48 @@ func TestAfterDeliversARowAtItsNewestEntry(t *testing.T) {
 	c, next, more, err = s.After(ctx, next, keys, 2)
 	if err != nil || more || len(c) != 2 || c[0].Key != "p" || c[1].Key != "c" {
 		t.Fatalf("second page: %+v next %d more %v err %v; want parent then child", c, next, more, err)
+	}
+}
+
+// A large prune runs while the feed appends: no append fails, and the
+// prune finishes.
+func TestPruneWhileAppending(t *testing.T) {
+	s := open(t)
+	ctx := context.Background()
+	old := time.Now().Add(-100 * time.Hour)
+	batch := make([]Entry, 0, 1000)
+	for i := 0; i < 30; i++ {
+		batch = batch[:0]
+		for j := 0; j < 1000; j++ {
+			batch = append(batch, Entry{Table: "t", Key: fmt.Sprint(i*1000 + j), Op: Update, Scopes: site7, Version: "h", At: old})
+		}
+		if _, err := s.Append(ctx, batch, Position{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	done := make(chan struct{})
+	errs := make(chan error, 1)
+	go func() {
+		defer close(errs)
+		for {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			if _, err := s.Append(ctx, nil, Position{Connector: "pg", Pos: "0/1"}); err != nil {
+				errs <- err
+				return
+			}
+		}
+	}()
+	n, err := s.Prune(ctx, time.Now().Add(-time.Hour))
+	close(done)
+	if err := <-errs; err != nil {
+		t.Errorf("append during prune: %v", err)
+	}
+	if err != nil || n != 29999 {
+		t.Errorf("pruned %d, %v; want every entry but the newest", n, err)
 	}
 }
 

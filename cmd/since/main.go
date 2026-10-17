@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -251,9 +252,14 @@ func run(cfg *config.Config, db *config.Database, listen string, warnings []conf
 	if cfg.Auth.Audience == "" {
 		log.Warn("auth.audience is not set: tokens this issuer mints for other applications are accepted; set it if the issuer serves more than this app")
 	}
-	log.Info("since listening", "addr", listen, "mode", cfg.Mode, "tables", len(cfg.Tables), "journal", cfg.Journal.Path, "db", describeDB(cfg, db),
+	// Bind first, so a busy port is the error and "listening" is true.
+	ln, err := net.Listen("tcp", listen)
+	if err != nil {
+		return err
+	}
+	log.Info("since listening", "addr", ln.Addr().String(), "mode", cfg.Mode, "tables", len(cfg.Tables), "journal", cfg.Journal.Path, "db", describeDB(cfg, db),
 		"slot", cfg.Feed.Slot, "publication", cfg.Feed.Publication)
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	feedMu.Lock()
