@@ -90,6 +90,7 @@ func serve(args []string) {
 	if !ok {
 		os.Exit(1)
 	}
+	warnUnscoped(os.Stderr, cfg)
 	if err := run(cfg, db, *listen, warnings); err != nil {
 		fmt.Fprintf(os.Stderr, "since: %v\n", err)
 		os.Exit(1)
@@ -245,6 +246,9 @@ func run(cfg *config.Config, db *config.Database, listen string, warnings []conf
 		defer cancel()
 		srv.Shutdown(shutdown)
 	}()
+	for _, name := range unscopedTables(cfg) {
+		log.Warn("table has scopes: false; every token receives all of its rows", "table", name)
+	}
 	if cfg.Auth.Audience == "" {
 		log.Warn("auth.audience is not set: tokens this issuer mints for other applications are accepted; set it if the issuer serves more than this app")
 	}
@@ -351,6 +355,8 @@ func checkConfig(args []string) {
 		var scope string
 		if col, target, ok := t.Fk(); ok {
 			scope = fmt.Sprintf("scope via %s -> %s", col, target)
+		} else if t.Unscoped {
+			scope = red(os.Stdout, "scopes false: every token receives every row")
 		} else {
 			scope = "scopes " + strings.Join(t.ScopeColumns(), ", ")
 		}
@@ -376,6 +382,7 @@ func checkConfig(args []string) {
 		}
 		fmt.Println(line)
 	}
+	warnUnscoped(os.Stdout, cfg)
 	if db != nil {
 		fmt.Printf("database: %s\n", describeDB(cfg, db))
 	}
@@ -525,4 +532,49 @@ func describeDB(cfg *config.Config, db *config.Database) string {
 	shown := *db
 	shown.Schema = cfg.SchemaOr(db.Schema)
 	return shown.String()
+}
+
+// unscopedTables lists the tables declared with "scopes": false.
+func unscopedTables(cfg *config.Config) []string {
+	var out []string
+	for _, name := range cfg.TableNames() {
+		if cfg.Tables[name].Unscoped {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// warnUnscoped prints a banner naming every table declared with
+// "scopes": false. That is the developer's decision and Since does not
+// judge what the table holds; the banner only makes sure nobody starts
+// the server without seeing which tables every token receives in full.
+func warnUnscoped(w *os.File, cfg *config.Config) {
+	names := unscopedTables(cfg)
+	if len(names) == 0 {
+		return
+	}
+	bar := strings.TrimSpace(strings.Repeat("\u26a0 ", 30))
+	lines := []string{
+		bar,
+		"\u26a0  SCOPE DISABLED: every token receives every row of these tables",
+	}
+	for _, n := range names {
+		lines = append(lines, "\u26a0    "+n+`  ("scopes": false)`)
+	}
+	lines = append(lines, bar)
+	for _, l := range lines {
+		fmt.Fprintln(w, red(w, l))
+	}
+}
+
+// red wraps s in bold red when w is a terminal and NO_COLOR is unset.
+func red(w *os.File, s string) string {
+	if os.Getenv("NO_COLOR") != "" {
+		return s
+	}
+	if fi, err := w.Stat(); err != nil || fi.Mode()&os.ModeCharDevice == 0 {
+		return s
+	}
+	return "\x1b[1;31m" + s + "\x1b[0m"
 }
