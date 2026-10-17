@@ -93,14 +93,14 @@ A pull with no cursor:
 
 1. The server notes the journal head, **J**, before reading a single row.
 2. It snapshots every table the token can see, parents before children (see [Apply order](#apply-order)), by primary key, `limit` rows at a time.
-3. Each page also carries **catch-up**: what changed since J among the rows the snapshot has already sent, in an earlier page or in this one. A change to a row the snapshot has not reached yet is left out, since the snapshot reads that row as it stands when it gets there. Catch-up and snapshot rows go out in one page, ordered like any other page (see [Apply order](#apply-order)), and the page moves J forward.
+3. Each page also carries **catch-up**: what changed since J among the rows the snapshot has already sent, in an earlier page or in this one. A change to a row the snapshot has not reached yet is left out, since the snapshot reads that row as it stands when it gets there; a delete always goes, since the device may hold that row already (one it pushed during the first sync). Catch-up and snapshot rows go out in one page, ordered like any other page (see [Apply order](#apply-order)), and the page moves J forward.
 4. When more than a page has changed since J, the page carries catch-up alone and the snapshot waits for it. The snapshot never runs ahead of changes the device has not seen.
 5. Each page returns a bootstrap cursor; the client stores it like any other, so an interrupted bootstrap resumes at the same table, key and journal position rather than starting over.
 6. The page that finishes the snapshot has `more: false` and a steady cursor `c:<e>:J`. The client's next pull is incremental from there, exactly as any later pull.
 
 A row that changes during the bootstrap may arrive twice, in the snapshot and again in catch-up. Applying an upsert twice is harmless.
 
-Before reading the journal, each page waits briefly (up to about two seconds) for the change feed to record what the database had committed when the snapshot was read. A parent and child created during the first sync (a work order and its checklist) therefore arrive in the same page, parent first. Only when the feed lags further than that can the parent arrive one page after its child.
+Before reading the journal, each page waits briefly (up to about two seconds) for the change feed to record what the database had committed when the snapshot was read. A parent and child created during the first sync (a work order and its checklist) therefore arrive in the same page, parent first. Only when the feed lags further than that can the parent arrive one page after its child; a device that enforces foreign keys then fails that page, keeps its cursor, and pulls it again a few seconds later, when the page is rebuilt with the parent in it (see the [client guide](../../client-guide.md#pull)).
 
 A bootstrap under heavy write load spends more of its pages on catch-up. If it cannot keep up within the journal's retention, its cursor answers `409 cursor-too-old` and the device starts over.
 

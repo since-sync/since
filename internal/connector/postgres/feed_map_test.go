@@ -541,3 +541,58 @@ func ops(es []journal.Entry, table string) string {
 	}
 	return strings.Join(out, " ")
 }
+
+// TestMapChildDeleteBeforeItsParentIsUnresolvable: a child and then its
+// parent deleted, the parent already gone when the child's delete is
+// read and never journaled before (last written before the server
+// started). The parent's own delete names its scope, and the child's
+// delete goes out under it.
+func TestMapChildDeleteBeforeItsParentIsUnresolvable(t *testing.T) {
+	h := newMapHarness(t)
+	entries, _, _ := h.tx(
+		&pglogrepl.DeleteMessage{RelationID: 2, OldTupleType: 'O', OldTuple: tuple("c1", "7", "a")},
+		&pglogrepl.DeleteMessage{RelationID: 1, OldTupleType: 'O', OldTuple: tuple("7", "42", "7", "Ana", "s", "n")},
+	)
+	if got := ops(entries, "training_records"); got != "delete:c1:site_id:7,tenant_id:42" {
+		t.Errorf("same transaction: %q", got)
+	}
+	// In two transactions, as a lagging feed reads them.
+	h = newMapHarness(t)
+	entries, _, _ = h.tx(&pglogrepl.DeleteMessage{RelationID: 2, OldTupleType: 'O', OldTuple: tuple("c2", "8", "a")})
+	if got := ops(entries, "training_records"); got != "" {
+		t.Errorf("before the parent is known: %q", got)
+	}
+	entries, _, _ = h.tx(&pglogrepl.DeleteMessage{RelationID: 1, OldTupleType: 'O', OldTuple: tuple("8", "42", "8", "Bo", "s", "n")})
+	if got := ops(entries, "training_records"); got != "delete:c2:site_id:8,tenant_id:42" {
+		t.Errorf("with the parent's delete: %q", got)
+	}
+}
+
+// TestMapReparentReachesTheOldParentsEarlierScope: the old parent moved
+// from site 7 to 8, then the child moved to another parent, both before
+// the feed read either. The move's revocation found no child; the
+// child's own move must still reach site 7.
+func TestMapReparentReachesTheOldParentsEarlierScope(t *testing.T) {
+	store, err := journal.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	h := newMapHarness(t)
+	h.m.History = store
+	h.src.parents["employees/1"] = map[string]string{"tenant_id": "42", "site_id": "8"}
+	h.src.parents["employees/2"] = map[string]string{"tenant_id": "42", "site_id": "9"}
+	moved, _, _ := h.tx(&pglogrepl.UpdateMessage{RelationID: 1, OldTupleType: 'O',
+		OldTuple: tuple("1", "42", "7", "Ana", "s", "n"), NewTuple: tuple("1", "42", "8", "Ana", "s", "n")})
+	if _, err := store.Append(context.Background(), moved, journal.Position{}); err != nil {
+		t.Fatal(err)
+	}
+	entries, _, _ := h.tx(&pglogrepl.UpdateMessage{RelationID: 2, OldTupleType: 'O',
+		OldTuple: tuple("c1", "1", "a"), NewTuple: tuple("c1", "2", "a")})
+	got := ops(entries, "training_records")
+	for _, want := range []string{"delete:c1:site_id:7,tenant_id:42", "delete:c1:site_id:8,tenant_id:42", "update:c1:site_id:9,tenant_id:42"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %s in %q", want, got)
+		}
+	}
+}

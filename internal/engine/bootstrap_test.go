@@ -11,6 +11,7 @@ func TestPassedEntries(t *testing.T) {
 	entries := []journal.Change{
 		{Table: "parents", Key: "p"}, {Table: "children", Key: "c"},
 		{Table: "grandchildren", Key: "g"}, {Table: "unplanned", Key: "u"},
+		{Table: "grandchildren", Key: "d", Op: journal.Delete},
 	}
 	keys := func(cs []journal.Change) string {
 		s := ""
@@ -24,11 +25,11 @@ func TestPassedEntries(t *testing.T) {
 		partial bool
 		want    string
 	}{
-		{0, false, "u"},    // nothing read yet
-		{0, true, "pu"},    // part way through parents
-		{1, false, "pu"},   // parents done, children not started
-		{1, true, "pcu"},   // part way through children
-		{3, false, "pcgu"}, // snapshot complete
+		{0, false, "ud"},    // nothing read yet; deletes always go
+		{0, true, "pud"},    // part way through parents
+		{1, false, "pud"},   // parents done, children not started
+		{1, true, "pcud"},   // part way through children
+		{3, false, "pcgud"}, // snapshot complete
 	} {
 		if got := keys(passedEntries(entries, plan, tc.idx, tc.partial, 3)); got != tc.want {
 			t.Errorf("idx %d partial %v: kept %q, want %q", tc.idx, tc.partial, got, tc.want)

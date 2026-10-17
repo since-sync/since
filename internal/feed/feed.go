@@ -74,10 +74,17 @@ type Mapper struct {
 	// point a child's change was committed: a live lookup can miss a parent
 	// written in the same transaction, or in one the database has decoded
 	// but not yet made visible to other sessions.
-	seen    map[string]scope.Row
-	pending []journal.Entry
-	inTx    bool
-	warned  map[string]bool
+	seen map[string]scope.Row
+	// orphans holds scopeFk children that left a parent (deleted, or moved
+	// to another parent) when that parent's scope could not be resolved:
+	// gone from the database, with no history in the journal. The parent's
+	// own delete or move, later in the stream, names the scope it had, and
+	// the children are deleted under it then.
+	orphans     map[string][]orphan
+	orphanCount int
+	pending     []journal.Entry
+	inTx        bool
+	warned      map[string]bool
 }
 
 // New builds a Mapper for the configured tables as the catalog describes
@@ -88,7 +95,7 @@ func New(cfg *config.Config, tables map[string]config.TableInfo, src Source, log
 	}
 	m := &Mapper{cfg: cfg, tables: tables, src: src, log: log,
 		parents: map[string]bool{}, children: map[string][]childRef{}, warned: map[string]bool{},
-		gone: map[string]scope.Row{}, seen: map[string]scope.Row{}, rank: cfg.FKRanks(tables)}
+		gone: map[string]scope.Row{}, seen: map[string]scope.Row{}, orphans: map[string][]orphan{}, rank: cfg.FKRanks(tables)}
 	for _, name := range cfg.TableNames() {
 		if fkCol, parent, ok := cfg.Tables[name].Fk(); ok {
 			m.parents[parent] = true
@@ -269,18 +276,8 @@ func (m *Mapper) Apply(ctx context.Context, c Change) error {
 		// recently. When the feed lags, a parent can move and a child be
 		// deleted before either is processed; the move's revocation then no
 		// longer finds the child, and devices of the old scope would keep it.
-		if fkCol, parent, isFk := t.Fk(); isFk {
-			if v, ok := scope.Value(c.Old, fkCol); ok {
-				earlier, err := m.parentScopes(ctx, parent, v)
-				if err != nil {
-					return err
-				}
-				for _, s := range earlier {
-					if !oldOK || !sameStrings(s, oldScopes) {
-						m.pending = append(m.pending, journal.Entry{Table: table, Key: oldKey, Op: journal.Delete, Scopes: s})
-					}
-				}
-			}
+		if err := m.leaveParent(ctx, t, table, oldKey, c.Old, oldScopes, oldOK, nil); err != nil {
+			return err
 		}
 		if oldOK {
 			m.pending = append(m.pending, journal.Entry{Table: table, Key: oldKey, Op: journal.Delete, Scopes: oldScopes})
@@ -290,6 +287,7 @@ func (m *Mapper) Apply(ctx context.Context, c Change) error {
 			if err := m.revoke(ctx, table, oldKey, oldScopes, nil); err != nil {
 				return err
 			}
+			m.adoptOrphans(table, oldKey, oldScopes)
 		}
 		return nil
 	}
@@ -310,6 +308,23 @@ func (m *Mapper) Apply(ctx context.Context, c Change) error {
 	moved := oldOK && (!ok || oldKey != key || !sameStrings(oldScopes, scopes))
 	if moved {
 		m.pending = append(m.pending, journal.Entry{Table: table, Key: oldKey, Op: journal.Delete, Scopes: oldScopes})
+	}
+	if fkCol, _, isFk := t.Fk(); isFk && c.Old != nil {
+		ov, _ := scope.Value(c.Old, fkCol)
+		nv, _ := scope.Value(c.New, fkCol)
+		if ov != nv || oldKey != key {
+			// Moved to another parent: devices of every scope the old
+			// parent held recently drop it, not only of the scope the old
+			// parent has now (it may have moved first, and its move found
+			// this row already gone).
+			var keep []string
+			if ok {
+				keep = scopes
+			}
+			if err := m.leaveParent(ctx, t, table, oldKey, c.Old, oldScopes, oldOK, keep); err != nil {
+				return err
+			}
+		}
 	}
 	if m.parents[table] && c.Old == nil && c.Op == journal.Insert && ok {
 		// A parent inserted under a key it had before (deleted, then
@@ -339,6 +354,9 @@ func (m *Mapper) Apply(ctx context.Context, c Change) error {
 		if err := m.revoke(ctx, table, key, lost, gained); err != nil {
 			return err
 		}
+		if oldOK {
+			m.adoptOrphans(table, oldKey, oldScopes)
+		}
 	}
 	if !ok {
 		if _, _, isFk := t.Fk(); isFk && !m.warned["orphan:"+table] {
@@ -354,6 +372,62 @@ func (m *Mapper) Apply(ctx context.Context, c Change) error {
 	m.pending = append(m.pending, journal.Entry{Table: table, Key: key, Op: c.Op, Scopes: scopes, Version: ver})
 	return nil
 }
+
+// leaveParent journals a scopeFk child leaving its parent (deleted, or
+// moved to another): a delete under each scope the parent held in the
+// journal's retention, besides the one already stamped (held) and the one
+// it moves to (keep). A child whose parent cannot be resolved at all is
+// remembered until the parent's own delete or move names its scope.
+func (m *Mapper) leaveParent(ctx context.Context, t config.Table, table, key string, old map[string]any, held []string, heldOK bool, keep []string) error {
+	fkCol, parent, isFk := t.Fk()
+	if !isFk {
+		return nil
+	}
+	v, ok := scope.Value(old, fkCol)
+	if !ok {
+		return nil
+	}
+	earlier, err := m.parentScopes(ctx, parent, v)
+	if err != nil {
+		return err
+	}
+	for _, s := range earlier {
+		if (heldOK && sameStrings(s, held)) || (keep != nil && sameStrings(s, keep)) {
+			continue
+		}
+		m.pending = append(m.pending, journal.Entry{Table: table, Key: key, Op: journal.Delete, Scopes: s})
+	}
+	if !heldOK && len(earlier) == 0 {
+		ck := parent + "\x00" + v
+		if m.orphanCount >= orphanLimit {
+			if !m.warned["orphans"] {
+				m.warned["orphans"] = true
+				m.log.Warn("too many rows left parents whose scope is unknown; the oldest are forgotten, and devices may keep them until their next first sync", "limit", orphanLimit)
+			}
+			clear(m.orphans)
+			m.orphanCount = 0
+		}
+		m.orphans[ck] = append(m.orphans[ck], orphan{table: table, key: key})
+		m.orphanCount++
+	}
+	return nil
+}
+
+// adoptOrphans deletes, under the scope a parent had, the children that
+// left it while that scope was unknown.
+func (m *Mapper) adoptOrphans(parent, key string, scopes []string) {
+	ck := parent + "\x00" + key
+	for _, o := range m.orphans[ck] {
+		m.pending = append(m.pending, journal.Entry{Table: o.table, Key: o.key, Op: journal.Delete, Scopes: scopes})
+	}
+	m.orphanCount -= len(m.orphans[ck])
+	delete(m.orphans, ck)
+}
+
+type orphan struct{ table, key string }
+
+// orphanLimit bounds the children remembered for parents not yet seen.
+const orphanLimit = 100000
 
 // revoke is access revocation for the scopeFk children of one parent row:
 // every child gets a delete under the scope the parent had (lost) and an

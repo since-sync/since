@@ -322,12 +322,14 @@ func (p *Puller) bootstrap(ctx context.Context, set scope.Set, epoch string, j u
 // passed: tables before idx, and table idx itself when the snapshot is
 // partway through it (its passed and unread rows are not told apart, so
 // an unread row may arrive twice, never zero times). A table outside the
-// plan is kept.
+// plan is kept, and so is every delete: a device can hold a row the
+// snapshot has not reached, one it pushed during its first sync, and a
+// delete of a row it does not hold is harmless.
 func passedEntries(entries []journal.Change, planIdx map[string]int, idx int, partial bool, n int) []journal.Change {
 	var out []journal.Change
 	for _, e := range entries {
 		i, ok := planIdx[e.Table]
-		if !ok || idx >= n || i < idx || (partial && i == idx) {
+		if !ok || idx >= n || i < idx || (partial && i == idx) || e.Op == journal.Delete {
 			out = append(out, e)
 		}
 	}
