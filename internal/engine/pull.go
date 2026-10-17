@@ -176,8 +176,20 @@ func (p *Puller) bootstrap(ctx context.Context, set scope.Set, epoch string, pin
 		if err != nil {
 			return nil, err
 		}
+		// The snapshot is the data as of the pinned position. A row that
+		// changed after it is left to the cursor pages that follow, which
+		// deliver it exactly as every later pull does: in the same
+		// parent-first order, with its parent if that is new too. So a
+		// parent and its children created during a first sync never
+		// arrive child first.
+		later, err := p.changedAfter(ctx, plan.table, rows, pin)
+		if err != nil {
+			return nil, err
+		}
 		for _, r := range rows {
-			res.Changes = append(res.Changes, p.change(r))
+			if !later[r.Key] {
+				res.Changes = append(res.Changes, p.change(r))
+			}
 		}
 		if more {
 			res.Cursor = encodeBootstrap(epoch, pin, idx, last)
@@ -304,6 +316,17 @@ func (p *Puller) visible(ctx context.Context, set scope.Set, fetched map[string]
 		}
 	}
 	return out, nil
+}
+
+func (p *Puller) changedAfter(ctx context.Context, table string, rows []connector.Row, pin uint64) (map[string]bool, error) {
+	if p.journal == nil || len(rows) == 0 {
+		return nil, nil
+	}
+	keys := make([]string, len(rows))
+	for i, r := range rows {
+		keys[i] = r.Key
+	}
+	return p.journal.ChangedAfter(ctx, table, keys, pin)
 }
 
 func (p *Puller) change(r connector.Row) Change {

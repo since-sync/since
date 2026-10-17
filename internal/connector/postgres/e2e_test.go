@@ -1429,3 +1429,55 @@ func TestE2ERevocationOfManyChildrenKeepsParentOrder(t *testing.T) {
 		t.Errorf("losing site: parent delete at %d, last child delete at %d, %d children of %d", p, last, k, n)
 	}
 }
+
+// TestE2EFirstSyncKeepsParentFirstForRowsCreatedDuringIt: a work order and
+// its checklist created while a device is part way through its first sync,
+// after the parent table has been read. The snapshot stands as of the
+// first sync's starting point, so both arrive through the cursor pages,
+// parent first, as they would on any later pull.
+func TestE2EFirstSyncKeepsParentFirstForRowsCreatedDuringIt(t *testing.T) {
+	e := newE2E(t)
+	db := e.reader.db
+	t.Cleanup(func() {
+		db.Exec(`DELETE FROM training_records WHERE id = u(501)`)
+		db.Exec(`DELETE FROM employees WHERE id = u(500)`)
+	})
+	tok := e.token("tenant_id:42", "site_id:7")
+	var seen []string
+	cursor := ""
+	inserted := false
+	for i := 0; i < 200; i++ {
+		_, page := e.do("GET", "/sync/pull?limit=1&cursor="+cursor, tok, nil)
+		for _, c := range page["changes"].([]any) {
+			ch := c.(map[string]any)
+			seen = append(seen, ch["op"].(string)+":"+ch["table"].(string)+":"+ch["key"].(map[string]any)["id"].(string))
+			// Once the device has moved past the parent table, the office
+			// creates a parent and its child.
+			if !inserted && ch["table"] != "employees" {
+				inserted = true
+				h, _ := e.store.Head(context.Background())
+				db.Exec(`INSERT INTO employees (id, tenant_id, site_id, first_name) VALUES (u(500), 42, 7, 'Mid-sync')`)
+				db.Exec(`INSERT INTO training_records (id, employee_id, course) VALUES (u(501), u(500), 'Created during sync')`)
+				e.waitHead(h, 2)
+			}
+		}
+		cursor = page["cursor"].(string)
+		if page["more"] != true && page["bootstrap"] != true && inserted {
+			break
+		}
+	}
+	parent, child := -1, -1
+	for i, s := range seen {
+		switch s {
+		case "upsert:employees:" + uid(500):
+			parent = i
+		case "upsert:training_records:" + uid(501):
+			if child < 0 {
+				child = i
+			}
+		}
+	}
+	if !inserted || parent < 0 || child < 0 || child < parent {
+		t.Errorf("parent at %d, child at %d (inserted %v): %v", parent, child, inserted, seen)
+	}
+}

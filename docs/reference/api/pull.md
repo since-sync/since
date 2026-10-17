@@ -92,11 +92,13 @@ Most HTTP clients already send `Accept-Encoding: gzip` and decode it transparent
 A pull with no cursor:
 
 1. The server notes the journal head, **P**, before reading a single row.
-2. It snapshots every table the token can see, in name order, by primary key, `limit` rows at a time. Each page returns a bootstrap cursor; the client stores it like any other, so an interrupted bootstrap resumes at the same table and key rather than starting over.
+2. It snapshots every table the token can see, parents before children (see [Apply order](#apply-order)), by primary key, `limit` rows at a time. A row that changed after P is left out of the snapshot. Each page returns a bootstrap cursor; the client stores it like any other, so an interrupted bootstrap resumes at the same table and key rather than starting over.
 3. The final page has `more: false` and a steady cursor `c:<e>:P`.
-4. The client's next pull is incremental from P and delivers whatever changed during the snapshot. Some rows arrive twice; applying the same row twice is harmless. Deletes during the snapshot arrive as `delete` entries.
+4. The client's next pull is incremental from P and delivers everything that changed since, exactly as any later pull does.
 
-The bootstrap reads only the source database, never the journal, so rows that never changed need no journal entry. Retention must exceed the bootstrap's duration.
+So a first sync is the data as of P, then the same cursor pages every sync uses. A work order and its checklist created while a device is part way through its first sync arrive together through those pages, parent first, even though the snapshot had already passed the work-order table.
+
+The snapshot reads rows from the source database and asks the journal only which of them changed after P, so rows that never changed need no journal entry. Retention must exceed the bootstrap's duration.
 
 ## Incremental
 
@@ -106,7 +108,7 @@ The server reads journal entries after the cursor whose scopes the token covers,
 
 Every page can be applied in the order it arrives under foreign-key constraints:
 
-- The bootstrap reads parent tables before the tables that reference them (through `scopeFk` or a foreign key the database declares).
+- The bootstrap reads parent tables before the tables that reference them (through `scopeFk` or a foreign key the database declares), and rows that change during it arrive with the incremental pages below.
 - Within an incremental page, deletes come first, children before parents, then upserts, parents before children.
 - A cascade delete is journaled children first, so even a page boundary cannot deliver a parent's delete before its children's.
 

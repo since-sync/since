@@ -105,6 +105,11 @@ type Store interface {
 	// oldest first. Push uses it to tell a client what it missed.
 	Since(ctx context.Context, table, key string, after uint64) ([]Entry, error)
 
+	// ChangedAfter returns which of the given keys of table have an entry
+	// with Seq greater than after. A first sync uses it to leave rows that
+	// changed after its starting point to the cursor pages that follow.
+	ChangedAfter(ctx context.Context, table string, keys []string, after uint64) (map[string]bool, error)
+
 	// Latest returns the newest entry for a row, if any entry is held.
 	Latest(ctx context.Context, table, key string) (Entry, bool, error)
 
