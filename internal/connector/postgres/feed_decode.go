@@ -45,9 +45,9 @@ func decodeText(text []byte, col config.Column) any {
 		if f, err := strconv.ParseFloat(s, 64); err == nil {
 			return f
 		}
-		return json.Number(s)
+		return numberValue(s)
 	case col.Kind == config.KindNumber:
-		return json.Number(s)
+		return numberValue(s)
 	case col.Type == "date":
 		if d, err := time.Parse("2006-01-02", s); err == nil {
 			return version.Date(d)

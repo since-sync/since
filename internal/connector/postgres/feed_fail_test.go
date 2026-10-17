@@ -222,13 +222,13 @@ func TestFeedDownAlertFiresWhenEveryReconnectFailsAgain(t *testing.T) {
 	f := newFeedRun(t)
 	store := openStore(t)
 	su := superDB(t, f.dbc)
-	obs, done, cancel := f.startFeed(store, f.dbc, 2*time.Second)
 	defer f.exec(`DELETE FROM employees WHERE id = u(954)`)
 	defer f.exec(`DELETE FROM training_records WHERE id = u(955)`)
 	defer su.Exec(`GRANT SELECT ON employees TO since_rw`)
-
+	// The parent exists before the feed starts, so the stream never
+	// carried it and the child's stamp must look it up.
 	f.exec(`INSERT INTO employees (id, tenant_id, site_id, first_name) VALUES (u(954), 42, 7, 'Grant')`)
-	f.waitHead(store, 1)
+	obs, done, cancel := f.startFeed(store, f.dbc, 2*time.Second)
 	if _, err := su.Exec(`REVOKE SELECT ON employees FROM since_rw`); err != nil {
 		t.Fatal(err)
 	}

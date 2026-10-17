@@ -89,6 +89,41 @@ type Config struct {
 	Feed Feed `json:"feed"`
 	// Alerts sends operators email about what devices cannot see. Optional.
 	Alerts Alerts `json:"alerts"`
+	// Connections bounds the connections Since opens to the source
+	// database.
+	Connections Connections `json:"connections"`
+}
+
+// Connections bounds Since's connections to the source database. Each pool
+// is a cap: a request that finds every connection busy waits for one, so
+// a reconnect storm after an outage cannot exhaust max_connections.
+type Connections struct {
+	// Read caps the connections pulls, checks and lookups share. Default 10.
+	Read int `json:"read,omitempty"`
+	// Write caps the connections pushes write through. Default 10.
+	Write int `json:"write,omitempty"`
+}
+
+// Default connection caps.
+const (
+	DefaultReadConnections  = 10
+	DefaultWriteConnections = 10
+)
+
+// ReadOr returns the read cap, or the default.
+func (c Connections) ReadOr() int {
+	if c.Read > 0 {
+		return c.Read
+	}
+	return DefaultReadConnections
+}
+
+// WriteOr returns the write cap, or the default.
+func (c Connections) WriteOr() int {
+	if c.Write > 0 {
+		return c.Write
+	}
+	return DefaultWriteConnections
 }
 
 // Auth describes how client JWTs are verified and where scopes are read from.
@@ -157,6 +192,10 @@ type Table struct {
 	// Writable is false for tables that never accept client writes. Omitted
 	// means true; use IsWritable.
 	Writable *bool `json:"writable,omitempty"`
+	// Shared marks a read-only reference table every token receives in
+	// full: statuses, units, part catalogs. It declares no scope and
+	// requires writable: false.
+	Shared bool `json:"shared,omitempty"`
 
 	// inheritedExclude holds default exclusions the table did not state
 	// itself. They are dropped for columns the table lacks (see
@@ -421,7 +460,7 @@ func (c *Config) applyDefaults() {
 	}
 	d := c.Defaults
 	for name, t := range c.Tables {
-		if len(t.Scopes) == 0 && len(t.ScopeFk) == 0 && len(d.Scopes) > 0 {
+		if !t.Shared && len(t.Scopes) == 0 && len(t.ScopeFk) == 0 && len(d.Scopes) > 0 {
 			t.Scopes = make(map[string]bool, len(d.Scopes))
 			for col, on := range d.Scopes {
 				t.Scopes[col] = on

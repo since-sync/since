@@ -80,12 +80,13 @@ type ctxClaims struct{}
 
 func (s *Server) auth(next func(http.ResponseWriter, *http.Request, *auth.Claims)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		h := r.Header.Get("Authorization")
-		if !strings.HasPrefix(h, "Bearer ") {
+		// The scheme is case-insensitive (RFC 7235).
+		scheme, token, _ := strings.Cut(strings.TrimSpace(r.Header.Get("Authorization")), " ")
+		if !strings.EqualFold(scheme, "Bearer") || strings.TrimSpace(token) == "" {
 			fail(w, http.StatusUnauthorized, "unauthorized", "a bearer token is required")
 			return
 		}
-		claims, err := s.verifier.Verify(strings.TrimSpace(h[len("Bearer "):]))
+		claims, err := s.verifier.Verify(strings.TrimSpace(token))
 		if err != nil {
 			reason, ok := tokenReason(err)
 			if !ok {
@@ -194,14 +195,22 @@ func (s *Server) push(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 		fail(w, http.StatusBadRequest, "bad-request", "changes is required")
 		return
 	}
-	// A client whose cursor fell off retention, or whose cursor belongs to
-	// another epoch, must bootstrap before pushing: it cannot know what it
-	// missed.
+	if max := s.pusher.MaxChanges; max > 0 && len(req.Changes) > max {
+		// Refused whole, before anything is decided: a device splits its
+		// outbox and sends the rest in the next request, and no change is
+		// ever answered rejected for being late in a long list.
+		fail(w, http.StatusRequestEntityTooLarge, "too-many", fmt.Sprintf("%d changes; a push carries at most %d, send the rest in another request", len(req.Changes), max))
+		return
+	}
+	// The cursor only tells the device which rows it missed. Decisions
+	// rest on each change's base, so a cursor from before retention or
+	// from another epoch does not stop a push: the device's edits land
+	// now, with no missed list, and its next pull answers 409 and
+	// bootstraps.
 	seq, err := s.puller.CheckCursor(r.Context(), req.Cursor)
 	switch {
 	case errors.Is(err, journal.ErrCursorTooOld):
-		fail(w, http.StatusConflict, "cursor-too-old", "cursor predates the journal's retention window or epoch; bootstrap before pushing")
-		return
+		seq = engine.NoCursor
 	case err != nil:
 		s.engineError(w, err)
 		return
@@ -247,10 +256,16 @@ func (s *Server) engineError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, journal.ErrCursorTooOld):
 		fail(w, http.StatusConflict, "cursor-too-old", "cursor predates the journal's retention window; pull with no cursor to bootstrap")
+	case errors.Is(err, engine.ErrScopeChanged):
+		fail(w, http.StatusConflict, "cursor-too-old", err.Error())
 	case errors.Is(err, engine.ErrBadCursor):
 		fail(w, http.StatusBadRequest, "bad-cursor", "cursor is not one this server issued")
 	default:
-		s.log.Error("request failed", "err", err)
+		if s.Observe != nil {
+			s.Observe.Critical(observe.SourceUnavailable, "requests fail: the source database refused or did not answer", "err", err.Error())
+		} else {
+			s.log.Error("request failed", "err", err)
+		}
 		fail(w, http.StatusServiceUnavailable, "unavailable", "the source database is unavailable; retry")
 	}
 }

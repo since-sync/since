@@ -56,7 +56,7 @@ ALTER TABLE tasks REPLICA IDENTITY FULL;
 | `team_id` | The scope column. A token for team `red` sees only `red` rows. |
 | `REPLICATION`, `SELECT` | Since reads the change feed and fetches rows. On RDS and Aurora use `GRANT rds_replication TO since` instead of the attribute. |
 | `INSERT, UPDATE` | Only for tables devices write to. Since never deletes. |
-| `since_pub` | The publication the change feed reads. |
+| `since_pub` | The publication the change feed reads. On a Postgres something else already uses (another Since, a Supabase project with its own publications), pick your own names and set `feed.publication` and `feed.slot` in the config to match. |
 | `REPLICA IDENTITY FULL` | Lets Since know which team a deleted row belonged to. |
 
 ## 3. Configure

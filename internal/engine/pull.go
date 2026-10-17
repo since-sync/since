@@ -2,13 +2,16 @@ package engine
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math/big"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/since-sync/since/internal/config"
 	"github.com/since-sync/since/internal/connector"
@@ -77,6 +80,9 @@ func (p *Puller) Check(ctx context.Context, set scope.Set, cursor string) (bool,
 	if err := p.checkEpoch(ctx, cursor); err != nil {
 		return false, "", err
 	}
+	if err := checkScope(cursor, set); err != nil {
+		return false, "", err
+	}
 	if strings.HasPrefix(cursor, cursorBootstrap) {
 		return true, cursor, nil
 	}
@@ -87,6 +93,9 @@ func (p *Puller) Check(ctx context.Context, set scope.Set, cursor string) (bool,
 	head, err := p.journal.Head(ctx)
 	if err != nil {
 		return false, "", err
+	}
+	if seq > head {
+		return false, "", journal.ErrCursorTooOld
 	}
 	if head <= seq {
 		return false, encodeSteady(epoch, head), nil
@@ -117,9 +126,12 @@ func (p *Puller) Pull(ctx context.Context, set scope.Set, cursor string, limit i
 		if err != nil {
 			return nil, err
 		}
-		return p.bootstrap(ctx, set, epoch, head, 0, "", limit)
+		return p.bootstrap(ctx, set, cursorEpoch(epoch, set), head, 0, "", limit)
 	case strings.HasPrefix(cursor, cursorBootstrap):
 		if err := p.checkEpoch(ctx, cursor); err != nil {
+			return nil, err
+		}
+		if err := checkScope(cursor, set); err != nil {
 			return nil, err
 		}
 		epoch, pin, idx, lastKey, err := parseBootstrap(cursor)
@@ -131,8 +143,14 @@ func (p *Puller) Pull(ctx context.Context, set scope.Set, cursor string, limit i
 		if err := p.checkEpoch(ctx, cursor); err != nil {
 			return nil, err
 		}
+		if err := checkScope(cursor, set); err != nil {
+			return nil, err
+		}
 		epoch, seq, err := parseSteady(cursor)
 		if err != nil {
+			return nil, err
+		}
+		if err := p.notAhead(ctx, seq); err != nil {
 			return nil, err
 		}
 		return p.incremental(ctx, set, epoch, seq, limit)
@@ -176,21 +194,18 @@ func (p *Puller) bootstrap(ctx context.Context, set scope.Set, epoch string, pin
 		if err != nil {
 			return nil, err
 		}
-		// The snapshot is the data as of the pinned position. A row that
-		// changed after it is left to the cursor pages that follow, which
-		// deliver it exactly as every later pull does: in the same
-		// parent-first order, with its parent if that is new too. So a
-		// parent and its children created during a first sync never
-		// arrive child first.
-		later, err := p.changedAfter(ctx, plan.table, rows, pin)
+		// Rows are read live, page by page, so a child can be newer than
+		// the pass over its parent's table: a work order and its checklist
+		// created while the device is part way through. Each page carries
+		// the parents its rows reference, ahead of them, so it applies
+		// under foreign keys however the two were timed. A parent the
+		// device already holds arrives again unchanged; applying it is a
+		// no-op.
+		page, err := p.withParents(ctx, set, plan.table, rows)
 		if err != nil {
 			return nil, err
 		}
-		for _, r := range rows {
-			if !later[r.Key] {
-				res.Changes = append(res.Changes, p.change(r))
-			}
-		}
+		res.Changes = append(res.Changes, page...)
 		if more {
 			res.Cursor = encodeBootstrap(epoch, pin, idx, last)
 			res.More = true
@@ -318,15 +333,145 @@ func (p *Puller) visible(ctx context.Context, set scope.Set, fetched map[string]
 	return out, nil
 }
 
-func (p *Puller) changedAfter(ctx context.Context, table string, rows []connector.Row, pin uint64) (map[string]bool, error) {
-	if p.journal == nil || len(rows) == 0 {
-		return nil, nil
+// maxParentDepth bounds how far withParents follows parents of parents.
+const maxParentDepth = 16
+
+// withParents returns a snapshot page with the rows it references through
+// scopeFk or a declared single-column foreign key, and their parents in
+// turn, placed ahead of it, deepest first. Only parents the token can see
+// are added. A row whose parent no longer exists is left out: it was
+// deleted with its parent, or is about to be, and a device enforcing
+// foreign keys could not apply it.
+func (p *Puller) withParents(ctx context.Context, set scope.Set, table string, rows []connector.Row) ([]Change, error) {
+	have := map[string]bool{}
+	for _, r := range rows {
+		have[table+"\x00"+r.Key] = true
 	}
-	keys := make([]string, len(rows))
-	for i, r := range rows {
-		keys[i] = r.Key
+	var levels [][]connector.Row
+	level := rows
+	var dropped map[string]bool
+	for depth := 0; depth < maxParentDepth && len(level) > 0; depth++ {
+		want := map[string][]string{}
+		refs := map[string][]string{} // child id -> parent ids
+		for _, r := range level {
+			for _, ref := range p.parentRefs(r) {
+				id := ref.table + "\x00" + ref.key
+				refs[r.Table+"\x00"+r.Key] = append(refs[r.Table+"\x00"+r.Key], id)
+				if !have[id] {
+					have[id] = true
+					want[ref.table] = append(want[ref.table], ref.key)
+				}
+			}
+		}
+		if len(want) == 0 {
+			break
+		}
+		fetched := map[string]map[string]connector.Row{}
+		found := map[string]bool{}
+		for _, pt := range tableNames(want) {
+			got, err := p.reader.Fetch(ctx, pt, want[pt])
+			if err != nil {
+				return nil, err
+			}
+			m := make(map[string]connector.Row, len(got))
+			for _, r := range got {
+				m[r.Key] = r
+				found[pt+"\x00"+r.Key] = true
+			}
+			fetched[pt] = m
+		}
+		if depth == 0 {
+			// A row of the page whose parent is gone is not delivered.
+			for child, ids := range refs {
+				for _, id := range ids {
+					if !found[id] && !p.inPage(id, table, rows) {
+						if dropped == nil {
+							dropped = map[string]bool{}
+						}
+						dropped[child] = true
+					}
+				}
+			}
+		}
+		vis, err := p.visible(ctx, set, fetched)
+		if err != nil {
+			return nil, err
+		}
+		var next []connector.Row
+		for _, pt := range tableNames(want) {
+			for _, k := range want[pt] {
+				if r, ok := fetched[pt][k]; ok && vis[pt+"\x00"+k] {
+					next = append(next, r)
+				}
+			}
+		}
+		levels = append(levels, next)
+		level = next
 	}
-	return p.journal.ChangedAfter(ctx, table, keys, pin)
+	var out []Change
+	for i := len(levels) - 1; i >= 0; i-- {
+		lv := append([]connector.Row(nil), levels[i]...)
+		sort.SliceStable(lv, func(a, b int) bool { return p.rank[lv[a].Table] < p.rank[lv[b].Table] })
+		for _, r := range lv {
+			out = append(out, p.change(r))
+		}
+	}
+	for _, r := range rows {
+		if !dropped[r.Table+"\x00"+r.Key] {
+			out = append(out, p.change(r))
+		}
+	}
+	return out, nil
+}
+
+// inPage reports whether id names a row of the page itself (a tree whose
+// parent sorts in the same page).
+func (p *Puller) inPage(id, table string, rows []connector.Row) bool {
+	for _, r := range rows {
+		if table+"\x00"+r.Key == id {
+			return true
+		}
+	}
+	return false
+}
+
+type parentRef struct{ table, key string }
+
+// parentRefs lists the configured parent rows a row references: its
+// scopeFk parent and every declared single-column foreign key to a
+// configured table's primary key. A NULL reference has no parent.
+func (p *Puller) parentRefs(r connector.Row) []parentRef {
+	var out []parentRef
+	seen := map[string]bool{}
+	add := func(col, parent string) {
+		pinfo, ok := p.tables[parent]
+		if _, configured := p.cfg.Tables[parent]; !ok || !configured || len(pinfo.PrimaryKey) != 1 {
+			return
+		}
+		v, ok := scope.Value(map[string]any(r.Values), col)
+		if !ok || v == "" {
+			return
+		}
+		if c, ok := pinfo.Columns[pinfo.PrimaryKey[0]]; ok && c.Kind == config.KindUUID {
+			if canon, err := canonicalID("uuid", v); err == nil {
+				v = canon
+			}
+		}
+		if id := parent + "\x00" + v; !seen[id] {
+			seen[id] = true
+			out = append(out, parentRef{table: parent, key: v})
+		}
+	}
+	if fkCol, parent, isFk := p.cfg.Tables[r.Table].Fk(); isFk {
+		add(fkCol, parent)
+	}
+	for _, fk := range p.tables[r.Table].ForeignKeys {
+		pinfo := p.tables[fk.TargetTable]
+		if len(fk.Columns) == 1 && len(pinfo.PrimaryKey) == 1 && fk.TargetColumns[0] == pinfo.PrimaryKey[0] {
+			add(fk.Columns[0], fk.TargetTable)
+		}
+	}
+	return out
 }
 
 func (p *Puller) change(r connector.Row) Change {
@@ -410,11 +555,66 @@ func (p *Puller) checkEpoch(ctx context.Context, cursor string) error {
 	if err != nil {
 		return err
 	}
+	got, _, _ = strings.Cut(got, ".")
 	want, err := p.journal.Epoch(ctx)
 	if err != nil {
 		return err
 	}
 	if got != want {
+		return journal.ErrCursorTooOld
+	}
+	return nil
+}
+
+// ErrScopeChanged is a cursor issued for another scope than the token now
+// carries: a user moved to another site with a new token, and the device
+// kept its cursor. Pulling on would deliver only the new scope's changes
+// from here on and never its existing rows, so the device bootstraps.
+var ErrScopeChanged = errors.New("the token's scope differs from the one this cursor was issued for; pull with no cursor to bootstrap")
+
+// scopeTag fingerprints a token's scope. Cursors carry it after the epoch
+// ("<epoch>.<tag>"), so a cursor follows the scope it was issued for.
+func scopeTag(set scope.Set) string {
+	dims := make([]string, 0, len(set))
+	for d := range set {
+		dims = append(dims, d)
+	}
+	sort.Strings(dims)
+	h := sha256.New()
+	for _, d := range dims {
+		h.Write([]byte(d + "\x00" + set[d] + "\x00"))
+	}
+	return hex.EncodeToString(h.Sum(nil))[:8]
+}
+
+// checkScope refuses a cursor issued for another scope. A cursor without a
+// tag predates tags and is accepted.
+func checkScope(cursor string, set scope.Set) error {
+	e, err := epochOf(cursor)
+	if err != nil {
+		return err
+	}
+	if _, tag, ok := strings.Cut(e, "."); ok && tag != scopeTag(set) {
+		return ErrScopeChanged
+	}
+	return nil
+}
+
+// cursorEpoch is the epoch segment of new cursors for this scope.
+func cursorEpoch(epoch string, set scope.Set) string {
+	return epoch + "." + scopeTag(set)
+}
+
+// notAhead refuses a cursor past the journal's head. The server never
+// issued it for this journal (a journal restored from an older copy keeps
+// its epoch), and honoring it would skip every change up to it, so the
+// device bootstraps.
+func (p *Puller) notAhead(ctx context.Context, seq uint64) error {
+	head, err := p.journal.Head(ctx)
+	if err != nil {
+		return err
+	}
+	if seq > head {
 		return journal.ErrCursorTooOld
 	}
 	return nil
@@ -457,6 +657,7 @@ func (p *Puller) CheckCursor(ctx context.Context, cursor string) (uint64, error)
 // failed query.
 func (p *Puller) CheckScope(set scope.Set) (scope.Set, error) {
 	kinds := map[string]map[config.Kind]bool{}
+	integer := map[string]int{} // smallest width, in bits, of the dimension's integer columns
 	for name, t := range p.cfg.Tables {
 		for _, col := range t.ScopeColumns() {
 			if kinds[col] == nil {
@@ -464,6 +665,9 @@ func (p *Puller) CheckScope(set scope.Set) (scope.Set, error) {
 			}
 			if c, ok := p.tables[name].Columns[col]; ok {
 				kinds[col][c.Kind] = true
+				if bits := integerBits(c.Type); bits > 0 && (integer[col] == 0 || bits < integer[col]) {
+					integer[col] = bits
+				}
 			}
 		}
 	}
@@ -484,19 +688,61 @@ func (p *Puller) CheckScope(set scope.Set) (scope.Set, error) {
 			return nil, fmt.Errorf("token scope dimension %q is not a scope column of any table; this server's dimensions are %s", dim, strings.Join(names, ", "))
 		}
 		v := set[dim]
+		if strings.ContainsRune(v, 0) || !utf8.ValidString(v) {
+			return nil, fmt.Errorf("token scope %s holds a NUL or invalid UTF-8", dim)
+		}
+		hint := ""
+		if strings.ContainsAny(strings.TrimSpace(v), " ,") {
+			hint = "; it looks like a list, and a token carries one value per dimension"
+		}
 		if ks[config.KindUUID] {
 			canon, err := canonicalID("uuid", v)
 			if err != nil {
-				return nil, fmt.Errorf("token scope %s:%q is not a uuid, the type of %s", dim, v, dim)
+				return nil, fmt.Errorf("token scope %s:%q is not a uuid, the type of %s%s", dim, v, dim, hint)
 			}
 			v = canon
 		}
 		if ks[config.KindNumber] {
-			if _, ok := new(big.Rat).SetString(v); !ok {
-				return nil, fmt.Errorf("token scope %s:%q is not a number, the type of %s", dim, v, dim)
+			if bits := integer[dim]; bits > 0 {
+				n, ok := new(big.Int).SetString(v, 10)
+				if !ok {
+					return nil, fmt.Errorf("token scope %s:%q is not an integer, the type of %s%s", dim, v, dim, hint)
+				}
+				if n.BitLen() >= bits {
+					return nil, fmt.Errorf("token scope %s:%q is out of range for %s, a %d-bit integer", dim, v, dim, bits)
+				}
+				// As the database writes it, so site_id:007 matches the
+				// journal's site_id:7.
+				v = n.String()
+			} else if _, ok := new(big.Rat).SetString(v); !ok {
+				return nil, fmt.Errorf("token scope %s:%q is not a number, the type of %s%s", dim, v, dim, hint)
 			}
 		}
 		out[dim] = v
 	}
 	return out, nil
+}
+
+// integerBits is the width of a whole-number column type, or 0 for any
+// other type: a value such as "2.5", or one past the width, can never
+// match it.
+func integerBits(t string) int {
+	switch strings.ToLower(t) {
+	case "smallint", "int2", "smallserial":
+		return 16
+	case "integer", "int", "int4", "serial":
+		return 32
+	case "bigint", "int8", "bigserial":
+		return 64
+	}
+	return 0
+}
+
+func tableNames(m map[string][]string) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }

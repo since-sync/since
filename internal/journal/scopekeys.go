@@ -19,6 +19,10 @@ func ScopeKeysFor(cfg *config.Config, set scope.Set) []string {
 		if _, parent, ok := t.Fk(); ok {
 			t = cfg.Tables[parent]
 		}
+		if t.Shared {
+			seen[scope.SharedStamp] = true
+			continue
+		}
 		cols, vals, ok := scope.Filter(t, set)
 		if !ok {
 			continue

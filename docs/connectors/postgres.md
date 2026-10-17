@@ -4,11 +4,17 @@ Logical replication with the `pgoutput` plugin. The slot's position (an LSN) is 
 
 ## What the database needs
 
-`wal_level = logical`; a role with `REPLICATION`, `USAGE` on the schema and `SELECT` on the synced tables; a publication that includes every synced table and publishes inserts, updates, deletes and truncates (`CREATE PUBLICATION since_pub FOR ALL TABLES` is the simplest); and `REPLICA IDENTITY FULL` on every synced table. `since check-config` reports each missing piece with the statement that fixes it.
+`wal_level = logical`; a role with `REPLICATION`, `USAGE` on the schema and `SELECT` on every synced column (a column-level grant that leaves out only `exclude`d columns is enough); a publication that includes every synced table and publishes inserts, updates, deletes and truncates (`CREATE PUBLICATION since_pub FOR ALL TABLES` is the simplest); and `REPLICA IDENTITY FULL` on every synced table. `since check-config` reports each missing piece with the statement that fixes it.
 
-**Row-level security.** Since reads and writes as its own role, so policies apply to it. A policy that hides rows from Since's role hides them from every device; one that refuses a written row comes back to the device as `rejected`, reason `scope`. Give Since's role the policies its devices should see through, or `BYPASSRLS` if scope columns are the only access rule.
+For writable tables it also checks what every create needs: `INSERT` on the primary key, the scope columns, the `scopeFk` column and every `NOT NULL` column without a default; `USAGE` on the sequence behind a `serial` column; and a database and role that are not read-only (`default_transaction_read_only`, or a standby). Without these, every device create would be refused at runtime.
+
+**Row-level security.** Since reads and writes as its own role, so policies apply to it. A policy that hides rows from Since's role hides them from every device; one that refuses a written row, or an UPDATE policy that hides a row Since can still read, comes back to the device as `rejected`, reason `scope`, never `gone`. Give Since's role the policies its devices should see through, or `BYPASSRLS` if scope columns are the only access rule. `check-config` refuses a table with row-level security on and no policy letting Since's role read it.
 
 **Timeouts.** `statement_timeout`, `lock_timeout` and `idle_in_transaction_session_timeout` on Since's role are fine. A push that hits one fails as a whole with `503` and is retried by the device; a bootstrap page that hits one is retried from its cursor. Keep `statement_timeout` above the slowest bootstrap page (a few seconds for 2,000 rows on an indexed scope).
+
+**Errors from triggers.** An error a trigger or function raises is about the change, whatever SQLSTATE it chose: the change comes back `rejected`, reason `constraint`, with the message, and the rest of the push applies. Only the codes that are transient wherever they arise (`40001`, `40P01`, `55P03`, `57014`, connection, shutdown, resource and internal errors) fail the push as a whole. Logs carry the SQLSTATE, the constraint and the function, never the message, which may quote the row.
+
+**Types.** Arrays travel as the database's array literal text (`{a,"b c"}`). `numeric` `NaN` and the infinities, and `money`, travel as strings. A `timestamp with time zone` carries the offset the database renders; a `timestamp` without one is read as UTC and marked `Z`.
 
 **Generated columns** are never synced: Postgres leaves them out of the WAL before version 18. Devices that need the value compute it, or read a plain column your database keeps up to date.
 
@@ -35,7 +41,7 @@ On start, six situations are handled:
 
 ## What becomes a journal entry
 
-Inserts and updates on a configured table in the configured schema; deletes, stamped from the old row. A row whose scope column is NULL, or whose jsonb path has no key, produces no entry. An update that changes a row's scope writes a delete under the old scope and an update under the new one. A `scopeFk` child is stamped through its parent, read from the database and cached briefly; a change to the parent invalidates the cache.
+Inserts and updates on a configured table in the configured schema; deletes, stamped from the old row. A row whose scope column is NULL, or whose jsonb path has no key, produces no entry. An update that changes a row's scope writes a delete under the old scope and an update under the new one. A `scopeFk` child is stamped through its parent: the parent's scope as the stream last carried it, so a parent and child written in one transaction are stamped together, or, for a parent the stream has not carried since the server started, read from the database and cached briefly. A parent that is not found is looked up once more after a short pause, for a transaction Postgres has decoded but not yet made visible.
 
 Access revocation: when a parent's scope changes, the feed reads the parent's `scopeFk` children (`SELECT ... WHERE <fk> = <parent key>`, a thousand rows at a time in key order, so a parent with tens of thousands of children never sits in memory whole) and writes, in the same journal transaction as the parent, a delete under the old scope and an upsert under the new one for each. When a parent is deleted, any children still in the database are deleted under its scope. Children deleted by `ON DELETE CASCADE` arrive after their parent's delete, when the parent can no longer be read; the feed remembers the scope of every parent deleted in the transaction and stamps those deletes with it. If the children query fails, the transaction is not journaled and is retried, like a failed parent lookup.
 

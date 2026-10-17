@@ -30,13 +30,15 @@ The first change edits a row the device pulled. The second is a row the device c
 
 | Field | Type | Required | Meaning |
 | --- | --- | --- | --- |
-| `cursor` | string | yes | The device's current pull cursor, or `""` before its first pull. Lets the server report what the device has not yet received. |
-| `changes` | array | yes | At most 500 per request, in any order: the server writes parents before children (see [Transactions and ordering](#transactions-and-ordering)). A device with more sends several requests in order and does not send request N+1 until it has processed the results of N. Push is capped below pull because a pushed row is a transaction and a pulled row is a read. |
+| `cursor` | string | yes | The device's current pull cursor, or `""` before its first pull. Lets the server report what the device has not yet received. A cursor too old for that (past retention, another epoch) does not stop the push: the changes are decided as usual, without `missed`, and the device's next pull answers `409` and bootstraps. |
+| `changes` | array | yes | At most 500 per request; more is refused whole with `413 too-many` before anything is decided. In any order: the server writes parents before children (see [Transactions and ordering](#transactions-and-ordering)). A device with more sends several requests in order and does not send request N+1 until it has processed the results of N. Push is capped below pull because a pushed row is a transaction and a pulled row is a read. |
 | `changes[].table` | string | yes | A configured table. |
 | `changes[].key` | object | yes | The primary key column and its UUID. A device mints the key of a row it creates. Any spelling is accepted (capitals, braces, no dashes); the server compares the canonical lowercase form. |
-| `changes[].values` | object | yes | The row's columns as the device has them: the edited columns, or the whole row. Columns that already hold the same value on the server are no-ops, so sending the whole row is fine. Scope columns may be sent but never changed. Values take the form pull sends: binary columns as standard base64, times as RFC 3339 text. |
+| `changes[].values` | object | yes | The row's columns as the device has them: the edited columns, or the whole row. A device that sends the whole row also sends `prev` for every column it sends (below); without it, every column that differs from the server counts as an edit. Scope columns may be sent but never changed. Values take the form pull sends: binary columns as standard base64, times as RFC 3339 text, a `date` as `YYYY-MM-DD` only (a full timestamp is refused rather than cut to its UTC day). A number may be sent as a JSON number or as a string of one; both compare alike. |
 | `changes[].base` | string | for every edit | The `version` the device last pulled for this row. Its presence is what makes the change an edit; its absence makes it a create. A device must store each row's version to edit it. |
-| `changes[].prev` | object | no | The values the device last pulled, per column. With it, a column the server has not changed since is recognized as the device's alone and written without contest. Without it, every column that differs counts as changed on both sides and goes to the table's conflict resolution. |
+| `changes[].prev` | object | with the whole row | The values the device last pulled, per column, exactly as pull delivered them. With it, a column the device did not touch is recognized and left alone, and a column the server has not changed since is the device's alone and written without contest. Without it, every column that differs counts as changed on both sides and goes to the table's conflict resolution. |
+
+**Exact values.** `prev` is compared exactly, and pull delivers `numeric`, `bigint` and numbers inside `json` columns with every digit. A client whose JSON parser turns numbers into IEEE doubles (JavaScript's `JSON.parse`, `response.json()`) rounds `9007199254740993` and `12345678901234.5678`, and sends the rounded value back: without `prev` that overwrites the exact value, and with `prev` it never matches, so the device's edit always collides. Parse pages with a parser that keeps big numbers exact (in JavaScript, `json-bigint` or `lossless-json`), or keep such columns as strings on the device.
 
 **Compression.** A device may compress the body with `Content-Encoding: zstd` or `gzip`; after days offline the upload is the larger direction. The 4 MB limit applies to the body after decompression. Any other encoding gets `415`.
 
@@ -57,7 +59,7 @@ For each change, in order:
 
 | Row on the server | Journal | `base` | Result |
 | --- | --- | --- | --- |
-| missing | | present | `gone`. The device pulled this row, so it existed; keys are never reused, so it was deleted. Nothing is written. Decided without the journal, so a lost journal or an expired retention window cannot bring the row back. |
+| missing | | present | `gone`. The device pulled this row, so it existed; keys are never reused, so it was deleted. Nothing is written. Decided without the journal, so a lost journal or an expired retention window cannot bring the row back. A row Since's role can still read but not lock for update (a row-level security policy for UPDATE hides it) is not gone: `rejected`, reason `scope`. |
 | missing | remembers the key as deleted | absent | `gone`. A create retried after the server deleted it. The journal remembers a deleted key for `journal.deletedKeyDays` (a year by default), long after the entries themselves are pruned. |
 | missing | no delete | absent | A new row. Scope columns must be present and match the token, and so must every parent it references (below). Inserted: `applied`. |
 | exists, outside the token's scope | | | `rejected`, reason `scope`. The device cannot tell this from a row it may not touch. |
@@ -68,9 +70,11 @@ For each change, in order:
 
 A changed scope column, or a changed `scopeFk` column, is `rejected` with reason `scope` in every row of that table. Moving a row between sites is a server-side operation.
 
-**Parents.** A row may only point at parents the token can see. For a `scopeFk` column and for every foreign key the database declares to another configured table with scope columns of its own, the parent must exist and be in the token's scope, whether the change creates the row or edits the column. Otherwise the result is `rejected`, reason `scope`, with a detail such as `downtime_id=...: no such downtime_events row in the token's scope`. A parent that does not exist and one in another tenant get the same answer, so a push cannot probe for rows outside the token.
+**Parents.** A row may only point at parents the token can see. For a `scopeFk` column and for every foreign key the database declares to another configured scoped table, the parent must exist and be in the token's scope (a parent scoped through `scopeFk` is checked through its own parent), whether the change creates the row or edits the column. Otherwise the result is `rejected`, reason `scope`, with a detail such as `downtime_id=...: no such downtime_events row in the token's scope`. A parent that does not exist and one in another tenant get the same answer, so a push cannot probe for rows outside the token.
 
 **Read-only columns.** A column Since's database role may not write, because a column-level grant leaves it out, is checked before anything is written. A create that sets such a column gets `rejected`, reason `read-only`, naming it; a create that sends it empty (`null`) leaves it to the database's default. An edit that changes such a column is `rejected` the same way. A change is all or nothing: its other columns are not written either.
+
+A read-only or scope column that differs only because the row moved since the device's `base` (the office approved it, a trigger stamped `updated_by`), and that the device sent without a `prev` saying it edited it, is the device's stale copy, not an edit. The server's value stands, the column is reported in `overridden` with rule `server (read-only)` or `server (scope)`, and the device's real edits are merged as usual.
 
 **Merge.** For each column the device would change:
 
@@ -143,10 +147,9 @@ A `conflict`:
 | --- | --- |
 | `scope` | The row, or a new row's scope columns, fall outside the token's scope; a parent the row references is missing or outside it; the change would alter a scope column; or a row-level security policy refused it. |
 | `read-only` | Table has `writable: false`, the server runs in `pull` mode, or the change writes a column Since's database role has no grant to insert or update (a column made read-only with a column-level grant; `detail` names only those columns). |
-| `constraint` | The database refused the write: a unique, foreign key, check or not-null constraint, a value of the wrong type, or a trigger or function that raised an error or skipped the row. `detail` carries the database's message (unique and foreign key values redacted). |
+| `constraint` | The database refused the write: a unique, foreign key, check or not-null constraint, a value of the wrong type, or a trigger or function that raised an error (with any SQLSTATE but the transient ones: serialization failure, deadlock, lock or statement timeout, lost connection, shutdown) or skipped the row. `detail` carries the database's message (unique and foreign key values redacted). Logs and operator reports get the SQLSTATE, the constraint and the function, never the message. |
 | `excluded` | `values` names an excluded column. |
 | `malformed` | Missing or ill-typed field, a key that is not a UUID, or an unknown column. |
-| `too-many` | Over 500 changes. The request is processed up to the limit; the rest carry this reason. |
 
 ## Conflict resolution
 
@@ -212,10 +215,9 @@ A device that needs several changes to land together models them as one row, or 
 | `400` | Body is not valid JSON, lacks `changes`, has a field push does not know (`detail` names it), or carries a `cursor` this server never issued. |
 | `401` | Token missing, expired, bad signature, more than one value per scope dimension, a scope dimension no table uses, or a scope value of the wrong type for its column. `detail` names which. |
 | `403` | Server runs in `pull` mode. |
-| `409` | `cursor` is older than the journal's retention window, or from another journal epoch. The device bootstraps before pushing; see [pull.md](pull.md). |
-| `413` | Body over 4 MB, after decompression. |
+| `413` | `too-large`: body over 4 MB, after decompression. `too-many`: more than 500 changes; nothing was decided, split the outbox and send again. |
 | `415` | `Content-Encoding` other than `zstd`, `gzip` or none. |
-| `503` | The source database is unreachable, or failed for a reason unrelated to the changes (a dropped connection, a deadlock, a commit whose outcome is unknown). No result is returned and none is final: send the same request again after `Retry-After`. Changes that did land come back `applied` with nothing written. |
+| `503` | The source database is unreachable, or failed for a reason unrelated to the changes (a dropped connection, a deadlock, a commit whose outcome is unknown, a revoked grant, a read-only database). Operators get a `source-unavailable` alert. No result is returned and none is final: send the same request again after `Retry-After`. Changes that did land come back `applied` with nothing written. |
 
 Rate limiting belongs to the load balancer or gateway in front of Since.
 

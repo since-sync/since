@@ -62,7 +62,7 @@ A whole configuration can be this small:
 ## Requirements
 
 - **PostgreSQL** with logical replication (`wal_level = logical`). Tested on 16 and 17. MongoDB, MySQL and SQL Server are planned.
-- **A UUID primary key on every table devices write.** Devices create rows offline and mint their keys. [Migrating an integer key](docs/troubleshooting.md#migrating-to-uuid-keys) keeps the integer for existing code. Tables devices only read (`writable: false`) keep any single-column key.
+- **A UUID primary key on every table devices write.** Devices create rows offline and mint their keys. [Migrating an integer key](docs/troubleshooting.md#migrating-to-uuid-keys) keeps the integer for existing code. Tables devices only read (`writable: false`) keep any single-column key, and a reference table every device receives in full (statuses, units) is marked `shared`.
 - **A JWT issuer** you already use, or a shared secret for internal services.
 - **Persistent local or block storage** for the journal.
 

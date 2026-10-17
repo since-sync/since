@@ -169,6 +169,27 @@
         }
       }
     },
+    "connections": {
+      "description": "Caps on the connections Since opens to the source database. A request that finds every connection busy waits for one.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "read": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500,
+          "default": 10,
+          "description": "Connections shared by pulls, checks and lookups."
+        },
+        "write": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500,
+          "default": 10,
+          "description": "Connections pushes write through."
+        }
+      }
+    },
     "alerts": {
       "description": "Operator notifications for what devices cannot see: push rejections, conflicts, overridden values, and events that affect every device.",
       "type": "object",
@@ -260,6 +281,10 @@
             "type": "string",
             "minLength": 1
           }
+        },
+        "shared": {
+          "type": "boolean",
+          "description": "A read-only reference table every token receives in full. Declares no scope and requires writable: false."
         },
         "writable": {
           "description": "Set false for reference tables that must never accept client writes.",

@@ -98,6 +98,8 @@ func whatItMeans(k Kind) string {
 		return "When the disk is full the journal cannot be written and the feed stops. Free space, or move the journal to a larger volume; the journal itself is bounded by retention, so check what else is on the disk."
 	case SlotAtRisk:
 		return "Postgres is keeping WAL for Since's replication slot beyond max_slot_wal_keep_size. If it invalidates the slot, the server recreates it and rotates the epoch, so every device downloads its scope again. Find out why the feed is behind (see feed-down) or raise the limit."
+	case SourceUnavailable:
+		return "Devices get 503 and retry, so nothing is lost, but nothing syncs until the cause above is fixed. A permission error (SQLSTATE 42501) means a grant was revoked: run since check-config. 25006 means the server is connected to a read-only database or replica."
 	case SchemaChanged:
 		return "Rows of this table may hash differently from what devices hold until the server restarts with the new catalog, so some pushes can come back as conflicts. Restart Since after a schema change, and run since check-config first."
 	}

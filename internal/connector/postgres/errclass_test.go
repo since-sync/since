@@ -52,4 +52,21 @@ func TestPgRefusal(t *testing.T) {
 	if !errors.As(err, &ce) || strings.Contains(ce.LogDetail, "SECRET") || !strings.Contains(ce.LogDetail, "ops.rule()") {
 		t.Errorf("trigger: log %q", ce.LogDetail)
 	}
+
+	// Raised inside a trigger: the change's, whatever the code, unless the
+	// code is transient wherever it arises.
+	in := "PL/pgSQL function ops.guard() line 4 at RAISE"
+	for code, want := range map[string]bool{"55000": true, "42703": true, "40001": false, "57014": false, "08006": false, "42501": true} {
+		got := errors.As(pgRefusal(code, "lockout TAG-SECRET", "", in), &ce)
+		if got != want {
+			t.Errorf("%s in a trigger: refusal %v, want %v", code, got, want)
+		}
+		if got && strings.Contains(ce.LogDetail, "SECRET") {
+			t.Errorf("%s: log %q", code, ce.LogDetail)
+		}
+	}
+	err = pgRefusal("23514", "check failed for SECRET", "qty_ok", "")
+	if !errors.As(err, &ce) || strings.Contains(ce.LogDetail, "SECRET") || !strings.Contains(ce.LogDetail, "qty_ok") {
+		t.Errorf("check: log %q", ce.LogDetail)
+	}
 }

@@ -14,51 +14,88 @@ import (
 // whole and the device retries it unchanged.
 //
 // Everything else is final for the change: constraint and data errors,
-// and anything a trigger or function raises (RAISE EXCEPTION defaults to
-// P0001), so one business rule refusing one row never blocks the rest of
-// a device's push.
+// and anything a trigger or function raises, whatever SQLSTATE it chose,
+// so one business rule refusing one row, or a bug in a trigger's rarely
+// taken branch, never blocks the rest of a device's push. Only the codes
+// that are transient wherever they arise (serialization failures,
+// deadlocks, lock and statement timeouts, lost connections, shutdowns,
+// resource and internal errors) fail the push from inside a function.
+//
+// Logs never see the database's message for a refusal: a trigger's text
+// is written by the rule's author and may quote the row, and built-in
+// data errors quote the value. Logs get the SQLSTATE, the constraint and
+// where it was raised.
 func pgRefusal(code, message, constraint, where string) error {
 	class := code
 	if len(class) > 2 {
 		class = class[:2]
 	}
+	inFunction := firstLine(where) != ""
 	switch {
-	case code == "42501":
+	case alwaysTransient(code, class):
+		return nil
+	case code == "42501" && !inFunction:
 		if strings.Contains(message, "row-level security") {
 			return &connector.PolicyError{Detail: message}
 		}
 		return &connector.PermissionError{Detail: message}
-	case transientClass[class], code == "55P03":
+	case !inFunction && transientClass[class]:
 		return nil
-	case class == "23":
-		detail := redactKey(message)
+	case class == "23" && !inFunction:
 		name := constraint
 		if name == "" {
 			name = code
 		}
-		return &connector.ConstraintError{Constraint: name, Detail: detail, LogDetail: detail}
-	case class == "22":
-		return &connector.ConstraintError{Constraint: code, Detail: message, LogDetail: redactQuoted(message)}
+		detail := redactKey(message)
+		return &connector.ConstraintError{Constraint: name, Detail: detail, LogDetail: "SQLSTATE " + code + " " + name}
+	case class == "22" && !inFunction:
+		return &connector.ConstraintError{Constraint: code, Detail: message, LogDetail: "SQLSTATE " + code + ": " + redactQuoted(message)}
 	}
-	// Raised by a trigger or function: the device sees the message, which
-	// is written by the rule's author and may quote the row; logs see only
-	// where it was raised.
 	log := "raised by the database (SQLSTATE " + code + ")"
+	if constraint != "" {
+		log += " constraint " + constraint
+	}
 	if w := firstLine(where); w != "" {
 		log += " in " + w
 	}
 	return &connector.ConstraintError{Constraint: code, Detail: message, LogDetail: log}
 }
 
-// transientClass lists SQLSTATE classes that say nothing about the change:
-// connection exceptions, transaction state, transaction rollback
-// (serialization failures, deadlocks), syntax or access problems (a schema
-// changed under the server), invalid catalog or schema names, insufficient
-// resources, object state (lock not available), operator intervention
-// (statement timeout, shutdown), system and internal errors.
+// alwaysTransient lists the codes that say nothing about the change even
+// when a trigger's own statement raised them.
+func alwaysTransient(code, class string) bool {
+	switch class {
+	case "08", "53", "58", "XX":
+		return true
+	case "57":
+		return code == "57014" || strings.HasPrefix(code, "57P")
+	}
+	switch code {
+	case "40001", "40P01", "55P03", "25006":
+		return true
+	}
+	return false
+}
+
+// transientClass lists the SQLSTATE classes that, raised by Since's own
+// statement rather than inside a function, mean the server or its schema
+// is at fault rather than the change: connection exceptions, transaction
+// state (a read-only server), transaction rollback, syntax or access (a
+// schema changed under the server), invalid catalog or schema names,
+// insufficient resources, object state, operator intervention, system and
+// internal errors.
 var transientClass = map[string]bool{
 	"08": true, "25": true, "40": true, "42": true, "3D": true, "3F": true,
 	"53": true, "55": true, "57": true, "58": true, "XX": true,
+}
+
+// logError renders a database error for logs without the values its
+// message may quote.
+func logError(code, message, where string) string {
+	if firstLine(where) != "" {
+		return "SQLSTATE " + code + " raised in " + firstLine(where)
+	}
+	return "SQLSTATE " + code + ": " + redactQuoted(message)
 }
 
 // redactKey hides the values in a unique or foreign key message:
@@ -72,9 +109,9 @@ func redactKey(detail string) string {
 	return detail
 }
 
-var quoted = regexp.MustCompile(`"[^"]*"\s*$`)
+var quoted = regexp.MustCompile(`"[^"]*"`)
 
-// redactQuoted hides the value a data exception quotes at its end:
+// redactQuoted hides every value a message quotes:
 // `invalid input value for enum ops.wo_status: "x"` becomes `...: "…"`.
 func redactQuoted(msg string) string {
 	return quoted.ReplaceAllString(msg, `"…"`)
@@ -84,3 +121,11 @@ func firstLine(s string) string {
 	s, _, _ = strings.Cut(s, "\n")
 	return strings.TrimSpace(s)
 }
+
+// dbError is a database error with every quoted value removed. The
+// SQLSTATE is kept for callers that branch on it.
+type dbError struct {
+	code, msg string
+}
+
+func (e *dbError) Error() string { return e.msg }

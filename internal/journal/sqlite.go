@@ -247,40 +247,6 @@ func (s *SQLite) Since(ctx context.Context, table, key string, after uint64) ([]
 	return out, rows.Err()
 }
 
-// ChangedAfter implements Store.
-func (s *SQLite) ChangedAfter(ctx context.Context, table string, keys []string, after uint64) (map[string]bool, error) {
-	out := map[string]bool{}
-	const batch = 500 // well under SQLite's bound-parameter limit
-	for start := 0; start < len(keys); start += batch {
-		chunk := keys[start:min(start+batch, len(keys))]
-		args := make([]any, 0, len(chunk)+2)
-		args = append(args, table, after)
-		ph := make([]string, len(chunk))
-		for i, k := range chunk {
-			args = append(args, k)
-			ph[i] = "?"
-		}
-		rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT key FROM entries WHERE tbl = ? AND seq > ? AND key IN (`+strings.Join(ph, ",")+`)`, args...)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var k string
-			if err := rows.Scan(&k); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			out[k] = true
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		rows.Close()
-	}
-	return out, nil
-}
-
 // Latest implements Store.
 func (s *SQLite) Latest(ctx context.Context, table, key string) (Entry, bool, error) {
 	rows, err := s.db.QueryContext(ctx, `

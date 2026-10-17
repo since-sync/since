@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -75,13 +76,22 @@ func qZero(params string) bool {
 // okEncoded writes v as a 200 JSON response, compressed as the request
 // allows.
 func okEncoded(w http.ResponseWriter, r *http.Request, v any) {
+	// Encoded in full before the status goes out, so a value that cannot
+	// be encoded is a logged 500, never a 200 with an empty body.
+	body, err := json.Marshal(v)
+	if err != nil {
+		slog.Error("response could not be encoded", "path", r.URL.Path, "err", err)
+		fail(w, http.StatusInternalServerError, "internal", "the response could not be encoded; the server log names the cause")
+		return
+	}
+	body = append(body, '\n')
 	h := w.Header()
 	h.Set("Content-Type", "application/json")
 	h.Set("Cache-Control", "no-store")
 	h.Add("Vary", "Accept-Encoding")
 	enc := negotiate(r.Header.Get("Accept-Encoding"))
 	if enc == "" {
-		json.NewEncoder(w).Encode(v)
+		w.Write(body)
 		return
 	}
 	h.Set("Content-Encoding", enc)
@@ -98,7 +108,7 @@ func okEncoded(w http.ResponseWriter, r *http.Request, v any) {
 		defer gzipPool.Put(g)
 		cw = g
 	}
-	json.NewEncoder(cw).Encode(v)
+	cw.Write(body)
 	cw.Close()
 }
 

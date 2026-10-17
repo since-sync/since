@@ -39,9 +39,11 @@ All integers big-endian. The value encoding depends on the column's value, not i
 
 ## Numbers
 
-Any numeric value that is integral and has absolute value below 10^15 is tag 2 (integer), whatever type the driver returned it as. `10`, `10.0`, `10.00`, and a `NUMERIC` `10.000` all hash as the integer `10`, because every source database compares them equal.
+Integer and decimal columns (`integer`, `bigint`, `numeric`) and numbers inside `json` columns are read as exact decimal text. An integral value is tag 2 (integer) at any size: `10`, `10.0`, `10.00` and a `NUMERIC` `10.000` all hash as the integer `10`, and `9007199254740993` keeps every digit. Any other value is tag 3 with its exact digits, leading and trailing zeros stripped (`0.50` → `0.5`), so an exact decimal never passes through binary floating point.
 
-Other numeric values are tag 3: the shortest decimal string that round-trips to the same `float64` (Go's `strconv.FormatFloat(f, 'g', -1, 64)`; JavaScript's `Number.prototype.toString` agrees for finite values). A `NUMERIC` given as text keeps its exact digits with leading and trailing zeros stripped (`0.50` → `0.5`), so exact decimals never pass through binary floating point. `NaN`, `Infinity`, `-Infinity` are spelled as such.
+Floating-point columns (`real`, `double precision`) are read as IEEE doubles. An integral one below 10^15 is tag 2; any other is tag 3, the shortest decimal string that round-trips to the same `float64` (Go's `strconv.FormatFloat(f, 'g', -1, 64)`; JavaScript's `Number.prototype.toString` agrees for finite values), with `NaN`, `Infinity` and `-Infinity` spelled as such.
+
+A `numeric` holding `NaN` or an infinity, and a `money` value, are not JSON numbers: they travel and hash as strings (tag 4).
 
 A string that looks like a number is still a string (tag 4). `"10"` and `10` are different values.
 

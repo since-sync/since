@@ -357,10 +357,10 @@ func TestCanReadNamesTheMissingGrant(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer su.Exec(`GRANT SELECT ON shift_types TO since_rw`)
-	if err := cat.CanRead("shift_types"); err == nil || !strings.Contains(err.Error(), "GRANT SELECT ON") {
+	if err := cat.CanRead("shift_types", []string{"id"}); err == nil || !strings.Contains(err.Error(), "GRANT SELECT (") {
 		t.Errorf("CanRead = %v", err)
 	}
-	if err := cat.CanRead("employees"); err != nil {
+	if err := cat.CanRead("employees", []string{"id"}); err != nil {
 		t.Errorf("employees: %v", err)
 	}
 }

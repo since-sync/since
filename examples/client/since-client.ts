@@ -263,7 +263,7 @@ export class SinceClient {
       },
       body: body ? JSON.stringify(body) : undefined,
     });
-    if (res.ok) return (await res.json()) as T;
+    if (res.ok) return parseExact(await res.text()) as T;
 
     const err = (await res.json().catch(() => ({}))) as { error?: string };
     if (res.status === 409) {
@@ -278,6 +278,20 @@ export class SinceClient {
     const retry = Number(res.headers.get("Retry-After") ?? "") || undefined;
     throw new HttpError(res.status, err.error ?? res.statusText, retry);
   }
+}
+
+// parseExact is JSON.parse that keeps every digit: a number a double
+// cannot hold exactly (a bigint past 2^53, a numeric with many digits) is
+// kept as its source text. Pushed back, the server reads the string as the
+// same number, so values and prev round-trip exactly. Needs a runtime with
+// JSON.parse source text access (Node 22, current browsers).
+function parseExact(text: string): unknown {
+  return JSON.parse(text, function (this: unknown, _key: string, value: unknown, ctx?: { source?: string }) {
+    if (typeof value === "number" && ctx?.source !== undefined && String(value) !== ctx.source) {
+      return ctx.source;
+    }
+    return value;
+  } as (this: unknown, key: string, value: unknown) => unknown);
 }
 
 function rowId(table: string, key: Key): string {

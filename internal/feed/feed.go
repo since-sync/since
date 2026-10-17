@@ -69,9 +69,15 @@ type Mapper struct {
 	gone map[string]scope.Row
 	// heldBefore caches parentScopes for the transaction in progress.
 	heldBefore map[string][][]string
-	pending    []journal.Entry
-	inTx       bool
-	warned     map[string]bool
+	// seen holds the scope of every parent row the stream has carried,
+	// newest last. The stream is the authority on a parent's scope at the
+	// point a child's change was committed: a live lookup can miss a parent
+	// written in the same transaction, or in one the database has decoded
+	// but not yet made visible to other sessions.
+	seen    map[string]scope.Row
+	pending []journal.Entry
+	inTx    bool
+	warned  map[string]bool
 }
 
 // New builds a Mapper for the configured tables as the catalog describes
@@ -82,7 +88,7 @@ func New(cfg *config.Config, tables map[string]config.TableInfo, src Source, log
 	}
 	m := &Mapper{cfg: cfg, tables: tables, src: src, log: log,
 		parents: map[string]bool{}, children: map[string][]childRef{}, warned: map[string]bool{},
-		gone: map[string]scope.Row{}, rank: cfg.FKRanks(tables)}
+		gone: map[string]scope.Row{}, seen: map[string]scope.Row{}, rank: cfg.FKRanks(tables)}
 	for _, name := range cfg.TableNames() {
 		if fkCol, parent, ok := cfg.Tables[name].Fk(); ok {
 			m.parents[parent] = true
@@ -183,17 +189,42 @@ func sameColumns(names []string, info config.TableInfo) bool {
 	return true
 }
 
+// seenLimit bounds the parent scopes the stream remembers. Past it the map
+// starts over and lookups fall back to the database.
+const seenLimit = 200_000
+
+// missRetry is how long a parent lookup that found nothing waits before
+// asking once more, for a parent committed but not yet visible.
+var missRetry = 100 * time.Millisecond
+
 type resolver struct {
 	src  Source
 	gone map[string]scope.Row
+	seen map[string]scope.Row
 }
 
 func (r resolver) ParentScope(table, key string) (scope.Row, bool, error) {
-	if row, ok := r.gone[table+"\x00"+key]; ok {
+	ck := table + "\x00" + key
+	if row, ok := r.gone[ck]; ok {
+		return row, true, nil
+	}
+	if row, ok := r.seen[ck]; ok {
 		return row, true, nil
 	}
 	ps, ok, err := r.src.ParentScope(table, key)
+	if err == nil && !ok && missRetry > 0 {
+		time.Sleep(missRetry)
+		ps, ok, err = r.src.ParentScope(table, key)
+	}
 	return scope.Row(ps), ok, err
+}
+
+// remember records a parent row's scope as the stream carried it.
+func (m *Mapper) remember(table, key string, vals map[string]any) {
+	if len(m.seen) >= seenLimit {
+		clear(m.seen)
+	}
+	m.seen[table+"\x00"+key] = scope.RowFrom(m.cfg.Tables[table], vals)
 }
 
 // Apply builds the entries for one row change and adds them to the
@@ -229,6 +260,7 @@ func (m *Mapper) Apply(ctx context.Context, c Change) error {
 		}
 		if m.parents[table] {
 			m.src.Invalidate(table, oldKey)
+			delete(m.seen, table+"\x00"+oldKey)
 			// Children deleted later in this transaction (a cascade) are
 			// stamped with this scope.
 			m.gone[table+"\x00"+oldKey] = scope.RowFrom(t, c.Old)
@@ -267,7 +299,9 @@ func (m *Mapper) Apply(ctx context.Context, c Change) error {
 		m.src.Invalidate(table, key)
 		if oldKey != "" && oldKey != key {
 			m.src.Invalidate(table, oldKey)
+			delete(m.seen, table+"\x00"+oldKey)
 		}
+		m.remember(table, key, c.New)
 	}
 	scopes, ok, err := m.stamp(t, c.New)
 	if err != nil {
@@ -293,6 +327,10 @@ func (m *Mapper) Apply(ctx context.Context, c Change) error {
 		}
 	}
 	if !ok {
+		if _, _, isFk := t.Fk(); isFk && !m.warned["orphan:"+table] {
+			m.warned["orphan:"+table] = true
+			m.log.Warn("a row whose parent is missing or unscoped is not journaled; it reaches devices when it next changes after its parent exists", "table", table)
+		}
 		return nil
 	}
 	ver, err := m.version(ctx, t, table, key, c.New, c.Missing)
@@ -374,7 +412,7 @@ func (m *Mapper) stamp(t config.Table, vals map[string]any) (stamped []string, f
 		if v, ok := scope.Value(vals, fkCol); ok {
 			row[fkCol] = v
 		}
-		stamped, found, err = scope.StampVia(m.cfg, t, row, resolver{src: m.src, gone: m.gone})
+		stamped, found, err = scope.StampVia(m.cfg, t, row, resolver{src: m.src, gone: m.gone, seen: m.seen})
 		if err != nil {
 			return nil, false, fmt.Errorf("parent lookup for %s: %w", parent, err)
 		}

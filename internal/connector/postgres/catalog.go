@@ -46,9 +46,15 @@ type Catalog struct {
 	// dsn and push serve the push path: idle pgconn connections, opened
 	// on first use, so a push can pipeline its writes in one round trip.
 	// Pull-only servers never open one.
-	dsn  string
-	push chan *pgconn.PgConn
-	once sync.Once
+	dsn   string
+	push  chan idleConn
+	slots chan struct{}
+	once  sync.Once
+	// writeCap caps open push connections.
+	writeCap int
+	// roChecked is set once WriteProblems has checked for a read-only
+	// database, so it is reported once rather than for every table.
+	roChecked bool
 }
 
 // DSN builds a lib/pq connection string from the environment connection.
@@ -80,14 +86,15 @@ func Open(ctx context.Context, d *config.Database, cfg *config.Config) (*Catalog
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(2)
+	db.SetMaxOpenConns(cfg.Connections.ReadOr())
+	db.SetMaxIdleConns(cfg.Connections.ReadOr())
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	if err := db.PingContext(ctx); err != nil {
 		db.Close()
 		return nil, redact(err)
 	}
-	c := &Catalog{db: db, schema: cfg.SchemaOr(d.Schema), role: d.User, tables: map[string]config.TableInfo{}, generated: map[string]map[string]bool{}, dsn: DSN(d)}
+	c := &Catalog{db: db, schema: cfg.SchemaOr(d.Schema), role: d.User, tables: map[string]config.TableInfo{}, generated: map[string]map[string]bool{}, dsn: DSN(d), writeCap: cfg.Connections.WriteOr()}
 	c.Publication = cfg.Feed.Publication
 	c.Slot = cfg.Feed.Slot
 	if err := c.load(ctx, cfg.TableNames()); err != nil {
@@ -108,11 +115,11 @@ func (c *Catalog) qualified(table string) string {
 
 // Close releases the connection.
 func (c *Catalog) Close() error {
-	c.once.Do(func() { c.push = make(chan *pgconn.PgConn, pushIdle) })
+	c.initPush()
 	for {
 		select {
-		case pc := <-c.push:
-			pc.Close(context.Background())
+		case ic := <-c.push:
+			ic.pc.Close(context.Background())
 			continue
 		default:
 		}
@@ -121,23 +128,57 @@ func (c *Catalog) Close() error {
 	return c.db.Close()
 }
 
-// pushIdle is how many idle push connections are kept.
-const pushIdle = 8
+type idleConn struct {
+	pc *pgconn.PgConn
+	at time.Time
+}
 
-// pushConn returns an idle push connection or opens one.
+// pingAfter is how long a push connection may sit idle before it is
+// checked on reuse: a database restarted meanwhile leaves it dead, and the
+// first push after the restart would otherwise fail with 503.
+const pingAfter = 15 * time.Second
+
+func (c *Catalog) initPush() {
+	c.once.Do(func() {
+		n := c.writeCap
+		if n <= 0 {
+			n = config.DefaultWriteConnections
+		}
+		c.push = make(chan idleConn, n)
+		c.slots = make(chan struct{}, n)
+	})
+}
+
+// pushConn returns an idle push connection or opens one. At most the write
+// cap are open at once; past it a push waits for one to be released.
 func (c *Catalog) pushConn(ctx context.Context) (*pgconn.PgConn, error) {
-	c.once.Do(func() { c.push = make(chan *pgconn.PgConn, pushIdle) })
+	c.initPush()
+	select {
+	case c.slots <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 	for {
 		select {
-		case pc := <-c.push:
-			if pc.IsClosed() {
+		case ic := <-c.push:
+			if ic.pc.IsClosed() {
 				continue
 			}
-			return pc, nil
+			if time.Since(ic.at) > pingAfter {
+				pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				err := ic.pc.Ping(pctx)
+				cancel()
+				if err != nil {
+					ic.pc.Close(context.Background())
+					continue
+				}
+			}
+			return ic.pc, nil
 		default:
 		}
 		pc, err := pgconn.Connect(ctx, c.dsn)
 		if err != nil {
+			<-c.slots
 			return nil, redact(err)
 		}
 		return pc, nil
@@ -146,9 +187,10 @@ func (c *Catalog) pushConn(ctx context.Context) (*pgconn.PgConn, error) {
 
 // releasePush returns a healthy connection to the idle set, or closes it.
 func (c *Catalog) releasePush(pc *pgconn.PgConn, healthy bool) {
+	defer func() { <-c.slots }()
 	if healthy && !pc.IsClosed() {
 		select {
-		case c.push <- pc:
+		case c.push <- idleConn{pc: pc, at: time.Now()}:
 			return
 		default:
 		}
@@ -176,8 +218,10 @@ func (c *Catalog) IsGenerated(table, column string) bool {
 }
 
 // CanRead implements config.ReadChecker: the role needs USAGE on the
-// schema and SELECT on the table, or every pull of it fails.
-func (c *Catalog) CanRead(table string) error {
+// schema and SELECT on every synced column (a column-level grant that
+// leaves out only excluded columns is enough), and row-level security must
+// not hide every row from it.
+func (c *Catalog) CanRead(table string, columns []string) error {
 	var usage bool
 	if err := c.db.QueryRow(`SELECT has_schema_privilege($1, $2, 'USAGE')`, c.role, c.schema).Scan(&usage); err != nil {
 		return redact(err)
@@ -185,14 +229,123 @@ func (c *Catalog) CanRead(table string) error {
 	if !usage {
 		return fmt.Errorf("the database role cannot use schema %q; run GRANT USAGE ON SCHEMA %s TO %s", c.schema, pq.QuoteIdentifier(c.schema), pq.QuoteIdentifier(c.role))
 	}
-	var sel bool
-	if err := c.db.QueryRow(`SELECT has_table_privilege($1, $2, 'SELECT')`, c.role, c.qualified(table)).Scan(&sel); err != nil {
+	var missing []string
+	for _, col := range columns {
+		var sel bool
+		if err := c.db.QueryRow(`SELECT has_column_privilege($1, $2, $3, 'SELECT')`, c.role, c.qualified(table), col).Scan(&sel); err != nil {
+			return redact(err)
+		}
+		if !sel {
+			missing = append(missing, pq.QuoteIdentifier(col))
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("the database role cannot read synced column(s) %s; run GRANT SELECT (%s) ON %s TO %s, or exclude them",
+			strings.Join(missing, ", "), strings.Join(missing, ", "), c.qualified(table), pq.QuoteIdentifier(c.role))
+	}
+	return c.rlsHidesAll(table)
+}
+
+// rlsHidesAll reports row-level security that applies to the role with no
+// policy letting it read: every pull of the table would be empty, the feed
+// would stamp nothing, and every edit would answer gone.
+func (c *Catalog) rlsHidesAll(table string) error {
+	var applies bool
+	err := c.db.QueryRow(`
+	    SELECT cl.relrowsecurity
+	           AND NOT (r.rolsuper OR r.rolbypassrls)
+	           AND (cl.relforcerowsecurity OR NOT pg_has_role(r.oid, cl.relowner, 'USAGE'))
+	    FROM pg_class cl JOIN pg_namespace n ON n.oid = cl.relnamespace, pg_roles r
+	    WHERE n.nspname = $1 AND cl.relname = $2 AND r.rolname = $3`, c.schema, table, c.role).Scan(&applies)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
 		return redact(err)
 	}
-	if !sel {
-		return fmt.Errorf("the database role cannot read this table; run GRANT SELECT ON %s TO %s", c.qualified(table), pq.QuoteIdentifier(c.role))
+	if !applies {
+		return nil
+	}
+	var policies int
+	if err := c.db.QueryRow(`
+	    SELECT count(*) FROM pg_policies p
+	    WHERE p.schemaname = $1 AND p.tablename = $2 AND p.cmd IN ('ALL', 'SELECT')
+	      AND (p.roles @> ARRAY['public']::name[]
+	           OR EXISTS (SELECT 1 FROM unnest(p.roles) g JOIN pg_roles pr ON pr.rolname = g
+	                      WHERE pg_has_role($3, pr.oid, 'MEMBER')))`, c.schema, table, c.role).Scan(&policies); err != nil {
+		return redact(err)
+	}
+	if policies == 0 {
+		return fmt.Errorf("row-level security is on and no policy lets the database role read, so devices would receive nothing and every edit would come back gone; run ALTER ROLE %s BYPASSRLS, or CREATE POLICY ... ON %s FOR SELECT TO %s USING (...)",
+			pq.QuoteIdentifier(c.role), c.qualified(table), pq.QuoteIdentifier(c.role))
 	}
 	return nil
+}
+
+// WriteProblems implements config.WriteChecker.
+func (c *Catalog) WriteProblems(table string, mustInsert []string) []string {
+	var out []string
+	if !c.roChecked {
+		c.roChecked = true
+		var ro, recovery bool
+		if err := c.db.QueryRow(`SELECT current_setting('default_transaction_read_only') = 'on', pg_is_in_recovery()`).Scan(&ro, &recovery); err == nil {
+			switch {
+			case recovery:
+				out = append(out, "the database is a read-only standby; point Since at the primary, or run it pull-only")
+			case ro:
+				out = append(out, fmt.Sprintf("transactions are read-only for the database role (default_transaction_read_only); run ALTER ROLE %s SET default_transaction_read_only = off, or run Since pull-only", pq.QuoteIdentifier(c.role)))
+			}
+		}
+	}
+	info := c.tables[table]
+	// Columns every create must write: the key, the scope, and NOT NULL
+	// columns with no default.
+	need := map[string]bool{}
+	for _, col := range mustInsert {
+		need[col] = true
+	}
+	rows, err := c.db.Query(`
+	    SELECT a.attname FROM pg_attribute a
+	    JOIN pg_class cl ON cl.oid = a.attrelid JOIN pg_namespace n ON n.oid = cl.relnamespace
+	    WHERE n.nspname = $1 AND cl.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped
+	      AND a.attnotnull AND NOT a.atthasdef AND a.attidentity = '' AND a.attgenerated = ''`, c.schema, table)
+	if err == nil {
+		for rows.Next() {
+			var col string
+			if rows.Scan(&col) == nil {
+				need[col] = true
+			}
+		}
+		rows.Close()
+	}
+	var noInsert []string
+	for col := range need {
+		if ci, ok := info.Columns[col]; ok && ci.NoInsert {
+			noInsert = append(noInsert, pq.QuoteIdentifier(col))
+		}
+	}
+	sort.Strings(noInsert)
+	if len(noInsert) > 0 {
+		out = append(out, fmt.Sprintf("every create writes %s, which the database role may not insert, so every device create would be rejected; run GRANT INSERT (%s) ON %s TO %s",
+			strings.Join(noInsert, ", "), strings.Join(noInsert, ", "), c.qualified(table), pq.QuoteIdentifier(c.role)))
+	}
+	// A serial column's sequence needs USAGE, or every insert fails.
+	rows, err = c.db.Query(`
+	    SELECT s.oid::regclass::text FROM pg_depend d
+	    JOIN pg_class s ON s.oid = d.objid AND s.relkind = 'S'
+	    JOIN pg_class cl ON cl.oid = d.refobjid JOIN pg_namespace n ON n.oid = cl.relnamespace
+	    WHERE n.nspname = $1 AND cl.relname = $2 AND d.deptype = 'a'
+	      AND NOT has_sequence_privilege($3, s.oid, 'USAGE')`, c.schema, table, c.role)
+	if err == nil {
+		for rows.Next() {
+			var seq string
+			if rows.Scan(&seq) == nil {
+				out = append(out, fmt.Sprintf("the database role may not use sequence %s, so every create would fail; run GRANT USAGE ON SEQUENCE %s TO %s", seq, seq, pq.QuoteIdentifier(c.role)))
+			}
+		}
+		rows.Close()
+	}
+	return out
 }
 
 // CanWrite implements config.Catalog.
@@ -569,9 +722,20 @@ var pgURLPassword = regexp.MustCompile(`(postgres(?:ql)?://[^:/?#@]*:)[^@]*(@)`)
 // redact strips anything that could carry a password from a driver error,
 // in either connection-string form: keyword/value ("password=...") and
 // the postgres://user:password@host URL form.
+//
+// A database error keeps its SQLSTATE and loses every value its message
+// quotes, so a value from a row never reaches a log through it.
 func redact(err error) error {
 	if err == nil {
 		return nil
+	}
+	var pqe *pq.Error
+	if errors.As(err, &pqe) {
+		return &dbError{code: string(pqe.Code), msg: logError(string(pqe.Code), pqe.Message, pqe.Where)}
+	}
+	var pge *pgconn.PgError
+	if errors.As(err, &pge) {
+		return &dbError{code: pge.Code, msg: logError(pge.Code, pge.Message, pge.Where)}
 	}
 	msg := err.Error()
 	if i := strings.Index(msg, "password="); i >= 0 {

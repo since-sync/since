@@ -227,13 +227,23 @@ func TestE2EBootstrapThenIncremental(t *testing.T) {
 			break
 		}
 	}
-	// Site 7 of tenant 42: employees 1,2; their training records 1,2; shift types 1,2.
-	if len(all) != 6 || pages < 3 {
-		t.Fatalf("bootstrap delivered %d rows in %d pages", len(all), pages)
+	// Site 7 of tenant 42: employees 1,2; their training records 1,2; shift
+	// types 1,2. A training record's page carries its employee again, ahead
+	// of it, so distinct rows are counted.
+	distinct := map[string]bool{}
+	for _, c := range all {
+		distinct[c["table"].(string)+fmt.Sprint(c["key"])] = true
+	}
+	if len(distinct) != 6 || pages < 3 {
+		t.Fatalf("bootstrap delivered %d distinct rows in %d pages", len(distinct), pages)
 	}
 	tables := map[string]int{}
+	counted := map[string]bool{}
 	for _, c := range all {
-		tables[c["table"].(string)]++
+		if id := c["table"].(string) + fmt.Sprint(c["key"]); !counted[id] {
+			counted[id] = true
+			tables[c["table"].(string)]++
+		}
 		if c["op"] != "upsert" || c["version"] == nil || c["row"] == nil {
 			t.Errorf("bad change %v", c)
 		}
@@ -654,8 +664,10 @@ func TestE2ECursorFromAnotherEpochIs409(t *testing.T) {
 	if code, _ := e.do("GET", "/sync/pull?cursor="+cursor, tok, nil); code != 409 {
 		t.Errorf("pull with old epoch: %d", code)
 	}
+	// Push decides on each change's base, so an old cursor does not stop
+	// it; the device's next pull bootstraps.
 	code, body := e.do("POST", "/sync/push", tok, map[string]any{"cursor": cursor, "changes": []any{}})
-	if code != 409 || body["error"] != "cursor-too-old" {
+	if code != 200 {
 		t.Errorf("push with old epoch: %d %v", code, body)
 	}
 	if code, _ := e.do("GET", "/sync/pull?cursor=", tok, nil); code != 200 {
@@ -879,7 +891,8 @@ func TestE2EPullAppliesUnderForeignKeys(t *testing.T) {
 
 	// Bootstrap: the parent table first, though "aa_lines" sorts before it.
 	_, body := e.do("GET", "/sync/pull", tok, nil)
-	if got := strings.Join(order(body), " "); got != "upsert:zz_orders upsert:aa_lines upsert:aa_lines" {
+	// The lines' page carries their order again, ahead of them.
+	if got := strings.Join(order(body), " "); got != "upsert:zz_orders upsert:zz_orders upsert:aa_lines upsert:aa_lines" {
 		t.Errorf("bootstrap order = %s", got)
 	}
 	cursor := e.steady(tok)
@@ -905,8 +918,12 @@ func TestE2EPullAppliesUnderForeignKeys(t *testing.T) {
 			break
 		}
 	}
-	if got := strings.Join(seen, " "); got != "delete:aa_lines delete:aa_lines delete:zz_orders" {
-		t.Errorf("cascade order across pages = %s", got)
+	// A child's delete can be journaled twice (by the parent's revocation,
+	// when the feed reads the children before the cascade is visible, and
+	// by its own delete); a repeated delete is harmless. The order is what
+	// matters: the parent last.
+	if n := len(seen); n < 3 || seen[n-1] != "delete:zz_orders" || strings.Count(strings.Join(seen, " "), "zz_orders") != 1 {
+		t.Errorf("cascade order across pages = %s", strings.Join(seen, " "))
 	}
 }
 
@@ -1286,7 +1303,7 @@ func TestE2EBadScopeIsRejectedWithItsReason(t *testing.T) {
 		scopes []string
 		want   string
 	}{
-		{[]string{"tenant_id:42", "site_id:red"}, `token scope site_id:"red" is not a number`},
+		{[]string{"tenant_id:42", "site_id:red"}, `token scope site_id:"red" is not an integer`},
 		{[]string{"tenant_id:42", "site:7"}, `token scope dimension "site" is not a scope column of any table`},
 	} {
 		tok := e.token(c.scopes...)
@@ -1470,7 +1487,9 @@ func TestE2EFirstSyncKeepsParentFirstForRowsCreatedDuringIt(t *testing.T) {
 	for i, s := range seen {
 		switch s {
 		case "upsert:employees:" + uid(500):
-			parent = i
+			if parent < 0 {
+				parent = i
+			}
 		case "upsert:training_records:" + uid(501):
 			if child < 0 {
 				child = i

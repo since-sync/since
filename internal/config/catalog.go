@@ -81,10 +81,20 @@ type Warner interface {
 }
 
 // ReadChecker is implemented by catalogs that can tell whether the role
-// may read a table at all: schema usage and SELECT. Without it the server
-// would start and fail every pull.
+// may read a table's synced columns: schema usage, SELECT on each column,
+// and no row-level security hiding every row. Without it the server would
+// start and fail, or silently empty, every pull.
 type ReadChecker interface {
-	CanRead(table string) error
+	CanRead(table string, columns []string) error
+}
+
+// WriteChecker is implemented by catalogs that can tell, before any device
+// pushes, that creates or updates of a writable table would fail: a
+// read-only database, a sequence the role may not use, a column every
+// create must write that the role may not insert. Each problem names its
+// fix.
+type WriteChecker interface {
+	WriteProblems(table string, mustInsert []string) []string
 }
 
 // GeneratedColumn is implemented by catalogs that track database-generated
@@ -251,13 +261,34 @@ func (c *Config) ValidateCatalog(cat Catalog, dialect IndexDialect) ([]Warning, 
 		}
 
 		if rc, ok := cat.(ReadChecker); ok {
-			if err := rc.CanRead(name); err != nil {
+			synced := make([]string, 0, len(info.Columns))
+			for col := range info.Columns {
+				if !t.Excluded(col) {
+					synced = append(synced, col)
+				}
+			}
+			sort.Strings(synced)
+			if err := rc.CanRead(name, synced); err != nil {
 				v.addf("%s: %v", p, err)
 				continue
 			}
 		}
 		if c.PushEnabled() && t.IsWritable() && !cat.CanWrite(name) {
 			v.addf("%s: the database role cannot write to this table; grant INSERT, UPDATE or set writable: false", p)
+		} else if wc, ok := cat.(WriteChecker); ok && c.PushEnabled() && t.IsWritable() {
+			// Every create writes the key and the scope; a device cannot
+			// create a row without them.
+			must := append([]string(nil), info.PrimaryKey...)
+			for _, sc := range t.ScopeColumns() {
+				base, _, _ := SplitScope(sc)
+				must = append(must, base)
+			}
+			if fkCol, _, isFk := t.Fk(); isFk {
+				must = append(must, fkCol)
+			}
+			for _, prob := range wc.WriteProblems(name, must) {
+				v.addf("%s: %s", p, prob)
+			}
 		}
 	}
 

@@ -82,15 +82,18 @@ Send values in the form pull delivered them. A row pulled and pushed back unchan
 
 | Column type | Arrives as | Notes |
 | --- | --- | --- |
-| timestamp | RFC 3339 text, `"2026-10-20T14:30:00.123Z"` | |
-| date | `"2026-10-20"` | A calendar day, the same in every time zone. Parsing it with `new Date(...)` in JavaScript makes it midnight UTC, which a phone west of UTC shows as the day before; keep it as text or parse it as a local date. |
-| numeric, decimal | a JSON number with every digit, `123456789012345678.91` | Many JSON parsers (JavaScript's `JSON.parse`, Python's `json`) round numbers beyond about 15 significant digits. For money or large values use a parser that keeps the text (a big-decimal reviver, `json.loads(..., parse_float=Decimal)`, `UseNumber` in Go), or push only the columns the user edited. |
+| timestamp with time zone | RFC 3339 text with the offset the database renders, `"2026-10-20T14:30:00.123-07:00"` | Compare as instants, not as text. Push takes any RFC 3339 time; words such as `"yesterday"` are refused. |
+| timestamp (without time zone) | RFC 3339 text with `Z`, `"2026-10-20T14:30:00.123Z"` | The column has no zone; Since reads it as UTC and marks it so. |
+| date | `"2026-10-20"` | A calendar day, the same in every time zone. Parsing it with `new Date(...)` in JavaScript makes it midnight UTC, which a phone west of UTC shows as the day before; keep it as text or parse it as a local date. Push takes `YYYY-MM-DD` only: `toISOString()` of a local midnight is the day before in UTC, so it is refused rather than stored a day off. |
+| bigint, numeric, decimal | a JSON number with every digit, `9007199254740993`, `123456789012345678.91` | Many JSON parsers (JavaScript's `JSON.parse` and `response.json()`, Python's `json` for decimals) round numbers beyond about 15 significant digits. Use a parser that keeps them exact (`json-bigint` or `lossless-json` in JavaScript, `json.loads(..., parse_float=Decimal)` in Python, `UseNumber` in Go). A rounded value pushed back overwrites the exact one, or, sent as `prev`, never matches, so every edit to the row collides. |
+| NaN, Infinity in a numeric | the string `"NaN"`, `"Infinity"` | JSON has no such numbers. |
+| array | the database's array literal as text, `"{a,\"b c\"}"` | Not a JSON array; push it back in the same form. |
 | bytea, binary | standard base64 | |
 | json, jsonb | the JSON value itself | Numbers inside are exact too. |
 
-Always send `prev` with an edit. It is what lets the server tell a column only the device changed (written without contest) from a column both sides changed (decided by your conflict rules). Without it, every differing column is treated as a collision.
+Always send `prev` with an edit, for every column the change sends. It is what lets the server tell a column only the device changed (written without contest) from a column both sides changed (decided by your conflict rules), and a column the device never touched (left alone) from an edit. Without it, every differing column is treated as a collision, and a whole row sent without `prev` writes back every value the device holds.
 
-Send at most 500 changes per request, and do not send the next request until the results of the previous one are recorded. Results come back in the order the changes were sent.
+Send at most 500 changes per request (more gets `413 too-many` with nothing decided), and do not send the next request until the results of the previous one are recorded. Results come back in the order the changes were sent.
 
 **A retry is the same request.** When a push gets no response, send exactly the same body again. Edits the user made while it was in flight go in the next push, after the results arrive. A retry that differs from what was sent cannot be recognized as a retry.
 
@@ -125,8 +128,8 @@ Most rejections are permanent for the change as sent, but `constraint` can also 
 | Status | Meaning | What the device does |
 | --- | --- | --- |
 | `401` | Token missing, expired, or invalid. `detail` says which, including a scope claim the server's tables cannot match. | Refresh the token and retry. A scope problem is the issuer's to fix. |
-| `409` `cursor-too-old` | The cursor expired, or the server's journal was replaced. | Clear the cursor and pull: the next pull is a bootstrap. Apply it as any page, keeping edits not yet sent with their `base` and `prev`, then push them. An edit to a row deleted meanwhile comes back `gone`. |
-| `413` | Push body over 4 MB after decompression. | Send fewer changes per request. |
+| `409` `cursor-too-old` | On pull or check: the cursor expired, the server's journal was replaced, or the token's scope is not the one the cursor was issued for. Push never answers it: a push with an old cursor is decided as usual. | Clear the cursor and pull: the next pull is a bootstrap. Apply it as any page, keeping edits not yet sent with their `base` and `prev`, and push them as usual. An edit to a row deleted meanwhile comes back `gone`. |
+| `413` | Push body over 4 MB after decompression (`too-large`), or over 500 changes (`too-many`). Nothing was decided. | Send fewer changes per request. |
 | `503` | The database is unreachable, or failed for a reason unrelated to the changes. No results; nothing in the request is final. | Keep the edits and send the same request again after `Retry-After` seconds. |
 | network error | No response. | Retry later with backoff, with the same request. |
 
@@ -137,7 +140,7 @@ Send `Accept-Encoding: zstd, gzip` if your HTTP stack can decode zstd, and `gzip
 ## Tokens and device id
 
 - Use the JWT your app already gets from its auth provider. Since needs the issuer to put the scope claim in it, for example `"scope": ["team_id:red"]`. Ask for a fresh token before it expires; any request with an expired one gets `401`.
-- **When the token's scope changes** (the user switches site or team), clear the cursor and the local synced data, and sync: the next pull is a bootstrap of the new scope. The server cannot tell a new scope from an old cursor; a cursor kept across the switch silently misses the new scope's existing rows.
+- **When the token's scope changes** (the user switches site or team), clear the cursor and the local synced data, and sync: the next pull is a bootstrap of the new scope. A cursor carries a fingerprint of the scope it was issued for, so one kept across the switch gets `409 cursor-too-old` rather than silently missing the new scope's rows.
 - Send a `Since-Device` header with a random id the app generates on first launch and keeps. It only appears in the server's logs and operator reports, so a misbehaving device can be found. Do not use hardware ids. If your issuer can put a device claim in the token, configure `auth.deviceClaim` and the header is not needed.
 
 ## Checklist

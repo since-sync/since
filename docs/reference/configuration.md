@@ -82,6 +82,9 @@ This works with Kubernetes secrets, Vault Agent, Infisical, and AWS Secrets Mana
 | `defaults` | object | `{}` | Settings every table inherits unless it says otherwise. See [`defaults`](#defaults). |
 | `tables` | object | required, at least one | The synced tables, by name. An entry may be `{}` when the defaults say everything. |
 | `journal` | object | `{}` | Bounds on the change journal. |
+| `feed` | object | `{}` | The change-feed objects on the source database. |
+| `connections` | object | `{}` | Caps on connections to the source database. |
+| `alerts` | object | `{}` | Operator email. |
 
 ### `auth`
 
@@ -134,6 +137,7 @@ Each table reaches scope one of two ways: it has scope columns of its own (`scop
 | `exclude` | array of column names | `[]` | Columns never delivered. All other columns sync. Scope columns, the `scopeFk` column, and the primary key cannot be excluded. |
 | `conflictResolution` | object, or a strategy name | `"server"` | How a push against a row that changed since the client saw it is resolved. See [Conflict resolution](#conflict-resolution). Only consulted in `pull-push` mode. |
 | `writable` | boolean | `true` | `false` marks reference data that never accepts client writes, whatever the mode. |
+| `shared` | boolean | `false` | `true` marks a reference table every token receives in full (statuses, units, a part catalog). It declares neither `scopes` nor `scopeFk`, ignores `defaults.scopes`, and requires `"writable": false`. Any key type is allowed. |
 
 The `scopeFk` column carries the row's scope, so clients cannot change it on update; moving a child row to a parent in another site is a server-side operation.
 
@@ -186,6 +190,17 @@ Column rules apply under every strategy.
 | --- | --- | --- | --- |
 | `publication` | identifier | `since_pub` | The Postgres publication the feed reads. It must include every configured table and publish insert, update, delete and truncate (the default for a new publication). |
 | `slot` | identifier | `since` | The replication slot Since owns. Created on first start; never share it between servers. |
+
+On a Postgres that other applications or other Since servers share, give each Since server its own `publication` and `slot` names.
+
+### `connections`
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `read` | 1 to 500 | `10` | Connections shared by pulls, checks and lookups. |
+| `write` | 1 to 500 | `10` | Connections pushes write through, one per push in progress. |
+
+Each is a cap. A request that finds every connection busy waits for one, so a reconnect storm after a site outage cannot exhaust the database's `max_connections`. The replication connection is one more. Budget `read + write + 1` per Since server against `max_connections`.
 
 ### `alerts`
 

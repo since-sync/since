@@ -39,6 +39,10 @@ const (
 	// DiskLow: the disk holding the journal is nearly full; a full disk
 	// stops the feed.
 	DiskLow Kind = "disk-low"
+	// SourceUnavailable: requests fail because the source database refused
+	// or did not answer a read or write (unreachable, a revoked grant, a
+	// read-only server). Devices get 503 and retry.
+	SourceUnavailable Kind = "source-unavailable"
 )
 
 // PushOutcome is one change's result, as seen by an operator.

@@ -14,7 +14,7 @@ The journal records which rows changed, never what they contain: table, primary 
 | Network filesystems | NFS, SMB, CIFS, and cluster filesystems are refused: SQLite's locking is not reliable there and corruption is silent. Use local or block storage. |
 | Containers | When the server runs in a container and the journal is on the container's own filesystem, it logs a warning on every start naming the volume to mount. |
 
-**Losing the journal is safe and costs a re-sync.** A new or replaced journal starts a new epoch. Every client cursor belongs to the old one, so the next pull or push returns `409 cursor-too-old` and the client bootstraps before anything else. No change is skipped, and an edit to a deleted row still comes back `gone`. What it costs is every device downloading its whole scope again, and the memory of deleted keys: a create a device retries for a row deleted before the loss is written again. That is why the journal belongs on storage that survives a redeploy.
+**Losing the journal is safe and costs a re-sync.** A new or replaced journal starts a new epoch. Every client cursor belongs to the old one, so the next pull returns `409 cursor-too-old` and the client bootstraps. Its pending pushes are decided as usual meanwhile; push never answers 409. No change is skipped, and an edit to a deleted row still comes back `gone`. What it costs is every device downloading its whole scope again, and the memory of deleted keys: a create a device retries for a row deleted before the loss is written again. That is why the journal belongs on storage that survives a redeploy.
 
 **Do not back it up, and never restore it.** A restored journal is older than the replication slot it was paired with. The server notices that on start (the slot's position is ahead of the journal's) and starts a new epoch anyway, so a restore buys nothing over losing the file. Back up the config and the secrets; let the journal be recreated.
 
@@ -34,7 +34,7 @@ Devices learn what happened to their pushes from the response, but a response ca
 | `since_feed_up` | 1 while the change feed is streaming. |
 | `since_feed_entries_total` | Journal entries appended by the feed. |
 | `since_feed_slot_retained_bytes` | WAL the replication slot holds back on the database server, sampled every 30 seconds. It grows while the feed is down or behind. |
-| `since_critical_events_total{kind}` | Feed down or stopped, epoch rotations, damaged journal, schema changes, disk low. |
+| `since_critical_events_total{kind}` | Feed down or stopped, epoch rotations, damaged journal, schema changes, disk low, slot at risk, and `source-unavailable`: requests failing with 503 because the source database refused or did not answer (unreachable, a revoked grant, a read-only database). |
 | `since_warnings_total` | Warnings such as missing indexes. |
 | `since_alert_emails_total{result}` | Alert emails sent and failed. |
 | `since_process_cpu_ratio` | CPU over the last 15 seconds, as a share of the cores available. |
@@ -159,7 +159,7 @@ spec:
 ```
 
 - **Storage class:** block storage (EBS, Persistent Disk, Azure Disk). Not EFS, Filestore, or Azure Files; those are network filesystems and the server refuses them.
-- **Size:** the journal grows with change rate times retention, never with table size. 1 GiB holds tens of millions of entries.
+- **Size:** the journal grows with change rate times retention, never with table size. Each entry takes about 190 bytes with its indexes, so 1 GiB holds about five million entries: a week of retention at eight changes a second.
 - **More replicas do not help yet.** One journal has one writer. A second pod on the same volume waits; a second pod with its own volume would be a second server with its own epoch. Horizontal scaling (a shared journal in Postgres and one elected feed consumer) is planned.
 - **Rolling updates** work with a Deployment too, as long as the volume can attach to the new pod: the new pod waits for the lock, is not ready while it waits, and takes over when the old pod stops. With `ReadWriteOnce` volumes on most clouds, use `strategy: Recreate` on a Deployment, or the StatefulSet above.
 

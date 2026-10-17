@@ -110,6 +110,10 @@ type Result struct {
 	Missed []uint64 `json:"missed,omitempty"`
 }
 
+// NoCursor is the push cursor of a device whose cursor is too old to say
+// what it missed: its changes are decided as usual, without a missed list.
+const NoCursor = ^uint64(0)
+
 // Pusher applies changes.
 type Pusher struct {
 	cfg     *config.Config
@@ -402,7 +406,7 @@ func (p *Pusher) prepare(ctx context.Context, cursor uint64, c PushChange) (prep
 	}
 
 	// 3. What the device missed on this row, from the journal alone.
-	if p.journal != nil {
+	if p.journal != nil && cursor != NoCursor {
 		if entries, err := p.journal.Since(ctx, c.Table, key, cursor); err == nil {
 			for _, e := range entries {
 				res.Missed = append(res.Missed, e.Seq)
@@ -472,6 +476,15 @@ func (p *Pusher) decide(ctx context.Context, set scope.Set, pr prepared, current
 		// no journal, so neither a lost journal nor an expired retention
 		// window can bring a deleted row back.
 		if c.Base != nil {
+			// Locking for update found nothing. A row the role can still
+			// read is not gone: an update policy hides it, and answering
+			// gone would make the device delete a row the server keeps
+			// serving.
+			if rows, err := p.reader.Fetch(ctx, c.Table, []string{key}); err != nil {
+				return res, nil, unavailable(err)
+			} else if len(rows) > 0 {
+				return reject(res, ReasonScope, "a row-level security policy hides this row from updates by Since's database role"), nil, nil
+			}
 			res.Status = Gone
 			return res, nil, nil
 		}
@@ -486,13 +499,13 @@ func (p *Pusher) decide(ctx context.Context, set scope.Set, pr prepared, current
 			res.Status = Gone
 			return res, nil, nil
 		}
-		if err := p.insertScope(t, set, values, local); err != nil {
+		if err := p.insertScope(ctx, t, set, values, local); err != nil {
 			if errors.Is(err, ErrUnavailable) {
 				return res, nil, err
 			}
 			return reject(res, ReasonScope, err.Error()), nil, nil
 		}
-		if err := p.parentsInScope(c.Table, set, values, local); err != nil {
+		if err := p.parentsInScope(ctx, c.Table, set, values, local); err != nil {
 			if errors.Is(err, ErrUnavailable) {
 				return res, nil, err
 			}
@@ -524,7 +537,7 @@ func (p *Pusher) decide(ctx context.Context, set scope.Set, pr prepared, current
 
 	// The row exists. Outside the token's scope it is indistinguishable
 	// from a row the device may not touch.
-	inScope, err := p.rowInScope(t, set, current)
+	inScope, err := p.rowInScope(ctx, t, set, current)
 	if err != nil {
 		return res, nil, unavailable(err)
 	}
@@ -556,6 +569,31 @@ func (p *Pusher) decide(ctx context.Context, set scope.Set, pr prepared, current
 		// is written blind; it rebases on Current.
 		return conflictResult(res, current, diffFields(current.Values, changed)), nil, nil
 	}
+	// A column the device may never write (scope, a read-only grant) that
+	// differs only because the row moved since the device's base, with no
+	// prev to say the device edited it, is the device's stale copy of the
+	// server's value, not an edit: the server's value stands and the device
+	// learns it, rather than the whole change being refused.
+	var stale []FieldOutcome
+	if c.Base != nil && !version.Equal(current.Version, *c.Base) {
+		fkCol, _, isFk := t.Fk()
+		for _, col := range sortedKeys(changed) {
+			if _, hasPrev := c.Prev[col]; hasPrev {
+				continue
+			}
+			rule := ""
+			switch {
+			case t.UsesScopeColumn(col), isFk && col == fkCol:
+				rule = "server (scope)"
+			case info.Columns[col].NoUpdate:
+				rule = "server (read-only)"
+			default:
+				continue
+			}
+			stale = append(stale, FieldOutcome{Field: col, Yours: changed[col], Current: current.Values[col], Rule: rule})
+			delete(changed, col)
+		}
+	}
 	// Scope is the server's: a device may send the scope columns (it often
 	// sends the whole row) but never change them.
 	for col := range changed {
@@ -575,7 +613,7 @@ func (p *Pusher) decide(ctx context.Context, set scope.Set, pr prepared, current
 	if len(protected) > 0 {
 		return reject(res, ReasonReadOnly, readOnlyDetail(protected)), nil, nil
 	}
-	if err := p.parentsInScope(c.Table, set, changed, local); err != nil {
+	if err := p.parentsInScope(ctx, c.Table, set, changed, local); err != nil {
 		if errors.Is(err, ErrUnavailable) {
 			return res, nil, err
 		}
@@ -585,6 +623,9 @@ func (p *Pusher) decide(ctx context.Context, set scope.Set, pr prepared, current
 		// Already there: a retry of a push that landed, or a device
 		// sending a row it never edited.
 		res.Status, res.Version, res.Row = Applied, current.Version, map[string]any(current.Values)
+		if len(stale) > 0 {
+			res.Status, res.Overridden = Merged, stale
+		}
 		return res, nil, nil
 	}
 
@@ -593,6 +634,9 @@ func (p *Pusher) decide(ctx context.Context, set scope.Set, pr prepared, current
 		return res, &connector.Write{Table: c.Table, Key: key, Values: changed}, nil
 	}
 	res, w := p.merge(t, c, key, current, changed, res)
+	if len(stale) > 0 && res.Status == Merged {
+		res.Overridden = append(stale, res.Overridden...)
+	}
 	return res, w, nil
 }
 
@@ -731,7 +775,7 @@ func parseTime(s string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-func (p *Pusher) insertScope(t config.Table, set scope.Set, values map[string]any, local func(table, key string) (connector.Row, bool)) error {
+func (p *Pusher) insertScope(ctx context.Context, t config.Table, set scope.Set, values map[string]any, local func(table, key string) (connector.Row, bool)) error {
 	if fkCol, parent, isFk := t.Fk(); isFk {
 		v, ok := values[fkCol]
 		if !ok || v == nil {
@@ -741,21 +785,11 @@ func (p *Pusher) insertScope(t config.Table, set scope.Set, values map[string]an
 		if err != nil {
 			return fmt.Errorf("%s: %w", fkCol, err)
 		}
-		var ps scope.Row
-		found := false
-		if local != nil {
-			if row, ok := local(parent, key); ok {
-				ps, found = scope.RowFrom(p.cfg.Tables[parent], map[string]any(row.Values)), true
-			}
+		ok, err = p.parentVisible(ctx, parent, key, set, local, 0)
+		if err != nil {
+			return err
 		}
-		if !found {
-			m, ok, err := p.reader.ParentScope(parent, key)
-			if err != nil {
-				return unavailable(err)
-			}
-			ps, found = scope.Row(m), ok
-		}
-		if !found || !scope.Matches(p.cfg.Tables[parent], set, ps) {
+		if !ok {
 			return parentError(fkCol, v, parent)
 		}
 		return nil
@@ -773,12 +807,71 @@ func (p *Pusher) insertScope(t config.Table, set scope.Set, values map[string]an
 	return nil
 }
 
+// parentVisible reports whether the row of table with key exists and is in
+// the token's scope: through its own scope columns, or, for a scopeFk
+// table, through its parent. A row created earlier in the same push counts
+// (local). A lookup that failed is ErrUnavailable.
+func (p *Pusher) parentVisible(ctx context.Context, table, key string, set scope.Set, local func(table, key string) (connector.Row, bool), depth int) (bool, error) {
+	if depth > len(p.cfg.Tables) {
+		return false, nil
+	}
+	pt, configured := p.cfg.Tables[table]
+	if !configured {
+		return false, nil
+	}
+	var vals map[string]any
+	if local != nil {
+		if row, ok := local(table, key); ok {
+			vals = map[string]any(row.Values)
+		}
+	}
+	if fkCol, grand, isFk := pt.Fk(); isFk {
+		if vals == nil {
+			rows, err := p.reader.Fetch(ctx, table, []string{key})
+			if err != nil {
+				return false, unavailable(err)
+			}
+			if len(rows) == 0 {
+				return false, nil
+			}
+			vals = map[string]any(rows[0].Values)
+		}
+		v, ok := vals[fkCol]
+		if !ok || v == nil {
+			return false, nil
+		}
+		gk, err := keyString(p.tables[grand], map[string]any{p.tables[grand].PrimaryKey[0]: v})
+		if err != nil {
+			return false, nil
+		}
+		return p.parentVisible(ctx, grand, gk, set, local, depth+1)
+	}
+	if len(pt.ScopeColumns()) == 0 {
+		return true, nil
+	}
+	var ps scope.Row
+	if vals != nil {
+		ps = scope.RowFrom(pt, vals)
+	} else {
+		m, ok, err := p.reader.ParentScope(table, key)
+		if err != nil {
+			return false, unavailable(err)
+		}
+		if !ok {
+			return false, nil
+		}
+		ps = scope.Row(m)
+	}
+	return scope.Matches(pt, set, ps), nil
+}
+
 // parentsInScope checks every parent a change references through a foreign
 // key the database declares, beyond scopeFk: a row may not point at a
-// parent the token cannot see, such as another tenant's. Only parents with
-// scope columns of their own are checked, and only single-column keys to
-// their primary key; values holds the columns the change writes.
-func (p *Pusher) parentsInScope(table string, set scope.Set, values map[string]any, local func(table, key string) (connector.Row, bool)) error {
+// parent the token cannot see, such as another tenant's. A parent scoped
+// through scopeFk is checked through its own parent. Only single-column
+// keys to the parent's primary key are checked; values holds the columns
+// the change writes.
+func (p *Pusher) parentsInScope(ctx context.Context, table string, set scope.Set, values map[string]any, local func(table, key string) (connector.Row, bool)) error {
 	scopeFkCol, _, _ := p.cfg.Tables[table].Fk()
 	for _, fk := range p.tables[table].ForeignKeys {
 		if len(fk.Columns) != 1 || fk.Columns[0] == scopeFkCol {
@@ -787,7 +880,8 @@ func (p *Pusher) parentsInScope(table string, set scope.Set, values map[string]a
 		col, parent := fk.Columns[0], fk.TargetTable
 		pt, configured := p.cfg.Tables[parent]
 		pinfo := p.tables[parent]
-		if !configured || len(pt.ScopeColumns()) == 0 || len(pinfo.PrimaryKey) != 1 || fk.TargetColumns[0] != pinfo.PrimaryKey[0] {
+		_, _, parentFk := pt.Fk()
+		if !configured || (len(pt.ScopeColumns()) == 0 && !parentFk) || len(pinfo.PrimaryKey) != 1 || fk.TargetColumns[0] != pinfo.PrimaryKey[0] {
 			continue
 		}
 		v, ok := values[col]
@@ -798,21 +892,11 @@ func (p *Pusher) parentsInScope(table string, set scope.Set, values map[string]a
 		if err != nil {
 			return fmt.Errorf("%s: %w", col, err)
 		}
-		var ps scope.Row
-		found := false
-		if local != nil {
-			if row, ok := local(parent, key); ok {
-				ps, found = scope.RowFrom(pt, map[string]any(row.Values)), true
-			}
+		ok, err = p.parentVisible(ctx, parent, key, set, local, 0)
+		if err != nil {
+			return err
 		}
-		if !found {
-			m, ok, err := p.reader.ParentScope(parent, key)
-			if err != nil {
-				return unavailable(err)
-			}
-			ps, found = scope.Row(m), ok
-		}
-		if !found || !scope.Matches(pt, set, ps) {
+		if !ok {
 			return parentError(col, v, parent)
 		}
 	}
@@ -863,13 +947,17 @@ func (p *Pusher) parentIDs(pr prepared) []string {
 	return ids
 }
 
-func (p *Pusher) rowInScope(t config.Table, set scope.Set, row connector.Row) (bool, error) {
+func (p *Pusher) rowInScope(ctx context.Context, t config.Table, set scope.Set, row connector.Row) (bool, error) {
 	if fkCol, parent, isFk := t.Fk(); isFk {
-		ps, found, err := p.reader.ParentScope(parent, asString(row.Values[fkCol]))
-		if err != nil || !found {
-			return false, err
+		v := row.Values[fkCol]
+		if v == nil {
+			return false, nil
 		}
-		return scope.Matches(p.cfg.Tables[parent], set, scope.Row(ps)), nil
+		key, err := keyString(p.tables[parent], map[string]any{p.tables[parent].PrimaryKey[0]: v})
+		if err != nil {
+			return false, nil
+		}
+		return p.parentVisible(ctx, parent, key, set, nil, 0)
 	}
 	return scope.Matches(t, set, scope.RowFrom(t, map[string]any(row.Values))), nil
 }
@@ -995,12 +1083,46 @@ func wireValue(info config.TableInfo, col string, v any) (any, error) {
 			return nil, fmt.Errorf("column %q is binary and takes base64", col)
 		}
 		return b, nil
+	case config.KindNumber:
+		if t := strings.TrimSpace(s); isJSONNumber(t) {
+			// A number sent as a string compares and hashes like the same
+			// number sent bare, so a retry of it is recognized.
+			return json.Number(t), nil
+		}
 	case config.KindTime:
-		if t, ok := parseTime(s); ok {
-			return t, nil
+		t := strings.TrimSpace(s)
+		if t == "infinity" || t == "-infinity" {
+			return v, nil
+		}
+		if info.Columns[col].Type == "date" {
+			// A date is a calendar day, not a moment: a full timestamp
+			// would be cut to its UTC day, a day early or late for a user
+			// far from UTC.
+			d, err := time.Parse("2006-01-02", t)
+			if err != nil {
+				return nil, fmt.Errorf("column %q is a date and takes YYYY-MM-DD, not %q", col, s)
+			}
+			return d, nil
+		}
+		if tm, ok := parseTime(t); ok {
+			return tm, nil
+		}
+		if strings.HasPrefix(info.Columns[col].Type, "timestamp") {
+			// Not a time Since can read: the database would take words
+			// such as "yesterday" and store a moment nobody sent.
+			return nil, fmt.Errorf("column %q is %s and takes an RFC 3339 time such as 2026-10-24T09:30:00Z, not %q", col, info.Columns[col].Type, s)
 		}
 	}
 	return v, nil
+}
+
+// isJSONNumber reports whether s is a number as JSON writes it.
+func isJSONNumber(s string) bool {
+	if s == "" {
+		return false
+	}
+	var n json.Number
+	return json.Unmarshal([]byte(s), &n) == nil && string(n) == s
 }
 
 // kindFits refuses a JSON value that cannot be a value of the column, so

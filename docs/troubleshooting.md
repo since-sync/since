@@ -64,6 +64,7 @@ The key set URL is fetched when the first token arrives, not at startup. If it i
 
 | Log line | Meaning | Action |
 | --- | --- | --- |
+| `requests fail: the source database refused or did not answer` (`source-unavailable`) | Pulls or pushes get 503. The `err` names the SQLSTATE: `08xxx` the database is unreachable, `42501` a grant was revoked, `25006` the database or role is read-only, `57014` a statement timeout. | Fix the cause; devices retry on their own. Run `since check-config` for grants and read-only settings. |
 | `feed disconnected; reconnecting` | The replication connection dropped, or the feed keeps failing on the same transaction (a revoked grant, for example). It reconnects with backoff; pulls keep working from the journal. | None unless it persists. After 2 minutes without progress, a `feed-down` alert fires, including when every reconnect starts streaming and fails again. |
 | `feed cannot resume exactly; journal epoch rotated, every client will bootstrap` | The slot and journal disagreed: the slot was dropped, the journal was replaced, or WAL was removed. `why` says which. | Every device downloads its scope again. Find out why (a dropped slot, a restored journal, a redeploy without a volume) so it does not repeat. |
 | `configured table truncated; every client will bootstrap` | Someone ran `TRUNCATE` on a synced table. | None; devices resync. |

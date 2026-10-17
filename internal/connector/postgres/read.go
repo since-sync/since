@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -191,6 +192,21 @@ func (r *Reader) Fetch(ctx context.Context, table string, keys []string) ([]conn
 		}
 		q := "SELECT " + strings.Join(quoteAll(cols, ""), ", ") + " FROM " + r.qualified(table) + " WHERE " + where
 		rows, err := r.db.QueryContext(ctx, q, args...)
+		if keyCannotMatch(err) && len(chunk) == 1 {
+			continue
+		}
+		if keyCannotMatch(err) {
+			// One key in the batch does not fit the column; look each up
+			// alone so the others are still found.
+			for _, k := range chunk {
+				one, err := r.Fetch(ctx, table, []string{k})
+				if err != nil {
+					return nil, err
+				}
+				out = append(out, one...)
+			}
+			continue
+		}
 		if err != nil {
 			return nil, redact(err)
 		}
@@ -287,7 +303,7 @@ func (r *Reader) ParentScope(table, key string) (map[string]string, bool, error)
 	err := r.db.QueryRow(q, args...).Scan(ptrs...)
 	var scope map[string]string
 	switch {
-	case err == sql.ErrNoRows:
+	case err == sql.ErrNoRows, keyCannotMatch(err):
 		scope = nil
 	case err != nil:
 		return nil, false, redact(err)
@@ -361,13 +377,13 @@ func normalize(v any, col config.Column) any {
 			}
 			return string(x)
 		case col.Kind == config.KindNumber:
-			return json.Number(string(x))
+			return numberValue(string(x))
 		default:
 			return string(x)
 		}
 	case string:
 		if col.Kind == config.KindNumber {
-			return json.Number(x)
+			return numberValue(x)
 		}
 		return x
 	case time.Time:
@@ -435,4 +451,66 @@ func (r *Reader) LiveColumns(table string) ([]string, error) {
 		out = append(out, n)
 	}
 	return out, rows.Err()
+}
+
+// keyCannotMatch reports a lookup whose key does not fit the key column's
+// type (an integer key of 2.5, or one out of range): no row can have it,
+// so the lookup finds nothing rather than failing.
+func keyCannotMatch(err error) bool {
+	var pe *pq.Error
+	return errors.As(err, &pe) && pe.Code.Class() == "22"
+}
+
+// numberValue is a numeric column's value: a json.Number, kept exact, when
+// the text is a JSON number. NaN, the infinities and money's currency
+// formatting are not, and travel as strings; a json.Number holding them
+// would make the whole page fail to encode.
+func numberValue(s string) any {
+	if isJSONNumber(s) {
+		return json.Number(s)
+	}
+	return s
+}
+
+func isJSONNumber(s string) bool {
+	i := 0
+	if i < len(s) && s[i] == '-' {
+		i++
+	}
+	if i >= len(s) {
+		return false
+	}
+	if s[i] == '0' {
+		i++
+	} else if s[i] >= '1' && s[i] <= '9' {
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+	} else {
+		return false
+	}
+	if i < len(s) && s[i] == '.' {
+		i++
+		start := i
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		if i == start {
+			return false
+		}
+	}
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		i++
+		if i < len(s) && (s[i] == '+' || s[i] == '-') {
+			i++
+		}
+		start := i
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		if i == start {
+			return false
+		}
+	}
+	return i == len(s)
 }
