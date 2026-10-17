@@ -27,6 +27,10 @@ Problems by where they show up: `check-config`, server startup, the server log, 
 | `declare scope columns (scopes) or a one-hop foreign key to a scoped table (scopeFk), or set defaults.scopes` | Every table needs a way to know whose rows are whose. |
 | `scopeFk.<col>: column has no foreign-key constraint` | Declare the foreign key in the database, or point `scopeFk` at a table that does. |
 | `the database role cannot write to this table; grant INSERT, UPDATE or set writable: false` | Only in `pull-push` mode, only for writable tables. |
+| `conflictResolution.strategy: required for a table devices write` | In `pull-push` mode every writable table names a strategy, in the table or in `defaults`. Use `{ "strategy": "latest", "timestamp": "updated_at" }`, `"client"` or `"create-only"`. See [Conflict resolution](reference/configuration.md#conflict-resolution). |
+| `conflictResolution.strategy: "server" was replaced` | The `server` strategy was removed. Use `latest` (the later timestamp wins), `client`, or `create-only` (devices never change existing rows). |
+| `conflictResolution.columns: per-column rules were removed` | The table's strategy decides the whole row. Delete the setting. |
+| `conflictResolution.timestamp: column "..." is ...; the edit time must be a date or time column` | The timestamp must be a date or time column, or a key in a json column. Number columns are not accepted. |
 
 ### Change feed (Postgres)
 
@@ -73,7 +77,7 @@ The key set URL is fetched when the first token arrives, not at startup. If it i
 | `journal failed its integrity check and was moved aside` | The journal file was damaged. A fresh one started; the old file is kept as `since.db.corrupt-<time>`. | Check the disk. Devices bootstrap. |
 | `the change feed stopped with an error it cannot retry; the server is exiting` | Usually the journal could not be written: a full disk or a permissions change. | Fix the cause and restart. |
 | `token could not be verified` (error) | Since could not check tokens at all, usually because the `auth.jwks` URL cannot be fetched. Every device gets `401`. | `auth.jwks` must be the URL of the key set itself, usually ending in `/.well-known/jwks.json`, reachable from the server. `err` has the detail. |
-| `push rejected` / `push conflict` / `push merged` | One line per push change that did not simply apply, with table, key, reason, the token's `sub`, and the device. | See [the client guide](client-guide.md#every-push-result) for what each means for the app. |
+| `push rejected` / `push conflict` | One line per push change that was not applied, with table, key, reason, the token's `sub`, and the device. | See [the client guide](client-guide.md#every-push-result) for what each means for the app. |
 
 ## What devices see
 
@@ -112,8 +116,9 @@ Decode the token with any JWT debugger to compare its claims with the config.
 | Push `rejected`, reason `malformed`, `column "..." is binary and takes base64` | A binary (`bytea`) value that is not standard base64. | Send binary columns back exactly as pull delivered them. |
 | A child row `rejected`, reason `constraint`, with a foreign-key message, when it was pushed with its parent | The relation is not declared, so Since kept the order sent and wrote the child first. | Declare the foreign key in the database and restart, or send the parent first. See [How push works](how-push-works.md#when-the-relation-is-not-declared). |
 | Push `rejected`, reason `constraint` | The database refused the write. `detail` has its message. | Fix the data. A not-null column the device does not send needs a database default. |
-| Push `conflict` on a row the device just created | The device pushed a row without `base` and the row exists with other values (often a retry after the row changed on the server). | Rebase on `current`; see [the client guide](client-guide.md#every-push-result). |
-| A device's edit keeps losing | `prev` not sent, so every differing column counts as a collision and the default `server` strategy keeps the database value. | Send `prev`. Or choose another strategy or column rules for that table. |
+| `400` `bad-request`, `unknown field "base"` (or `"prev"`, `"version"`) | The app sends the earlier push format. | Send each row whole as `{ "table", "key", "values" }`; see [Push](reference/api/push.md). |
+| Push `conflict` on a `create-only` table | The row already exists and differs; devices never change existing rows there. | Replace the local copy with `current`. |
+| A device's edit keeps losing (`conflict` under `latest`) | The row it sends carries an older timestamp than the database's: the app did not set the timestamp column on that local write, the device's clock is behind, or the row was sent back unedited at millisecond precision against a microsecond database value. | Set the timestamp on every local write, from one helper; check the device clock. See [Strategies](reference/api/push.md#strategies). |
 | `503` `unavailable` | Since cannot reach the database. | Retry after `Retry-After`; check the database. |
 
 ## Migrating to UUID keys

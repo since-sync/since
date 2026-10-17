@@ -50,11 +50,12 @@ func testConfig(t *testing.T, src string) *config.Config {
 const good = `{
   "mode": "pull-push",
   "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
+  "defaults": { "conflictResolution": "client" },
   "tables": {
     "employees": { "scopes": { "tenant_id": true, "site_id": true }, "exclude": ["password_hash"],
-                   "conflictResolution": { "columns": { "notes": "client" } } },
+                   "conflictResolution": "client" },
     "training_records": { "scopeFk": { "employee_id": "employees" },
-                          "conflictResolution": { "columns": { "score": "server", "taken_at": "server" } } },
+                          "conflictResolution": "client" },
     "shift_types": { "scopes": { "tenant_id": true }, "writable": false },
     "assets": { "scopes": { "team._id": true } }
   }
@@ -128,7 +129,7 @@ func TestCatalogFailuresAgainstPostgres(t *testing.T) {
   "tables": {
     "sites": { "scopes": { "tenant_id": true } },
     "employees": { "scopes": { "tenant_id": true, "site_id": true, "notes._id": true }, "exclude": ["pasword_hash"],
-                   "conflictResolution": { "columns": { "frist_name": "client" } } },
+                   "conflictResolution": { "strategy": "latest", "timestamp": "hired_onn" } },
     "training_records": { "scopeFk": { "employee_id": "sites" } },
     "audit_log": { "scopes": { "who": true } },
     "ghost": { "scopes": { "tenant_id": true } }
@@ -146,7 +147,7 @@ func TestCatalogFailuresAgainstPostgres(t *testing.T) {
 	for _, want := range []string{
 		"tables.audit_log: table has no primary key",
 		`tables.employees.exclude: column "pasword_hash" does not exist`,
-		`tables.employees.conflictResolution.columns.frist_name: column does not exist`,
+		`tables.employees.conflictResolution.timestamp: column "hired_onn" does not exist`,
 		"tables.ghost: table does not exist",
 		`tables.training_records.scopeFk.employee_id: foreign key points at "employees", not "sites"`,
 		`tables.employees.scopes.notes._id: column "notes" is text, not json or jsonb; a path needs a json column`,
@@ -530,6 +531,7 @@ func TestIntegerKeyTableIsRefused(t *testing.T) {
 	cfg := testConfig(t, `{
   "mode": "pull-push",
   "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
+  "defaults": { "conflictResolution": "client" },
   "tables": { "tenants": { "scopes": { "id": true } } }
 }`)
 	cat, err := Open(context.Background(), testDB(t), cfg)

@@ -6,23 +6,6 @@ import (
 	"time"
 )
 
-func TestToFloat(t *testing.T) {
-	for _, c := range []struct {
-		in   any
-		want float64
-		ok   bool
-	}{
-		{42, 42, true}, {int64(-7), -7, true}, {3.5, 3.5, true}, {float32(2), 2, true},
-		{json.Number("10.25"), 10.25, true}, {"12.5", 12.5, true}, {" 8 ", 8, true},
-		{"12abc", 0, false}, {"", 0, false}, {"abc", 0, false}, {true, 0, false}, {nil, 0, false},
-	} {
-		got, ok := toFloat(c.in)
-		if ok != c.ok || (ok && got != c.want) {
-			t.Errorf("toFloat(%#v) = %v %v, want %v %v", c.in, got, ok, c.want, c.ok)
-		}
-	}
-}
-
 func TestAsString(t *testing.T) {
 	ts := time.Date(2026, 10, 12, 8, 0, 0, 0, time.FixedZone("PDT", -7*3600))
 	for _, c := range []struct {
@@ -38,31 +21,31 @@ func TestAsString(t *testing.T) {
 	}
 }
 
-func TestLaterThan(t *testing.T) {
+// timeAt reads the row's timestamp as an instant, from a column or a key
+// inside a json column, and nothing else counts as a time.
+func TestTimeAt(t *testing.T) {
+	ts := time.Date(2026, 10, 12, 9, 0, 0, 500_000_000, time.UTC)
+	row := map[string]any{
+		"at": ts, "text": "2026-10-12T03:30:00-07:00", "day": "2026-10-12",
+		"meta": map[string]any{"edited": "2026-10-12T09:00:00Z", "n": 5}, "num": json.Number("1760000000"), "none": nil,
+	}
 	for _, c := range []struct {
-		a, b      string
-		after, ok bool
+		col  string
+		want time.Time
+		ok   bool
 	}{
-		{"2026-10-12T10:00:00Z", "2026-10-12T09:00:00Z", true, true},
-		{"2026-10-12T09:00:00Z", "2026-10-12T10:00:00Z", false, true},
-		{"2026-10-12T09:00:00Z", "2026-10-12T09:00:00Z", false, true}, // equal is not later
-		{"2026-10-12T03:30:00-07:00", "2026-10-12T09:00:00Z", true, true},
-		{"2026-10-12T09:00:00.500Z", "2026-10-12T09:00:00Z", true, true},
-		// Date-only and zone-less timestamps, common in brownfield columns.
-		{"2026-10-12", "2026-10-11", true, true},
-		{"2026-10-11", "2026-10-12", false, true},
-		{"2026-10-12 09:00:00", "2026-10-12 08:59:59", true, true},
-		{"2026-10-12T09:00:00", "2026-10-12T08:00:00", true, true},
-		// Numbers: epoch seconds or a counter.
-		{"1760000001", "1760000000", true, true},
-		{"5", "12", false, true},
-		// Mixed or unreadable: not comparable.
-		{"2026-10-12", "12", false, false},
-		{"soon", "later", false, false},
+		{"at", ts, true},
+		{"text", time.Date(2026, 10, 12, 10, 30, 0, 0, time.UTC), true},
+		{"day", time.Date(2026, 10, 12, 0, 0, 0, 0, time.UTC), true},
+		{"meta.edited", time.Date(2026, 10, 12, 9, 0, 0, 0, time.UTC), true},
+		{"meta.n", time.Time{}, false},
+		{"num", time.Time{}, false},
+		{"none", time.Time{}, false},
+		{"missing", time.Time{}, false},
 	} {
-		after, ok := laterThan(c.a, c.b)
-		if after != c.after || ok != c.ok {
-			t.Errorf("laterThan(%q, %q) = %v %v, want %v %v", c.a, c.b, after, ok, c.after, c.ok)
+		got, ok := timeAt(row, c.col)
+		if ok != c.ok || !got.Equal(c.want) {
+			t.Errorf("timeAt(%q) = %v %v, want %v %v", c.col, got, ok, c.want, c.ok)
 		}
 	}
 }

@@ -16,12 +16,11 @@ const withDefaults = `{
   "defaults": {
     "scopes": { "tenant_id": true, "site_id": true },
     "exclude": ["password_hash", "updated_by"],
-    "conflictResolution": { "strategy": "client",
-                  "columns": { "notes": "client", "score": "server", "comment": "reject" } },
+    "conflictResolution": { "strategy": "client" },
     "writable": false
   },
   "tables": {
-    "employees": { "writable": true, "conflictResolution": { "columns": { "notes": "server" } } },
+    "employees": { "writable": true, "conflictResolution": "create-only" },
     "training_records": { "scopeFk": { "employee_id": "employees" } }
   }
 }`
@@ -42,14 +41,8 @@ func TestDefaultsInherit(t *testing.T) {
 	if len(emp.Exclude) != 0 {
 		t.Errorf("inherited exclusions must not appear as the table's own list: %v", emp.Exclude)
 	}
-	if emp.Resolution.Strategy != StrategyClient {
-		t.Errorf("employees should inherit the default strategy, got %+v", emp.Resolution)
-	}
-	if r := emp.RuleFor("notes"); r.Rule != RuleServer || emp.Inherited("notes") {
-		t.Errorf("table's own notes rule must win: %+v inherited=%v", r, emp.Inherited("notes"))
-	}
-	if r := emp.RuleFor("score"); r.Rule != RuleServer || !emp.Inherited("score") {
-		t.Errorf("score should be inherited max: %+v", r)
+	if emp.Resolution.Strategy != StrategyCreateOnly {
+		t.Errorf("employees' own strategy must win, got %+v", emp.Resolution)
 	}
 	if !emp.IsWritable() {
 		t.Error("employees sets writable true and must keep it")
@@ -62,8 +55,8 @@ func TestDefaultsInherit(t *testing.T) {
 	if tr.IsWritable() {
 		t.Error("training_records should inherit writable false")
 	}
-	if r := tr.RuleFor("comment"); r.Rule != RuleReject {
-		t.Errorf("inherited comment rule = %+v", r)
+	if tr.Resolution.Strategy != StrategyClient {
+		t.Errorf("training_records should inherit the default strategy, got %+v", tr.Resolution)
 	}
 }
 
@@ -78,17 +71,7 @@ func TestDefaultsPrunedAgainstCatalog(t *testing.T) {
 	if tr.Excluded("password_hash") || tr.Excluded("updated_by") {
 		t.Error("exclusions for missing columns should be pruned")
 	}
-	if _, has := tr.Resolution.Columns["notes"]; has {
-		t.Error("inherited rule for a missing column should be pruned")
-	}
-	if r := tr.RuleFor("score"); r.Rule != RuleServer {
-		t.Errorf("inherited rule for an existing column must stay: %+v", r)
-	}
-	// employees has notes and password_hash but no score or comment.
 	emp := cfg.Tables["employees"]
-	if _, has := emp.Resolution.Columns["score"]; has {
-		t.Error("employees has no score column; the inherited rule should be pruned")
-	}
 	if !emp.Excluded("password_hash") {
 		t.Error("employees has password_hash; the inherited exclusion must stay")
 	}
@@ -116,7 +99,7 @@ func TestDefaultsValidation(t *testing.T) {
 		{`{ "scopes": { "tenant_id": true }, "exclude": ["tenant_id"] }`, "defaults.exclude: default scope column \"tenant_id\" cannot be excluded"},
 		{`{ "scopes": { "tenant_id": true }, "exclude": ["a", "a"] }`, "defaults.exclude: \"a\" is listed twice"},
 		{`{ "scopes": { "tenant_id": true }, "conflictResolution": { "strategy": "whatever" } }`, "defaults.conflictResolution.strategy: \"whatever\" is not a strategy"},
-		{`{ "scopes": { "tenant_id": true }, "conflictResolution": { "columns": { "x": "sum" } } }`, "defaults.conflictResolution.columns.x: \"sum\" is not a rule"},
+		{`{ "scopes": { "tenant_id": true }, "conflictResolution": { "columns": { "x": "sum" } } }`, "defaults.conflictResolution.columns: per-column rules were removed"},
 		{`{ "bogus": true }`, `defaults: unknown field "bogus"`},
 		{`{}`, "tables.employees: declare scope columns (scopes) or a one-hop foreign key to a scoped table (scopeFk), or set defaults.scopes"},
 	}

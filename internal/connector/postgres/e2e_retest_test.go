@@ -90,6 +90,7 @@ func retestSchema(t *testing.T) *e2e {
 	return newE2EWith(t, `{
   "mode": "pull-push",
   "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
+  "defaults": { "conflictResolution": "client" },
   "tables": {
     "rt_statuses": { "scopes": false },
     "rt_projects": { "scopes": { "team_id": true } },
@@ -166,7 +167,7 @@ func TestE2ERetestFindings(t *testing.T) {
 
 	t.Run("trigger error in a transient class is the change's, and stays out of logs", func(t *testing.T) {
 		code, res := pushOne(e, red, map[string]any{"table": "rt_tasks", "key": map[string]any{"id": uid(701)},
-			"values": map[string]any{"title": "locked"}, "base": e.version(red, "rt_tasks", uid(701))})
+			"values": map[string]any{"title": "locked"}})
 		if code != 200 || res["status"] != "rejected" || !strings.Contains(fmt.Sprint(res["detail"]), "lockout") {
 			t.Errorf("trigger 55000: %d %v", code, res)
 		}
@@ -177,22 +178,22 @@ func TestE2ERetestFindings(t *testing.T) {
 
 	t.Run("a date takes a date only", func(t *testing.T) {
 		_, res := pushOne(e, red, map[string]any{"table": "rt_projects", "key": map[string]any{"id": uid(700)},
-			"values": map[string]any{"due": "2026-10-23T14:00:00Z"}, "base": e.version(red, "rt_projects", uid(700))})
+			"values": map[string]any{"due": "2026-10-23T14:00:00Z"}})
 		if res["status"] != "rejected" || !strings.Contains(fmt.Sprint(res["detail"]), "YYYY-MM-DD") {
 			t.Errorf("timestamp into date: %v", res)
 		}
 	})
 
-	t.Run("a stale protected column is the server's, not a rejection", func(t *testing.T) {
-		base := e.version(red, "rt_projects", uid(700))
+	t.Run("a whole row that would change a protected column is refused", func(t *testing.T) {
 		su := superDB(t, testDB(t))
 		h0, _ := e.store.Head(context.Background())
 		su.Exec(`UPDATE public.rt_projects SET approved_by = 'boss' WHERE id = u(700)`)
 		e.waitHead(h0, 1)
 		_, res := pushOne(e, red, map[string]any{"table": "rt_projects", "key": map[string]any{"id": uid(700)},
-			"values": map[string]any{"id": uid(700), "team_id": uid(1), "name": "renamed", "approved_by": nil, "budget": 10, "due": "2026-10-24", "status_id": 1},
-			"base":   base, "prev": map[string]any{"name": "red project"}})
-		if res["status"] != "merged" || !strings.Contains(fmt.Sprint(res["applied"]), "name") {
+			"values": map[string]any{"id": uid(700), "team_id": uid(1), "name": "renamed", "approved_by": nil, "budget": 10, "due": "2026-10-24", "status_id": 1}})
+		// The device's copy predates the approval. Since judges nothing:
+		// the row would write approved_by, which the role may not update.
+		if res["status"] != "rejected" || res["reason"] != "read-only" {
 			t.Errorf("whole row with stale approved_by: %v", res)
 		}
 	})

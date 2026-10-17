@@ -22,13 +22,12 @@ The journal records which rows changed, never what they contain: table, primary 
 
 Devices learn what happened to their pushes from the response, but a response can be lost or ignored. Operators get the same facts three ways, all from the same events and none carrying row values:
 
-- **Logs.** JSON lines on stderr when it is not a terminal (readable text when it is). Every push change that was rejected, came back `conflict`, or lost a column to a conflict rule is one line with table, key, status, reason, the token's `sub`, and the device (from the token's `deviceClaim` when configured, else the `Since-Device` header, with `device_source` saying which). Events that affect every device are logged at error level with an `event` field.
+- **Logs.** JSON lines on stderr when it is not a terminal (readable text when it is). Every push change that was rejected or came back `conflict` is one line with table, key, status, reason, the token's `sub`, and the device (from the token's `deviceClaim` when configured, else the `Since-Device` header, with `device_source` saying which). Events that affect every device are logged at error level with an `event` field.
 - **Metrics.** `GET /metrics` in the Prometheus text format, on the same port as the API:
 
 | Series | Meaning |
 | --- | --- |
 | `since_push_changes_total{table,status,reason}` | Every pushed change by outcome. |
-| `since_push_overridden_columns_total{table}` | Device values that lost to a conflict rule. |
 | `since_push_problem_devices` | Distinct devices with a push problem in the last hour. One series; which devices they are is in the log and the report. |
 | `since_http_requests_total{route,code}` | `check`, `pull`, `push` responses. |
 | `since_feed_up` | 1 while the change feed is streaming. |

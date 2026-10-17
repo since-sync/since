@@ -1,6 +1,6 @@
 # Row version
 
-A row's version is a hash of its synced columns in a canonical form. The server computes it whenever it reads a row; pull delivers it; push sends it back as `base`. It is never stored for unchanged rows.
+A row's version is a hash of its synced columns in a canonical form. The server computes it whenever it reads a row; pull delivers it, and push results carry it. Push never takes it from a device. It is never stored for unchanged rows.
 
 The canonical form exists so that the same data produces the same version regardless of which database it came from, which driver read it, which column order came back, or which process computed it. A client that computes versions locally must reproduce it exactly; the test vector at the end is the contract.
 
@@ -73,4 +73,4 @@ An implementation that produces these bytes and hashes them with SHA-256, keepin
 
 ## Diff
 
-Two rows' differing columns are those whose canonical tag or bytes differ, plus columns present in only one row. This is the comparison the push merge uses to decide which fields the server changed since the client's `base`.
+Two rows' differing columns are those whose canonical tag or bytes differ, plus columns present in only one row. This is the comparison push uses to find which columns of a pushed row differ from the database's row: only those are written, and a row with none is `applied` with nothing written.

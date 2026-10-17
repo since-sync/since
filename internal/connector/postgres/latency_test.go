@@ -45,8 +45,8 @@ func TestPushLatency(t *testing.T) {
 		changes := make([]engine.PushChange, n)
 		for i := range changes {
 			id := uid(int64(1000 + i))
-			_, base := h.row("employees", id)
-			changes[i] = engine.PushChange{Table: "employees", Key: map[string]any{"id": id}, Base: &base, Values: map[string]any{"title": title}}
+
+			changes[i] = engine.PushChange{Table: "employees", Key: map[string]any{"id": id}, Values: map[string]any{"title": title}}
 		}
 		start := time.Now()
 		res := mustPush(t, p, context.Background(), h.site7, 0, changes)

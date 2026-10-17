@@ -115,14 +115,13 @@ func TestPushLogsOnlyNoteworthyAndNeverValues(t *testing.T) {
 	o := New(slog.New(slog.NewJSONHandler(&buf, nil)), nil)
 	o.Push(PushOutcome{Table: "work_orders", Key: "k1", Status: "applied", Subject: "ana"})
 	o.Push(PushOutcome{Table: "work_orders", Key: "k2", Status: "gone", Subject: "ana"})
-	o.Push(PushOutcome{Table: "work_orders", Key: "k3", Status: "merged", Subject: "ana"})
 	if buf.Len() != 0 {
 		t.Fatalf("clean outcomes must not log: %s", buf.String())
 	}
 	o.Push(PushOutcome{Table: "work_orders", Key: "k4", Status: "rejected", Reason: "scope", Detail: "site_id=9 is outside the token's scope", Subject: "ana", Device: "tablet-7"})
-	o.Push(PushOutcome{Table: "work_orders", Key: "k5", Status: "merged", Overridden: []string{"status"}, Subject: "ben"})
+	o.Push(PushOutcome{Table: "work_orders", Key: "k5", Status: "conflict", Subject: "ben"})
 	out := buf.String()
-	for _, want := range []string{`"level":"WARN"`, `"msg":"push rejected"`, `"reason":"scope"`, `"device":"tablet-7"`, `"msg":"push merged"`, `"overridden":"status"`} {
+	for _, want := range []string{`"level":"WARN"`, `"msg":"push rejected"`, `"reason":"scope"`, `"device":"tablet-7"`, `"msg":"push conflict"`} {
 		if !strings.Contains(out, want) {
 			t.Errorf("log missing %s:\n%s", want, out)
 		}
@@ -130,7 +129,7 @@ func TestPushLogsOnlyNoteworthyAndNeverValues(t *testing.T) {
 	m := o.Metrics()
 	if m.Value("since_push_changes_total", "table", "work_orders", "status", "applied", "reason", "") != 1 ||
 		m.Value("since_push_changes_total", "table", "work_orders", "status", "rejected", "reason", "scope") != 1 ||
-		m.Value("since_push_overridden_columns_total", "table", "work_orders") != 1 {
+		m.Value("since_push_changes_total", "table", "work_orders", "status", "conflict", "reason", "") != 1 {
 		t.Errorf("counters:\n%s", m.Render())
 	}
 }
@@ -183,7 +182,7 @@ func TestReportEveryIntervalEvenWhenQuiet(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		o.Push(PushOutcome{Table: "work_orders", Key: "k1", Status: "rejected", Reason: "scope", Subject: "ana", Device: "tablet-7"})
 	}
-	o.Push(PushOutcome{Table: "work_orders", Key: "k2", Status: "merged", Overridden: []string{"status"}, Subject: "ben"})
+	o.Push(PushOutcome{Table: "work_orders", Key: "k2", Status: "conflict", Subject: "ben"})
 	o.Push(PushOutcome{Table: "work_orders", Key: "k3", Status: "applied", Subject: "ben"})
 	o.Warning("tables.shift_types: scope columns (tenant_id) have no covering index")
 	// And pending problems are not lost on shutdown.
@@ -196,7 +195,7 @@ func TestReportEveryIntervalEvenWhenQuiet(t *testing.T) {
 	for _, want := range []string{
 		"Subject: [since db.internal/app] report: 4 push problems, 1 warnings",
 		"work_orders: rejected (scope) x3",
-		"work_orders: overridden x1",
+		"work_orders: conflict x1",
 		"work_orders k1 x3",
 		"ana / tablet-7 x3",
 		"no covering index",

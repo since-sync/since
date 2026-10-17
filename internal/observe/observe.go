@@ -58,8 +58,6 @@ type PushOutcome struct {
 	Subject      string
 	Device       string
 	DeviceSource string
-	// Overridden names the columns where the device's value lost.
-	Overridden []string
 }
 
 // noteworthy reports whether an operator should hear about this outcome:
@@ -68,8 +66,6 @@ func (o PushOutcome) noteworthy() bool {
 	switch o.Status {
 	case "rejected", "conflict":
 		return true
-	case "merged":
-		return len(o.Overridden) > 0
 	}
 	return false
 }
@@ -131,9 +127,6 @@ func (o *Observer) Push(p PushOutcome) {
 		return
 	}
 	o.metrics.Inc("since_push_changes_total", "table", p.Table, "status", p.Status, "reason", p.Reason)
-	if len(p.Overridden) > 0 {
-		o.metrics.Add("since_push_overridden_columns_total", float64(len(p.Overridden)), "table", p.Table)
-	}
 	if !p.noteworthy() {
 		return
 	}
@@ -143,9 +136,6 @@ func (o *Observer) Push(p PushOutcome) {
 	}
 	if p.Detail != "" {
 		attrs = append(attrs, "detail", p.Detail)
-	}
-	if len(p.Overridden) > 0 {
-		attrs = append(attrs, "overridden", strings.Join(p.Overridden, ","))
 	}
 	attrs = append(attrs, "subject", p.Subject)
 	if p.Device != "" {
@@ -305,11 +295,7 @@ const maxTracked = 2000
 func (d *digest) push(p PushOutcome) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	status := p.Status
-	if status == "merged" {
-		status = "overridden"
-	}
-	d.counts[p.Table+"\x00"+status+"\x00"+p.Reason]++
+	d.counts[p.Table+"\x00"+p.Status+"\x00"+p.Reason]++
 	if k := p.Table + " " + p.Key; len(d.keys) < maxTracked || d.keys[k] > 0 {
 		d.keys[k]++
 	}
@@ -344,7 +330,7 @@ func (d *digest) take(now time.Time, stats string) (subject, body string) {
 		b.WriteString(stats + "\n")
 	}
 	if total == 0 {
-		b.WriteString("No push problems: every change devices sent was applied, or merged with nothing lost.\n")
+		b.WriteString("No push problems: every change devices sent was applied.\n")
 	} else {
 		b.WriteString("Push problems by table, outcome and reason:\n\n")
 		for _, k := range sortedByCount(d.counts) {

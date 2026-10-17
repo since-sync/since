@@ -12,7 +12,6 @@ import (
 	"os/signal"
 	"runtime"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -444,25 +443,18 @@ func catalogCheckTables(cfg *config.Config, db *config.Database) ([]config.Warni
 	return w, conn.Tables(), err
 }
 
-// describeResolution renders a policy on one line for check-config output.
+// describeResolution renders a strategy on one line for check-config
+// output.
 func describeResolution(c config.Resolution) string {
-	s := "resolves " + string(c.Strategy)
-	if c.Strategy == config.StrategyLatest {
-		s += " by " + c.Timestamp
+	switch c.Strategy {
+	case config.StrategyLatest:
+		return "latest by " + c.Timestamp
+	case config.StrategyClient:
+		return "client wins"
+	case config.StrategyCreateOnly:
+		return "create-only"
 	}
-	if len(c.Columns) > 0 {
-		cols := make([]string, 0, len(c.Columns))
-		for col := range c.Columns {
-			cols = append(cols, col)
-		}
-		sort.Strings(cols)
-		parts := make([]string, len(cols))
-		for i, col := range cols {
-			parts[i] = col + "=" + string(c.Columns[col].Rule)
-		}
-		s += " [" + strings.Join(parts, " ") + "]"
-	}
-	return s
+	return "no strategy"
 }
 
 // load reads the config file and the database environment, reporting every

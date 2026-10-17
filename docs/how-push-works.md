@@ -26,13 +26,13 @@ A foreign key added while the server runs is picked up on the next start.
 
 ## A push, step by step
 
-A device that recorded a breakdown offline sends its root-cause analysis before the downtime record it belongs to:
+A device that recorded a breakdown offline sends its root-cause analysis before the downtime record it belongs to, each row whole:
 
 ```json
 { "cursor": "c:9f3c1a07:128034",
   "changes": [
-    { "table": "rcas",            "key": { "id": "b1..." }, "values": { "downtime_id": "a7...", "site_id": 7, "tenant_id": 42, "finding": "bearing failure" } },
-    { "table": "downtime_events", "key": { "id": "a7..." }, "values": { "site_id": 7, "tenant_id": 42, "reason": "conveyor stopped" } }
+    { "table": "rcas",            "key": { "id": "b1..." }, "values": { "id": "b1...", "downtime_id": "a7...", "site_id": 7, "tenant_id": 42, "finding": "bearing failure", "updated_at": "2026-10-20T14:31:00.000Z" } },
+    { "table": "downtime_events", "key": { "id": "a7..." }, "values": { "id": "a7...", "site_id": 7, "tenant_id": 42, "reason": "conveyor stopped", "updated_at": "2026-10-20T14:30:00.000Z" } }
   ] }
 ```
 
@@ -66,12 +66,14 @@ Tables are locked in name order and keys in sorted order, so two pushes touching
 
 Each change is decided against its locked row, in memory:
 
-- **`downtime_events`**: no row, no `base`, the journal has no delete for this key: a new row. Its scope columns match the token. The insert is queued, not yet sent.
-- **`rcas`**: no row, no `base`: a new row. Its scope columns are its own (`site_id`, `tenant_id`), so they are checked against the token directly. Its `downtime_id` is an ordinary foreign key, not scope: where it points is the app's data, and the database's own constraint checks the row exists. Its insert is queued behind the downtime record's.
+- **`downtime_events`**: no row, and the journal has no delete for this key: a new row. Its scope columns match the token. The insert is queued, not yet sent.
+- **`rcas`**: no row: a new row. Its scope columns are its own (`site_id`, `tenant_id`), so they are checked against the token directly. Its `downtime_id` is an ordinary foreign key, not scope: where it points is the app's data, and the database's own constraint checks the row exists. Its insert is queued behind the downtime record's.
 
-A column Since's role may not write (a column-level grant leaves it out) is refused here as `read-only`, before anything reaches the database.
+Had either row existed, the table's strategy would decide here whether the pushed row is written (`applied`, only the differing columns) or the database's row kept (`conflict`); a row already holding the pushed values is `applied` with nothing written.
 
-The full decision table (create, edit, retry, merge, `gone`) is in the [push reference](reference/api/push.md#how-the-server-decides).
+A change to a column Since's role may not write (a column-level grant leaves it out) is refused here as `read-only`, before anything reaches the database.
+
+The full decision table (create, retry, strategy, `gone`) is in the [push reference](reference/api/push.md#how-the-server-decides).
 
 ### 5. A child that takes its scope from its parent
 

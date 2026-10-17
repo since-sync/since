@@ -64,11 +64,12 @@ func goodSource() fakeSource {
 const cfgSrc = `{
   "mode": "pull-push",
   "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
+  "defaults": { "conflictResolution": "client" },
   "tables": {
     "employees": { "scopes": { "tenant_id": true, "site_id": true }, "exclude": ["password_hash"],
-                   "conflictResolution": { "columns": { "notes": "client", "pay_rate": "server" } } },
+                   "conflictResolution": "client" },
     "training_records": { "scopeFk": { "employee_id": "employees" },
-                          "conflictResolution": { "columns": { "score": "server" } } },
+                          "conflictResolution": "client" },
     "shift_types": { "scopes": { "tenant_id": true }, "writable": false }
   }
 }`
@@ -148,8 +149,9 @@ func TestUnknownColumnsAreTakenOnTheFilesWord(t *testing.T) {
 
 func TestKnownColumnsAreChecked(t *testing.T) {
 	src := strings.NewReplacer(
-		`"exclude": ["password_hash"]`, `"exclude": ["pasword_hash"]`,
-		`"notes": "client"`, `"nots": "client"`,
+		`"exclude": ["password_hash"],
+                   "conflictResolution": "client"`, `"exclude": ["pasword_hash"],
+                   "conflictResolution": { "strategy": "latest", "timestamp": "nots" }`,
 	).Replace(cfgSrc)
 	cat, cfg := load(t, goodSource(), src)
 	_, err := cfg.ValidateCatalog(cat, IndexStatement)
@@ -158,7 +160,7 @@ func TestKnownColumnsAreChecked(t *testing.T) {
 	}
 	for _, want := range []string{
 		`tables.employees.exclude: column "pasword_hash" does not exist`,
-		`tables.employees.conflictResolution.columns.nots: column does not exist`,
+		`tables.employees.conflictResolution.timestamp: column "nots" does not exist`,
 	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("missing %q in:\n%v", want, err)

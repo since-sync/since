@@ -4,7 +4,10 @@
     "issuer": "https://auth.example.com",
     "jwks": "secret:${SINCE_JWT_SECRET}"
   },
-  "defaults": { "scopes": { "team_id": true } },
+  "defaults": {
+    "scopes": { "team_id": true },
+    "conflictResolution": { "strategy": "latest", "timestamp": "updated_at" }
+  },
   "tables": {
     "tasks": {}
   }

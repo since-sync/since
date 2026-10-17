@@ -236,16 +236,15 @@ func (c *Config) ValidateCatalog(cat Catalog, dialect IndexDialect) ([]Warning, 
 			})
 		}
 
-		// Column rules must name real columns.
-		for _, col := range sortedFieldRules(t.Resolution.Columns) {
-			if _, ok := info.Columns[col]; !ok && known {
-				v.addf("%s.conflictResolution.columns.%s: column does not exist", p, col)
-			}
+		// The timestamp column must exist and hold a date or a time. For a
+		// path it must sit in a json column; the key's value has no
+		// declared type, so it is checked at push time.
+		if ts := t.Resolution.Timestamp; ts != "" && !known {
+			warnings = append(warnings, Warning{
+				Table:   name,
+				Message: fmt.Sprintf("cannot verify that conflictResolution.timestamp %q holds a date: the collection declares no types. Each pushed row's value is checked instead", ts),
+			})
 		}
-
-		// The timestamp column must exist and hold a time or a number. For a
-		// path it must sit in a json column; the key's type is checked at
-		// push time, since the catalog cannot see inside the document.
 		if ts := t.Resolution.Timestamp; ts != "" && known {
 			tp := p + ".conflictResolution.timestamp"
 			base, _, isPath := SplitScope(ts)
@@ -255,8 +254,8 @@ func (c *Config) ValidateCatalog(cat Catalog, dialect IndexDialect) ([]Warning, 
 				v.addf("%s: column %q does not exist", tp, base)
 			case isPath && ci.Kind != KindJSON:
 				v.addf("%s: column %q is %s, not json or jsonb; a path needs a json column", tp, base, ci.Type)
-			case !isPath && ci.Kind != KindTime && ci.Kind != KindNumber:
-				v.addf("%s: column %q is %s; the edit time must be a timestamp or a number", tp, base, ci.Type)
+			case !isPath && ci.Kind != KindTime:
+				v.addf("%s: column %q is %s; the edit time must be a date or time column", tp, base, ci.Type)
 			}
 		}
 

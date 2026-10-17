@@ -7,7 +7,6 @@ import (
 	"net/mail"
 	"net/url"
 	"regexp"
-	"sort"
 	"strings"
 )
 
@@ -183,25 +182,20 @@ func (c *Config) validateDefaults(v *ValidationError) {
 		seen[ex] = true
 	}
 	r := d.Resolution
-	if r.Strategy != "" && !knownStrategy(r.Strategy) {
+	switch {
+	case r.Strategy == "server":
+		v.addf("defaults.conflictResolution.strategy: %q was replaced; use latest (the later timestamp wins), client or create-only (devices never change existing rows)", r.Strategy)
+	case r.Strategy != "" && !knownStrategy(r.Strategy):
 		v.addf("defaults.conflictResolution.strategy: %q is not a strategy; use one of %s", r.Strategy, joinStrategies())
 	}
 	if r.Strategy == StrategyLatest && r.Timestamp == "" {
-		v.add("defaults.conflictResolution.timestamp: required for the latest strategy; name the column that carries the edit time")
+		v.add("defaults.conflictResolution.timestamp: required for the latest strategy; name the date or time column that carries the edit time")
 	}
 	if r.Timestamp != strings.TrimSpace(r.Timestamp) || (r.Timestamp != "" && strings.TrimSpace(r.Timestamp) == "") {
 		v.add("defaults.conflictResolution.timestamp: must not be empty or padded with whitespace")
 	}
-	for _, col := range sortedFieldRules(r.Columns) {
-		fr := r.Columns[col]
-		switch {
-		case col == "":
-			v.add("defaults.conflictResolution.columns: column name must not be empty")
-		case !knownRule(fr.Rule):
-			v.addf("defaults.conflictResolution.columns.%s: %s", col, unknownRule(fr.Rule))
-		case d.Scopes[col]:
-			v.addf("defaults.conflictResolution.columns.%s: default scope column %q is never merged", col, col)
-		}
+	if len(r.Columns) > 0 {
+		v.add(columnsRemoved("defaults.conflictResolution.columns"))
 	}
 }
 
@@ -296,11 +290,17 @@ func (c *Config) validateTable(v *ValidationError, name string, t Table) {
 
 func (c *Config) validateConflict(v *ValidationError, p string, t Table) {
 	res := t.Resolution
-	if !knownStrategy(res.Strategy) && !t.inheritedStrategy {
+	writable := c.PushEnabled() && t.IsWritable()
+	switch {
+	case res.Strategy == "" && writable:
+		v.addf("%s.conflictResolution.strategy: required for a table devices write; use latest (with a timestamp column), client or create-only", p)
+	case res.Strategy == "server" && !t.inheritedStrategy:
+		v.addf("%s.conflictResolution.strategy: %q was replaced; use latest (the later timestamp wins), client or create-only (devices never change existing rows)", p, res.Strategy)
+	case res.Strategy != "" && !knownStrategy(res.Strategy) && !t.inheritedStrategy:
 		v.addf("%s.conflictResolution.strategy: %q is not a strategy; use one of %s", p, res.Strategy, joinStrategies())
 	}
 	if res.Strategy == StrategyLatest && res.Timestamp == "" && !(t.inheritedStrategy && c.Defaults.Resolution.Timestamp == "") {
-		v.addf("%s.conflictResolution.timestamp: required for the latest strategy; name the column that carries the edit time", p)
+		v.addf("%s.conflictResolution.timestamp: required for the latest strategy; name the date or time column that carries the edit time", p)
 	}
 	if ts := res.Timestamp; ts != "" {
 		tp := p + ".conflictResolution.timestamp"
@@ -317,32 +317,16 @@ func (c *Config) validateConflict(v *ValidationError, p string, t Table) {
 		if _, isFk := t.ScopeFk[ScopeBase(ts)]; isFk {
 			v.addf("%s: foreign key %q carries this table's scope", tp, ts)
 		}
-		if _, has := res.Columns[ts]; has {
-			v.addf("%s: the timestamp column decides the strategy and cannot also have a column rule", tp)
-		}
 	}
-	for _, col := range sortedFieldRules(res.Columns) {
-		r := res.Columns[col]
-		if t.Inherited(col) {
-			// A project-wide rule may name a column that is scope, fk or
-			// excluded on this one table; it simply does not apply here.
-			continue
-		}
-		fp := p + ".conflictResolution.columns." + col
-		switch {
-		case col == "":
-			v.addf("%s.conflictResolution.columns: column name must not be empty", p)
-		case !knownRule(r.Rule):
-			v.addf("%s: %s", fp, unknownRule(r.Rule))
-		case t.UsesScopeColumn(col):
-			v.addf("%s: scope column %q is never merged; clients cannot change it", fp, col)
-		case t.Excluded(col):
-			v.addf("%s: column %q is excluded and never pushed", fp, col)
-		}
-		if _, isFk := t.ScopeFk[col]; isFk {
-			v.addf("%s: foreign key %q carries this table's scope; clients cannot change it", fp, col)
-		}
+	if len(res.Columns) > 0 {
+		v.add(columnsRemoved(p + ".conflictResolution.columns"))
 	}
+}
+
+// columnsRemoved explains per-column rules in a file written for an
+// earlier version.
+func columnsRemoved(path string) string {
+	return path + ": per-column rules were removed; the table's strategy decides the whole row. Delete this setting"
 }
 
 // KeyBytes decodes the base64 key. It accepts standard and URL encodings,
@@ -386,42 +370,4 @@ func joinStrategies() string {
 		s[i] = string(k)
 	}
 	return strings.Join(s, ", ")
-}
-
-func knownRule(r Rule) bool {
-	for _, k := range Rules {
-		if k == r {
-			return true
-		}
-	}
-	return false
-}
-
-// unknownRule explains a rule name that is not one, with a pointer for the
-// rules that existed before (sum, append, max, min).
-func unknownRule(r Rule) string {
-	switch r {
-	case "sum", "append":
-		return fmt.Sprintf("%q is not a rule: a retried push would apply it twice. Record what accumulates (parts used, notes added) as rows of its own and total them on the server; use one of %s for this column", r, joinRules())
-	case "max", "min":
-		return fmt.Sprintf("%q is not a rule: Since picks a side and never judges values. Choose %s, or apply the logic in your application", r, joinRules())
-	}
-	return fmt.Sprintf("%q is not a rule; use one of %s", r, joinRules())
-}
-
-func joinRules() string {
-	s := make([]string, len(Rules))
-	for i, r := range Rules {
-		s[i] = string(r)
-	}
-	return strings.Join(s, ", ")
-}
-
-func sortedFieldRules(m map[string]FieldRule) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
 }

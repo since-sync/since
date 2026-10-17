@@ -50,7 +50,7 @@ Two failures recur. Nobody owns the write path end to end, so conflict detection
 2. **The server owns sync metadata; the customer owns the dataset.** Journal, cursors, scope tags, and version hashes belong to the server. Application rows do not, unless a table explicitly opts into row caching.
 3. **Everything the server stores is rebuildable.** Drop the SQLite file, replay from the database, and the server is correct again.
 4. **Data-model blind, schema-aware.** Tables, primary keys, operations, scope columns, sequences, hashes; never entities or business meaning.
-5. **Nothing is written without proof of what the client saw.** Every push is a compare-and-set against the version the client last received.
+5. **Nothing is overwritten silently.** Every pushed row is decided against the database's row at that moment by the table's strategy, and a row not written comes back to the device with the database's row or a reason.
 
 The test for any new feature: *would a small, tired team still get this running in an afternoon?*
 
@@ -134,7 +134,7 @@ The JSON file holds references, never secrets: `${ENV_VAR}` and `file:///path` a
     "employees": {
       "scopes": { "tenant_id": true, "site_id": true },
       "exclude": ["password_hash", "internal_notes"],
-      "conflictResolution": { "strategy": "server", "columns": { "notes": "client" } }
+      "conflictResolution": { "strategy": "latest", "timestamp": "updated_at" }
     },
     "training_records": {
       "scopeFk": { "employee_id": "employees" },
@@ -171,7 +171,7 @@ The journal holds metadata about what changed, never the rows. Rows are read fro
 | --- | --- | --- |
 | `check` | cursor | `hasChanges`, latest sequence |
 | `pull` | cursor, batch limit | changes (rows fetched by id), deletes, next cursor |
-| `push` | cursor, changed rows | per-row result: applied, merged, conflict (current row + diff), rejected (reason), gone |
+| `push` | cursor, changed rows, each whole | per-row result: applied, conflict (current row), rejected (reason), gone |
 
 Cursors are opaque, resumable, and idempotent to repeat.
 
@@ -190,7 +190,7 @@ Bootstrap bypasses the journal entirely. Retention must exceed bootstrap duratio
 
 **Per-table row cache (deferred).** A later switch stores full rows in the journal for a table, so pull and bootstrap never touch the database, at the cost of the server holding that table's recent rows. A footprint knob: edge runs metadata-only; heavy central servers may enable it on hot tables.
 
-**Large rows.** Some tables carry heavy columns: long text bodies, JSON documents, base64 blobs. A table marked `"largeRows": true` is served in its own pages with a smaller row count, so a page of fat rows never shares a response with two thousand thin ones. The cursor decides where those pages fall; the client sees the same `pull` shape and runs the same loop. There is no `pageSize`, no column-level setting, no separate blob endpoint, and no streaming API. A second call would mean a second cursor to keep consistent, and splitting a row across two fetches would split the version that push's compare-and-set depends on.
+**Large rows.** Some tables carry heavy columns: long text bodies, JSON documents, base64 blobs. A table marked `"largeRows": true` is served in its own pages with a smaller row count, so a page of fat rows never shares a response with two thousand thin ones. The cursor decides where those pages fall; the client sees the same `pull` shape and runs the same loop. There is no `pageSize`, no column-level setting, no separate blob endpoint, and no streaming API. A second call would mean a second cursor to keep consistent, and splitting a row across two fetches would split the row that push sends back whole.
 
 **Compression.** Negotiated with the standard `Accept-Encoding` header rather than a query parameter: zstd when the client accepts it, gzip otherwise, plain JSON when it asks for neither. Most HTTP clients already ask for gzip, so they get it with no code; clients opt in to zstd.
 
@@ -198,32 +198,28 @@ Bootstrap bypasses the journal entirely. Retention must exceed bootstrap duratio
 
 ## Push and conflicts
 
-The server owns compare-and-set, versioning, and field-level merge. The full contract is in [docs/reference/api/push.md](../docs/reference/api/push.md).
+The server owns the decision for every pushed row. The full contract is in [docs/reference/api/push.md](../docs/reference/api/push.md).
 
-**A change** is a row, not an operation: `table`, `key`, `values` (edited columns or the whole row), and, for a row the device pulled, `base` (the version it last received) and optionally `prev` (the values it last received). No operation field, no client id, no deletes. A row removed on the device is local eviction; a row meant to go away everywhere is soft-deleted, which is an edit. Server-side deletes reach devices through pull.
+**A change** is a row, not an operation: `table`, `key`, and `values`, the whole row as the device holds it. No version, no earlier values, no list of edited columns: the device tracks nothing for Since. No operation field, no client id, no deletes. A row removed on the device is local eviction; a row meant to go away everywhere is soft-deleted, which is an edit. Server-side deletes reach devices through pull.
 
 **How the server decides**
 
 1. **Shape and writability.** Table configured, key a UUID, columns exist and are not excluded, mode is `pull-push`, table is writable.
 2. **Journal staleness check.** Entries for this key after the device's cursor are reported as `missed`, before the database is touched.
-3. **Read the row, locked.** Missing and the journal's newest entry for it is a delete: `gone`, never resurrected. Missing otherwise: a new row, inserted if its scope matches the token. Present: its scope must match the token, and scope columns may be sent but never changed.
-4. **Already there.** Columns that hold the device's value are no-ops. A change with nothing left is `applied` and writes nothing, which is what makes retries safe without an id.
-5. **Compare-and-set.** No `base` on an existing row that differs: `conflict`, nothing written blind. `base` equal to the row's version: write.
-6. **Merge when the base is older.** Columns only the device changed (current equals `prev`) are written. Columns both sides changed are resolved by the column's rule or the table's strategy. No device value is dropped without being returned.
+3. **Read the row, locked.** Missing and the journal remembers the key as deleted: `gone`, never resurrected. Missing otherwise: a new row, inserted if its scope matches the token. Present: its scope must match the token, and scope columns may be sent but never changed.
+4. **Already there.** A row that already holds every value sent is `applied` and writes nothing, under every strategy, which is what makes retries safe without an id.
+5. **The strategy decides.** An existing row that differs is written (only the differing columns) or kept, by the table's strategy.
 
-**Version without touching the schema.** The hash of the row's synced columns is its version. No `updated_at`, no `version` column, no clocks.
-
-**Conflict resolution**, per table, usually set once in `defaults`. A strategy decides colliding columns without a rule: `server` (default, first sync to land), `client` (last sync to land), or `latest` (a timestamp column the developer names, including a `column.key` path into json). Column rules override it per column: `reject`, or `server`/`client` to pin a side. Since picks a side and never alters data: there is no `sum`, `append`, `max` or `min`, because judging values is domain logic. Accumulating data is modeled as rows of its own (one row per part used, per note) and reconciled by the application. Every rule is idempotent, so a retried push is safe. Resolver functions supplied by the developer are a later addition. Detection never uses a clock; only `latest` reads one, and only to decide. Rules on columns that don't exist, and a `latest` strategy without a usable timestamp column, fail validation.
+**Conflict resolution**, per table, usually set once in `defaults`, and required for every writable table in `pull-push` mode. `latest` compares a date or time column the developer names (or a `column.key` path into json): the incoming row is written when its timestamp is later or equal, and the database's row is kept (`conflict`) when it is later. `client` always writes. `create-only` lets devices create rows but never change existing ones. Since picks a whole row and never merges columns or alters data: there is no `sum`, `append`, `max` or `min`, because judging values is domain logic. `latest` trusts the timestamp as sent and never sets it; the app sets it on every local write. Two people editing different columns of one row under `latest`: one edit is lost. Data that must survive alongside other edits, and accumulating data, is modeled as rows of its own (one row per part used, per note) and reconciled by the application. A retried push is safe under every strategy. Resolver functions supplied by the developer, and an optional SDK that pushes only changed columns, are later additions. A `latest` strategy without a date or time timestamp column fails validation.
 
 | Outcome | Meaning |
 | --- | --- |
 | `applied` | Inserted, updated, or already there; the row holds the device's values |
-| `merged` | Base did not match; non-colliding fields written, colliding ones resolved; `overridden` lists what the server chose instead |
-| `conflict` | A colliding field has rule `reject`; nothing written; current row and diff returned |
+| `conflict` | The strategy kept the database's row; nothing written; the current row is returned |
 | `rejected` | Can never apply: scope, read-only, constraint, excluded column, malformed |
 | `gone` | The row was deleted on the server |
 
-**Why this and not what others do.** a document database keeps both versions and picks a winner by edit count; an embedded document database picks by edit count or, since 4.0, by timestamp; another engine replaces the whole object by server arrival order; another product merges per field with CRDTs but only because it owns the whole data model. None merge by default except another product, and none can do it on a brownfield SQL table. Since can, because the schema names the fields and `prev` says which ones the device changed. The one idea borrowed from a document database is that a losing value is never silently lost; the one rejected is storing conflict branches, which would make the journal a dataset.
+**Why this and not what others do.** a document database keeps both versions and picks a winner by edit count; an embedded document database picks by edit count or, since 4.0, by timestamp; another engine replaces the whole object by server arrival order; another product merges per field with CRDTs but only because it owns the whole data model. Since decides whole rows, as most of them do, so a device needs no bookkeeping beyond its own rows. The one idea borrowed from a document database is that a losing row is never silently lost: it comes back to the device; the one rejected is storing conflict branches, which would make the journal a dataset.
 
 **Idempotency.** No client ids and no retry table. A retried change finds the row already holding its values and is `applied` without a write, before or after a restart.
 

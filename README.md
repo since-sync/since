@@ -7,7 +7,7 @@ Since is an open-source sync server for apps that work offline. It follows your 
 - **Your database stays yours.** No extra tables, columns, or triggers. Your web app and jobs keep writing as they do, and their changes reach devices.
 - **Your device storage stays yours.** SQLite, Room, Core Data, IndexedDB: the API is JSON over HTTP, and you apply rows however you store them.
 - **Scoping is a column.** Name your tenant or team columns once; the JWT you already issue says which values a device holds.
-- **No lost edits.** Every push is checked against the version the device edited. Concurrent edits are merged column by column under rules you choose, and whatever a device loses comes back in the response.
+- **No silent overwrites.** A device pushes each row whole, and a per-table strategy you choose (latest timestamp wins, device always wins, or create-only) decides whether it is written. A row not written comes back in the response with the database's row, so the device knows.
 - **Small to run.** One binary, one JSON config, one SQLite journal that holds no row data.
 
 ## How it works
@@ -25,7 +25,7 @@ curl "$SINCE/sync/check?cursor=$CURSOR" -H "Authorization: Bearer $TOKEN"
 curl "$SINCE/sync/pull?cursor=$CURSOR"  -H "Authorization: Bearer $TOKEN"
 # Here is what I changed.
 curl "$SINCE/sync/push" -H "Authorization: Bearer $TOKEN" \
-     -d '{"cursor":"...","changes":[{"table":"tasks","key":{"id":"..."},"base":"h:...","values":{"done":true}}]}'
+     -d '{"cursor":"...","changes":[{"table":"tasks","key":{"id":"..."},"values":{"id":"...","tenant_id":7,"done":true,"updated_at":"..."}}]}'
 ```
 
 A whole configuration can be this small:
@@ -37,7 +37,10 @@ A whole configuration can be this small:
     "issuer": "https://auth.example.com",
     "jwks": "https://auth.example.com/.well-known/jwks.json"
   },
-  "defaults": { "scopes": { "tenant_id": true } },
+  "defaults": {
+    "scopes": { "tenant_id": true },
+    "conflictResolution": { "strategy": "latest", "timestamp": "updated_at" }
+  },
   "tables": {
     "tasks": {},
     "comments": { "scopeFk": { "task_id": "tasks" } }

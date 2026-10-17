@@ -76,23 +76,20 @@ Every row a device receives carries a `version`:
 h:ae2f2f52eae315ce4033196364ff2753
 ```
 
-It is a hash of the row's synced columns, computed by the server from the row's contents. The same contents always give the same version, on any server, from any process. There is no clock in it, so no device clock can make an old edit look new.
+It is a hash of the row's synced columns, computed by the server from the row's contents. The same contents always give the same version, on any server, from any process.
 
-The device stores the version beside the row and sends it back as `base` when it pushes an edit. That is how the server knows the change is an edit, which version of the row the device edited, and, if the row is no longer there, that it was deleted. Storing it is required to edit rows: without a `base`, an edit to an existing row comes back `conflict`.
+A device may store the version beside the row, for example to skip a row it already holds, or ignore it. Push never takes it: a device pushes rows, not versions.
 
 ## Push: rows, not operations
 
-A device pushes rows: the key, the values, and the `base` it pulled. It never says "insert" or "update", and it never says "delete". The `base` says it: a change without one is a create, a change with one is an edit of the row the device pulled. The server works out the rest:
+A device pushes rows: the key and the whole row as its local store holds it. It never says "insert" or "update", and it never says "delete". It sends no version and tracks no edited columns. The server works out the rest:
 
-| On the server | The device sent | Result |
-| --- | --- | --- |
-| Row does not exist | `base` | `gone`: the device pulled it, so it was deleted. The device drops its copy. |
-| Row does not exist, journal saw it deleted | no `base` | `gone`: a create retried after the server deleted it |
-| Row does not exist | no `base` | Inserted: `applied` |
-| Row already holds these values | anything | `applied`, nothing written. A retry is harmless. |
-| Row exists, differs | no `base` | `conflict`: the device rebases on `current` |
-| Row exists, `base` is its current version | `base` | Written: `applied` |
-| Row exists, has moved past `base` | `base` | Merged column by column: `merged` or `conflict` |
+| On the server | Result |
+| --- | --- |
+| Row does not exist, journal remembers the key as deleted | `gone`. The device drops its copy. |
+| Row does not exist | Inserted: `applied` |
+| Row already holds these values | `applied`, nothing written. A retry is harmless. |
+| Row exists, differs | The table's strategy decides: written (`applied`) or kept (`conflict`, with the database's row in `current`) |
 
 Rows created offline that reference each other (a work order and its checklist, a downtime record and its root-cause analysis) can be pushed together in any order: the server writes parents before children, following `scopeFk` and the foreign keys your database declares. A relation with no declared foreign key is not known to Since, and those rows are written in the order sent. See [Transactions and ordering](reference/api/push.md#transactions-and-ordering).
 
@@ -104,36 +101,33 @@ Every table devices write needs a single-column UUID primary key. A device creat
 
 Mint version 4 or version 7 UUIDs on the device (`crypto.randomUUID()` in a browser or Node, `UUID()` in Swift, `UUID.randomUUID()` on Android). Any spelling is accepted on push; the server answers with the lowercase dashed form.
 
-**One row per user (settings, preferences).** Two devices of the same user, each creating the row offline with a random key, make two rows, and a unique constraint on `user_id` rejects the second. Derive the key instead: a version 5 UUID of the user id, the same on every device. The second create then finds the first and merges or comes back `conflict`, like any concurrent edit.
+**One row per user (settings, preferences).** Two devices of the same user, each creating the row offline with a random key, make two rows, and a unique constraint on `user_id` rejects the second. Derive the key instead: a version 5 UUID of the user id, the same on every device. The second create then finds the first and is decided by the table's strategy, like any edit.
 
 **A table scoped by its own key (teams).** Scope columns are dimensions by name, so a `teams` table whose key is `id` would need tokens carrying `id:<team>`. Give it a `team_id` column holding the same value (a default or trigger that copies `id`; a generated column is not synced) and scope it by `team_id` like every other table.
 
 ## Conflicts
 
-A conflict is a column that both the device and someone else changed since the device's `base`. Columns only one side changed are not conflicts:
+Each writable table names one strategy in `conflictResolution`, usually set once in `defaults`. It decides what happens when a device pushes a row that already exists and differs from the database's:
 
-- Send `prev`, the values the device last pulled, with each edit. A column whose server value still equals `prev` was changed only by the device and is written without contest.
-- Without `prev`, every differing column counts as changed on both sides.
-
-Colliding columns follow the table's `conflictResolution`, usually set once in `defaults`:
-
-| Strategy | The colliding column takes |
+| Strategy | The pushed row |
 | --- | --- |
-| `server` (default) | The value already in the database. |
-| `client` | The device's value. |
-| `latest` | Whichever side has the later `timestamp` column, a column you name, such as `updated_at`. |
+| `latest` | Is written if its `timestamp` column (a column you name, such as `updated_at`) is later than or equal to the database row's; otherwise the database's row is kept: `conflict`. |
+| `client` | Is always written. |
+| `create-only` | Is never written over an existing row: `conflict`. Devices create rows in the table but never change them. |
 
-Per-column rules override the strategy: `server` and `client` pin one column to a side, and `reject` refuses the whole change and hands the decision to the user. See [conflict resolution](reference/configuration.md#conflict-resolution).
+A new row is inserted under every strategy. See [conflict resolution](reference/configuration.md#conflict-resolution).
 
-Conflict resolution picks a side; it never alters data or judges values (which meter reading is right, how many parts were used). That logic stays in your application. What accumulates, such as parts consumed or notes added, is recorded as rows of its own: one `parts_used` row per use. Rows created on different devices never conflict, and the totals are your server's to reconcile.
+`latest` decides whole rows. Since never merges columns: if two people edit different columns of one row, the later timestamp wins the whole row and the other edit is lost. Since trusts the timestamp as sent and never sets it, so the app sets it on every local write, and back-office writes that should win over devices set it too.
 
-Whatever wins, the device's losing values come back in the result (`overridden`, or `diff` on a `conflict`). Nothing a device sends is dropped silently.
+Conflict resolution picks a row; it never alters data or judges values (which meter reading is right, how many parts were used). That logic stays in your application. Data that must survive alongside other edits, such as parts consumed or notes added, is recorded as rows of its own: one `parts_used` row per use. Rows created on different devices never conflict, and the totals are your server's to reconcile.
+
+Whatever is kept, the device is told: a row not written comes back `conflict` with the database's row in `current`, or `rejected` with a reason. Nothing a device sends is dropped silently.
 
 ## Deletes
 
 Deletes travel one way: from the database to devices.
 
-- A row deleted in the database reaches devices as a `delete` on their next pull. A device that later pushes an edit to it gets `gone`, and so does a create it retries for that row (a push whose response was lost, say) while the journal remembers the deleted key: `journal.deletedKeyDays`, a year by default.
+- A row deleted in the database reaches devices as a `delete` on their next pull. A device that later pushes that row gets `gone` while the journal remembers the deleted key: `journal.deletedKeyDays`, a year by default.
 - A device never deletes through push. Removing a row from local storage is local eviction (clearing a cache, dropping a finished job) and is never sent.
 - A row that should disappear for everyone is soft-deleted: set an `is_deleted` or `deleted_at` column, which is an ordinary edit. Your server-side code can hard-delete soft-deleted rows later, and that delete reaches every device.
 
@@ -179,7 +173,7 @@ The settings last for the push's transaction only. Writes from anything else (yo
 The journal is one SQLite file on the server, holding which rows changed and when. It is the only state Since keeps.
 
 - It contains no row data: no values, nothing a breach would expose beyond keys and scopes.
-- Losing it costs a download, never data. A new journal starts a new epoch: every device clears its cursor and downloads the rows in its scope again. No change is skipped, and edits a device was holding are pushed afterwards; an edit to a row deleted meanwhile comes back `gone`, because its `base` proves the row existed. What a new journal forgets is which keys were deleted, so a create a device retries for a row deleted before the loss would be written again.
+- Losing it costs a download, never data. A new journal starts a new epoch: every device clears its cursor and downloads the rows in its scope again. No change is skipped, and edits a device was holding are pushed afterwards. What a new journal forgets is which keys were deleted, so a row a device pushes for a key deleted before the loss is inserted again.
 - It grows with your change rate times the retention window, not with your table sizes.
 - It belongs on persistent local or block storage. Network filesystems are refused. See [deployment](deployment.md#the-journal).
 

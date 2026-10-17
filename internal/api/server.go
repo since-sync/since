@@ -181,9 +181,10 @@ func (s *Server) push(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&req); err != nil {
 		if name, ok := strings.CutPrefix(err.Error(), "json: unknown field "); ok {
-			hint := `a push is {"cursor", "changes"}; a change is {"table", "key", "values", "base", "prev"}`
-			if name == `"version"` {
-				hint = `send the version the device edited as "base"`
+			hint := `a push is {"cursor", "changes"}; a change is {"table", "key", "values"}`
+			switch name {
+			case `"base"`, `"prev"`, `"version"`:
+				hint = `push sends each row whole as {"table", "key", "values"}; the table's strategy decides, so no version or earlier values are sent`
 			}
 			fail(w, http.StatusBadRequest, "bad-request", "unknown field "+name+": "+hint)
 			return
@@ -203,7 +204,7 @@ func (s *Server) push(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 		return
 	}
 	// The cursor only tells the device which rows it missed. Decisions
-	// rest on each change's base, so a cursor from before retention or
+	// rest on the database row and the strategy, so a cursor from before retention or
 	// from another epoch does not stop a push: the device's edits land
 	// now, with no missed list, and its next pull answers 409 and
 	// bootstraps.
@@ -242,9 +243,6 @@ func (s *Server) push(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 			}
 			for _, v := range res.Key {
 				o.Key = fmt.Sprint(v)
-			}
-			for _, f := range res.Overridden {
-				o.Overridden = append(o.Overridden, f.Field)
 			}
 			s.Observe.Push(o)
 		}

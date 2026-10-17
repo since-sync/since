@@ -48,7 +48,7 @@ The file is JSON with `//` line comments allowed. Unknown fields are errors, so 
   "defaults": {
     "scopes": { "tenant_id": true, "site_id": true },
     "exclude": ["created_by", "updated_by"],
-    "conflictResolution": { "strategy": "server", "columns": { "notes": "client" } }
+    "conflictResolution": { "strategy": "latest", "timestamp": "updated_at" }
   },
   "tables": {
     "employees": { "exclude": ["password_hash"] },
@@ -59,7 +59,7 @@ The file is JSON with `//` line comments allowed. Unknown fields are errors, so 
 }
 ```
 
-Three tables, three lines. `employees` takes the default scopes and merge rules and adds one exclusion; `training_records` reaches scope through its foreign key, so the default scopes do not apply; `shift_types` narrows its scope to tenant and refuses writes.
+Three tables, three lines. `employees` takes the default scopes and conflict resolution and adds one exclusion; `training_records` reaches scope through its foreign key, so the default scopes do not apply; `shift_types` narrows its scope to tenant and refuses writes.
 
 ### Secret references
 
@@ -121,7 +121,6 @@ Most schemas use the same scope columns on every table and the same audit column
 | `scopes` | the table declares neither `scopes` nor `scopeFk` | Replaced, never merged: a table that names its own scopes names all of them. |
 | `exclude` | always | Union. A default exclusion naming a column the table does not have is skipped, so `updated_by` can be excluded project-wide even if only half the tables carry it. A default exclusion that is a scope or foreign-key column on some table is an error naming that table. |
 | `conflictResolution.strategy`, `.timestamp` | the table does not set them | Filled in. A table can change only the timestamp, for example when its edit time lives in `meta.modifiedAt`. |
-| `conflictResolution.columns` | per column, when the table has no rule for it | Merged, table wins. An inherited rule for a column the table lacks is dropped; one that lands on a scope, foreign-key or excluded column is ignored for that table. |
 | `writable` | the table does not set it | Filled in. |
 
 `check-config` reports a mistake in `defaults` under `defaults.*`, and a mistake a table made itself under `tables.<name>.*`; an inherited setting is never reported as the table's error.
@@ -135,45 +134,37 @@ Each table reaches scope one of two ways: it has scope columns of its own (`scop
 | `scopes` | object of `column: true` | none | The columns that count as scope. A row is delivered only when every listed column matches the token. A table that lists only `tenant_id` matches on tenant and ignores site. A scope may be a one-level path into a json or jsonb column, written `column.key`, for example `"team._id": true`. The dimension clients carry in tokens is the full path (`team._id:<value>`). The column is delivered whole; only the key is compared. `false` delivers the whole table to every valid token, whatever its scope: for reference data such as statuses, units or a part catalog. Since does not judge what such a table holds; `check-config` and the server's startup print a red warning banner naming every table declared this way, and the log carries a warning for each. Such a table ignores `defaults.scopes`, cannot declare `scopeFk`, and is read-only to devices (`writable` defaults to `false`, and `true` is refused). Any key type is allowed. |
 | `scopeFk` | one entry `{ column: table }` | none | Reach scope through a foreign key, one hop: the column on this table and the configured table it points at, for example `{ "employee_id": "employees" }`. The target must declare `scopes` itself. The file states the relationship so it reads on its own; the catalog check then confirms the database agrees. |
 | `exclude` | array of column names | `[]` | Columns never delivered. All other columns sync. Scope columns, the `scopeFk` column, and the primary key cannot be excluded. |
-| `conflictResolution` | object, or a strategy name | `"server"` | How a push against a row that changed since the client saw it is resolved. See [Conflict resolution](#conflict-resolution). Only consulted in `pull-push` mode. |
+| `conflictResolution` | object, or a strategy name | none; required for a writable table in `pull-push` mode | What happens to a pushed row whose key already exists. See [Conflict resolution](#conflict-resolution). Only consulted in `pull-push` mode. |
 | `writable` | boolean | `true` | `false` marks reference data that never accepts client writes, whatever the mode. |
 
 The `scopeFk` column carries the row's scope, so clients cannot change it on update; moving a child row to a parent in another site is a server-side operation.
 
 ### Conflict resolution
 
-**Detection needs no clock.** Every row a client pulls carries a version, a hash of the row's synced columns. A push sends it back. Inside the write transaction the server hashes the row again: if it matches, nobody touched the row and the push applies. If not, the row moved, and only then does resolution start. Since keeps no timestamps of its own, and nothing here depends on your tables having one.
-
-**Columns only the client changed are always written.** The push carries what the client last saw in each column (`prev`); a column the server did not change since is not a conflict. What remains are the columns both sides changed. Those go to a column rule if there is one, and to the strategy if not.
+A device pushes each row whole. When a row with that key already exists and differs from the pushed row, the table's strategy decides whether the pushed row is written. A new key is inserted under every strategy, and a row identical to the database's is `applied` with nothing written under every strategy. Every table devices write in `pull-push` mode must name a strategy, in the table or in `defaults`; there is no default.
 
 ```jsonc
 "conflictResolution": {
-  "strategy": "latest",               // server | client | latest
-  "timestamp": "updated_at",          // required for latest; a column or column.key
-  "columns": { "status": "server", "approved": "reject" }
+  "strategy": "latest",               // latest | client | create-only
+  "timestamp": "updated_at"           // required for latest; a column or column.key
 }
 ```
 
-`"conflictResolution": "client"` is shorthand for a strategy with nothing else.
+`"conflictResolution": "client"` and `"conflictResolution": "create-only"` are shorthand for a strategy with nothing else.
 
-| Strategy | Who wins a column both sides changed | Needs |
+| Strategy | An incoming row for a key that already exists | Needs |
 | --- | --- | --- |
-| `server` | The row as the server has it: the first sync to land. **Default**, because it never moves data the server already accepted. | nothing |
-| `client` | The push: the last sync to land. | nothing |
-| `latest` | Whichever side's `timestamp` is later, compared as instants (time zones respected) or as numbers. RFC 3339 with or without a zone, a space instead of the `T`, and bare dates are all read; a time without a zone is UTC. Equal, missing, or unreadable on the push side keeps the server's row. | a timestamp column |
+| `latest` | Compares the incoming row's `timestamp` with the database row's at that moment, as instants (time zones respected). Incoming later or equal: written. Database later: not written, `conflict` with the database's row. RFC 3339 with or without a zone, a space instead of the `T`, and bare dates are all read; a time without a zone is UTC. An incoming row without a readable timestamp is `rejected` (`malformed`). | a timestamp column |
+| `client` | Always written. No timestamp is compared. | nothing |
+| `create-only` | Never written: devices create rows in this table but never change them (inspections, readings, signatures). `conflict` with the database's row. | nothing |
 
-None of the three knows which edit a person meant. Two phones offline with the same work order: `server` keeps whichever synced first, `client` whichever synced last, and `latest` whichever clock said later, which is only as good as the phones' clocks. A phone a day behind loses under `latest` even if its edit was newer, and the push result says so (`"rule": "latest (server updated_at is later)"`). Pick the strategy for the columns where any answer is acceptable, and give the columns that matter a rule that pins them or asks the person.
+`latest` decides whole rows and trusts the timestamp as sent: Since never sets it, so the app sets it on every local write, and back-office writes that should win over devices set it too. Two people editing different columns of one row: the later timestamp wins the whole row and the other edit is lost. A device whose clock runs ahead wins until the clock is right. Times are compared at the precision each side carries: Postgres keeps microseconds and JavaScript milliseconds, so a row a device sends back unedited is a little older than the database's and loses, leaving the database's row in place. See [Push](api/push.md#strategies).
 
-| Column rule | Behavior | Column types |
-| --- | --- | --- |
-| `reject` | Write nothing from this push; return the current row and the differing columns so the app can ask the person. | any |
-| `server` / `client` | Pin one column to a side whatever the strategy. | any |
+The `server` strategy and per-column rules (`"columns": { ... }`) were removed; `check-config` reports a file that still sets them, with a hint.
 
-Column rules apply under every strategy.
+**Since picks a row; it never alters data.** Every strategy writes the device's row as it was sent, or nothing, and never judges what the values mean. Applying one twice gives the same row as applying it once, so a push retried after a lost response is always safe. Logic that depends on the data stays in your application: keeping the higher of two meter readings, or totalling parts consumed. Data that accumulates, or must survive alongside other edits, is not a column two devices edit: record each one as a row of its own (a `parts_used` row per use, a `work_order_notes` row per note). Rows created on different devices never conflict, and totals are a query, or reconciliation your server runs. Resolver functions you supply are on the [roadmap](../../design/roadmap.md).
 
-**Since picks a side; it never alters data.** Every strategy and rule writes one side's value as it was sent, or nothing, and never judges what the values mean. Applying one twice gives the same row as applying it once, so a push retried after a lost response is always safe. Logic that depends on the data stays in your application: keeping the higher of two meter readings, or totalling parts consumed. Data that accumulates is not a column two devices edit: record each one as a row of its own (a `parts_used` row per use, a `work_order_notes` row per note). Rows created on different devices never conflict, and totals are a query, or reconciliation your server runs. Resolver functions you supply are on the [roadmap](../../design/roadmap.md).
-
-`check-config` verifies that a rule names a column that exists, and that the timestamp column exists, holds a timestamp or a number (or is a key in a json column), and is not a scope, foreign-key, or excluded column. The timestamp column cannot also have a column rule.
+`check-config` verifies that the timestamp column exists, is a date or time column (or is a key in a json column), and is not a scope, foreign-key, or excluded column. A number column is an error. For a MongoDB collection whose fields declare no types, it warns that the type cannot be verified, and each pushed row's value is checked instead.
 
 ### `journal`
 
@@ -226,7 +217,7 @@ Email for what devices cannot see. Optional; without it, the same events are in 
 **The report** goes out every `digestMinutes`, whether or not anything happened. Its arrival is the liveness signal: a server that is down cannot say so, so if reports stop, the server, its disk, or its mail path is broken. The subject says at a glance whether to open it: `report: all clear`, or `report: 4 push problems, 1 warnings`. Each report carries:
 
 - **Server stats**: CPU peak and average over the window (sampled every 15 seconds, as a share of the cores the process may use, container limits respected), peak memory, journal size and entry count, and free space on the journal's disk.
-- **Push problems**: changes that were `rejected` or came back `conflict`, and `merged` changes where a device's value lost (`overridden`), as counts by table, outcome and reason, the rows involved most often, and who sent them (the token's `sub`, and the `Since-Device` header when the app sends one).
+- **Push problems**: changes that were `rejected` or came back `conflict`, as counts by table, outcome and reason, the rows involved most often, and who sent them (the token's `sub`, and the `Since-Device` header when the app sends one).
 - **Warnings**, such as a missing index.
 
 No email ever contains row values. When the server shuts down with problems not yet reported, it sends a report then, so a restart loses nothing; a clean shutdown sends nothing extra. At the default interval that is 24 emails a day per server; set `1440` for one a day.
@@ -258,11 +249,11 @@ Validation has two layers, and a configuration is valid only when both pass. The
 - the file parses, with line and column on a syntax error;
 - every field is known, with a suggestion for likely typos;
 - every `${NAME}` and `file://` reference resolves;
-- `mode`, `conflictResolution` strategies and rules, and the auth URLs have valid values;
+- `mode`, `conflictResolution` strategies, and the auth URLs have valid values; in `pull-push` mode every writable table names a strategy, and `latest` names a timestamp;
 - every table has exactly one of `scopes` and `scopeFk`;
 - every `scopeFk` target is a configured table that declares `scopes` (one hop);
 - no scope column or `scopeFk` column is excluded;
-- conflict rules match what is known of the column from the file (a rule on a column also listed in `exclude` is an error);
+- the timestamp column is not a scope, `scopeFk` or excluded column;
 - `retentionHours` and `deletedKeyDays` are positive;
 - the database connection is complete and the type is supported (`check-config --offline` skips this when no connection variable is set).
 
@@ -271,12 +262,12 @@ Validation has two layers, and a configuration is valid only when both pass. The
 - every configured table exists in the schema and has a single-column primary key; on a table devices write it must be a UUID (Postgres `uuid`, SQL Server `uniqueidentifier`, MongoDB `_id` as ObjectId or binary UUID), while a table devices only read (`writable: false`, or a `pull` server) may keep an integer or text key; a composite key is always an error;
 - every `scopes` column and every `exclude` column exists (a misspelled exclusion would otherwise leak the column forever);
 - every `scopeFk` column exists and, where the database declares foreign keys, its constraint points at the configured target table (a mismatch is an error; a schema with no declared foreign keys passes on the file's word);
-- conflict rules name columns that exist;
+- the timestamp column exists and is a date or time column (a key in a json column is checked at push time);
 - the change feed is enabled and readable by the role: `wal_level=logical`, the `REPLICATION` attribute on the role, and the configured publication (`since_pub` by default) on Postgres; a replica set on MongoDB; `CHANGE_TRACKING` on SQL Server; row-format binlog on MySQL; on Postgres the configured publication must also include every configured table, with every column and no row filter, and must publish insert, update, delete and truncate, every configured table needs `REPLICA IDENTITY FULL`, and a replication slot of the configured name, if one exists, must belong to this database;
 - the role can use the schema and read every configured table (`USAGE` and `SELECT`);
 - in `pull-push` mode the role can write to every writable table.
 
-Layer 2 also produces warnings, which never block: a scope column or `scopeFk` column without an index, reported with the `CREATE INDEX` statement for that database ready to paste.
+Layer 2 also produces warnings, which never block: a scope column or `scopeFk` column without an index, reported with the `CREATE INDEX` statement for that database ready to paste, and a timestamp column whose type cannot be verified (a MongoDB collection without declared types).
 
 All problems from both layers are reported together, each with the path to the field that caused it.
 

@@ -194,18 +194,9 @@ func (p *Puller) bootstrap(ctx context.Context, set scope.Set, epoch string, pin
 		if err != nil {
 			return nil, err
 		}
-		// Rows are read live, page by page, so a child can be newer than
-		// the pass over its parent's table: a work order and its checklist
-		// created while the device is part way through. Each page carries
-		// the parents its rows reference, ahead of them, so it applies
-		// under foreign keys however the two were timed. A parent the
-		// device already holds arrives again unchanged; applying it is a
-		// no-op.
-		page, err := p.withParents(ctx, set, plan.table, rows)
-		if err != nil {
-			return nil, err
+		for _, r := range rows {
+			res.Changes = append(res.Changes, p.change(r))
 		}
-		res.Changes = append(res.Changes, page...)
 		if more {
 			res.Cursor = encodeBootstrap(epoch, pin, idx, last)
 			res.More = true
@@ -331,147 +322,6 @@ func (p *Puller) visible(ctx context.Context, set scope.Set, fetched map[string]
 		}
 	}
 	return out, nil
-}
-
-// maxParentDepth bounds how far withParents follows parents of parents.
-const maxParentDepth = 16
-
-// withParents returns a snapshot page with the rows it references through
-// scopeFk or a declared single-column foreign key, and their parents in
-// turn, placed ahead of it, deepest first. Only parents the token can see
-// are added. A row whose parent no longer exists is left out: it was
-// deleted with its parent, or is about to be, and a device enforcing
-// foreign keys could not apply it.
-func (p *Puller) withParents(ctx context.Context, set scope.Set, table string, rows []connector.Row) ([]Change, error) {
-	have := map[string]bool{}
-	for _, r := range rows {
-		have[table+"\x00"+r.Key] = true
-	}
-	var levels [][]connector.Row
-	level := rows
-	var dropped map[string]bool
-	for depth := 0; depth < maxParentDepth && len(level) > 0; depth++ {
-		want := map[string][]string{}
-		refs := map[string][]string{} // child id -> parent ids
-		for _, r := range level {
-			for _, ref := range p.parentRefs(r) {
-				id := ref.table + "\x00" + ref.key
-				refs[r.Table+"\x00"+r.Key] = append(refs[r.Table+"\x00"+r.Key], id)
-				if !have[id] {
-					have[id] = true
-					want[ref.table] = append(want[ref.table], ref.key)
-				}
-			}
-		}
-		if len(want) == 0 {
-			break
-		}
-		fetched := map[string]map[string]connector.Row{}
-		found := map[string]bool{}
-		for _, pt := range tableNames(want) {
-			got, err := p.reader.Fetch(ctx, pt, want[pt])
-			if err != nil {
-				return nil, err
-			}
-			m := make(map[string]connector.Row, len(got))
-			for _, r := range got {
-				m[r.Key] = r
-				found[pt+"\x00"+r.Key] = true
-			}
-			fetched[pt] = m
-		}
-		if depth == 0 {
-			// A row of the page whose parent is gone is not delivered.
-			for child, ids := range refs {
-				for _, id := range ids {
-					if !found[id] && !p.inPage(id, table, rows) {
-						if dropped == nil {
-							dropped = map[string]bool{}
-						}
-						dropped[child] = true
-					}
-				}
-			}
-		}
-		vis, err := p.visible(ctx, set, fetched)
-		if err != nil {
-			return nil, err
-		}
-		var next []connector.Row
-		for _, pt := range tableNames(want) {
-			for _, k := range want[pt] {
-				if r, ok := fetched[pt][k]; ok && vis[pt+"\x00"+k] {
-					next = append(next, r)
-				}
-			}
-		}
-		levels = append(levels, next)
-		level = next
-	}
-	var out []Change
-	for i := len(levels) - 1; i >= 0; i-- {
-		lv := append([]connector.Row(nil), levels[i]...)
-		sort.SliceStable(lv, func(a, b int) bool { return p.rank[lv[a].Table] < p.rank[lv[b].Table] })
-		for _, r := range lv {
-			out = append(out, p.change(r))
-		}
-	}
-	for _, r := range rows {
-		if !dropped[r.Table+"\x00"+r.Key] {
-			out = append(out, p.change(r))
-		}
-	}
-	return out, nil
-}
-
-// inPage reports whether id names a row of the page itself (a tree whose
-// parent sorts in the same page).
-func (p *Puller) inPage(id, table string, rows []connector.Row) bool {
-	for _, r := range rows {
-		if table+"\x00"+r.Key == id {
-			return true
-		}
-	}
-	return false
-}
-
-type parentRef struct{ table, key string }
-
-// parentRefs lists the configured parent rows a row references: its
-// scopeFk parent and every declared single-column foreign key to a
-// configured table's primary key. A NULL reference has no parent.
-func (p *Puller) parentRefs(r connector.Row) []parentRef {
-	var out []parentRef
-	seen := map[string]bool{}
-	add := func(col, parent string) {
-		pinfo, ok := p.tables[parent]
-		if _, configured := p.cfg.Tables[parent]; !ok || !configured || len(pinfo.PrimaryKey) != 1 {
-			return
-		}
-		v, ok := scope.Value(map[string]any(r.Values), col)
-		if !ok || v == "" {
-			return
-		}
-		if c, ok := pinfo.Columns[pinfo.PrimaryKey[0]]; ok && c.Kind == config.KindUUID {
-			if canon, err := canonicalID("uuid", v); err == nil {
-				v = canon
-			}
-		}
-		if id := parent + "\x00" + v; !seen[id] {
-			seen[id] = true
-			out = append(out, parentRef{table: parent, key: v})
-		}
-	}
-	if fkCol, parent, isFk := p.cfg.Tables[r.Table].Fk(); isFk {
-		add(fkCol, parent)
-	}
-	for _, fk := range p.tables[r.Table].ForeignKeys {
-		pinfo := p.tables[fk.TargetTable]
-		if len(fk.Columns) == 1 && len(pinfo.PrimaryKey) == 1 && fk.TargetColumns[0] == pinfo.PrimaryKey[0] {
-			add(fk.Columns[0], fk.TargetTable)
-		}
-	}
-	return out
 }
 
 func (p *Puller) change(r connector.Row) Change {
@@ -736,13 +586,4 @@ func integerBits(t string) int {
 		return 64
 	}
 	return 0
-}
-
-func tableNames(m map[string][]string) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
 }

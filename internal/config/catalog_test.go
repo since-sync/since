@@ -48,9 +48,9 @@ const twoTables = `{
   "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
   "tables": {
     "employees": { "scopes": { "tenant_id": true, "site_id": true }, "exclude": ["password_hash"],
-                   "conflictResolution": { "columns": { "notes": "client" } } },
+                   "conflictResolution": "client" },
     "training_records": { "scopeFk": { "employee_id": "employees" },
-                          "conflictResolution": { "columns": { "score": "server", "comment": "reject", "taken_at": "server" } } }
+                          "conflictResolution": { "strategy": "latest", "timestamp": "taken_at" } }
   }
 }`
 
@@ -191,12 +191,19 @@ func TestCatalogCompositeIndexAnyOrder(t *testing.T) {
 	}
 }
 
-func TestCatalogRuleColumns(t *testing.T) {
-	cfg := mustParse(t, strings.NewReplacer(
-		`"comment": "reject"`, `"commentary": "reject"`,
-	).Replace(twoTables))
-	_, problems := catalogProblems(t, cfg, goodCatalog())
-	wantProblem(t, problems, `tables.training_records.conflictResolution.columns.commentary: column does not exist`)
+// The latest strategy's timestamp must be a date or time column, or a key
+// inside a json column.
+func TestCatalogTimestampType(t *testing.T) {
+	for _, c := range []struct{ ts, want string }{
+		{"score", `tables.training_records.conflictResolution.timestamp: column "score" is number; the edit time must be a date or time column`},
+		{"comment", `tables.training_records.conflictResolution.timestamp: column "comment" is string; the edit time must be a date or time column`},
+		{"nope", `tables.training_records.conflictResolution.timestamp: column "nope" does not exist`},
+		{"comment.at", `column "comment" is string, not json or jsonb; a path needs a json column`},
+	} {
+		cfg := mustParse(t, strings.Replace(twoTables, `"timestamp": "taken_at"`, `"timestamp": "`+c.ts+`"`, 1))
+		_, problems := catalogProblems(t, cfg, goodCatalog())
+		wantProblem(t, problems, c.want)
+	}
 }
 
 func TestCatalogFeedAndGrants(t *testing.T) {

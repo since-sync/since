@@ -11,9 +11,9 @@ import (
 )
 
 // Work orders are edited only from phones. Two phones pull the same row,
-// go offline, and both edit it. The row version detects the collision
-// without any clock; the strategy decides it. These tests pin what each
-// strategy does in that situation, including when a phone's clock is wrong.
+// go offline, and both edit it. Each pushes its whole row; the strategy
+// decides. These tests pin what each strategy does in that situation,
+// including when a phone's clock is wrong.
 const latestCfg = `{
   "mode": "pull-push",
   "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
@@ -46,29 +46,33 @@ func newLatestHarness(t *testing.T, resolution string) *harness {
 	return h
 }
 
-// twoPhones runs the shared scenario: both phones pull at the same version,
-// phone A pushes first, phone B pushes later from the stale version. It
-// returns phone B's result and the row as stored afterwards.
-func twoPhones(h *harness, aSet, bSet map[string]any) (engine.Result, map[string]any) {
-	h.t.Helper()
-	before, base := h.row("work_orders", uid(1))
-	prev := func(set map[string]any) map[string]any {
-		p := map[string]any{}
-		for k := range set {
-			p[k] = before[k]
-		}
-		if p["edited_at"] != nil {
-			p["edited_at"] = "2026-10-12T08:00:00Z"
-		}
-		return p
+// phoneRow is the row as a phone holds it after its own edit: the pulled
+// row with the edited columns replaced. drop removes columns.
+func phoneRow(before, set map[string]any, drop ...string) map[string]any {
+	row := map[string]any{}
+	for k, v := range before {
+		row[k] = v
 	}
-	a := h.push(h.site7, engine.PushChange{Table: "work_orders", Key: map[string]any{"id": uid(1)},
-		Base: str(base), Values: aSet, Prev: prev(aSet)})
+	for k, v := range set {
+		row[k] = v
+	}
+	for _, k := range drop {
+		delete(row, k)
+	}
+	return row
+}
+
+// twoPhones runs the shared scenario: both phones pull the same row, phone
+// A pushes its whole row first, phone B pushes its whole row later. It
+// returns phone B's result and the row as stored afterwards.
+func twoPhones(h *harness, aSet, bSet map[string]any, bDrop ...string) (engine.Result, map[string]any) {
+	h.t.Helper()
+	before, _ := h.row("work_orders", uid(1))
+	a := h.push(h.site7, engine.PushChange{Table: "work_orders", Key: map[string]any{"id": uid(1)}, Values: phoneRow(before, aSet)})
 	if a.Status != engine.Applied {
 		h.t.Fatalf("phone A, first to sync, should apply cleanly: %+v", a)
 	}
-	b := h.push(h.site7, engine.PushChange{Table: "work_orders", Key: map[string]any{"id": uid(1)},
-		Base: str(base), Values: bSet, Prev: prev(bSet)})
+	b := h.push(h.site7, engine.PushChange{Table: "work_orders", Key: map[string]any{"id": uid(1)}, Values: phoneRow(before, bSet, bDrop...)})
 	after, _ := h.row("work_orders", uid(1))
 	return b, after
 }
@@ -79,7 +83,7 @@ func TestLatestTakesTheLaterEditTime(t *testing.T) {
 	b, row := twoPhones(h,
 		map[string]any{"status": "in-progress", "edited_at": "2026-10-12T09:00:00Z"},
 		map[string]any{"status": "done", "edited_at": "2026-10-12T10:00:00Z"})
-	if b.Status != engine.Merged || row["status"] != "done" {
+	if b.Status != engine.Applied || row["status"] != "done" {
 		t.Errorf("B's later edit should win: %+v row=%v", b, row)
 	}
 }
@@ -98,25 +102,25 @@ func TestLatestOffsetsCompareAsInstants(t *testing.T) {
 func TestLatestTrustsAWrongClock(t *testing.T) {
 	h := newLatestHarness(t, `{ "strategy": "latest", "timestamp": "edited_at" }`)
 	// B really edited later, but its clock runs a day behind. latest trusts
-	// the column, so A's value stays and B is told exactly why.
+	// the column, so A's row stays and B gets it back as a conflict.
 	b, row := twoPhones(h,
 		map[string]any{"status": "in-progress", "edited_at": "2026-10-12T09:00:00Z"},
 		map[string]any{"status": "done", "edited_at": "2026-10-11T10:00:00Z"})
 	if row["status"] != "in-progress" {
 		t.Fatalf("latest compares the column it is given: row=%v", row)
 	}
-	if len(b.Overridden) == 0 || b.Overridden[0].Rule != "latest (server edited_at is later)" {
-		t.Errorf("the push result must say why B's value lost: %+v", b.Overridden)
+	if b.Status != engine.Conflict || b.Current["status"] != "in-progress" {
+		t.Errorf("B must get the database's row back: %+v", b)
 	}
 }
 
-func TestLatestPushWithoutTimestampKeepsServer(t *testing.T) {
+func TestLatestPushWithoutTimestampIsMalformed(t *testing.T) {
 	h := newLatestHarness(t, `{ "strategy": "latest", "timestamp": "edited_at" }`)
 	b, row := twoPhones(h,
 		map[string]any{"status": "in-progress", "edited_at": "2026-10-12T09:00:00Z"},
-		map[string]any{"status": "done"})
-	if row["status"] != "in-progress" || len(b.Overridden) == 0 || b.Overridden[0].Rule != "latest (push carries no edited_at)" {
-		t.Errorf("a push that does not carry the edit time cannot be later: %+v row=%v", b, row)
+		map[string]any{"status": "done"}, "edited_at")
+	if row["status"] != "in-progress" || b.Status != engine.Rejected || b.Reason != engine.ReasonMalformed {
+		t.Errorf("a row that does not carry the edit time cannot be compared: %+v row=%v", b, row)
 	}
 }
 
@@ -130,40 +134,25 @@ func TestLatestByJSONPath(t *testing.T) {
 	}
 }
 
-func TestServerAndClientNeedNoClock(t *testing.T) {
-	// The same two phones with no timestamp at all: server keeps the first
-	// sync, client takes the last. Detection came from the row version.
-	h := newLatestHarness(t, `"server"`)
+func TestClientAndCreateOnlyNeedNoClock(t *testing.T) {
+	// client: the last row to land wins, no timestamp compared.
+	h := newLatestHarness(t, `"client"`)
 	_, row := twoPhones(h, map[string]any{"status": "in-progress"}, map[string]any{"status": "done"})
-	if row["status"] != "in-progress" {
-		t.Errorf("server keeps the first sync to land: %v", row)
-	}
-
-	h = newLatestHarness(t, `"client"`)
-	_, row = twoPhones(h, map[string]any{"status": "in-progress"}, map[string]any{"status": "done"})
 	if row["status"] != "done" {
 		t.Errorf("client takes the last sync to land: %v", row)
 	}
-}
 
-func TestColumnRulesApplyUnderEveryStrategy(t *testing.T) {
-	// Whatever the strategy, a column's own rule decides it: phone B's
-	// notes win under "client" even though its edit is the older one.
-	for _, res := range []string{
-		`{ "strategy": "server", "columns": { "notes": "client" } }`,
-		`{ "strategy": "latest", "timestamp": "edited_at", "columns": { "notes": "client" } }`,
-	} {
-		h := newLatestHarness(t, res)
-		_, row := twoPhones(h,
-			map[string]any{"notes": "replaced pump", "edited_at": "2026-10-12T09:00:00Z"},
-			map[string]any{"notes": "checked seals", "edited_at": "2026-10-11T09:00:00Z"})
-		if row["notes"] != "checked seals" {
-			t.Errorf("%s: notes = %q", res, row["notes"])
-		}
+	// create-only: no phone changes an existing row.
+	h = newLatestHarness(t, `"create-only"`)
+	before, _ := h.row("work_orders", uid(1))
+	res := h.push(h.site7, engine.PushChange{Table: "work_orders", Key: map[string]any{"id": uid(1)},
+		Values: phoneRow(before, map[string]any{"status": "done"})})
+	if res.Status != engine.Conflict || res.Current["status"] != "open" {
+		t.Errorf("create-only keeps the existing row: %+v", res)
 	}
 }
 
-func TestLatestTimestampMustBeATimeOrNumber(t *testing.T) {
+func TestLatestTimestampMustBeADateOrTime(t *testing.T) {
 	dbc := testDB(t)
 	cfg := testConfig(t, fmt.Sprintf(latestCfg, `{ "strategy": "latest", "timestamp": "status" }`))
 	cat, err := Open(context.Background(), dbc, cfg)
@@ -172,7 +161,7 @@ func TestLatestTimestampMustBeATimeOrNumber(t *testing.T) {
 	}
 	defer cat.Close()
 	_, err = cfg.ValidateCatalog(cat, cat.IndexStatement)
-	if err == nil || !strings.Contains(err.Error(), `tables.work_orders.conflictResolution.timestamp: column "status" is text; the edit time must be a timestamp or a number`) {
+	if err == nil || !strings.Contains(err.Error(), `tables.work_orders.conflictResolution.timestamp: column "status" is text; the edit time must be a date or time column`) {
 		t.Errorf("a text column cannot carry the edit time: %v", err)
 	}
 }

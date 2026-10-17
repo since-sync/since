@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"math/big"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -22,27 +21,18 @@ import (
 	"github.com/since-sync/since/internal/version"
 )
 
-// PushChange is one row a device sends: the row's key and its values as the
-// device has them, plus what the device last pulled. There is no
-// operation and no client-made id. The server decides from the row and the
-// journal whether this is a new row, an edit, a retry, or a row deleted on
-// the server. Devices never delete through push: a row removed locally is
-// local eviction, and a row meant to go away everywhere is soft-deleted,
-// which syncs as an edit.
+// PushChange is one row a device sends: its key and its values as the
+// device holds them, the whole row. There is no operation, no version and
+// no client-made id: the device tracks nothing. The server decides from the
+// database row and the table's strategy whether the row is written. Devices
+// never delete through push: a row removed locally is local eviction, and a
+// row meant to go away everywhere is soft-deleted, which syncs as a row.
 type PushChange struct {
 	Table string         `json:"table"`
 	Key   map[string]any `json:"key"`
-	// Values holds the columns the device sends, often the whole row.
-	// Columns whose value already equals the server's are no-ops.
+	// Values is the row as the device holds it. Columns whose value
+	// already equals the database's are not written.
 	Values map[string]any `json:"values"`
-	// Base is the version the device last pulled for this row. Absent for
-	// a row the device created.
-	Base *string `json:"base,omitempty"`
-	// Prev holds the values the device last pulled, per column. It makes
-	// column-level merge exact: a column whose current value still equals
-	// Prev was changed only by the device. Without it, every column that
-	// differs counts as changed on both sides.
-	Prev map[string]any `json:"prev,omitempty"`
 }
 
 // Status is a per-change outcome.
@@ -53,11 +43,8 @@ const (
 	// nothing needed writing because the row already matched, which makes
 	// a retried push harmless.
 	Applied Status = "applied"
-	// Merged: the row had moved; some of the device's values were written
-	// and some resolved to the server's, listed in Overridden.
-	Merged Status = "merged"
-	// Conflict: nothing was written. Current and Diff say what the row
-	// holds; the device rebases onto Version and decides.
+	// Conflict: the strategy kept the database's row; nothing was written.
+	// Current is that row, which the device takes in place of its own.
 	Conflict Status = "conflict"
 	// Rejected: the change is not allowed; Reason says why.
 	Rejected Status = "rejected"
@@ -77,14 +64,6 @@ const (
 	ReasonTooMany    Reason = "too-many"
 )
 
-// FieldOutcome reports what happened to one colliding column.
-type FieldOutcome struct {
-	Field   string `json:"field"`
-	Yours   any    `json:"yours"`
-	Current any    `json:"current"`
-	Rule    string `json:"rule,omitempty"`
-}
-
 // Result is the outcome of one change. Results come back in the order the
 // changes were sent, and carry the table and key so they read on their own.
 type Result struct {
@@ -92,16 +71,16 @@ type Result struct {
 	Key     map[string]any `json:"key"`
 	Status  Status         `json:"status"`
 	Version string         `json:"version,omitempty"`
-	// Row is the row as it now stands, every synced column, on applied
-	// and merged: the same values a pull of this version delivers, so the
-	// device holds the full row without waiting for the echo.
-	Row        map[string]any `json:"row,omitempty"`
-	Applied    []string       `json:"applied,omitempty"`
-	Overridden []FieldOutcome `json:"overridden,omitempty"`
-	Current    map[string]any `json:"current,omitempty"`
-	Diff       []FieldOutcome `json:"diff,omitempty"`
-	Reason     Reason         `json:"reason,omitempty"`
-	Detail     string         `json:"detail,omitempty"`
+	// Row is the row as it now stands, every synced column, on applied:
+	// the same values a pull of this version delivers, so the device holds
+	// the full row without waiting for the echo.
+	Row map[string]any `json:"row,omitempty"`
+	// Applied lists the columns written.
+	Applied []string `json:"applied,omitempty"`
+	// Current is the database's row on conflict.
+	Current map[string]any `json:"current,omitempty"`
+	Reason  Reason         `json:"reason,omitempty"`
+	Detail  string         `json:"detail,omitempty"`
 	// LogDetail, when set, replaces Detail in logs and operator reports:
 	// Detail may quote values the device sent, LogDetail never does.
 	LogDetail string `json:"-"`
@@ -389,17 +368,6 @@ func (p *Pusher) prepare(ctx context.Context, cursor uint64, c PushChange) (prep
 		}
 		values[col] = v
 	}
-	if len(c.Prev) > 0 {
-		prev := make(map[string]any, len(c.Prev))
-		for col, v := range c.Prev {
-			if v, err = wireValue(info, col, v); err != nil {
-				return fail(reject(res, ReasonMalformed, "prev: "+err.Error()))
-			}
-			prev[col] = v
-		}
-		c.Prev = prev
-	}
-
 	// 2. Writable.
 	if !p.cfg.PushEnabled() || !t.IsWritable() {
 		return fail(reject(res, ReasonReadOnly, "table does not accept client writes"))
@@ -471,26 +439,9 @@ func (p *Pusher) decide(ctx context.Context, set scope.Set, pr prepared, current
 	pk := info.PrimaryKey[0]
 
 	if !exists {
-		// A base proves the device pulled this row, and keys are UUIDs that
-		// are never reused: the row was deleted on the server. This needs
-		// no journal, so neither a lost journal nor an expired retention
-		// window can bring a deleted row back.
-		if c.Base != nil {
-			// Locking for update found nothing. A row the role can still
-			// read is not gone: an update policy hides it, and answering
-			// gone would make the device delete a row the server keeps
-			// serving.
-			if rows, err := p.reader.Fetch(ctx, c.Table, []string{key}); err != nil {
-				return res, nil, unavailable(err)
-			} else if len(rows) > 0 {
-				return reject(res, ReasonScope, "a row-level security policy hides this row from updates by Since's database role"), nil, nil
-			}
-			res.Status = Gone
-			return res, nil, nil
-		}
-		// No base: a new row, or a create the device is retrying after
-		// the server deleted it. The journal remembers deletes for the
-		// retention window.
+		// A new row, or a create the device is retrying after the server
+		// deleted it. The journal remembers deleted keys, so a row the
+		// server deleted is not brought back.
 		deleted, err := p.deletedOnServer(ctx, c.Table, key)
 		if err != nil {
 			return res, nil, err
@@ -539,57 +490,40 @@ func (p *Pusher) decide(ctx context.Context, set scope.Set, pr prepared, current
 		return reject(res, ReasonScope, "row is outside the token's scope"), nil, nil
 	}
 
-	// Columns that already hold the device's value need nothing. What
-	// remains is what the device would change.
-	//
-	// A column whose value equals the device's own prev was not edited by
-	// the device: it is the row as the device last saw it, sent along with
-	// the whole row. Whatever the server holds now stands; it is neither
-	// written, merged, nor checked as a write.
+	// Columns that already hold the device's value need nothing.
 	changed := map[string]any{}
 	for col, v := range values {
-		if sameValue(current.Values[col], v) {
-			continue
-		}
-		if prev, ok := c.Prev[col]; ok && c.Base != nil && sameValue(prev, v) {
-			continue
-		}
-		changed[col] = v
-	}
-	if len(changed) > 0 && c.Base == nil {
-		// The device never pulled this row, yet it exists and differs: the
-		// device's own insert that has since moved (or that the database
-		// rewrote on the way in), or a device that lost its base. Nothing
-		// is written blind; it rebases on Current.
-		return conflictResult(res, current, diffFields(current.Values, changed)), nil, nil
-	}
-	// A column the device may never write (scope, a read-only grant) that
-	// differs only because the row moved since the device's base, with no
-	// prev to say the device edited it, is the device's stale copy of the
-	// server's value, not an edit: the server's value stands and the device
-	// learns it, rather than the whole change being refused.
-	var stale []FieldOutcome
-	if c.Base != nil && !version.Equal(current.Version, *c.Base) {
-		fkCol, _, isFk := t.Fk()
-		for _, col := range sortedKeys(changed) {
-			if _, hasPrev := c.Prev[col]; hasPrev {
-				continue
-			}
-			rule := ""
-			switch {
-			case t.UsesScopeColumn(col), isFk && col == fkCol:
-				rule = "server (scope)"
-			case info.Columns[col].NoUpdate:
-				rule = "server (read-only)"
-			default:
-				continue
-			}
-			stale = append(stale, FieldOutcome{Field: col, Yours: changed[col], Current: current.Values[col], Rule: rule})
-			delete(changed, col)
+		if !sameValue(current.Values[col], v) {
+			changed[col] = v
 		}
 	}
-	// Scope is the server's: a device may send the scope columns (it often
-	// sends the whole row) but never change them.
+	if len(changed) == 0 {
+		// Already there: a retry of a push that landed, or a row the
+		// device never changed. Applied under every strategy.
+		res.Status, res.Version, res.Row = Applied, current.Version, map[string]any(current.Values)
+		return res, nil, nil
+	}
+
+	// The strategy decides whether the incoming row replaces this one.
+	switch t.Resolution.Strategy {
+	case config.StrategyCreateOnly:
+		return conflictResult(res, current), nil, nil
+	case config.StrategyLatest:
+		ts := t.Resolution.Timestamp
+		incoming, ok := timeAt(values, ts)
+		if !ok {
+			return reject(res, ReasonMalformed, fmt.Sprintf("the row carries no readable %s; the latest strategy compares it", ts)), nil, nil
+		}
+		stored, ok := timeAt(map[string]any(current.Values), ts)
+		if !ok || incoming.Before(stored) {
+			// The database's row is later, or has no time to compare: it
+			// stays.
+			return conflictResult(res, current), nil, nil
+		}
+	}
+
+	// Scope is the server's: a device may send the scope columns but never
+	// change them.
 	for col := range changed {
 		if t.UsesScopeColumn(col) {
 			return reject(res, ReasonScope, fmt.Sprintf("scope column %q cannot be changed by a client", col)), nil, nil
@@ -607,76 +541,8 @@ func (p *Pusher) decide(ctx context.Context, set scope.Set, pr prepared, current
 	if len(protected) > 0 {
 		return reject(res, ReasonReadOnly, readOnlyDetail(protected)), nil, nil
 	}
-	if len(changed) == 0 {
-		// Already there: a retry of a push that landed, or a device
-		// sending a row it never edited.
-		res.Status, res.Version, res.Row = Applied, current.Version, map[string]any(current.Values)
-		if len(stale) > 0 {
-			res.Status, res.Overridden = Merged, stale
-		}
-		return res, nil, nil
-	}
-
-	if version.Equal(current.Version, *c.Base) {
-		res.Status, res.Applied = Applied, sortedKeys(changed)
-		return res, &connector.Write{Table: c.Table, Key: key, Values: changed}, nil
-	}
-	res, w := p.merge(t, c, key, current, changed, res)
-	if len(stale) > 0 && res.Status == Merged {
-		res.Overridden = append(stale, res.Overridden...)
-	}
-	return res, w, nil
-}
-
-// merge resolves a change against a row that moved since the device's
-// base, column by column.
-func (p *Pusher) merge(t config.Table, c PushChange, key string, current connector.Row, changed map[string]any, res Result) (Result, *connector.Write) {
-	// Under the latest strategy the side whose timestamp is later takes
-	// every column without a rule of its own; the comparison happens once.
-	clientNewer, strategyNote := false, ""
-	if t.Resolution.Strategy == config.StrategyLatest {
-		clientNewer, strategyNote = latest(t.Resolution.Timestamp, current.Values, c.Values)
-	}
-	write := map[string]any{}
-	var applied []string
-	var overridden, rejected []FieldOutcome
-	for _, col := range sortedKeys(changed) {
-		yours := changed[col]
-		cur := current.Values[col]
-		prev, hasPrev := c.Prev[col]
-		if hasPrev && sameValue(cur, prev) {
-			// Only the device changed this column.
-			write[col] = yours
-			applied = append(applied, col)
-			continue
-		}
-		rule := t.RuleForWith(col, clientNewer)
-		switch rule.Rule {
-		case config.RuleClient:
-			write[col] = yours
-			applied = append(applied, col)
-		case config.RuleServer:
-			why := string(rule.Rule)
-			if strategyNote != "" {
-				why = strategyNote
-			}
-			overridden = append(overridden, FieldOutcome{Field: col, Yours: yours, Current: cur, Rule: why})
-		case config.RuleReject:
-			rejected = append(rejected, FieldOutcome{Field: col, Yours: yours, Current: cur})
-		}
-	}
-	if len(rejected) > 0 {
-		return conflictResult(res, current, rejected), nil
-	}
-	res.Status, res.Overridden = Merged, overridden
-	if len(write) == 0 {
-		// Every column went to the server; nothing to write, but the
-		// device learns the current version and what it lost.
-		res.Version, res.Row = current.Version, map[string]any(current.Values)
-		return res, nil
-	}
-	res.Applied = applied
-	return res, &connector.Write{Table: c.Table, Key: key, Values: write}
+	res.Status, res.Applied = Applied, sortedKeys(changed)
+	return res, &connector.Write{Table: c.Table, Key: key, Values: changed}, nil
 }
 
 // deletedOnServer reports whether the row was deleted on the server. The
@@ -698,48 +564,30 @@ func (p *Pusher) deletedOnServer(ctx context.Context, table, key string) (bool, 
 
 // ---- helpers ----
 
-// latest compares the timestamp column on the stored row and in the push.
-// It returns whether the client's side is newer and, when the server keeps
-// the row for a reason the client should see, a short note naming it.
-// A missing or unreadable timestamp on either side keeps the server's row:
-// the strategy trusts the column, and without it there is nothing to trust.
-func latest(column string, current, set map[string]any) (clientNewer bool, note string) {
-	cur, curOK := scope.Value(current, column)
-	yours, yoursOK := scope.Value(set, column)
-	if !yoursOK {
-		return false, "latest (push carries no " + column + ")"
+// timeAt reads the time a row carries in column, or column.key inside a
+// json column. ok is false when it is missing or not a time.
+func timeAt(row map[string]any, column string) (time.Time, bool) {
+	base, key, isPath := config.SplitScope(column)
+	v, present := row[base]
+	if !present || v == nil {
+		return time.Time{}, false
 	}
-	if !curOK {
-		// The server row has no edit time; the client's is the only one.
-		return true, ""
-	}
-	if after, ok := laterThan(yours, cur); ok {
-		if after {
-			return true, ""
+	if isPath {
+		doc, ok := v.(map[string]any)
+		if !ok {
+			return time.Time{}, false
 		}
-		return false, "latest (server " + column + " is later)"
+		v = doc[key]
 	}
-	return false, "latest (" + column + " is not comparable)"
-}
-
-// laterThan reports whether a is later than b, reading both as RFC 3339
-// times or as numbers. Equal values are not later: the server keeps the row.
-func laterThan(a, b string) (after bool, ok bool) {
-	ta, okA := parseTime(a)
-	tb, okB := parseTime(b)
-	if okA && okB {
-		return ta.After(tb), true
+	switch x := v.(type) {
+	case time.Time:
+		return x, true
+	case version.Date:
+		return time.Time(x), true
+	case string:
+		return parseTime(x)
 	}
-	if okA || okB {
-		// One side is a time and the other is not: not comparable.
-		return false, false
-	}
-	fa, okA := toFloat(a)
-	fb, okB := toFloat(b)
-	if okA && okB {
-		return fa > fb, true
-	}
-	return false, false
+	return time.Time{}, false
 }
 
 // timeLayouts are the spellings of a moment that brownfield columns and
@@ -966,11 +814,10 @@ func isHex(s string) bool {
 }
 
 // reject turns a result into a refusal. Anything decided before the
-// refusal (columns to apply, values overridden) is dropped: nothing from
-// this change was written.
+// refusal is dropped: nothing from this change was written.
 func reject(r Result, reason Reason, detail string) Result {
 	r.Status, r.Reason, r.Detail = Rejected, reason, detail
-	r.Applied, r.Overridden, r.Row = nil, nil, nil
+	r.Applied, r.Row = nil, nil
 	return r
 }
 
@@ -998,19 +845,9 @@ func writeError(r Result, err error) (Result, bool) {
 	return r, false
 }
 
-func conflictResult(r Result, current connector.Row, diff []FieldOutcome) Result {
-	r.Status, r.Version, r.Current, r.Diff = Conflict, current.Version, map[string]any(current.Values), diff
+func conflictResult(r Result, current connector.Row) Result {
+	r.Status, r.Version, r.Current = Conflict, current.Version, map[string]any(current.Values)
 	return r
-}
-
-func diffFields(current version.Row, set map[string]any) []FieldOutcome {
-	var out []FieldOutcome
-	for _, col := range sortedKeys(set) {
-		if !sameValue(current[col], set[col]) {
-			out = append(out, FieldOutcome{Field: col, Yours: set[col], Current: current[col]})
-		}
-	}
-	return out
 }
 
 // wireValue turns a value as JSON carries it back into the form pull read
@@ -1143,28 +980,6 @@ func asString(v any) string {
 		return x.UTC().Format(time.RFC3339Nano)
 	}
 	return fmt.Sprint(v)
-}
-
-func toFloat(v any) (float64, bool) {
-	switch x := v.(type) {
-	case float64:
-		return x, true
-	case float32:
-		return float64(x), true
-	case int:
-		return float64(x), true
-	case int32:
-		return float64(x), true
-	case int64:
-		return float64(x), true
-	case json.Number:
-		f, err := x.Float64()
-		return f, err == nil
-	case string:
-		f, err := strconv.ParseFloat(strings.TrimSpace(x), 64)
-		return f, err == nil
-	}
-	return 0, false
 }
 
 func sortedKeys(m map[string]any) []string {

@@ -27,15 +27,11 @@ function devToken(team: string): string {
 function device(name: string): SinceClient {
   const hooks: Hooks = {
     token: async () => devToken("red"),
-    onOverridden: (table, key, cols) =>
-      cols.forEach((c) => console.log(`${name}: ${table} ${key.id} kept server ${c.field}=${JSON.stringify(c.current)}, mine was ${JSON.stringify(c.yours)}`)),
-    onConflict: (table, key, diff) => {
-      console.log(`${name}: conflict on ${table} ${key.id}: ${diff.map((d) => d.field).join(", ")}`);
-      return "discard";
-    },
+    onConflict: (table, key, mine, current) =>
+      console.log(`${name}: conflict on ${table} ${key.id}: kept the server's title ${JSON.stringify(current.title)}, mine was ${JSON.stringify(mine.title)}`),
     onRejected: (table, key, reason, detail) => console.log(`${name}: rejected ${table} ${key.id}: ${reason} ${detail ?? ""}`),
   };
-  return new SinceClient(url, name, hooks);
+  return new SinceClient(url, name, hooks, { tasks: "updated_at" });
 }
 
 const show = (name: string, c: SinceClient) =>
@@ -62,8 +58,9 @@ tablet.edit("tasks", { id }, { title: "Order green paint" });
 await tablet.sync();
 await wait(300);
 
-// The phone comes back. Its pull brings the tablet's title first; its push
-// still carries the version it edited, so the server sees both edits.
+// The phone comes back. Its edit is older than the tablet's (updated_at is
+// set on every local write), so its push comes back conflict and the phone
+// takes the tablet's row.
 await phone.sync();
 await wait(300);
 await tablet.sync();

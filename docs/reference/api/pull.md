@@ -57,7 +57,7 @@ Authorization: Bearer …
 | `bootstrap` | True while the server is delivering a snapshot rather than changes. |
 | `changes[].op` | `upsert` (the row as it stands now) or `delete`. |
 | `changes[].key` | The primary key column and its UUID, lowercase and dashed. |
-| `changes[].version` | The row's [version](version.md). Store it with the row; push sends it back as `base`. |
+| `changes[].version` | The row's [version](version.md). A device may store it or ignore it; push never takes it. |
 | `changes[].row` | Every synced column. Excluded columns never appear. |
 
 `limit` caps rows per page; the server caps a page at 2000 rows and may return fewer than asked.
@@ -96,9 +96,9 @@ A pull with no cursor:
 3. The final page has `more: false` and a steady cursor `c:<e>:P`.
 4. The client's next pull is incremental from P and delivers everything that changed since, exactly as any later pull does.
 
-Rows are read live, a page at a time, so a snapshot page can hold a row newer than the pass over its parent's table: a work order and its checklist created while a device is part way through its first sync. Each snapshot page therefore carries the parents its rows reference (through `scopeFk` or a declared foreign key, and their parents in turn) ahead of those rows, so it applies under foreign keys however the writes were timed. A parent the device already holds comes again unchanged, and a row whose parent was deleted meanwhile is left out; its delete follows in the incremental pages. A page can therefore hold more rows than `limit`, at most the rows plus their distinct parents.
+Each snapshot page carries each row once. A row that changes during the bootstrap may arrive twice, in the snapshot and again in the incremental pages. Applying an upsert twice is harmless.
 
-A row that changes during the bootstrap may arrive twice, in the snapshot and again in the incremental pages. Applying an upsert twice is harmless.
+**Known limitation of the preview.** Rows are read live, a page at a time, so a snapshot page can hold a row newer than the pass over its parent's table. A parent and child created while a device is part way through its first sync (a work order and its checklist) can therefore arrive child first: the child in the snapshot, the parent only in the incremental pages that follow. A device that enforces foreign keys locally may refuse the child until its parent arrives.
 
 Retention must exceed the bootstrap's duration: the steady cursor it ends with points at P.
 
@@ -108,13 +108,13 @@ The server reads journal entries after the cursor whose scopes the token covers,
 
 ### Apply order
 
-Every page can be applied in the order it arrives under foreign-key constraints:
+Pages are ordered to apply under foreign-key constraints in the order they arrive:
 
-- The bootstrap reads parent tables before the tables that reference them (through `scopeFk` or a foreign key the database declares), and each snapshot page carries the parents of its rows ahead of them.
+- The bootstrap reads parent tables before the tables that reference them (through `scopeFk` or a foreign key the database declares). Rows created during the bootstrap are the exception: see the known limitation in [Bootstrap](#bootstrap).
 - Within an incremental page, deletes come first, children before parents, then upserts, parents before children.
 - A cascade delete is journaled children first, so even a page boundary cannot deliver a parent's delete before its children's.
 
-A device that enforces foreign keys locally (Room does by default) can apply pages as they come.
+A device that enforces foreign keys locally (Room does by default) can apply pages as they come, apart from that bootstrap limitation.
 
 The order comes from the schema Since reads at startup, never from row values: `scopeFk` in the config and the foreign keys the database declares between configured tables. A relation the database does not declare is unknown to Since, and its tables arrive in name order. Declare the foreign key, and restart. `check-config` lists each table's position in the order, so a relation that is missing shows before a device ever syncs.
 
@@ -143,4 +143,4 @@ loop:
   sleep
 ```
 
-A client that pushes should pull first when check says changes are waiting, so its `base` values are current and fewer pushes come back `merged` or `conflict`.
+A client that pushes should pull first when check says changes are waiting, so it holds the newest rows before it pushes its own.

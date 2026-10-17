@@ -4,7 +4,6 @@ import (
 	"bytes"
 	_ "embed"
 	"encoding/json"
-	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -20,51 +19,33 @@ const (
 	ModePullPush Mode = "pull-push"
 )
 
-// Strategy decides, for a row that changed since the client saw it, whose
-// values the columns without a rule of their own take.
+// Strategy decides what happens to a pushed row whose key already exists
+// in the database. A new key is inserted under every strategy.
 type Strategy string
 
 const (
-	// StrategyServer keeps the row as the server has it: the first sync to
-	// land wins. Default, because it never moves data the server already
-	// accepted.
-	StrategyServer Strategy = "server"
-	// StrategyClient takes the push: the last sync to land wins.
-	StrategyClient Strategy = "client"
-	// StrategyLatest compares the timestamp column the table names and
-	// takes whichever side carries the later value. It trusts that column.
+	// StrategyLatest compares the table's timestamp column on the incoming
+	// row and on the database row at that moment: the incoming row is
+	// written when its timestamp is later or equal, and kept out when the
+	// database's is later.
 	StrategyLatest Strategy = "latest"
+	// StrategyClient always writes the incoming row.
+	StrategyClient Strategy = "client"
+	// StrategyCreateOnly never writes over an existing row: devices create
+	// rows in the table but never change them.
+	StrategyCreateOnly Strategy = "create-only"
 )
 
 // Strategies lists every valid Strategy.
-var Strategies = []Strategy{StrategyServer, StrategyClient, StrategyLatest}
-
-// Rule resolves one column that both the client and the server changed.
-type Rule string
-
-const (
-	// RuleServer keeps the current value and reports the client's.
-	RuleServer Rule = "server"
-	// RuleClient writes the client's value.
-	RuleClient Rule = "client"
-	// RuleReject writes nothing from the mutation and returns a conflict.
-	RuleReject Rule = "reject"
-)
-
-// Rules lists every valid Rule.
 //
-// Every rule picks one side, or neither, and never looks at what the
-// values mean: Since does not alter data. Applying the same change twice
-// leaves the row as applying it once, so a retried push is safe. Domain
-// logic (keep the higher meter reading, total the parts used) belongs to
-// the application; data that accumulates is recorded as rows of its own.
-var Rules = []Rule{RuleServer, RuleClient, RuleReject}
+// Every strategy picks a whole row and never looks at what the values
+// mean: Since does not merge or alter data.
+var Strategies = []Strategy{StrategyLatest, StrategyClient, StrategyCreateOnly}
 
 // Defaults applied by Load when a field is omitted.
 const (
 	DefaultMode           = ModePull
 	DefaultScopeClaim     = "scope"
-	DefaultStrategy       = StrategyServer
 	DefaultRetentionHours = 168
 	DefaultDeletedKeyDays = 365
 	DefaultJournalPath    = "since.db"
@@ -201,8 +182,6 @@ type Table struct {
 	// itself. They are dropped for columns the table lacks (see
 	// ResolveInherited) and never reported as the table's own mistake.
 	inheritedExclude []string
-	// inheritedRules marks column rules that came from defaults.
-	inheritedRules map[string]bool
 	// inheritedStrategy and inheritedTimestamp mark a strategy or timestamp
 	// the table took from defaults, so a mistake there is reported once,
 	// under defaults, and not again for every table.
@@ -210,21 +189,18 @@ type Table struct {
 }
 
 // Resolution is a table's conflict policy for a push against a row that
-// changed since the client saw it. In JSON it is an object, or a bare
-// strategy name such as "client".
+// already exists. In JSON it is an object, or a bare strategy name such as
+// "client".
 type Resolution struct {
-	// Strategy decides the columns that have no rule in Columns.
+	// Strategy decides whether an incoming row replaces an existing one.
 	Strategy Strategy `json:"strategy"`
-	// Timestamp names the column, or column.key path, that carries the
-	// edit time. Required for StrategyLatest; validated whenever set.
+	// Timestamp names the date or time column, or column.key path into a
+	// json column, that carries the edit time. Required for
+	// StrategyLatest; validated whenever set.
 	Timestamp string `json:"timestamp,omitempty"`
-	// Columns overrides the rule per column.
-	Columns map[string]FieldRule `json:"columns,omitempty"`
-}
-
-// FieldRule is the rule for one column. In JSON it is the rule name.
-type FieldRule struct {
-	Rule Rule
+	// Columns held per-column rules, which were removed: a strategy
+	// decides the whole row. Kept only to report a file that still sets it.
+	Columns json.RawMessage `json:"columns,omitempty"`
 }
 
 // Journal bounds the server's change journal.
@@ -356,36 +332,6 @@ func (t Table) Excluded(column string) bool {
 	return false
 }
 
-// Inherited reports whether a conflict field rule came from defaults.
-func (t Table) Inherited(column string) bool { return t.inheritedRules[column] }
-
-// RuleFor returns the rule that resolves a collision on the column.
-func (t Table) RuleFor(column string) FieldRule {
-	if r, ok := t.Resolution.Columns[column]; ok {
-		return r
-	}
-	switch t.Resolution.Strategy {
-	case StrategyClient:
-		return FieldRule{Rule: RuleClient}
-	default:
-		// StrategyLatest is decided per push by the engine, which calls
-		// RuleForWith once it knows which side is newer.
-		return FieldRule{Rule: RuleServer}
-	}
-}
-
-// RuleForWith is RuleFor when the engine has already decided, for a
-// latest strategy, whether the client's row is the newer one.
-func (t Table) RuleForWith(column string, clientNewer bool) FieldRule {
-	if r, ok := t.Resolution.Columns[column]; ok {
-		return r
-	}
-	if t.Resolution.Strategy == StrategyLatest && clientNewer {
-		return FieldRule{Rule: RuleClient}
-	}
-	return t.RuleFor(column)
-}
-
 // Retention returns the retention window as a duration.
 func (j Journal) Retention() time.Duration {
 	return time.Duration(j.RetentionHours) * time.Hour
@@ -447,21 +393,6 @@ func (c Resolution) MarshalJSON() ([]byte, error) {
 	return json.Marshal(raw(c))
 }
 
-// UnmarshalJSON accepts a rule name.
-func (f *FieldRule) UnmarshalJSON(b []byte) error {
-	var s string
-	if err := json.Unmarshal(b, &s); err != nil {
-		return fmt.Errorf("a rule is a name such as %q", RuleClient)
-	}
-	*f = FieldRule{Rule: Rule(s)}
-	return nil
-}
-
-// MarshalJSON writes the rule name.
-func (f FieldRule) MarshalJSON() ([]byte, error) {
-	return json.Marshal(string(f.Rule))
-}
-
 func (c *Config) applyDefaults() {
 	if c.Mode == "" {
 		c.Mode = DefaultMode
@@ -506,29 +437,9 @@ func (c *Config) applyDefaults() {
 			t.Resolution.Strategy = d.Resolution.Strategy
 			t.inheritedStrategy = true
 		}
-		if t.Resolution.Strategy == "" {
-			t.Resolution.Strategy = DefaultStrategy
-		}
 		if t.Resolution.Timestamp == "" && d.Resolution.Timestamp != "" {
 			t.Resolution.Timestamp = d.Resolution.Timestamp
 			t.inheritedTimestamp = true
-		}
-		t.inheritedRules = nil
-		for col, r := range d.Resolution.Columns {
-			if _, own := t.Resolution.Columns[col]; own {
-				continue
-			}
-			if _, isFk := t.ScopeFk[col]; isFk || t.Scopes[col] || t.Excluded(col) {
-				continue
-			}
-			if t.Resolution.Columns == nil {
-				t.Resolution.Columns = map[string]FieldRule{}
-			}
-			if t.inheritedRules == nil {
-				t.inheritedRules = map[string]bool{}
-			}
-			t.Resolution.Columns[col] = r
-			t.inheritedRules[col] = true
 		}
 		if t.Writable == nil && d.Writable != nil {
 			w := *d.Writable
@@ -538,10 +449,9 @@ func (c *Config) applyDefaults() {
 	}
 }
 
-// ResolveInherited drops default exclusions and default conflict rules that
-// name columns a table does not have, so a project-wide "exclude
-// updated_by" or "notes: append" costs nothing on tables without those
-// columns. ValidateCatalog calls it before checking anything else.
+// ResolveInherited drops default exclusions that name columns a table does
+// not have, so a project-wide "exclude updated_by" costs nothing on tables
+// without that column. ValidateCatalog calls it before checking anything else.
 func (c *Config) ResolveInherited(cat Catalog) {
 	for name, t := range c.Tables {
 		info, ok := cat.Table(name)
@@ -555,12 +465,6 @@ func (c *Config) ResolveInherited(cat Catalog) {
 			}
 		}
 		t.inheritedExclude = kept
-		for col := range t.inheritedRules {
-			if _, exists := info.Columns[col]; !exists {
-				delete(t.Resolution.Columns, col)
-				delete(t.inheritedRules, col)
-			}
-		}
 		c.Tables[name] = t
 	}
 }
