@@ -64,7 +64,7 @@ For each change, in order:
 
 | Row in the database | Result |
 | --- | --- |
-| missing, and the journal remembers the key as deleted | `gone`. A row the server deleted is never brought back by a device. The journal remembers a deleted key for `journal.deletedKeyDays` (a year by default). |
+| missing, and the journal remembers the key as deleted | `gone`. A row the server deleted is not brought back by a device. The journal remembers a deleted key for `journal.deletedKeyDays` (a year by default). |
 | missing | A new row. Its scope columns, or its `scopeFk` parent, must match the token. Inserted: `applied`. |
 | exists, outside the token's scope | `rejected`, reason `scope`. |
 | exists, already holds every value sent | `applied`, nothing written. This is what makes a retried push harmless, whatever the strategy. |
@@ -81,6 +81,8 @@ Data that must survive alongside other edits belongs in rows of its own: time en
 **Clocks and precision.** Since trusts the timestamp as sent: a device whose clock runs a day ahead wins every comparison for a day. Times are compared as instants, at the precision each side carries; Postgres keeps microseconds and JavaScript milliseconds, so a row a device sends back unedited is a little older than the database's and loses, which leaves the database's row in place. Equal timestamps accept the incoming row.
 
 **When the timestamp is missing.** An incoming row for a `latest` table without a readable timestamp is `rejected`, reason `malformed`. A database row whose timestamp is empty or not a time cannot be compared and is kept: `conflict`.
+
+**Note: hard deletes and a lost journal.** Since does not expect rows to be hard-deleted: devices never delete, and rows meant to disappear are soft-deleted. If a row is hard-deleted in the database anyway and the journal is later lost or replaced, the new journal does not know the key was deleted. A device still holding that row offline may then push it, and it is inserted again.
 
 ## Response
 

@@ -173,7 +173,9 @@ The settings last for the push's transaction only. Writes from anything else (yo
 The journal is one SQLite file on the server, holding which rows changed and when. It is the only state Since keeps.
 
 - It contains no row data: no values, nothing a breach would expose beyond keys and scopes.
-- Losing it costs a download, never data. A new journal starts a new epoch: every device clears its cursor and downloads the rows in its scope again. No change is skipped, and edits a device was holding are pushed afterwards. What a new journal forgets is which keys were deleted, so a row a device pushes for a key deleted before the loss is inserted again.
+- Losing it costs a download, never data. A new journal starts a new epoch: every device clears its cursor and downloads the rows in its scope again. No change is skipped, and edits a device was holding are pushed afterwards. What a new journal forgets is which keys were deleted.
+
+**Note: hard deletes and a lost journal.** Since does not expect rows to be hard-deleted: devices never delete, and rows meant to disappear are soft-deleted. If a row is hard-deleted in the database anyway and the journal is later lost or replaced, the new journal does not know the key was deleted. A device still holding that row offline may then push it, and it is inserted again.
 - It grows with your change rate times the retention window, not with your table sizes.
 - It belongs on persistent local or block storage. Network filesystems are refused. See [deployment](deployment.md#the-journal).
 
