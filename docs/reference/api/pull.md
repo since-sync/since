@@ -110,13 +110,13 @@ The server reads journal entries after the cursor whose scopes the token covers,
 
 ### Apply order
 
-Pages are ordered to apply under foreign-key constraints in the order they arrive:
+Pages are ordered parents first, and each page is consistent as a whole: applied in one transaction with foreign-key checks deferred to its commit (see below), it refers only to rows the device already holds or that the page carries.
 
 - The bootstrap reads parent tables before the tables that reference them (through `scopeFk` or a foreign key the database declares).
 - Within a page, deletes come first, children before parents, then upserts, parents before children.
 - A cascade delete is journaled children first, so even a page boundary cannot deliver a parent's delete before its children's.
 
-A device that enforces foreign keys locally (Room does by default) can apply pages as they come. To be safe in the rare case a page still holds a child ahead of its parent (a lagging feed during the first sync), apply each page in one transaction with foreign-key checks deferred to its commit: in SQLite, `PRAGMA defer_foreign_keys = ON` at the start of the transaction.
+A device that enforces foreign keys locally (Room does by default) must apply each page in one transaction with the checks deferred to its commit: in SQLite, `PRAGMA defer_foreign_keys = ON` at the start of the transaction; in Room, `deferred = true` on each `@ForeignKey`. The order above keeps a page close to applicable row by row, but not always: a lookup row deleted in the same page as the rows that stopped referring to it is deleted first, while the local rows still refer to it. Deferred checks see the page whole, and also cover the rare first-sync page that holds a child ahead of its parent when the change feed lags.
 
 The order comes from the schema Since reads at startup, never from row values: `scopeFk` in the config and the foreign keys the database declares between configured tables. A relation the database does not declare is unknown to Since, and its tables arrive in name order. Declare the foreign key, and restart. `check-config` lists each table's position in the order, so a relation that is missing shows before a device ever syncs.
 

@@ -55,7 +55,7 @@ Apply each page and store its cursor **in one local transaction**. If the app is
 
 - **`upsert`** is the row as it stands now. Store it. If the user has an edit to that row not yet acknowledged, keep the local row: the push sends it and the table's strategy decides.
 - **`delete`** removes the row, and any edit to it not yet sent. The row is gone on the server, and a push of it would come back `gone` anyway.
-- Pages arrive in an order that applies under foreign keys (deletes children first, upserts parents first). See [Apply order](reference/api/pull.md#apply-order). If your local schema enforces them, defer the checks to the end of each page's transaction anyway: in SQLite, run `PRAGMA defer_foreign_keys = ON` at its start. It costs nothing, and it covers the rare first-sync page that holds a child ahead of its parent.
+- If your local schema enforces foreign keys, defer the checks to the end of each page's transaction: in SQLite, run `PRAGMA defer_foreign_keys = ON` at its start; in Room, set `deferred = true` on each `@ForeignKey`. This is required: a page is complete as a whole, not row by row (a lookup row deleted in the same page as the rows that stopped referring to it, for example). See [Apply order](reference/api/pull.md#apply-order).
 - **`bootstrap: true`** pages are a snapshot. A device can show a progress state until a page arrives with `more: false`. A row changed during the first sync may arrive twice; applying it again is harmless. See [Bootstrap](reference/api/pull.md#bootstrap).
 
 ## Create, edit, delete
