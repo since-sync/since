@@ -19,10 +19,16 @@ INSERT INTO tasks (team_id, title) VALUES
   ('blue', 'Not yours');
 
 -- The role Since connects as.
-CREATE ROLE since LOGIN PASSWORD 'since' REPLICATION;
+DO $$ BEGIN
+  CREATE ROLE since LOGIN PASSWORD 'since' REPLICATION;
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
 GRANT USAGE ON SCHEMA public TO since;
 GRANT SELECT, INSERT, UPDATE ON tasks TO since;
 
 -- The change feed.
-CREATE PUBLICATION since_pub FOR ALL TABLES;
+DO $$ BEGIN
+  CREATE PUBLICATION since_pub FOR ALL TABLES;
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
 ALTER TABLE tasks REPLICA IDENTITY FULL;

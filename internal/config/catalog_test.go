@@ -262,6 +262,34 @@ func TestCatalogRequiresUUIDKey(t *testing.T) {
 
 // TestReadOnlyTableMayKeepItsKey: devices never create rows in a table
 // they only read, so an integer key is fine there; a composite one is not.
+// A default timestamp reaches every table, but only a writable table
+// deciding by latest reads it: a read-only or create-only table without
+// that column is fine.
+func TestCatalogDefaultTimestampOnlyWhereLatestWrites(t *testing.T) {
+	src := `{
+  "mode": "pull-push",
+  "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
+  "defaults": { "conflictResolution": { "strategy": "latest", "timestamp": "taken_at" } },
+  "tables": {
+    "employees": { "scopes": { "tenant_id": true, "site_id": true }, "exclude": ["password_hash"], %s },
+    "training_records": { "scopeFk": { "employee_id": "employees" } }
+  }
+}`
+	for _, emp := range []string{`"writable": false`, `"conflictResolution": "create-only"`, `"conflictResolution": { "strategy": "create-only" }`, `"conflictResolution": "client"`} {
+		cfg := mustParse(t, strings.Replace(src, "%s", emp, 1))
+		_, problems := catalogProblems(t, cfg, goodCatalog())
+		for _, p := range problems {
+			if strings.Contains(p, "timestamp") {
+				t.Errorf("employees with %s: %s", emp, p)
+			}
+		}
+	}
+	// A writable latest table still needs the column.
+	cfg := mustParse(t, strings.Replace(src, "%s", `"writable": true`, 1))
+	_, problems := catalogProblems(t, cfg, goodCatalog())
+	wantProblem(t, problems, `tables.employees.conflictResolution.timestamp: column "taken_at" does not exist`)
+}
+
 func TestReadOnlyTableMayKeepItsKey(t *testing.T) {
 	cfg := mustParse(t, strings.Replace(twoTables, `"exclude": ["password_hash"],`, `"exclude": ["password_hash"], "writable": false,`, 1))
 	cat := goodCatalog()

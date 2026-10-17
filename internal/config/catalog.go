@@ -239,13 +239,17 @@ func (c *Config) ValidateCatalog(cat Catalog, dialect IndexDialect) ([]Warning, 
 		// The timestamp column must exist and hold a date or a time. For a
 		// path it must sit in a json column; the key's value has no
 		// declared type, so it is checked at push time.
-		if ts := t.Resolution.Timestamp; ts != "" && !known {
+		// The timestamp is read only to decide latest on a writable table;
+		// a read-only or create-only table never consults it, inherited or
+		// not.
+		compares := c.PushEnabled() && t.IsWritable() && t.Resolution.Strategy == StrategyLatest
+		if ts := t.Resolution.Timestamp; ts != "" && compares && !known {
 			warnings = append(warnings, Warning{
 				Table:   name,
 				Message: fmt.Sprintf("cannot verify that conflictResolution.timestamp %q holds a date: the collection declares no types. Each pushed row's value is checked instead", ts),
 			})
 		}
-		if ts := t.Resolution.Timestamp; ts != "" && known {
+		if ts := t.Resolution.Timestamp; ts != "" && compares && known {
 			tp := p + ".conflictResolution.timestamp"
 			base, _, isPath := SplitScope(ts)
 			ci, ok := info.Columns[base]

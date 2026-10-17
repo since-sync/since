@@ -209,6 +209,28 @@ func TestPruneKeepsAPrefixAfterTheClockMovedBack(t *testing.T) {
 	}
 }
 
+// A row whose newer entry lies beyond the page is left for that entry:
+// read now, it may already refer to rows journaled after the cut.
+func TestAfterDeliversARowAtItsNewestEntry(t *testing.T) {
+	s := open(t)
+	ctx := context.Background()
+	s.Append(ctx, []Entry{
+		{Table: "child", Key: "c", Op: Update, Scopes: site7, Version: "h:1"},
+		{Table: "filler", Key: "1", Op: Insert, Scopes: site7, Version: "h:2"},
+		{Table: "parent", Key: "p", Op: Insert, Scopes: site7, Version: "h:3"},
+		{Table: "child", Key: "c", Op: Update, Scopes: site7, Version: "h:4"},
+	}, Position{})
+	keys := []string{ScopeKey(site7)}
+	c, next, more, err := s.After(ctx, 0, keys, 2)
+	if err != nil || !more || next != 2 || len(c) != 1 || c[0].Key != "1" {
+		t.Fatalf("first page: %+v next %d more %v err %v; want filler alone", c, next, more, err)
+	}
+	c, next, more, err = s.After(ctx, next, keys, 2)
+	if err != nil || more || len(c) != 2 || c[0].Key != "p" || c[1].Key != "c" {
+		t.Fatalf("second page: %+v next %d more %v err %v; want parent then child", c, next, more, err)
+	}
+}
+
 func TestScopeKeysFor(t *testing.T) {
 	cfg := &config.Config{Tables: map[string]config.Table{
 		"employees":        {Scopes: map[string]bool{"tenant_id": true, "site_id": true}},

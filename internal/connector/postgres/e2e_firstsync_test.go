@@ -13,6 +13,7 @@ type device struct {
 	employees  map[string]map[string]any
 	training   map[string]map[string]any
 	violations []string
+	cursor     string
 }
 
 func newDevice(t *testing.T) *device {
@@ -76,6 +77,7 @@ func (e *e2e) firstSync(d *device, tok string, during func(page map[string]any) 
 			quiet = 0
 		}
 	}
+	d.cursor = cursor
 	if !done {
 		e.t.Fatal("the first sync ended before the change under test was made")
 	}
@@ -193,5 +195,44 @@ func TestE2EFirstSyncEndsUnderChurn(t *testing.T) {
 	}
 	if len(d.employees) != 2 || len(d.training) != 2 {
 		t.Errorf("device holds %d employees and %d training records, want 2 and 2", len(d.employees), len(d.training))
+	}
+}
+
+// A training record edited, then many changes, then moved to a new
+// employee: incremental pages must not deliver it, as it stands now,
+// pages before that employee.
+func TestE2EIncrementalChildNeverAheadOfItsNewParent(t *testing.T) {
+	e := newE2E(t)
+	db := e.reader.db
+	t.Cleanup(func() {
+		db.Exec(`UPDATE training_records SET employee_id = u(1), comment = 'ok' WHERE id = u(1)`)
+		db.Exec(`DELETE FROM employees WHERE id >= u(600) AND id <= u(620)`)
+	})
+	d := newDevice(t)
+	tok := e.token("tenant_id:42", "site_id:7")
+	e.firstSync(d, tok, func(map[string]any) bool { return true })
+	h, _ := e.store.Head(context.Background())
+	db.Exec(`UPDATE training_records SET comment = 'edited' WHERE id = u(1)`)
+	for i := 601; i <= 610; i++ {
+		db.Exec(`INSERT INTO employees (id, tenant_id, site_id, first_name) VALUES (u($1), 42, 7, 'filler')`, i)
+	}
+	db.Exec(`INSERT INTO employees (id, tenant_id, site_id, first_name) VALUES (u(600), 42, 7, 'New parent')`)
+	db.Exec(`UPDATE training_records SET employee_id = u(600) WHERE id = u(1)`)
+	e.waitHead(h, 13)
+
+	cursor := d.cursor
+	for i := 0; i < 50; i++ {
+		_, page := e.do("GET", "/sync/pull?limit=3&cursor="+cursor, tok, nil)
+		d.apply(page)
+		cursor = page["cursor"].(string)
+		if page["more"] != true {
+			break
+		}
+	}
+	if len(d.violations) > 0 {
+		t.Errorf("order: %v", d.violations)
+	}
+	if tr := d.training[uid(1)]; tr == nil || tr["employee_id"] != uid(600) || tr["comment"] != "edited" {
+		t.Errorf("training record 1 = %v", tr)
 	}
 }

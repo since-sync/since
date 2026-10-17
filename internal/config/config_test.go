@@ -211,6 +211,8 @@ func TestValidation(t *testing.T) {
 			[]string{`auth.issuer: "auth.example.com" must be an http(s) URL`, `auth.jwks: "ftp://x/y" must be an http(s) URL`}},
 		{"empty scope claim", `{` + auth[:len(auth)-2] + `,"scopeClaim":" "},"tables":{"t":{"scopes":{"a":true}}}}`,
 			[]string{"auth.scopeClaim: must name a claim"}},
+		{"too many connections", `{` + auth + `,"connections":{"read":600},"tables":{"t":{"scopes":{"a":true}}}}`,
+			[]string{"connections.read: must be from 1 to 500, got 600"}},
 		{"negative page cap", `{` + auth + `,"pull":{"maxRows":-1},"tables":{"t":{"scopes":{"a":true}}}}`,
 			[]string{"pull.maxRows: must be a positive number of rows, got -1"}},
 		{"no tables", `{` + auth + `,"tables":{}}`,
@@ -318,8 +320,12 @@ func TestConflictShorthands(t *testing.T) {
 	wantError(t, `{`+auth+`,"tables":{"r":{"scopes":{"a":true},"conflictResolution":"reject"}}}`, Resolver{},
 		`tables.r.conflictResolution.strategy: "reject" is not a strategy; use one of latest, client, create-only`)
 	// latest needs to know which column carries the edit time.
-	wantError(t, `{`+auth+`,"tables":{"r":{"scopes":{"a":true},"conflictResolution":"latest"}}}`, Resolver{},
+	wantError(t, `{"mode":"pull-push",`+auth+`,"tables":{"r":{"scopes":{"a":true},"conflictResolution":"latest"}}}`, Resolver{},
 		"tables.r.conflictResolution.timestamp: required for the latest strategy")
+	// A table devices cannot write never reads it.
+	if _, err := Parse([]byte(`{"mode":"pull-push",`+auth+`,"tables":{"r":{"scopes":{"a":true},"writable":false,"conflictResolution":"latest"}}}`), Resolver{}); err != nil {
+		t.Errorf("read-only latest table without a timestamp: %v", err)
+	}
 }
 
 func TestFileReferenceRelativeToConfig(t *testing.T) {

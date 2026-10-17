@@ -10,7 +10,7 @@ A cursor is an opaque string the server issues and the client stores. Clients ne
 
 | Shape | Meaning |
 | --- | --- |
-| `c:<e>:<n>` | Steady state: the client has everything up to journal position *n* of journal epoch *e*. |
+| `c:<e>:<n>` | Steady state: the client has everything up to journal position *n*. *e* is the journal epoch and a tag of the token's scope, as in `c:d7a45ae6.77953ced:0`. |
 | `b:<e>:<J>:<i>:<k>` | Bootstrap in progress under epoch *e*, caught up to journal position *J*, the snapshot resuming table *i* after key *k*. |
 
 The epoch identifies the journal's lifetime. It changes when the journal file is replaced or when the server's change feed could not resume exactly where it left off, and every cursor issued before the change answers `409 cursor-too-old`. The client reacts the same way as to retention: pull with no cursor and bootstrap.

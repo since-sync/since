@@ -253,7 +253,7 @@ func (s *Server) push(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 func (s *Server) engineError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, journal.ErrCursorTooOld):
-		fail(w, http.StatusConflict, "cursor-too-old", "cursor predates the journal's retention window; pull with no cursor to bootstrap")
+		fail(w, http.StatusConflict, "cursor-too-old", err.Error()+"; pull with no cursor to bootstrap")
 	case errors.Is(err, engine.ErrScopeChanged):
 		fail(w, http.StatusConflict, "cursor-too-old", err.Error())
 	case errors.Is(err, engine.ErrBadCursor):

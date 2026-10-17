@@ -96,16 +96,18 @@ func (p *Puller) Check(ctx context.Context, set scope.Set, cursor string) (bool,
 		return false, "", err
 	}
 	if seq > head {
-		return false, "", journal.ErrCursorTooOld
+		return false, "", errAhead
 	}
 	if head <= seq {
 		return false, encodeSteady(epoch, head), nil
 	}
-	changes, _, _, err := p.journal.After(ctx, seq, journal.ScopeKeysFor(p.cfg, set), 1)
+	// A row delivered later at a newer entry leaves this window empty but
+	// more set.
+	changes, _, more, err := p.journal.After(ctx, seq, journal.ScopeKeysFor(p.cfg, set), 1)
 	if err != nil {
 		return false, "", err
 	}
-	return len(changes) > 0, encodeSteady(epoch, head), nil
+	return len(changes) > 0 || more, encodeSteady(epoch, head), nil
 }
 
 // Pull returns the next page for the cursor. An empty cursor starts a
@@ -573,7 +575,7 @@ func (p *Puller) checkEpoch(ctx context.Context, cursor string) error {
 		return err
 	}
 	if got != want {
-		return journal.ErrCursorTooOld
+		return errOtherJournal
 	}
 	return nil
 }
@@ -627,10 +629,16 @@ func (p *Puller) notAhead(ctx context.Context, seq uint64) error {
 		return err
 	}
 	if seq > head {
-		return journal.ErrCursorTooOld
+		return errAhead
 	}
 	return nil
 }
+
+// Cursors no journal of this server can resume.
+var (
+	errAhead        = journal.TooOld("cursor is ahead of this server's journal, which was replaced or restored from an older copy")
+	errOtherJournal = journal.TooOld("cursor belongs to another journal: it was replaced, or the change feed could not resume where it left off")
+)
 
 // CheckCursor validates a cursor for push: it returns the journal position
 // the client has reached, 0 for an empty or bootstrap cursor. A malformed

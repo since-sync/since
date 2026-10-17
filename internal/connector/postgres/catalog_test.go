@@ -125,7 +125,9 @@ func TestCatalogAgainstPostgres(t *testing.T) {
 func TestCatalogFailuresAgainstPostgres(t *testing.T) {
 	db := testDB(t)
 	cfg := testConfig(t, `{
+  "mode": "pull-push",
   "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
+  "defaults": { "conflictResolution": "client" },
   "tables": {
     "sites": { "scopes": { "tenant_id": true } },
     "employees": { "scopes": { "tenant_id": true, "site_id": true, "notes._id": true }, "exclude": ["pasword_hash"],

@@ -212,7 +212,12 @@ func (s *SQLite) After(ctx context.Context, after uint64, scopeKeys []string, li
 		}
 		n++
 		if n > limit {
-			return out, next, true, rows.Err()
+			if err := rows.Err(); err != nil {
+				return nil, after, false, err
+			}
+			rows.Close()
+			out, err := s.newestOnly(ctx, out, next, placeholders, scopeKeys)
+			return out, next, true, err
 		}
 		c.Op = Op(op)
 		next = c.Seq
@@ -225,6 +230,39 @@ func (s *SQLite) After(ctx context.Context, after uint64, scopeKeys []string, li
 		out = append(out, c)
 	}
 	return out, next, false, rows.Err()
+}
+
+// newestOnly drops the rows that have a later entry beyond next. A row is
+// read as it stands when its page is served, so delivered at an earlier
+// entry it could already refer to a row journaled after the cut (a child
+// moved to a parent created since), and a device enforcing foreign keys
+// would hold the child without its parent. Delivered at its newest entry,
+// every row it refers to was journaled first: in this page or an earlier
+// one.
+func (s *SQLite) newestOnly(ctx context.Context, out []Change, next uint64, placeholders string, scopeKeys []string) ([]Change, error) {
+	stmt, err := s.db.PrepareContext(ctx, `SELECT 1 FROM entries
+		WHERE tbl = ? AND key = ? AND seq > ? AND scope_key IN (`+placeholders+`) LIMIT 1`)
+	if err != nil {
+		return nil, err
+	}
+	defer stmt.Close()
+	args := make([]any, 3, 3+len(scopeKeys))
+	for _, k := range scopeKeys {
+		args = append(args, k)
+	}
+	kept := out[:0]
+	for _, c := range out {
+		args[0], args[1], args[2] = c.Table, c.Key, next
+		var one int
+		err := stmt.QueryRowContext(ctx, args...).Scan(&one)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			kept = append(kept, c)
+		case err != nil:
+			return nil, err
+		}
+	}
+	return kept, nil
 }
 
 // Since implements Store.

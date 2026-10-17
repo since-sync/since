@@ -152,7 +152,7 @@ curl -s localhost:8080/sync/pull -H "Authorization: Bearer $TOKEN"
 
 ```json
 {
-  "cursor": "c:e861fd3f:0",
+  "cursor": "c:e861fd3f.5be2c1d0:0",
   "more": false,
   "bootstrap": true,
   "changes": [
@@ -185,7 +185,7 @@ NEW=$(python3 -c "import uuid; print(uuid.uuid4())")
 NOW=$(python3 -c "import datetime; print(datetime.datetime.now(datetime.timezone.utc).isoformat())")
 
 curl -s localhost:8080/sync/push -H "Authorization: Bearer $TOKEN" -d '{
-  "cursor": "c:e861fd3f:0",
+  "cursor": "c:e861fd3f.5be2c1d0:0",
   "changes": [
     { "table": "tasks", "key": { "id": "61a376ab-e093-466c-a285-e444ecb566c3" },
       "values": { "id": "61a376ab-e093-466c-a285-e444ecb566c3", "team_id": "red", "title": "Buy milk",
@@ -207,9 +207,9 @@ curl -s localhost:8080/sync/push -H "Authorization: Bearer $TOKEN" -d '{
     { "table": "tasks", "key": { "id": "a66e3288-..." }, "status": "applied",
       "version": "h:6f130d5f07a98070997c2e2ac9c14520",
       "row": { "id": "a66e3288-...", "team_id": "red", "title": "Call the plumber", "done": false, "notes": "", "updated_at": "..." },
-      "applied": ["done", "id", "notes", "team_id", "title", "updated_at"] }
+      "applied": ["done", "notes", "team_id", "title", "updated_at"] }
   ],
-  "cursor": "c:e861fd3f:0"
+  "cursor": "c:e861fd3f.5be2c1d0:0"
 }
 ```
 
@@ -218,15 +218,15 @@ There is no "insert" or "update" in the request, and no version. The first key i
 ## 9. Pull again
 
 ```sh
-curl -s "localhost:8080/sync/check?cursor=c:e861fd3f:0" -H "Authorization: Bearer $TOKEN"
+curl -s "localhost:8080/sync/check?cursor=c:e861fd3f.5be2c1d0:0" -H "Authorization: Bearer $TOKEN"
 ```
 
 ```json
-{"hasChanges":true,"cursor":"c:e861fd3f:2"}
+{"hasChanges":true,"cursor":"c:e861fd3f.5be2c1d0:2"}
 ```
 
 ```sh
-curl -s "localhost:8080/sync/pull?cursor=c:e861fd3f:0" -H "Authorization: Bearer $TOKEN"
+curl -s "localhost:8080/sync/pull?cursor=c:e861fd3f.5be2c1d0:0" -H "Authorization: Bearer $TOKEN"
 ```
 
 The two rows you pushed come back, with the same versions push returned. A device that already holds a row at that version may skip it. Every write reaches every device through the same path, whether it came from a device, your web app, or `psql`.
@@ -244,7 +244,7 @@ Now the device, which has not pulled, pushes both rows as it edited them offline
 
 ```sh
 curl -s localhost:8080/sync/push -H "Authorization: Bearer $TOKEN" -d '{
-  "cursor": "c:e861fd3f:2",
+  "cursor": "c:e861fd3f.5be2c1d0:2",
   "changes": [
     { "table": "tasks", "key": { "id": "9d8fa6d1-0f93-4714-8dce-e954c7a258e7" },
       "values": { "id": "9d8fa6d1-0f93-4714-8dce-e954c7a258e7", "team_id": "red", "title": "Fix the gate latch",
@@ -265,7 +265,7 @@ curl -s localhost:8080/sync/push -H "Authorization: Bearer $TOKEN" -d '{
       "missed": [3] },
     { "table": "tasks", "key": { "id": "a66e3288-..." }, "status": "gone", "missed": [4] }
   ],
-  "cursor": "c:e861fd3f:2"
+  "cursor": "c:e861fd3f.5be2c1d0:2"
 }
 ```
 

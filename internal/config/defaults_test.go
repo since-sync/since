@@ -137,11 +137,14 @@ func TestDefaultsStrategyMistakeReportedOnce(t *testing.T) {
 		t.Errorf("an inherited mistake must not be blamed on the table:\n%v", err)
 	}
 
-	// latest in defaults without a timestamp: once, under defaults.
+	// latest in defaults without a timestamp: each writable table names
+	// its own, and one that does not is reported.
 	src = strings.Replace(src, `"newest"`, `"latest"`, 1)
+	src = strings.Replace(src, `"auth"`, `"mode": "pull-push", "auth"`, 1)
+	src = strings.Replace(src, `"a": {}, "b": {}, "c": {}`, `"a": { "conflictResolution": { "timestamp": "edited_at" } }, "b": { "writable": false }, "c": {}`, 1)
 	_, err = Parse([]byte(src), Resolver{})
-	if err == nil || strings.Count(err.Error(), "required for the latest strategy") != 1 {
-		t.Errorf("missing default timestamp should be reported once: %v", err)
+	if err == nil || strings.Count(err.Error(), "required for the latest strategy") != 1 || !strings.Contains(err.Error(), "tables.c.conflictResolution.timestamp") {
+		t.Errorf("only table c lacks a timestamp: %v", err)
 	}
 }
 

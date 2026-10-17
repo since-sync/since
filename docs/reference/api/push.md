@@ -24,7 +24,7 @@ The device tracks nothing: no versions, no "before" values, no list of edited co
 
 | Field | Type | Required | Meaning |
 | --- | --- | --- | --- |
-| `cursor` | string | yes | The device's current pull cursor, or `""` before its first pull. It only fills `missed` in the results; a cursor too old for that (past retention, another epoch) does not stop the push. |
+| `cursor` | string | no | The device's current pull cursor; omit it or send `""` before the first pull. It only fills `missed` in the results; a cursor too old for that (past retention, another journal) does not stop the push, and the results carry no `missed`. |
 | `changes` | array | yes | At most 500 per request; more is refused whole with `413 too-many`. In any order: the server writes parents before children (see [Transactions and ordering](#transactions-and-ordering)). |
 | `changes[].table` | string | yes | A configured table. |
 | `changes[].key` | object | yes | The primary key column and its value. A device mints the UUID of a row it creates. Any spelling of a UUID is accepted (capitals, braces, no dashes). |
@@ -145,7 +145,7 @@ A device that needs several changes to land together models them as one row, or 
 
 | Status | When |
 | --- | --- |
-| `400` | Body is not valid JSON, lacks `changes`, has a field push does not know (`detail` names it), or carries a `cursor` this server never issued. |
+| `400` | Body is not valid JSON, lacks `changes`, has a field push does not know (`detail` names it), or carries a `cursor` that is not in either cursor shape. |
 | `401` | Token missing, expired, bad signature, more than one value per scope dimension, a scope dimension no table uses, or a scope value of the wrong type for its column. `detail` names which. |
 | `403` | Server runs in `pull` mode. |
 | `413` | `too-large`: body over 4 MB, after decompression. `too-many`: more than 500 changes; nothing was decided, split the outbox and send again. |

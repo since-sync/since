@@ -66,6 +66,14 @@ func (c *Config) Validate() error {
 		v.addf("journal.retentionHours: must be a positive number of hours, got %d", c.Journal.RetentionHours)
 	}
 
+	for _, f := range []struct {
+		name string
+		n    int
+	}{{"read", c.Connections.Read}, {"write", c.Connections.Write}} {
+		if f.n < 0 || f.n > 500 {
+			v.addf("connections.%s: must be from 1 to 500, got %d", f.name, f.n)
+		}
+	}
 	if c.Pull.MaxRows < 0 {
 		v.addf("pull.maxRows: must be a positive number of rows, got %d; omit it for the default of %d", c.Pull.MaxRows, DefaultPullMaxRows)
 	}
@@ -192,9 +200,6 @@ func (c *Config) validateDefaults(v *ValidationError) {
 	case r.Strategy != "" && !knownStrategy(r.Strategy):
 		v.addf("defaults.conflictResolution.strategy: %q is not a strategy; use one of %s", r.Strategy, joinStrategies())
 	}
-	if r.Strategy == StrategyLatest && r.Timestamp == "" {
-		v.add("defaults.conflictResolution.timestamp: required for the latest strategy; name the date or time column that carries the edit time")
-	}
 	if r.Timestamp != strings.TrimSpace(r.Timestamp) || (r.Timestamp != "" && strings.TrimSpace(r.Timestamp) == "") {
 		v.add("defaults.conflictResolution.timestamp: must not be empty or padded with whitespace")
 	}
@@ -301,16 +306,14 @@ func (c *Config) validateConflict(v *ValidationError, p string, t Table) {
 	case res.Strategy != "" && !knownStrategy(res.Strategy) && !t.inheritedStrategy:
 		v.addf("%s.conflictResolution.strategy: %q is not a strategy; use one of %s", p, res.Strategy, joinStrategies())
 	}
+	// Only a table devices write reads the timestamp. Each one deciding by
+	// latest names it, itself or through the defaults.
 	switch {
-	case res.Strategy != StrategyLatest || res.Timestamp != "":
+	case res.Strategy != StrategyLatest || res.Timestamp != "" || !writable:
 	case t.defaultStrategy:
-		// Only a table devices write needs the default's timestamp.
-		if !writable {
-			break
-		}
 		v.addf("%s.conflictResolution.timestamp: required: latest is the default strategy and compares the edit time; name the date or time column that carries it, or choose client or create-only", p)
-	case !(t.inheritedStrategy && c.Defaults.Resolution.Timestamp == ""):
-		v.addf("%s.conflictResolution.timestamp: required for the latest strategy; name the date or time column that carries the edit time", p)
+	default:
+		v.addf("%s.conflictResolution.timestamp: required for the latest strategy; name the date or time column that carries the edit time, here or in defaults.conflictResolution", p)
 	}
 	if ts := res.Timestamp; ts != "" {
 		tp := p + ".conflictResolution.timestamp"

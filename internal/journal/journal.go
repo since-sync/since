@@ -77,6 +77,15 @@ type Position struct {
 // journal still holds; the client must bootstrap.
 var ErrCursorTooOld = errors.New("cursor predates the journal's retention window")
 
+// TooOld is ErrCursorTooOld with the reason a client cannot resume from
+// its cursor, for the response and the logs.
+func TooOld(reason string) error { return tooOld(reason) }
+
+type tooOld string
+
+func (e tooOld) Error() string        { return string(e) }
+func (e tooOld) Is(target error) bool { return target == ErrCursorTooOld }
+
 // Store is the journal's storage. Implementations must be safe for one
 // writer (the feed) and many readers (pull, push) concurrently.
 type Store interface {
@@ -98,7 +107,9 @@ type Store interface {
 	// in Seq order, at most limit changes. A client's scope set covers an
 	// entry when every stamped scope is in the set; callers pass every
 	// scope key the set can satisfy (see ScopeKeys). next is the Seq the
-	// cursor should advance to; more is true when entries remained.
+	// cursor should advance to; more is true when entries remained. A row
+	// with a later entry beyond next is left out: it is delivered at that
+	// entry, by which point every row it refers to has been journaled.
 	After(ctx context.Context, after uint64, scopeKeys []string, limit int) (changes []Change, next uint64, more bool, err error)
 
 	// Since returns the entries for one row with Seq greater than after,

@@ -165,7 +165,7 @@ The `server` strategy and per-column rules (`"columns": { ... }`) were removed; 
 
 **Since picks a row; it never alters data.** Every strategy writes the device's row as it was sent, or nothing, and never judges what the values mean. Applying one twice gives the same row as applying it once, so a push retried after a lost response is always safe. Logic that depends on the data stays in your application: keeping the higher of two meter readings, or totalling parts consumed. Data that accumulates, or must survive alongside other edits, is not a column two devices edit: record each one as a row of its own (a `parts_used` row per use, a `work_order_notes` row per note). Rows created on different devices never conflict, and totals are a query, or reconciliation your server runs. Resolver functions you supply are on the [roadmap](../../design/roadmap.md).
 
-`check-config` verifies that the timestamp column exists, is a date or time column (or is a key in a json column), and is not a scope, foreign-key, or excluded column. A number column is an error. For a MongoDB collection whose fields declare no types, it warns that the type cannot be verified, and each pushed row's value is checked instead.
+On every table devices write that decides by `latest`, `check-config` verifies that the timestamp column exists, is a date or time column (or is a key in a json column), and is not a scope, foreign-key, or excluded column. A number column is an error. For a MongoDB collection whose fields declare no types, it warns that the type cannot be verified, and each pushed row's value is checked instead.
 
 ### `journal`
 
@@ -262,12 +262,12 @@ Validation has two layers, and a configuration is valid only when both pass. The
 - the file parses, with line and column on a syntax error;
 - every field is known, with a suggestion for likely typos;
 - every `${NAME}` and `file://` reference resolves;
-- `mode`, `conflictResolution` strategies, and the auth URLs have valid values; in `pull-push` mode every writable table names a strategy, and `latest` names a timestamp;
+- `mode`, `conflictResolution` strategies, and the auth URLs have valid values; in `pull-push` mode every writable table deciding by `latest` names a timestamp, itself or through `defaults` (a read-only or `create-only` table never reads it);
 - every table has exactly one of `scopes` and `scopeFk`;
 - every `scopeFk` target is a configured table that declares `scopes` (one hop);
 - no scope column or `scopeFk` column is excluded;
 - the timestamp column is not a scope, `scopeFk` or excluded column;
-- `retentionHours` and `deletedKeyDays` are positive;
+- `retentionHours`, `deletedKeyDays` and `pull.maxRows` are not negative, and `connections.read` and `connections.write` are at most 500; a number left out or set to `0` takes its default;
 - the database connection is complete and the type is supported (`check-config --offline` skips this when no connection variable is set).
 
 **Layer 2: the file against the catalog.** Connects with the configured role and reads metadata only; it never reads rows.
@@ -275,7 +275,7 @@ Validation has two layers, and a configuration is valid only when both pass. The
 - every configured table exists in the schema and has a single-column primary key; on a table devices write it must be a UUID (Postgres `uuid`, SQL Server `uniqueidentifier`, MongoDB `_id` as ObjectId or binary UUID), while a table devices only read (`writable: false`, or a `pull` server) may keep an integer or text key; a composite key is always an error;
 - every `scopes` column and every `exclude` column exists (a misspelled exclusion would otherwise leak the column forever);
 - every `scopeFk` column exists and, where the database declares foreign keys, its constraint points at the configured target table (a mismatch is an error; a schema with no declared foreign keys passes on the file's word);
-- the timestamp column exists and is a date or time column (a key in a json column is checked at push time);
+- on a writable `latest` table, the timestamp column exists and is a date or time column (a key in a json column is checked at push time);
 - the change feed is enabled and readable by the role: `wal_level=logical`, the `REPLICATION` attribute on the role, and the configured publication (`since_pub` by default) on Postgres; a replica set on MongoDB; `CHANGE_TRACKING` on SQL Server; row-format binlog on MySQL; on Postgres the configured publication must also include every configured table, with every column and no row filter, and must publish insert, update, delete and truncate, every configured table needs `REPLICA IDENTITY FULL`, and a replication slot of the configured name, if one exists, must belong to this database;
 - the role can use the schema and read every configured table (`USAGE` and `SELECT`);
 - in `pull-push` mode the role can write to every writable table.
