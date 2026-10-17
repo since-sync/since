@@ -505,12 +505,6 @@ func (p *Pusher) decide(ctx context.Context, set scope.Set, pr prepared, current
 			}
 			return reject(res, ReasonScope, err.Error()), nil, nil
 		}
-		if err := p.parentsInScope(ctx, c.Table, set, values, local); err != nil {
-			if errors.Is(err, ErrUnavailable) {
-				return res, nil, err
-			}
-			return reject(res, ReasonScope, err.Error()), nil, nil
-		}
 		// A column the database role may not insert is left to its default
 		// when the device sends it empty, and refused otherwise.
 		var protected []string
@@ -612,12 +606,6 @@ func (p *Pusher) decide(ctx context.Context, set scope.Set, pr prepared, current
 	}
 	if len(protected) > 0 {
 		return reject(res, ReasonReadOnly, readOnlyDetail(protected)), nil, nil
-	}
-	if err := p.parentsInScope(ctx, c.Table, set, changed, local); err != nil {
-		if errors.Is(err, ErrUnavailable) {
-			return res, nil, err
-		}
-		return reject(res, ReasonScope, err.Error()), nil, nil
 	}
 	if len(changed) == 0 {
 		// Already there: a retry of a push that landed, or a device
@@ -863,44 +851,6 @@ func (p *Pusher) parentVisible(ctx context.Context, table, key string, set scope
 		ps = scope.Row(m)
 	}
 	return scope.Matches(pt, set, ps), nil
-}
-
-// parentsInScope checks every parent a change references through a foreign
-// key the database declares, beyond scopeFk: a row may not point at a
-// parent the token cannot see, such as another tenant's. A parent scoped
-// through scopeFk is checked through its own parent. Only single-column
-// keys to the parent's primary key are checked; values holds the columns
-// the change writes.
-func (p *Pusher) parentsInScope(ctx context.Context, table string, set scope.Set, values map[string]any, local func(table, key string) (connector.Row, bool)) error {
-	scopeFkCol, _, _ := p.cfg.Tables[table].Fk()
-	for _, fk := range p.tables[table].ForeignKeys {
-		if len(fk.Columns) != 1 || fk.Columns[0] == scopeFkCol {
-			continue
-		}
-		col, parent := fk.Columns[0], fk.TargetTable
-		pt, configured := p.cfg.Tables[parent]
-		pinfo := p.tables[parent]
-		_, _, parentFk := pt.Fk()
-		if !configured || (len(pt.ScopeColumns()) == 0 && !parentFk) || len(pinfo.PrimaryKey) != 1 || fk.TargetColumns[0] != pinfo.PrimaryKey[0] {
-			continue
-		}
-		v, ok := values[col]
-		if !ok || v == nil {
-			continue
-		}
-		key, err := keyString(pinfo, map[string]any{pinfo.PrimaryKey[0]: v})
-		if err != nil {
-			return fmt.Errorf("%s: %w", col, err)
-		}
-		ok, err = p.parentVisible(ctx, parent, key, set, local, 0)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return parentError(col, v, parent)
-		}
-	}
-	return nil
 }
 
 // parentError names a parent the change cannot use. A missing parent and

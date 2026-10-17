@@ -37,6 +37,20 @@ A scope decides which rows a device receives and may write. It is a column, not 
 - When a row's scope changes (your back office moves a task from team red to team blue), red devices receive a delete for it and blue devices receive the row. This is **access revocation**, and it covers the row's `scopeFk` children too: see below.
 - Devices cannot change scope columns. Moving a row between scopes is a server-side operation.
 
+### References between scopes
+
+Since enforces scope and nothing else. A foreign key that is not `scopeFk` (a comment's `task_id`, an RCA's `downtime_id`) is the app's data: Since transports it as sent and does not check where it points. A red device that sends a comment with `team_id: red` on a blue task has written a red row, which red may do; that the reference crosses teams is an app bug, and keeping references inside a scope is the database's job.
+
+The declarative way is a foreign key that includes the scope columns, backed by a matching unique constraint on the parent:
+
+```sql
+ALTER TABLE downtime_events ADD UNIQUE (id, site_id, tenant_id);
+ALTER TABLE rcas ADD FOREIGN KEY (downtime_id, site_id, tenant_id)
+  REFERENCES downtime_events (id, site_id, tenant_id);
+```
+
+The database then refuses a reference to another site's row with the same error as a reference to a row that does not exist, so a device cannot use the answer to learn which ids exist elsewhere. Where the child's scope columns differ from the parent's (a comment with `team_id` on a task scoped through its project), a `BEFORE INSERT OR UPDATE` trigger or a row-level security `WITH CHECK` policy does the same job; raise the same error for a missing parent and a foreign one.
+
 ### Access revocation
 
 When a device loses access to a row, it is told to drop it, together with everything that reaches scope through it. When a device gains access, it receives them all.

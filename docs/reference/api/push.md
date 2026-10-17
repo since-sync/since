@@ -70,7 +70,7 @@ For each change, in order:
 
 A changed scope column, or a changed `scopeFk` column, is `rejected` with reason `scope` in every row of that table. Moving a row between sites is a server-side operation.
 
-**Parents.** A row may only point at parents the token can see. For a `scopeFk` column and for every foreign key the database declares to another configured scoped table, the parent must exist and be in the token's scope (a parent scoped through `scopeFk` is checked through its own parent), whether the change creates the row or edits the column. Otherwise the result is `rejected`, reason `scope`, with a detail such as `downtime_id=...: no such downtime_events row in the token's scope`. A parent that does not exist and one in another tenant get the same answer, so a push cannot probe for rows outside the token.
+**Parents.** A `scopeFk` column is the row's scope: on a create, the parent it names must exist and be in the token's scope (a parent scoped through `scopeFk` is checked through its own parent), or the result is `rejected`, reason `scope`, with a detail such as `work_order_id=...: no such work_orders row in the token's scope`. Every other foreign key is the app's data, not scope, and Since does not check where it points: a row in the token's scope that references another site's row is written as sent, and a reference to a row that does not exist is the database's own foreign-key refusal (`rejected`, reason `constraint`). To keep references inside a scope, let the database enforce it; see [Scopes](../../concepts.md#references-between-scopes).
 
 **Read-only columns.** A column Since's database role may not write, because a column-level grant leaves it out, is checked before anything is written. A create that sets such a column gets `rejected`, reason `read-only`, naming it; a create that sends it empty (`null`) leaves it to the database's default. An edit that changes such a column is `rejected` the same way. A change is all or nothing: its other columns are not written either.
 
@@ -226,7 +226,7 @@ Rate limiting belongs to the load balancer or gateway in front of Since.
 - Write a row without a `base` that matches, or a merge computed from a matched `base`.
 - Bring back a deleted row. An edit to it is always `gone`. A create retried for it is `gone` while the journal remembers the key: `journal.deletedKeyDays`, a year by default, unless the journal itself is lost.
 - Drop a device's value without returning it in `overridden` or `diff`.
-- Let a device change scope columns, or learn whether a row outside its scope exists.
+- Let a device change scope columns.
 - Store conflict branches. Resolution happens at push time; the journal holds metadata only.
 - Log row data.
 

@@ -67,7 +67,7 @@ Tables are locked in name order and keys in sorted order, so two pushes touching
 Each change is decided against its locked row, in memory:
 
 - **`downtime_events`**: no row, no `base`, the journal has no delete for this key: a new row. Its scope columns match the token. The insert is queued, not yet sent.
-- **`rcas`**: no row, no `base`: a new row. Its scope columns are its own (`site_id`, `tenant_id`), so they are checked against the token directly. Its `downtime_id` points at a parent, so that parent must be in the token's scope too (step 5). Its insert is queued behind the downtime record's.
+- **`rcas`**: no row, no `base`: a new row. Its scope columns are its own (`site_id`, `tenant_id`), so they are checked against the token directly. Its `downtime_id` is an ordinary foreign key, not scope: where it points is the app's data, and the database's own constraint checks the row exists. Its insert is queued behind the downtime record's.
 
 A column Since's role may not write (a column-level grant leaves it out) is refused here as `read-only`, before anything reaches the database.
 
@@ -79,7 +79,7 @@ A `scopeFk` table has no scope columns of its own: a checklist item belongs to w
 
 If that work order is created earlier in the same push, it exists only inside this transaction. So before deciding the child, the server sends the queued writes, and then reads the parent's site from the row the write returned, held in memory. A parent that already existed is looked up in the database. Either way, a child whose parent is outside the token's scope is `rejected` with reason `scope`.
 
-The same check covers every foreign key the database declares to a configured table with scope columns of its own, such as `rcas.downtime_id`: an RCA may not point at another site's or another tenant's downtime record. A parent that does not exist gets the same answer, so a push cannot probe for rows it cannot see.
+Only `scopeFk` is checked this way, because it is the row's scope. Other foreign keys, such as `rcas.downtime_id`, are the app's data: Since does not check where they point (see [References between scopes](concepts.md#references-between-scopes)).
 
 ### 6. Write
 

@@ -803,27 +803,21 @@ func TestPushOrdersByDeclaredForeignKey(t *testing.T) {
 		}
 	}
 
-	// A row with scope columns of its own still may not point at a parent
-	// the token cannot see. Another site's record and one that does not
-	// exist get the same answer.
+	// Where a row points is the app's data, not scope: Since transports it
+	// by the rules and leaves references to the database. A row in the
+	// token's scope that points at another site's record is written; one
+	// that points at no record is the database's foreign-key refusal.
 	p := engine.NewPusher(cfg, cat.tables, r, r, nil)
 	su.Exec(`INSERT INTO public.downtime_events VALUES (u(292), 42, 8, 'other site')`)
-	for _, parent := range []string{uid(292), uid(293)} {
-		res := mustPush(t, p, h.ctx, h.site7, 0, []engine.PushChange{{Table: "rcas", Key: map[string]any{"id": uid(294)},
-			Values: map[string]any{"tenant_id": 42, "site_id": 7, "downtime_id": parent, "finding": "x"}}})
-		if res[0].Status != engine.Rejected || res[0].Reason != engine.ReasonScope || !strings.Contains(res[0].Detail, "no such downtime_events row in the token's scope") {
-			t.Errorf("RCA pointing at %s = %+v", parent, res[0])
-		}
+	res := mustPush(t, p, h.ctx, h.site7, 0, []engine.PushChange{{Table: "rcas", Key: map[string]any{"id": uid(294)},
+		Values: map[string]any{"tenant_id": 42, "site_id": 7, "downtime_id": uid(292), "finding": "x"}}})
+	if res[0].Status != engine.Applied {
+		t.Errorf("RCA pointing at another site's record = %+v", res[0])
 	}
-	// Nor be moved to one by an edit.
-	_, base := func() (map[string]any, string) {
-		rows, _ := r.Fetch(h.ctx, "rcas", []string{rca})
-		return rows[0].Values, rows[0].Version
-	}()
-	res := mustPush(t, p, h.ctx, h.site7, 0, []engine.PushChange{{Table: "rcas", Key: map[string]any{"id": rca}, Base: &base,
-		Values: map[string]any{"downtime_id": uid(292)}}})
-	if res[0].Status != engine.Rejected || res[0].Reason != engine.ReasonScope {
-		t.Errorf("RCA edited to point at another site = %+v", res[0])
+	res = mustPush(t, p, h.ctx, h.site7, 0, []engine.PushChange{{Table: "rcas", Key: map[string]any{"id": uid(295)},
+		Values: map[string]any{"tenant_id": 42, "site_id": 7, "downtime_id": uid(293), "finding": "x"}}})
+	if res[0].Status != engine.Rejected || res[0].Reason != engine.ReasonConstraint {
+		t.Errorf("RCA pointing at no record = %+v", res[0])
 	}
 }
 

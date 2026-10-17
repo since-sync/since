@@ -139,11 +139,13 @@ func TestE2ERetestFindings(t *testing.T) {
 		}
 	})
 
-	t.Run("comment on another team's task is refused", func(t *testing.T) {
+	t.Run("a reference outside the scope is the app's data", func(t *testing.T) {
+		// The comment is red, so red may write it. That it points at a blue
+		// task is the app's data, which Since transports as it is.
 		_, res := pushOne(e, red, map[string]any{"table": "rt_comments", "key": map[string]any{"id": uid(720)},
-			"values": map[string]any{"id": uid(720), "team_id": uid(1), "task_id": uid(711), "body": "sneaky"}})
-		if res["status"] != "rejected" || res["reason"] != "scope" {
-			t.Errorf("cross-team comment: %v", res)
+			"values": map[string]any{"id": uid(720), "team_id": uid(1), "task_id": uid(711), "body": "cross-team"}})
+		if res["status"] != "applied" {
+			t.Errorf("cross-team reference: %v", res)
 		}
 		_, res = pushOne(e, red, map[string]any{"table": "rt_comments", "key": map[string]any{"id": uid(721)},
 			"values": map[string]any{"id": uid(721), "team_id": uid(1), "task_id": uid(701), "body": "fine"}})
