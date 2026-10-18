@@ -26,9 +26,6 @@ END $$;
 GRANT USAGE ON SCHEMA public TO since;
 GRANT SELECT, INSERT, UPDATE ON tasks TO since;
 
--- The change feed.
-DO $$ BEGIN
-  CREATE PUBLICATION since_pub FOR ALL TABLES;
-EXCEPTION WHEN duplicate_object THEN NULL;
-END $$;
+-- The change feed needs the full old row for deletes and scope changes.
+-- The publication and Since's own table come from `since setup`.
 ALTER TABLE tasks REPLICA IDENTITY FULL;

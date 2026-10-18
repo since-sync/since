@@ -425,7 +425,8 @@ func TestSetupPrintsSQLWithoutConnecting(t *testing.T) {
 	for _, want := range []string{
 		"CREATE TABLE IF NOT EXISTS since.since_changes (",
 		`GRANT SELECT, INSERT, UPDATE, DELETE ON since.since_changes TO "since_rw";`,
-		`ALTER PUBLICATION "my_pub" SET TABLE "public"."audits", "public"."employees", "public"."sites";`,
+		`CREATE PUBLICATION "my_pub" FOR TABLE "public"."audits", "public"."employees", "public"."sites" WITH (publish = 'insert, update, delete, truncate');`,
+		`ALTER PUBLICATION "my_pub" ADD TABLE "public"."audits";`,
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output missing %q:\n%s", want, out)
@@ -481,11 +482,11 @@ func TestSetupSchemaResolution(t *testing.T) {
 			t.Fatalf("setup exit %d: %s", code, errOut)
 		}
 		for _, l := range strings.Split(out, "\n") {
-			if strings.HasPrefix(l, "ALTER PUBLICATION") && strings.Contains(l, "SET TABLE") {
+			if strings.Contains(l, "ALTER PUBLICATION") && strings.Contains(l, "ADD TABLE") {
 				return l
 			}
 		}
-		t.Fatalf("no SET TABLE in:\n%s", out)
+		t.Fatalf("no ADD TABLE in:\n%s", out)
 		return ""
 	}
 	plain := fmt.Sprintf(setupConfig, "")
@@ -498,6 +499,32 @@ func TestSetupSchemaResolution(t *testing.T) {
 	withSchema := fmt.Sprintf(setupConfig, `, "schema": "fromconfig"`)
 	if l := tableLine(withSchema, "SYNC_DB_SCHEMA=fromenv"); !strings.Contains(l, `"fromconfig"."audits"`) || strings.Contains(l, "fromenv") {
 		t.Errorf("config schema must win: %s", l)
+	}
+}
+
+// Setup needs no secrets: references the environment does not resolve are
+// left alone, and the help says so.
+func TestSetupNeedsNoSecrets(t *testing.T) {
+	cfg := writeConfig(t, `{
+  "auth": { "issuer": "${AUTH_ISSUER}", "jwks": "file:///nonexistent/jwks.json" },
+  "alerts": { "email": { "smtp": "smtp://u:${SMTP_PASSWORD}@mail.example.com:587", "from": "ops@example.com", "to": ["a@example.com"] } },
+  "defaults": { "scopes": { "tenant_id": true } },
+  "tables": { "sites": {} }
+}`)
+	env := append(append([]string{}, noDB...), "AUTH_ISSUER=", "SMTP_PASSWORD=")
+	out, errOut, code := since(t, append(env, "SYNC_DB_USER=r"), "setup", "-config", cfg)
+	if code != 0 || !strings.Contains(out, `"public"."sites"`) {
+		t.Fatalf("setup with unresolved references = %d %s\n%s", code, errOut, out)
+	}
+	// check-config still needs them.
+	if _, _, code := since(t, dbEnv(), "check-config", "-offline", "-config", cfg); code == 0 {
+		t.Error("check-config must still require the references")
+	}
+	_, help, _ := since(t, nil, "setup", "-h")
+	for _, want := range []string{"needs no secrets", "psql -v ON_ERROR_STOP=1", "since-setup.sql"} {
+		if !strings.Contains(help, want) {
+			t.Errorf("setup help is missing %q:\n%s", want, help)
+		}
 	}
 }
 

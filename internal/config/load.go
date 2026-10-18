@@ -21,6 +21,9 @@ type Resolver struct {
 	// BaseDir is the directory relative file:// paths resolve against:
 	// the config file's own directory under Load.
 	BaseDir string
+	// Lenient leaves a ${VAR} that is not set, and a file:// reference
+	// that cannot be read, as the text it is. Only ParseForSetup uses it.
+	Lenient bool
 }
 
 func (r Resolver) lookupEnv(key string) (string, bool) {
@@ -51,10 +54,39 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
+// LoadForSetup is Load for `since setup`, which prints SQL and connects
+// to nothing: it needs the schema, the tables and the publication, never a
+// secret. A ${VAR} that is not set and a file:// reference that cannot be
+// read are left as they are, and the checks of the values that only
+// secrets fill (auth, alerts) are skipped. A file that does not parse, or
+// whose tables, feed or changes sections are wrong, still fails.
+func LoadForSetup(path string) (*Config, error) {
+	src, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := ParseForSetup(src, Resolver{BaseDir: filepath.Dir(path)})
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return cfg, nil
+}
+
+// ParseForSetup is Parse as LoadForSetup describes.
+func ParseForSetup(src []byte, r Resolver) (*Config, error) {
+	r.Lenient = true
+	return parse(src, r)
+}
+
 // Parse is Load for an in-memory document. The pipeline is: strip //
 // comments, decode, reject unknown fields, resolve ${ENV_VAR} and file://
 // references in string values, apply defaults, validate.
 func Parse(src []byte, r Resolver) (*Config, error) {
+	r.Lenient = false
+	return parse(src, r)
+}
+
+func parse(src []byte, r Resolver) (*Config, error) {
 	clean := stripComments(src)
 
 	var tree any
@@ -90,7 +122,7 @@ func Parse(src []byte, r Resolver) (*Config, error) {
 	}
 
 	cfg.applyDefaults()
-	if err := cfg.Validate(); err != nil {
+	if err := cfg.validate(r.Lenient); err != nil {
 		return nil, err
 	}
 	return &cfg, nil
@@ -196,6 +228,7 @@ func checkShape(root map[string]any) error {
 	}
 	if c, ok := root["changes"].(map[string]any); ok {
 		v.unknownFields("changes", c, changesKeys)
+		checkChangesPresent(&v, c)
 	}
 	if a, ok := root["alerts"].(map[string]any); ok {
 		v.unknownFields("alerts", a, alertsKeys)
@@ -220,6 +253,38 @@ func checkShape(root map[string]any) error {
 		}
 	}
 	return v.orNil()
+}
+
+// checkChangesPresent rejects a changes key that is in the file with a
+// value that means "none": 0 or a negative number, or an empty
+// localJournal. Omitting the key is how the default is asked for; a zero
+// that silently turned into the default would hide a mistake.
+func checkChangesPresent(v *ValidationError, c map[string]any) {
+	for _, f := range changesDefaults {
+		raw, present := c[f.key]
+		if !present {
+			continue
+		}
+		if n, ok := raw.(json.Number); ok {
+			if i, err := n.Int64(); err == nil && i <= 0 {
+				v.addf("changes.%s: %d is not allowed; omit it for the default (%s)", f.key, i, f.def)
+			}
+		}
+	}
+	if s, ok := c["localJournal"].(string); ok && strings.TrimSpace(s) == "" {
+		v.addf("changes.localJournal: %q is not allowed; omit it for the default (%q), or use false to turn the local journal off", s, DefaultJournalPath)
+	}
+}
+
+// changesDefaults names every numeric changes key with its default as the
+// error messages print it.
+var changesDefaults = []struct{ key, def string }{
+	{"retentionDays", fmt.Sprint(DefaultRetentionDays)},
+	{"batchRows", fmt.Sprint(DefaultBatchRows)},
+	{"transactionSeconds", fmt.Sprint(DefaultTransactionSeconds)},
+	{"leaseSeconds", fmt.Sprint(DefaultLeaseSeconds)},
+	{"leaseRenewSeconds", fmt.Sprintf("half of leaseSeconds, %d with the default lease", DefaultLeaseRenewSeconds)},
+	{"retryAfterSeconds", fmt.Sprint(DefaultRetryAfterSeconds)},
 }
 
 func (v *ValidationError) unknownFields(path string, obj map[string]any, known []string) {
@@ -342,14 +407,20 @@ func resolveString(s, path string, r Resolver) (string, error) {
 		}
 		return v
 	})
-	if missing != "" {
+	if missing != "" && !r.Lenient {
 		return "", fmt.Errorf("%s: environment variable %s is not set", path, missing)
+	}
+	if missing != "" {
+		return s, nil
 	}
 	if name, ok := strings.CutPrefix(s, "file://"); ok {
 		if !filepath.IsAbs(name) && r.BaseDir != "" {
 			name = filepath.Join(r.BaseDir, name)
 		}
 		b, err := r.readFile(name)
+		if err != nil && r.Lenient {
+			return s, nil
+		}
 		if err != nil {
 			return "", fmt.Errorf("%s: %w", path, err)
 		}

@@ -318,13 +318,24 @@ func TestStoreVouch(t *testing.T) {
 	const ttl = 5 * time.Second
 	a, b := openChangeStore(t, d, ttl), openChangeStore(t, d, ttl)
 
-	mustAcquire(t, a, "a", ttl) // generation 1: 1..10
+	g1 := mustAcquire(t, a, "a", ttl).GenerationID // generation 1: 1..10
 	writePositions(t, a, "a", 10)
 	if err := a.Release(ctx, "a"); err != nil {
 		t.Fatal(err)
 	}
-	mustAcquire(t, b, "b", ttl) // generation 2: 11..15
+	g2 := mustAcquire(t, b, "b", ttl).GenerationID // generation 2: 11..15
 	writePositions(t, b, "b", 5)
+	if len(g1) != changes.GenerationIDLength || len(g2) != changes.GenerationIDLength || g1 == g2 {
+		t.Fatalf("generation ids %q and %q", g1, g2)
+	}
+	gens := generations(t, a)
+	if len(gens) != 2 || gens[0].ID != g1 || gens[1].ID != g2 {
+		t.Fatalf("generations = %+v", gens)
+	}
+	cluster, err := a.Identity(ctx)
+	if err != nil || cluster == "" {
+		t.Fatalf("identity = %q %v", cluster, err)
+	}
 
 	tx, err := b.Begin(ctx, "b")
 	if err != nil {
@@ -340,34 +351,42 @@ func TestStoreVouch(t *testing.T) {
 		t.Fatalf("purge horizon = %d %v", h, err)
 	}
 
-	check := func(gen, pos int64, want string) {
+	check := func(gen string, pos int64, want string) {
 		t.Helper()
-		got, err := a.Vouch(ctx, gen, pos)
+		got, err := a.Vouch(ctx, cluster, gen, pos)
 		if err != nil || got != want {
-			t.Errorf("Vouch(%d, %d) = %q %v, want %q", gen, pos, got, err, want)
+			t.Errorf("Vouch(%s, %d) = %q %v, want %q", gen, pos, got, err, want)
 		}
 	}
-	check(1, 4, changes.ReasonPurged)    // below the horizon
-	check(2, 4, changes.ReasonPurged)    // below the horizon, whatever the generation
-	check(1, 5, "")                      // at the horizon
-	check(1, 10, "")                     // the end of generation 1
-	check(1, 11, changes.ReasonRestored) // beyond generation 1
-	check(2, 11, "")                     // inside generation 2
-	check(2, 15, "")                     // the counter
-	check(2, 16, changes.ReasonRestored) // beyond the counter
-	check(3, 12, changes.ReasonRestored) // unknown generation
-	check(0, 12, changes.ReasonRestored)
-	check(-1, 12, changes.ReasonRestored)
+	check(g1, 4, changes.ReasonPurged)                    // below the horizon
+	check(g2, 4, changes.ReasonPurged)                    // below the horizon, whatever the generation
+	check(g1, 5, "")                                      // at the horizon
+	check(g1, 10, "")                                     // the end of generation 1
+	check(g1, 11, changes.ReasonRestored)                 // beyond generation 1
+	check(g2, 11, "")                                     // inside generation 2
+	check(g2, 15, "")                                     // the counter
+	check(g2, 16, changes.ReasonRestored)                 // beyond the counter
+	check("0123456789abcdef", 12, changes.ReasonRestored) // unknown generation
+	check("", 12, changes.ReasonRestored)
+	check(g2[:8], 12, changes.ReasonRestored)
+	check("0123456789abcdef", 2, changes.ReasonRestored) // unknown, even below the horizon
+
+	// Another cluster's cursor, whatever it says.
+	for _, other := range []string{"", "1", cluster + "0"} {
+		if got, err := a.Vouch(ctx, other, g2, 12); err != nil || got != changes.ReasonRestored {
+			t.Errorf("Vouch from cluster %q = %q %v, want restored", other, got, err)
+		}
+	}
 
 	// A restore to an earlier point brings the counter back: cursors from
 	// the lost stretch now lie beyond their generation's range.
 	if _, err := su.Exec(`UPDATE since.since_changes SET data = '{"n": 12}' WHERE source_table = '~since' AND doc_id = 'position'`); err != nil {
 		t.Fatal(err)
 	}
-	check(2, 12, "")
-	check(2, 13, changes.ReasonRestored)
-	check(2, 15, changes.ReasonRestored)
-	check(1, 10, "")
+	check(g2, 12, "")
+	check(g2, 13, changes.ReasonRestored)
+	check(g2, 15, changes.ReasonRestored)
+	check(g1, 10, "")
 }
 
 func TestStoreRenewByNonOwnerFails(t *testing.T) {
@@ -412,6 +431,9 @@ func TestStoreAppliedThroughNeverMovesBack(t *testing.T) {
 
 	tx, err := s.Begin(ctx, "a")
 	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := tx.NextPositions(ctx, 10); err != nil {
 		t.Fatal(err)
 	}
 	for _, pos := range []int64{10, 10} {
@@ -559,7 +581,7 @@ func TestStoreNotSetUp(t *testing.T) {
 		if _, err := s.Generations(ctx); !errors.Is(err, changes.ErrNotSetUp) {
 			t.Errorf("Generations: %v", err)
 		}
-		if _, err := s.Vouch(ctx, 1, 1); !errors.Is(err, changes.ErrNotSetUp) {
+		if _, err := s.Vouch(ctx, "x", "0123456789abcdef", 1); !errors.Is(err, changes.ErrNotSetUp) {
 			t.Errorf("Vouch: %v", err)
 		}
 	}
@@ -579,28 +601,326 @@ func TestStoreNotSetUp(t *testing.T) {
 		d, su := storeDatabase(t, true)
 		s := openChangeStore(t, d, ttl)
 		mustAcquire(t, s, "a", ttl)
-		// With the lease row left, a write transaction opens; the
-		// counters it needs are gone.
-		if _, err := su.Exec(`DELETE FROM since.since_changes WHERE doc_id IN ('position', 'applied_through')`); err != nil {
+		// With the lease and position rows left, a write transaction
+		// opens; applied_through is gone.
+		if _, err := su.Exec(`DELETE FROM since.since_changes WHERE doc_id = 'applied_through'`); err != nil {
 			t.Fatal(err)
 		}
 		tx, err := s.Begin(ctx, "a")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := tx.NextPositions(ctx, 1); !errors.Is(err, changes.ErrNotSetUp) {
-			t.Errorf("NextPositions: %v", err)
+		if err := tx.SetAppliedThrough(ctx, 0); !errors.Is(err, changes.ErrNotSetUp) {
+			t.Errorf("SetAppliedThrough: %v", err)
 		}
+		// Begin reads the position counter for its regression guard; a
+		// counter that disappears after Begin is found by NextPositions.
 		tx, err = s.Begin(ctx, "a")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := tx.SetAppliedThrough(ctx, 1); !errors.Is(err, changes.ErrNotSetUp) {
-			t.Errorf("SetAppliedThrough: %v", err)
+		if _, err := su.Exec(`DELETE FROM since.since_changes WHERE doc_id = 'position'`); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := tx.NextPositions(ctx, 1); !errors.Is(err, changes.ErrNotSetUp) {
+			t.Errorf("NextPositions: %v", err)
+		}
+		if _, err := su.Exec(`DELETE FROM since.since_changes WHERE doc_id = 'position'`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Begin(ctx, "a"); !errors.Is(err, changes.ErrNotSetUp) {
+			t.Errorf("Begin without the position row: %v", err)
 		}
 		if _, err := su.Exec(`DELETE FROM since.since_changes WHERE source_table = '~since'`); err != nil {
 			t.Fatal(err)
 		}
 		all(t, s)
 	})
+}
+
+// writeMany reserves n positions in transactions of at most 50.
+func writeMany(t *testing.T, s *Store, owner string, n int) {
+	t.Helper()
+	for n > 0 {
+		k := min(n, 50)
+		writePositions(t, s, owner, k)
+		n -= k
+	}
+}
+
+// The chaos tester's restore scenario. Generation 1 writes 1..100 and
+// releases; generation 2 writes 101..300 and a device holds a cursor at
+// 250. The bookkeeping is then restored to the point after generation 1
+// (counter 100, only generation 1 recorded). The writer acquires again,
+// which hands out generation number 2 a second time, and writes 200 more,
+// so positions 101..300 exist again with other contents. The device's
+// cursor must be answered restored throughout, by a writer that remembers
+// the lost stretch and by a fresh one that does not.
+func TestStoreRestoreScenario(t *testing.T) {
+	for _, fresh := range []bool{false, true} {
+		name := "same store"
+		if fresh {
+			name = "fresh store"
+		}
+		t.Run(name, func(t *testing.T) {
+			d, su := storeDatabase(t, true)
+			ctx := context.Background()
+			const ttl = 5 * time.Second
+			w := openChangeStore(t, d, ttl)
+			puller := openChangeStore(t, d, ttl)
+
+			mustAcquire(t, w, "w", ttl)
+			writeMany(t, w, "w", 100)
+			if err := w.Release(ctx, "w"); err != nil {
+				t.Fatal(err)
+			}
+			// The backup: every bookkeeping row as it stands now.
+			if _, err := su.Exec(`CREATE TABLE public.backup AS SELECT * FROM since.since_changes WHERE source_table = '~since'`); err != nil {
+				t.Fatal(err)
+			}
+
+			g2 := mustAcquire(t, w, "w", ttl)
+			writeMany(t, w, "w", 200)
+			cluster, err := puller.Identity(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			vouch := func(gen string, pos int64, want string) {
+				t.Helper()
+				if got, err := puller.Vouch(ctx, cluster, gen, pos); err != nil || got != want {
+					t.Fatalf("Vouch(%s, %d) = %q %v, want %q", gen, pos, got, err, want)
+				}
+			}
+			vouch(g2.GenerationID, 250, "")
+
+			if _, err := su.Exec(`DELETE FROM since.since_changes WHERE source_table = '~since';
+				INSERT INTO since.since_changes SELECT * FROM public.backup`); err != nil {
+				t.Fatal(err)
+			}
+			vouch(g2.GenerationID, 250, changes.ReasonRestored)
+			// The restored lease row is the released one: the old writer
+			// is fenced before its counter guard is even asked.
+			if _, err := w.Begin(ctx, "w"); !errors.Is(err, changes.ErrLeaseLost) {
+				t.Errorf("begin on the restored lease = %v, want ErrLeaseLost", err)
+			}
+
+			if fresh {
+				w = openChangeStore(t, d, ttl)
+			}
+			g3 := mustAcquire(t, w, "w", ttl)
+			if g3.Generation != g2.Generation || g3.GenerationID == g2.GenerationID {
+				t.Fatalf("after the restore: generation %d %s, before it %d %s (the number repeats, the id must not)",
+					g3.Generation, g3.GenerationID, g2.Generation, g2.GenerationID)
+			}
+			for range 4 {
+				writePositions(t, w, "w", 50)
+				vouch(g2.GenerationID, 250, changes.ReasonRestored)
+			}
+			if pos, err := w.Position(ctx); err != nil || pos != 300 {
+				t.Fatalf("position = %d %v, want 300", pos, err)
+			}
+			vouch(g3.GenerationID, 250, "")
+			vouch(g3.GenerationID, 301, changes.ReasonRestored)
+			if gens := generations(t, puller); len(gens) != 2 || gens[1].ID != g3.GenerationID || gens[1].Start != 101 {
+				t.Errorf("generations = %+v", gens)
+			}
+		})
+	}
+}
+
+// The counter is set back under a live lease: the writer's own memory of
+// what it committed refuses the next Begin, and a reservation in a
+// transaction already open, with ErrRestored. Acquiring again starts a
+// new generation after the counter as it now stands; no older generation
+// vouches for the positions handed out again, not even one whose next
+// generation started above them.
+func TestStoreCounterSetBackUnderLiveLease(t *testing.T) {
+	d, su := storeDatabase(t, true)
+	ctx := context.Background()
+	const ttl = 5 * time.Second
+	w := openChangeStore(t, d, ttl)
+	g := mustAcquire(t, w, "w", ttl) // 1..200
+	writeMany(t, w, "w", 200)
+	gb := mustAcquire(t, w, "w", ttl) // 201..300
+	writeMany(t, w, "w", 100)
+	setBack := func() {
+		t.Helper()
+		if _, err := su.Exec(`UPDATE since.since_changes SET data = '{"n": 100}' WHERE source_table = '~since' AND doc_id = 'position'`); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Under an open transaction: Begin saw 300, the reservation sees 100.
+	tx, err := w.Begin(ctx, "w")
+	if err != nil {
+		t.Fatal(err)
+	}
+	setBack()
+	if _, _, err := tx.NextPositions(ctx, 1); !errors.Is(err, changes.ErrRestored) {
+		t.Fatalf("next positions after the set-back = %v, want ErrRestored", err)
+	}
+	if err := tx.Commit(ctx); err == nil {
+		t.Error("the refused transaction committed")
+	}
+	if _, err := w.Begin(ctx, "w"); !errors.Is(err, changes.ErrRestored) {
+		t.Errorf("begin after the set-back = %v, want ErrRestored", err)
+	}
+	if pos, err := w.Position(ctx); err != nil || pos != 100 {
+		t.Errorf("position = %d %v, want 100 (nothing written after the set-back)", pos, err)
+	}
+
+	// Acquiring again is how the writer accepts the counter.
+	g2 := mustAcquire(t, w, "w", ttl)
+	if first, _ := writePositions(t, w, "w", 200); first != 101 {
+		t.Errorf("first position after re-acquiring = %d, want 101", first)
+	}
+	cluster, err := w.Identity(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		gen  string
+		pos  int64
+		want string
+	}{
+		{g.GenerationID, 100, ""},
+		{g.GenerationID, 150, changes.ReasonRestored}, // handed out again by g2, though gb started at 201
+		{gb.GenerationID, 250, changes.ReasonRestored},
+		{g2.GenerationID, 250, ""},
+	} {
+		if got, err := w.Vouch(ctx, cluster, c.gen, c.pos); err != nil || got != c.want {
+			t.Errorf("Vouch(%s, %d) = %q %v, want %q", c.gen, c.pos, got, err, c.want)
+		}
+	}
+}
+
+// A write transaction longer than the lease stays the writer's when it
+// extends the lease in time: a standby trying to acquire meanwhile is
+// told no, and the batch commits.
+func TestStoreExtendKeepsALongTransaction(t *testing.T) {
+	d, _ := storeDatabase(t, true)
+	ctx := context.Background()
+	const ttl = time.Second
+	a, b := openChangeStore(t, d, ttl), openChangeStore(t, d, ttl)
+	mustAcquire(t, a, "a", ttl)
+
+	tx, err := a.Begin(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, _, err := tx.NextPositions(ctx, 2); err != nil {
+		t.Fatal(err)
+	}
+
+	standby := make(chan error, 1)
+	go func() {
+		defer close(standby)
+		time.Sleep(1200 * time.Millisecond) // past the lease Begin gave
+		for range 2 {
+			if _, ok, err := b.Acquire(ctx, "b", ttl); err != nil || ok {
+				standby <- fmt.Errorf("standby's acquire during the transaction = %v %v, want false", ok, err)
+				return
+			}
+		}
+	}()
+	// Idle between statements, as a feeder waiting on the change feed
+	// is, for three leases; each Extend comes within half a lease.
+	for end := time.Now().Add(3 * ttl); time.Now().Before(end); {
+		time.Sleep(ttl / 2 * 4 / 5)
+		if err := tx.Extend(ctx); err != nil {
+			t.Fatalf("extend: %v", err)
+		}
+	}
+	if err := <-standby; err != nil {
+		t.Error(err)
+	}
+	if _, _, err := tx.NextPositions(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit after extending: %v", err)
+	}
+	if pos, err := b.Position(ctx); err != nil || pos != 3 {
+		t.Errorf("position = %d %v, want 3", pos, err)
+	}
+}
+
+// Extend after the lease was lost fails with ErrLeaseLost and the batch
+// does not commit. The lease lapses while the transaction is busy, and
+// someone takes the lease row over by hand; the hand-written update waits
+// for the transaction's lock and lands once Extend has rolled it back.
+func TestStoreExtendAfterTakeoverFails(t *testing.T) {
+	d, su := storeDatabase(t, true)
+	ctx := context.Background()
+	const ttl = time.Second
+	a := openChangeStore(t, d, ttl)
+	mustAcquire(t, a, "a", ttl)
+
+	tx, err := a.Begin(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := tx.NextPositions(ctx, 3); err != nil {
+		t.Fatal(err)
+	}
+	// Busy, not idle, so the server does not end the session first.
+	if _, err := tx.(*writeTx).tx.ExecContext(ctx, `SELECT pg_sleep(1.5)`); err != nil {
+		t.Fatal(err)
+	}
+	takeover := make(chan error, 1)
+	go func() {
+		_, err := su.Exec(`UPDATE since.since_changes
+			SET data = jsonb_build_object('owner', 'hand', 'expires', to_char((now() + interval '1 hour') AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), 'generation', 1)
+			WHERE source_table = '~since' AND doc_id = 'lease'`)
+		takeover <- err
+	}()
+	time.Sleep(200 * time.Millisecond) // let the takeover queue on the lock
+	if err := tx.Extend(ctx); !errors.Is(err, changes.ErrLeaseLost) {
+		t.Fatalf("extend after the lease lapsed = %v, want ErrLeaseLost", err)
+	}
+	if err := <-takeover; err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err == nil {
+		t.Error("the batch committed after Extend failed")
+	}
+	if pos, err := a.Position(ctx); err != nil || pos != 0 {
+		t.Errorf("position = %d %v, want 0", pos, err)
+	}
+	if _, err := a.Begin(ctx, "a"); !errors.Is(err, changes.ErrLeaseLost) {
+		t.Errorf("begin after the takeover = %v, want ErrLeaseLost", err)
+	}
+}
+
+func TestStoreAppliedThroughNeverPastTheCounter(t *testing.T) {
+	d, _ := storeDatabase(t, true)
+	ctx := context.Background()
+	const ttl = 5 * time.Second
+	s := openChangeStore(t, d, ttl)
+	mustAcquire(t, s, "a", ttl)
+
+	tx, err := s.Begin(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if err := tx.SetAppliedThrough(ctx, 1); err == nil {
+		t.Error("applied_through moved past an empty counter")
+	}
+	if _, _, err := tx.NextPositions(ctx, 5); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.SetAppliedThrough(ctx, 6); err == nil {
+		t.Error("applied_through moved past the counter")
+	}
+	if err := tx.SetAppliedThrough(ctx, 5); err != nil {
+		t.Errorf("applied_through to the counter: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.AppliedThrough(ctx); err != nil || n != 5 {
+		t.Errorf("applied through = %d %v, want 5", n, err)
+	}
 }

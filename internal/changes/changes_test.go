@@ -1,6 +1,7 @@
 package changes
 
 import (
+	"context"
 	"database/sql"
 	"flag"
 	"fmt"
@@ -52,10 +53,23 @@ func TestSetupSQLIsStable(t *testing.T) {
 func TestSetupSQLTablesQuotedAndSorted(t *testing.T) {
 	out := SetupSQL("hr", "r", []string{"zeta", "Alpha", `we"ird`, "beta"}, "since_pub")
 	want := `"hr"."Alpha", "hr"."beta", "hr"."we""ird", "hr"."zeta"`
-	if n := strings.Count(out, want); n != 2 {
-		t.Errorf("sorted quoted list appears %d times, want 2 (create and set):\n%s", n, out)
+	if n := strings.Count(out, "FOR TABLE "+want+" WITH"); n != 1 {
+		t.Errorf("sorted quoted list appears %d times in CREATE PUBLICATION, want 1:\n%s", n, out)
 	}
-	if strings.Contains(out, "FOR ALL TABLES;") || strings.Contains(out, "CREATE PUBLICATION \"since_pub\" FOR ALL") {
+	// One guarded ADD per table, in the same order.
+	last := -1
+	for _, tbl := range []string{`"hr"."Alpha"`, `"hr"."beta"`, `"hr"."we""ird"`, `"hr"."zeta"`} {
+		stmt := `ALTER PUBLICATION "since_pub" ADD TABLE ` + tbl + ";"
+		if strings.Count(out, stmt) != 1 {
+			t.Errorf("want exactly one %q", stmt)
+		}
+		if i := strings.Index(out, stmt); i < last {
+			t.Errorf("%s is out of order", stmt)
+		} else {
+			last = i
+		}
+	}
+	if strings.Contains(out, "CREATE PUBLICATION \"since_pub\" FOR ALL") {
 		t.Error("the publication must list tables explicitly")
 	}
 }
@@ -74,9 +88,12 @@ func TestSetupSQLPieces(t *testing.T) {
 		`GRANT USAGE ON SCHEMA since TO "app user";`,
 		`GRANT SELECT, INSERT, UPDATE, DELETE ON since.since_changes TO "app user";`,
 		"ON CONFLICT DO NOTHING;",
-		`ALTER PUBLICATION "pub" SET TABLE "public"."t";`,
-		`ALTER PUBLICATION "pub" SET (publish = 'insert, update, delete, truncate');`,
-		"cannot be altered into this form",
+		`CREATE PUBLICATION "pub" FOR TABLE "public"."t" WITH (publish = 'insert, update, delete, truncate');`,
+		`ALTER PUBLICATION "pub" ADD TABLE "public"."t";`,
+		"EXCEPTION WHEN duplicate_object THEN NULL;",
+		"puballtables",
+		`(1) stop Since; (2) run DROP PUBLICATION "pub"; (3) run this script again.`,
+		"It adds; it never removes",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("setup SQL is missing %q", want)
@@ -86,6 +103,19 @@ func TestSetupSQLPieces(t *testing.T) {
 		if !strings.Contains(out, "('~since', '"+doc+"', '',") {
 			t.Errorf("bookkeeping row %s is not seeded", doc)
 		}
+	}
+	// The script only adds: nothing may set the table list, drop, or
+	// change the publish option of a publication that exists.
+	for _, banned := range []string{"SET TABLE", "DROP TABLE", "SET (publish"} {
+		if strings.Contains(out, banned) {
+			t.Errorf("setup SQL must not contain %q", banned)
+		}
+	}
+	if strings.Count(out, "BEGIN;") != 2 || strings.Count(out, "COMMIT;") != 2 {
+		t.Errorf("want two transactions (schema, publication):\n%s", out)
+	}
+	if strings.Index(out, "COMMIT;") > strings.Index(out, "CREATE PUBLICATION") {
+		t.Error("the schema block must commit before the publication block")
 	}
 	if strings.Contains(SetupSQL("public", "", []string{"t"}, "pub"), "GRANT") {
 		t.Error("no role, no grants")
@@ -202,12 +232,89 @@ func TestSetupSQLIdempotentOnPostgres(t *testing.T) {
 		t.Error("since_rw was not granted access")
 	}
 
-	// A changed table list is applied as a change, not an error.
-	if _, err := db.Exec(SetupSQL("public", "since_rw", []string{"employees"}, "since_pub")); err != nil {
-		t.Fatalf("third apply with fewer tables: %v", err)
+	// Adding: a table configured later is added to the publication.
+	if _, err := db.Exec(`CREATE TABLE badges (id int PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
 	}
-	db.QueryRow(`SELECT string_agg(tablename, ',') FROM pg_publication_tables WHERE pubname = 'since_pub'`).Scan(&tables)
+	if _, err := db.Exec(SetupSQL("public", "since_rw", []string{"employees", "badges"}, "since_pub")); err != nil {
+		t.Fatalf("apply with an added table: %v", err)
+	}
+	db.QueryRow(`SELECT string_agg(tablename, ',' ORDER BY tablename) FROM pg_publication_tables WHERE pubname = 'since_pub'`).Scan(&tables)
+	if tables != "badges,employees,sites" {
+		t.Errorf("publication tables after adding = %q, want badges,employees,sites (nothing removed)", tables)
+	}
+
+	// Never changing: a publication someone made without truncate keeps
+	// its publish option, and the script does not fail on it.
+	if _, err := db.Exec(`ALTER PUBLICATION since_pub SET (publish = 'insert, update, delete')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(sqlText); err != nil {
+		t.Fatalf("apply over a publication without truncate: %v", err)
+	}
+	db.QueryRow(`SELECT concat_ws(',', pubinsert, pubupdate, pubdelete, pubtruncate) FROM pg_publication WHERE pubname = 'since_pub'`).Scan(&opts)
+	if opts != "t,t,t,f" {
+		t.Errorf("publish option after rerun = %q, want it left at t,t,t,f", opts)
+	}
+}
+
+// A publication created FOR ALL TABLES is refused with the three steps,
+// and the schema block before it stays committed.
+func TestSetupSQLRefusesAllTablesPublication(t *testing.T) {
+	admin := pgAdmin(t, "postgres")
+	name := fmt.Sprintf("since_setup_%d", rand.Int63())
+	if _, err := admin.Exec("CREATE DATABASE " + pq.QuoteIdentifier(name)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := admin.Exec("DROP DATABASE IF EXISTS " + pq.QuoteIdentifier(name) + " WITH (FORCE)"); err != nil {
+			t.Errorf("drop %s: %v", name, err)
+		}
+	})
+	db := pgAdmin(t, name)
+	for _, stmt := range []string{`CREATE TABLE employees (id int PRIMARY KEY)`, `CREATE PUBLICATION "since 100%_pub" FOR ALL TABLES`} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sqlText := SetupSQL("public", "since_rw", []string{"employees"}, "since 100%_pub")
+	// One connection, as psql uses: the failed second transaction is left
+	// open and aborted, and psql would end the session there.
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = conn.ExecContext(context.Background(), sqlText)
+	conn.ExecContext(context.Background(), "ROLLBACK")
+	conn.Close()
+	if err == nil {
+		t.Fatal("a FOR ALL TABLES publication must be refused")
+	}
+	for _, want := range []string{"FOR ALL TABLES", "(1) stop Since;", `(2) run DROP PUBLICATION "since 100%_pub";`, "(3) run this script again."} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q is missing %q", err, want)
+		}
+	}
+	var n int
+	if err := db.QueryRow(`SELECT count(*) FROM since.since_changes`).Scan(&n); err != nil || n != 4 {
+		t.Errorf("the schema block must stay committed: rows = %d %v", n, err)
+	}
+	var all bool
+	db.QueryRow(`SELECT puballtables FROM pg_publication WHERE pubname = 'since 100%_pub'`).Scan(&all)
+	if !all {
+		t.Error("the publication must be left as it was")
+	}
+
+	// The documented steps work.
+	if _, err := db.Exec(`DROP PUBLICATION "since 100%_pub"`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(sqlText); err != nil {
+		t.Fatalf("rerun after the steps: %v", err)
+	}
+	var tables string
+	db.QueryRow(`SELECT string_agg(tablename, ',') FROM pg_publication_tables WHERE pubname = 'since 100%_pub'`).Scan(&tables)
 	if tables != "employees" {
-		t.Errorf("publication tables after shrinking = %q", tables)
+		t.Errorf("publication tables = %q", tables)
 	}
 }

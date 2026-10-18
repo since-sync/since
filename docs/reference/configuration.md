@@ -28,6 +28,7 @@ Since never logs a password or a raw connection URL.
 | --- | --- | --- |
 | `since serve` | `--config` (default `since.json`), `--listen` (default `:8080`) | Run the server. |
 | `since check-config` | `--config`, `--offline` | Validate the file and the database, then exit. `--offline` checks the file alone and needs no database variables. |
+| `since setup` | `--config`, `--role` | Print the SQL that prepares a Postgres database for Since, then exit. It never connects. See [`since setup`](#since-setup). |
 | `since alert-test` | `--config` | Send one sample report through `alerts.email`. |
 | `since schema` | | Print the config file's JSON Schema. |
 | `since version` | | Print the build version. |
@@ -85,6 +86,7 @@ This works with Kubernetes secrets, Vault Agent, Infisical, and AWS Secrets Mana
 | `feed` | object | `{}` | The change-feed objects on the source database. |
 | `connections` | object | `{}` | Caps on connections to the source database. |
 | `pull` | object | `{}` | Bounds on pull pages. |
+| `changes` | object | `{}` | Tuning for Since's own change table. See [`changes`](#changes). |
 | `alerts` | object | `{}` | Operator email. |
 
 ### `auth`
@@ -205,6 +207,26 @@ Each is a cap. A request that finds every connection busy waits for one, so a re
 
 A larger page means fewer round trips on a first sync and a larger response to hold in memory, on the server and the device. Pages are capped by row count, not size; see [Large rows](api/pull.md#large-rows).
 
+### `changes`
+
+Tuning for `since.since_changes`, the table Since keeps in your database to record every change. Every field is optional. A field that is in the file must be a real value: `0` or a negative number (or `""` for `localJournal`) is an error that names the key and its default, for example `changes.retentionDays: 0 is not allowed; omit it for the default (90)`. Leave a key out to get its default.
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `retentionDays` | positive integer | `90` | How long deleted entries are kept before they are purged. A device offline longer than this must download again. |
+| `batchRows` | 1 to 1000000 | `5000` | The most rows one feed write transaction carries. A larger source transaction is applied in several batches. |
+| `transactionSeconds` | 1 to 3600 | `30` | The longest any Since transaction on the table may stay open. Not shorter than `leaseRenewSeconds`. |
+| `leaseSeconds` | 2 to 300 | `15` | How long the writer lease lasts without a renewal. Another instance takes over once it has expired. |
+| `leaseRenewSeconds` | positive integer | `5`, or half of `leaseSeconds` when only the lease is set | How often the instance holding the lease renews it. Must be less than `leaseSeconds`, and at most half of it, so one missed renewal does not lose the lease. |
+| `retryAfterSeconds` | 1 to 60 | `2` | The `Retry-After` a pull sends with an empty page. |
+| `localJournal` | file path, or `false` | `"since.db"` | The local copy of the change table, or `false` to turn it off. |
+
+```jsonc
+"changes": { "retentionDays": 30, "leaseSeconds": 20 }   // renew defaults to 10
+```
+
+The table itself is created by `since setup`, not by the server.
+
 ### `alerts`
 
 Email for what devices cannot see. Optional; without it, the same events are in the log and on `/metrics` (see [deployment.md](../deployment.md#monitoring)).
@@ -268,6 +290,7 @@ Validation has two layers, and a configuration is valid only when both pass. The
 - no scope column or `scopeFk` column is excluded;
 - the timestamp column is not a scope, `scopeFk` or excluded column;
 - `retentionHours`, `deletedKeyDays` and `pull.maxRows` are not negative, and `connections.read` and `connections.write` are at most 500; a number left out or set to `0` takes its default;
+- the `changes` values are inside their bounds, a `changes` key that is present is not `0`, negative or (for `localJournal`) empty, `leaseRenewSeconds` is less than `leaseSeconds` (and at most half of it), and `transactionSeconds` is not shorter than `leaseRenewSeconds`;
 - the database connection is complete and the type is supported (`check-config --offline` skips this when no connection variable is set).
 
 **Layer 2: the file against the catalog.** Connects with the configured role and reads metadata only; it never reads rows.
@@ -278,9 +301,12 @@ Validation has two layers, and a configuration is valid only when both pass. The
 - on a writable `latest` table, the timestamp column exists and is a date or time column (a key in a json column is checked at push time);
 - the change feed is enabled and readable by the role: `wal_level=logical`, the `REPLICATION` attribute on the role, and the configured publication (`since_pub` by default) on Postgres; a replica set on MongoDB; `CHANGE_TRACKING` on SQL Server; row-format binlog on MySQL; on Postgres the configured publication must also include every configured table, with every column and no row filter, and must publish insert, update, delete and truncate, every configured table needs `REPLICA IDENTITY FULL`, and a replication slot of the configured name, if one exists, must belong to this database;
 - the role can use the schema and read every configured table (`USAGE` and `SELECT`);
+- on Postgres, `since.since_changes` exists with its columns, primary key and four indexes, the role has `USAGE` on the `since` schema and `SELECT`, `INSERT`, `UPDATE` and `DELETE` on the table, and the four bookkeeping rows are present; anything missing names `since setup`;
 - in `pull-push` mode the role can write to every writable table.
 
-Layer 2 also produces warnings, which never block: a scope column or `scopeFk` column without an index, reported with the `CREATE INDEX` statement for that database ready to paste, and a timestamp column whose type cannot be verified (a MongoDB collection without declared types).
+Layer 2 also produces warnings, which never block: a scope column or `scopeFk` column without an index, reported with the `CREATE INDEX` statement for that database ready to paste, a timestamp column whose type cannot be verified (a MongoDB collection without declared types), and on Postgres a publication that is `FOR ALL TABLES`, that also publishes tables nobody configured, or that lacks `truncate` in its `publish` option (each with the statement that fixes it).
+
+`check-config` also reads your configured tables for one more warning: for every declared foreign key between two configured tables it counts the rows that point at a row in another scope, because a device in one scope never receives the row it references. The count joins the two tables, and each join is limited to 30 seconds (a join that does not finish is reported as such). `since serve` never runs this scan, so a start is not slowed by large tables.
 
 All problems from both layers are reported together, each with the path to the field that caused it.
 
@@ -288,8 +314,8 @@ All problems from both layers are reported together, each with the path to the f
 
 | Command | Layer 1 | Layer 2 |
 | --- | --- | --- |
-| `since check-config` | yes | yes; `--offline` skips it for CI without database access |
-| `since serve` at startup | yes | yes; the server refuses to start on any failure |
+| `since check-config` | yes | yes, including the cross-scope count; `--offline` skips it for CI without database access |
+| `since serve` at startup | yes | yes, without the cross-scope count; the server refuses to start on any failure |
 
 ## Changing the configuration
 
@@ -307,9 +333,24 @@ To add a column that devices should receive:
 
 Until the restart, the change is reported as `schema-changed` in the log and by email. Pull and push keep working on the columns read at startup, and versions stay consistent between them. Removing or renaming a synced column also needs a restart, and the app must stop relying on the old name first.
 
+## `since setup`
+
+`since setup` prints the SQL that prepares a Postgres database for Since: the `since` schema and its `since_changes` table with indexes and autovacuum settings, the grants for the role Since connects as, the bookkeeping rows, and the publication over the configured tables. It never connects. A database administrator reads the output and applies it:
+
+```sh
+since setup -config since.json -role since | psql -v ON_ERROR_STOP=1 -U postgres -d mydb
+since setup -config since.json -role since > since-setup.sql   # give the file to your DBA
+```
+
+`-role` defaults to `SYNC_DB_USER` (or the user in `DATABASE_URL`). Setup needs no secrets: it reads only the schema, the tables and the feed publication from the file, so a `${VAR}` or `file://` reference that cannot be resolved where you run it is left alone. A file that does not parse, or whose tables, feed or changes sections are wrong, still fails.
+
+The script only adds. It runs as two transactions: the schema block first, then the publication block, which creates the publication when it does not exist and otherwise adds the configured tables that are missing from it. It never drops anything, never removes a table from a publication and never changes the `publish` option of a publication that exists (`check-config` warns when one lacks `truncate`). A publication created `FOR ALL TABLES` is refused with three steps: stop Since, run `DROP PUBLICATION "<name>";`, and run the script again. Running the script again after adding a table to the config adds that table and changes nothing else.
+
+`ALTER PUBLICATION ... ADD TABLE` takes a `ShareUpdateExclusive` lock on the table. The lock is brief; it blocks DDL and `VACUUM` on that table while it is held and never blocks the application's reads or writes.
+
 ## PostgreSQL setup
 
-What the database needs before `check-config` passes layer 2. Run as a superuser once.
+What the database needs before `check-config` passes layer 2. Run as a superuser once. Since's own table, its grants and the publication come from [`since setup`](#since-setup); the rest is yours.
 
 ```sql
 -- postgresql.conf, then restart:
@@ -322,15 +363,15 @@ GRANT SELECT ON ALL TABLES IN SCHEMA public TO since;
 -- pull-push mode only, and only the tables that accept client writes:
 GRANT INSERT, UPDATE ON employees, training_records TO since;
 
-CREATE PUBLICATION since_pub FOR ALL TABLES;
-
 -- Every synced table, so deletes and scope changes can be stamped:
 ALTER TABLE employees REPLICA IDENTITY FULL;
 ALTER TABLE training_records REPLICA IDENTITY FULL;
 ALTER TABLE shift_types REPLICA IDENTITY FULL;
 ```
 
-Layer 2 reads `pg_catalog` only: `pg_class`, `pg_attribute`, `pg_constraint`, `pg_index`, `pg_publication`, `pg_roles`, and `has_table_privilege`. It never selects from a configured table. Index suggestions use `CREATE INDEX CONCURRENTLY` so they can be pasted against a live database.
+Then run `since setup` (above) to create `since.since_changes` and the publication.
+
+Layer 2 reads `pg_catalog`: `pg_class`, `pg_attribute`, `pg_constraint`, `pg_index`, `pg_publication`, `pg_roles`, and `has_table_privilege`; it reads the four bookkeeping rows of `since.since_changes`; and `check-config` alone also joins configured tables for the cross-scope count described under [Validation](#validation). Nothing else selects from a configured table. Index suggestions use `CREATE INDEX CONCURRENTLY` so they can be pasted against a live database.
 
 Example output against a schema with two missing indexes:
 

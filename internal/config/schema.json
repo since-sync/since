@@ -226,7 +226,7 @@
           "minimum": 1,
           "maximum": 3600,
           "default": 30,
-          "description": "The longest any Since transaction on since_changes may stay open."
+          "description": "The longest any Since transaction on since_changes may stay open. Not shorter than leaseRenewSeconds."
         },
         "leaseSeconds": {
           "type": "integer",
@@ -239,7 +239,7 @@
           "type": "integer",
           "minimum": 1,
           "default": 5,
-          "description": "How often the instance holding the lease renews it. At most half of leaseSeconds."
+          "description": "How often the instance holding the lease renews it. At most half of leaseSeconds. Default 5, or half of leaseSeconds when only leaseSeconds is set."
         },
         "retryAfterSeconds": {
           "type": "integer",

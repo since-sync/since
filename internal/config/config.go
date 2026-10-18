@@ -102,7 +102,7 @@ type Changes struct {
 	LeaseSeconds int `json:"leaseSeconds,omitempty"`
 	// LeaseRenewSeconds is how often the holder renews the lease. At most
 	// half of LeaseSeconds, so one missed renewal does not lose it.
-	// Default 5.
+	// Default 5, or half of LeaseSeconds when only the lease is set.
 	LeaseRenewSeconds int `json:"leaseRenewSeconds,omitempty"`
 	// RetryAfterSeconds is the Retry-After a pull sends with an empty
 	// page. Default 2.
@@ -602,6 +602,12 @@ func (c *Config) ResolveInherited(cat Catalog) {
 }
 
 func (c *Changes) applyDefaults() {
+	// Only the lease set: renew at half of it, so a short lease does not
+	// fail on the fixed default of 5 seconds. Zero here means omitted;
+	// a zero in the file is rejected before this runs.
+	if c.LeaseRenewSeconds == 0 && c.LeaseSeconds > 0 {
+		c.LeaseRenewSeconds = max(1, c.LeaseSeconds/2)
+	}
 	for _, f := range []struct {
 		n   *int
 		def int

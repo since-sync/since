@@ -80,6 +80,14 @@ type Warner interface {
 	Warnings() []Warning
 }
 
+// Scanner is implemented by catalogs with findings that read whole tables,
+// such as rows that reference rows in another scope. They can take a long
+// time on a large database, so only ValidateCatalogScan asks for them
+// (check-config); serve never does.
+type Scanner interface {
+	ScanWarnings() []Warning
+}
+
 // ReadChecker is implemented by catalogs that can tell whether the role
 // may read a table's synced columns: schema usage, SELECT on each column,
 // and no row-level security hiding every row. Without it the server would
@@ -149,8 +157,20 @@ type IndexDialect func(table string, columns []string) string
 
 // ValidateCatalog is layer 2: the file against the database. It assumes
 // Validate passed. Problems are returned as a ValidationError; warnings
-// are returned separately and never block.
+// are returned separately and never block. It runs only checks that are
+// quick on any database; ValidateCatalogScan adds the ones that read
+// tables.
 func (c *Config) ValidateCatalog(cat Catalog, dialect IndexDialect) ([]Warning, error) {
+	return c.validateCatalog(cat, dialect, false)
+}
+
+// ValidateCatalogScan is ValidateCatalog plus the findings that read whole
+// tables (a Scanner's). It is for check-config.
+func (c *Config) ValidateCatalogScan(cat Catalog, dialect IndexDialect) ([]Warning, error) {
+	return c.validateCatalog(cat, dialect, true)
+}
+
+func (c *Config) validateCatalog(cat Catalog, dialect IndexDialect, scan bool) ([]Warning, error) {
 	var v ValidationError
 	var warnings []Warning
 	if dialect == nil {
@@ -169,6 +189,9 @@ func (c *Config) ValidateCatalog(cat Catalog, dialect IndexDialect) ([]Warning, 
 	}
 	if w, ok := cat.(Warner); ok {
 		warnings = append(warnings, w.Warnings()...)
+	}
+	if sc, ok := cat.(Scanner); ok && scan {
+		warnings = append(warnings, sc.ScanWarnings()...)
 	}
 
 	for _, name := range c.TableNames() {

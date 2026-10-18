@@ -28,3 +28,18 @@ One entry per step: what was built, the tests that gate it, and the beta testers
 - Test fixture: `hr.badges` has its own publication `since_hr_pub`, since one publication can list one schema's tables in `SetupSQL`. The e2e harness now puts its random slot inside an existing `feed` object; before, a config with its own `feed` key ran on the default slot name, which exists on the shared test server at an old position (a pre-existing harness bug, exposed here).
 
 **For beta testers**: other databases on the shared server need `since setup` applied before `check-config` passes there.
+
+### Step 1 beta findings and fixes
+
+Three testers (startup developer, DBA, chaos) tested 028fcb3; the advisory panel reviewed the findings and the fixes unanimously.
+
+| Finding | Fix |
+| --- | --- |
+| High (DBA, chaos): generation numbers repeated after a restore, so `Vouch` could later vouch for a cursor that lost a stretch | Each generation has a random id; cursors carry the id (and the Postgres system identifier), not the number; `Vouch(identity, id, pos)` answers `restored` for an unknown id, a mismatched identity, or a position past the generation's range (the newest runs to the live counter). The store also returns `ErrRestored` when the counter is lower than the highest position it committed, which forces a re-acquire and a new generation |
+| Medium (DBA, startup): setup rewrote a shared publication (`SET TABLE`) and a `FOR ALL TABLES` publication rolled back the whole script | Setup is add-only: a second transaction creates the publication or adds missing tables one by one, never removes, never changes `publish` on an existing publication; `FOR ALL TABLES` raises the three exact steps; check-config reports it before pointing at setup and warns when `truncate` is missing |
+| Medium (DBA): the cross-scope reference scan ran at every serve start | check-config only (`ValidateCatalogScan`); serve never reads configured tables at startup |
+| Medium (all): `changes` values of 0 silently meant the default | A present key with 0, a negative, or `""` for `localJournal` is an error naming the key and its default; `leaseRenewSeconds` defaults to half the lease; renew at or above the lease, and `transactionSeconds` below renew, are errors |
+| Low: seed rows not verified; hint incomplete; setup needed the JWT secret; `SetAppliedThrough` accepted a value past the counter | check-config verifies the four seed rows; the hint is `since setup -config F -role R \| psql -v ON_ERROR_STOP=1 -U postgres -d DB` plus the file form; setup loads the config tolerating unresolved references; `SetAppliedThrough` refuses a value above the counter |
+| Design (DBA, log): a write transaction holds the lease row, so a batch had to finish within the lease | `WriteTx.Extend(ctx)`: a fenced extension on the transaction's own connection; zero rows is `ErrLeaseLost` and the batch aborts. Invariants: a write transaction never runs longer than `transactionSeconds`; the feeder calls `Extend` at least once per `leaseSeconds/2` and skips `Renew` while it holds a write transaction |
+
+Also: purging must never touch `~since` rows (the range check needs every generation row); `Vouch` checks `restored` before `purged`; a generation's range ends at the lowest start of any later generation; getting-started creates the publication through `since setup` and shows the SQL in full; `examples/todo/setup.sql` no longer creates a `FOR ALL TABLES` publication. Left for step 9: `docs/connectors/postgres.md` and `docs/troubleshooting.md` still show the old publication form.

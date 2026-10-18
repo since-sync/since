@@ -42,7 +42,12 @@ func (e *ValidationError) orNil() error {
 
 // Validate is layer 1: the file against itself. It needs no database.
 // Layer 2, the file against the catalog, is ValidateCatalog.
-func (c *Config) Validate() error {
+func (c *Config) Validate() error { return c.validate(false) }
+
+// validate is Validate. skipSecrets leaves out the checks of auth and
+// alerts, whose values may be references that were not resolved (setup
+// reads the file without the environment that holds them).
+func (c *Config) validate(skipSecrets bool) error {
 	var v ValidationError
 
 	switch c.Mode {
@@ -55,9 +60,13 @@ func (c *Config) Validate() error {
 		v.add("schema: must not be empty or padded with whitespace; omit it to use SYNC_DB_SCHEMA or the engine's default")
 	}
 
-	c.validateAuth(&v)
+	if !skipSecrets {
+		c.validateAuth(&v)
+	}
 	c.validateDefaults(&v)
-	c.validateAlerts(&v)
+	if !skipSecrets {
+		c.validateAlerts(&v)
+	}
 
 	if c.Journal.DeletedKeyDays <= 0 {
 		v.addf("journal.deletedKeyDays: must be a positive number of days, got %d", c.Journal.DeletedKeyDays)
@@ -124,10 +133,18 @@ func (c *Config) validateChanges(v *ValidationError) {
 	switch {
 	case renew < 1:
 		v.addf("changes.leaseRenewSeconds: must be a positive number of seconds, got %d", renew)
+	case renew >= lease:
+		v.addf("changes.leaseRenewSeconds: %d must be less than leaseSeconds (%d); renew at least twice per lease (at most %d)", renew, lease, lease/2)
 	case renew*2 > lease:
 		// Two renewals fit in a lease, so one missed or slow renewal
 		// does not hand the lease to another instance.
 		v.addf("changes.leaseRenewSeconds: %d is too long for a %d second lease; renew at least twice per lease (at most %d)", renew, lease, lease/2)
+	}
+	if ch.TransactionSeconds >= 1 && renew >= 1 && ch.TransactionSeconds < renew {
+		// The holder renews between transactions and inside long ones;
+		// a transaction cut off before the first renewal is due could
+		// never finish a batch of the size the lease allows.
+		v.addf("changes.transactionSeconds: %d is shorter than leaseRenewSeconds (%d); a write transaction must be allowed at least one renewal interval", ch.TransactionSeconds, renew)
 	}
 	if p := ch.LocalJournal.Path; p != strings.TrimSpace(p) || (!ch.LocalJournal.Off && strings.TrimSpace(p) == "") {
 		v.add("changes.localJournal: must be a file path without surrounding spaces, or false")

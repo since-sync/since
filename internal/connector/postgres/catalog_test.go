@@ -239,10 +239,11 @@ func TestChangeFeedChecksPublicationAndIdentity(t *testing.T) {
 		t.Fatalf("compose schema should pass: %v", err)
 	}
 
-	// A publication that does not exist names the CREATE statement.
+	// A publication that does not exist points at `since setup`, which
+	// creates it over the configured tables.
 	cat.Publication = "nope"
 	err = cat.ChangeFeed()
-	if err == nil || !strings.Contains(err.Error(), `CREATE PUBLICATION nope FOR TABLE "public"."assets", "public"."employees", "public"."shift_types", "public"."training_records"`) {
+	if err == nil || !strings.Contains(err.Error(), `publication "nope" does not exist`) || !strings.Contains(err.Error(), "`since setup -config <file> -role since_rw |") {
 		t.Errorf("missing publication: %v", err)
 	}
 	cat.Publication = "since_pub"
@@ -791,9 +792,10 @@ func TestPublicationWarnings(t *testing.T) {
 		t.Errorf("since_changes in publication: %+v", w)
 	}
 
-	// A missing table stays an error with ADD TABLE, as before.
+	// A missing table stays an error, and names both `since setup` and
+	// the ADD TABLE it would run.
 	cat.Publication = tempPublication(t, su, `FOR TABLE employees, assets, shift_types`+ops)
-	if err := cat.ChangeFeed(); err == nil || !strings.Contains(err.Error(), "ADD TABLE") {
+	if err := cat.ChangeFeed(); err == nil || !strings.Contains(err.Error(), "ADD TABLE") || !strings.Contains(err.Error(), "since setup -config <file> -role since_rw") {
 		t.Errorf("missing table: %v", err)
 	}
 	// A publication that does not exist is ChangeFeed's to report, not a warning.
@@ -846,7 +848,7 @@ func crossScope(t *testing.T) (*config.Database, *config.Config, *sql.DB) {
 
 func crossScopeWarnings(cat *Catalog) map[string]string {
 	out := map[string]string{}
-	for _, w := range cat.Warnings() {
+	for _, w := range cat.ScanWarnings() {
 		if w.Table != "" {
 			out[w.Table] += w.Message + "\n"
 		}
@@ -940,5 +942,117 @@ func TestCrossScopeCountTimesOut(t *testing.T) {
 	defer func() { crossScopeTimeout = old }()
 	if got := crossScopeWarnings(cat)["people"]; !strings.Contains(got, "could not count") || !strings.Contains(got, "did not finish") {
 		t.Errorf("people: %q", got)
+	}
+}
+
+// A publication without truncate is a warning with its fix, not an error:
+// `since setup` leaves the options of an existing publication alone.
+func TestPublicationWithoutTruncateWarns(t *testing.T) {
+	db := testDB(t)
+	cat, err := Open(context.Background(), db, testConfig(t, good))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+	su := superDB(t, db)
+
+	cat.Publication = tempPublication(t, su, `FOR TABLE employees, training_records, assets, shift_types WITH (publish = 'insert, update, delete')`)
+	if err := cat.ChangeFeed(); err != nil {
+		t.Errorf("a missing truncate must not block: %v", err)
+	}
+	w := feedWarnings(cat)
+	want := fmt.Sprintf(`ALTER PUBLICATION %s SET (publish = 'insert, update, delete, truncate');`, pq.QuoteIdentifier(cat.Publication))
+	if len(w) != 1 || !strings.Contains(w[0].Message, "does not publish truncate") || w[0].Fix != want {
+		t.Errorf("warnings = %+v, want one with fix %s", w, want)
+	}
+
+	// Insert, update and delete stay required.
+	cat.Publication = tempPublication(t, su, `FOR TABLE employees, training_records, assets, shift_types WITH (publish = 'insert, update, truncate')`)
+	if err := cat.ChangeFeed(); err == nil || !strings.Contains(err.Error(), "must publish insert, update, delete and truncate") {
+		t.Errorf("a missing delete must block: %v", err)
+	}
+}
+
+// The hint is the piped form and the file form. With a FOR ALL TABLES
+// publication the steps that clear it come first, before setup is named.
+func TestSetupHint(t *testing.T) {
+	db := testDB(t)
+	cat, err := Open(context.Background(), db, testConfig(t, good))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+	su := superDB(t, db)
+
+	cat.Publication = "nope"
+	err = cat.ChangeFeed()
+	wantProblem(t, err, `publication "nope" does not exist`,
+		"`since setup -config <file> -role since_rw | psql -v ON_ERROR_STOP=1 -U postgres -d "+db.Name+"`",
+		"`since setup -config <file> -role since_rw > since-setup.sql`", "give it to your DBA")
+
+	cat.Publication = tempPublication(t, su, `FOR ALL TABLES WITH (publish = 'insert, update, delete, truncate')`)
+	hint := cat.setupHint()
+	drop := "DROP PUBLICATION " + pq.QuoteIdentifier(cat.Publication) + ";"
+	if i, j := strings.Index(hint, "FOR ALL TABLES"), strings.Index(hint, "since setup"); i < 0 || j < 0 || i > j || !strings.Contains(hint, drop) {
+		t.Errorf("a FOR ALL TABLES publication must be reported before setup is pointed at: %s", hint)
+	}
+}
+
+// Check-config verifies the four seed rows; a missing one names setup.
+func TestSinceTableChecksSeedRows(t *testing.T) {
+	db, su := throwawayDB(t)
+	cat := openThrowaway(t, db)
+	if _, err := su.Exec(changes.SetupSQL("public", "since_rw", nil, "since_pub")); err != nil {
+		t.Fatal(err)
+	}
+	if err := cat.SinceTable(); err != nil {
+		t.Fatalf("after setup: %v", err)
+	}
+	for _, doc := range changes.SeedDocs {
+		if _, err := su.Exec(`DELETE FROM since.since_changes WHERE source_table = '~since' AND doc_id = $1`, doc); err != nil {
+			t.Fatal(err)
+		}
+		err := cat.SinceTable()
+		wantProblem(t, err, fmt.Sprintf("bookkeeping row %q is missing", doc), "since setup")
+		for _, other := range changes.SeedDocs {
+			if other != doc && strings.Contains(err.Error(), fmt.Sprintf("%q", other)) {
+				t.Errorf("row %q reported as missing: %v", other, err)
+			}
+		}
+		if _, err := su.Exec(changes.SetupSQL("public", "since_rw", nil, "since_pub")); err != nil {
+			t.Fatal(err)
+		}
+		if err := cat.SinceTable(); err != nil {
+			t.Fatalf("after setup again: %v", err)
+		}
+	}
+}
+
+// Serve skips the cross-scope scan; check-config runs it.
+func TestCrossScopeScanOnlyInCheckConfig(t *testing.T) {
+	db, cfg, _ := crossScope(t)
+	cat, err := Open(context.Background(), db, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+	hasScan := func(ws []config.Warning) bool {
+		for _, w := range ws {
+			if strings.Contains(w.Message, "another scope") || strings.Contains(w.Message, "could not count") {
+				return true
+			}
+		}
+		return false
+	}
+	if hasScan(cat.Warnings()) {
+		t.Error("Warnings must not run the cross-scope scan")
+	}
+	quick, _ := cfg.ValidateCatalog(cat, cat.IndexStatement)
+	if hasScan(quick) {
+		t.Error("ValidateCatalog (serve) must not run the cross-scope scan")
+	}
+	full, _ := cfg.ValidateCatalogScan(cat, cat.IndexStatement)
+	if !hasScan(full) {
+		t.Error("ValidateCatalogScan (check-config) must run the cross-scope scan")
 	}
 }

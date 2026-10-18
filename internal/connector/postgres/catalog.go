@@ -42,6 +42,9 @@ type Catalog struct {
 	cfg    *config.Config
 	tables map[string]config.TableInfo
 	role   string
+	// dbName is the database the catalog is connected to, for the
+	// statements it prints.
+	dbName string
 	// generated names the generated columns of each table, by table then
 	// column. They are never in tables[name].Columns (Postgres never puts
 	// them in the WAL before version 18, so Since never syncs them), but
@@ -103,7 +106,7 @@ func Open(ctx context.Context, d *config.Database, cfg *config.Config) (*Catalog
 		db.Close()
 		return nil, redact(err)
 	}
-	c := &Catalog{db: db, schema: cfg.SchemaOr(d.Schema), role: d.User, tables: map[string]config.TableInfo{}, generated: map[string]map[string]bool{}, dsn: DSN(d), writeCap: cfg.Connections.WriteOr()}
+	c := &Catalog{db: db, schema: cfg.SchemaOr(d.Schema), role: d.User, dbName: d.Name, tables: map[string]config.TableInfo{}, generated: map[string]map[string]bool{}, dsn: DSN(d), writeCap: cfg.Connections.WriteOr()}
 	c.cfg = cfg
 	c.Publication = cfg.Feed.Publication
 	c.Slot = cfg.Feed.Slot
@@ -416,13 +419,14 @@ func (c *Catalog) ChangeFeed() error {
 		Scan(&pubInsert, &pubUpdate, &pubDelete, &pubTruncate)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		return fmt.Errorf("publication %q does not exist; run CREATE PUBLICATION %s FOR TABLE %s", c.Publication, c.Publication, strings.Join(quoted, ", "))
+		return fmt.Errorf("publication %q does not exist; %s", c.Publication, c.setupHint())
 	case err != nil:
 		return redact(err)
-	case !pubInsert || !pubUpdate || !pubDelete || !pubTruncate:
-		// Truncate too: without it a TRUNCATE never reaches the feed and
-		// devices keep rows the table no longer has.
-		return fmt.Errorf("publication %q must publish insert, update, delete and truncate; run ALTER PUBLICATION %s SET (publish = 'insert, update, delete, truncate')", c.Publication, c.Publication)
+	case !pubInsert || !pubUpdate || !pubDelete:
+		// A missing truncate is only a warning (see publicationWarnings):
+		// the publication may be someone's on purpose, and `since setup`
+		// never changes the options of one that exists.
+		return fmt.Errorf("publication %q must publish insert, update, delete and truncate; run ALTER PUBLICATION %s SET (publish = 'insert, update, delete, truncate')", c.Publication, pq.QuoteIdentifier(c.Publication))
 	}
 
 	// A slot of the same name in another database belongs to something
@@ -523,7 +527,7 @@ func (c *Catalog) ChangeFeed() error {
 		}
 	}
 	if len(missing) > 0 {
-		return fmt.Errorf("publication %q does not include %s; run ALTER PUBLICATION %s ADD TABLE %s", c.Publication, strings.Join(missing, ", "), c.Publication, strings.Join(missing, ", "))
+		return fmt.Errorf("publication %q does not include %s; %s (or run ALTER PUBLICATION %s ADD TABLE %s)", c.Publication, strings.Join(missing, ", "), c.setupHint(), pq.QuoteIdentifier(c.Publication), strings.Join(missing, ", "))
 	}
 	if len(filtered) > 0 {
 		quoted := make([]string, len(filtered))
@@ -816,7 +820,7 @@ func (c *Catalog) SinceTable() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	qt := pq.QuoteIdentifier(changes.Schema) + "." + pq.QuoteIdentifier(changes.Table)
-	setup := fmt.Sprintf("run `since setup -role %s | psql` as a database administrator", c.role)
+	setup := c.setupHint()
 
 	var hasSchema bool
 	if err := c.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)`, changes.Schema).Scan(&hasSchema); err != nil {
@@ -958,6 +962,35 @@ func (c *Catalog) SinceTable() error {
 		needSetup = true
 	}
 
+	// The four bookkeeping rows. Only readable once the grants are right,
+	// and only worth reporting when the table has the columns they use.
+	if len(missing) == 0 && hasAll(have, "source_table", "doc_id", "scope") {
+		seeded := map[string]bool{}
+		rows, err := c.db.QueryContext(ctx, "SELECT doc_id FROM "+qt+" WHERE source_table = $1 AND scope = '' AND doc_id = ANY($2)",
+			changes.Bookkeeping, pq.Array(changes.SeedDocs))
+		if err != nil {
+			return redact(err)
+		}
+		for rows.Next() {
+			var doc string
+			if err := rows.Scan(&doc); err != nil {
+				rows.Close()
+				return redact(err)
+			}
+			seeded[doc] = true
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return redact(err)
+		}
+		for _, doc := range changes.SeedDocs {
+			if !seeded[doc] {
+				add("bookkeeping row %q is missing", doc)
+				needSetup = true
+			}
+		}
+	}
+
 	if len(problems) == 0 {
 		return nil
 	}
@@ -968,18 +1001,56 @@ func (c *Catalog) SinceTable() error {
 	return errors.New(msg)
 }
 
+func hasAll[V any](m map[string]V, keys ...string) bool {
+	for _, k := range keys {
+		if _, ok := m[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// setupHint tells the operator how to run `since setup`: piped to psql by
+// an administrator, or written to a file for a DBA. When the publication
+// is FOR ALL TABLES the script would stop at it, so the steps that clear
+// it come first.
+func (c *Catalog) setupHint() string {
+	role, db := c.role, c.dbName
+	if db == "" {
+		db = "<db>"
+	}
+	hint := fmt.Sprintf("run `since setup -config <file> -role %s | psql -v ON_ERROR_STOP=1 -U postgres -d %s` as a database administrator, or write it to a file with `since setup -config <file> -role %s > since-setup.sql` and give it to your DBA",
+		role, db, role)
+	var all bool
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if c.db.QueryRowContext(ctx, `SELECT puballtables FROM pg_publication WHERE pubname = $1`, c.Publication).Scan(&all) == nil && all {
+		return fmt.Sprintf("publication %s is FOR ALL TABLES, which `since setup` will not touch: first stop Since and run DROP PUBLICATION %s;, then %s",
+			pq.QuoteIdentifier(c.Publication), pq.QuoteIdentifier(c.Publication), hint)
+	}
+	return hint
+}
+
 // crossScopeTimeout bounds each cross-scope count. The count joins two
 // whole tables, which on a large database can be slow, and check-config
 // must not hang on it.
 var crossScopeTimeout = 30 * time.Second
 
-// Warnings implements config.Warner: findings about the publication and
-// about rows that reference rows in another scope. None blocks startup.
+// Warnings implements config.Warner: findings about the publication. None
+// blocks startup, and none reads a table, so serve runs them too.
 func (c *Catalog) Warnings() []config.Warning {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return c.publicationWarnings(ctx)
+}
+
+// ScanWarnings implements config.Scanner: rows that reference rows in
+// another scope. Counting them joins whole tables (up to crossScopeTimeout
+// each), so only check-config asks for it, never serve.
+func (c *Catalog) ScanWarnings() []config.Warning {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	out := c.publicationWarnings(ctx)
-	return append(out, c.crossScopeWarnings(ctx)...)
+	return c.crossScopeWarnings(ctx)
 }
 
 // configuredNames lists the introspected tables, sorted.
@@ -1016,14 +1087,28 @@ func (c *Catalog) publicationWarnings(ctx context.Context) []config.Warning {
 		}
 		return []config.Warning{{
 			Section: section,
-			Message: fmt.Sprintf("publication %s is FOR ALL TABLES, so it publishes every table in the database, including %s (Since's own writes) and any table added later; a later release will refuse it. List the synced tables explicitly (`since setup` prints the statements); the replication slot is not affected", c.Publication, own),
+			Message: fmt.Sprintf("publication %s is FOR ALL TABLES, so it publishes every table in the database, including %s (Since's own writes) and any table added later; a later release will refuse it. `since setup` never drops or narrows a publication and stops at this one: stop Since, run DROP PUBLICATION %s;, then run `since setup` (it creates the publication over the configured tables); the replication slot is not affected", c.Publication, own, pub),
 			Fix:     fix,
 		}}
 	}
 
+	var out []config.Warning
+	var truncates bool
+	if c.db.QueryRowContext(ctx, `SELECT pubtruncate FROM pg_publication WHERE pubname = $1`, c.Publication).Scan(&truncates) == nil && !truncates {
+		// Without truncate a TRUNCATE never reaches the feed and devices
+		// keep rows the table no longer has. `since setup` leaves the
+		// options of an existing publication alone, so this stays until
+		// the administrator changes it.
+		out = append(out, config.Warning{
+			Section: section,
+			Message: fmt.Sprintf("publication %s does not publish truncate, so a TRUNCATE of a synced table is never seen and devices keep its rows", c.Publication),
+			Fix:     fmt.Sprintf("ALTER PUBLICATION %s SET (publish = 'insert, update, delete, truncate');", pub),
+		})
+	}
+
 	rows, err := c.db.QueryContext(ctx, `SELECT schemaname, tablename FROM pg_publication_tables WHERE pubname = $1 ORDER BY schemaname, tablename`, c.Publication)
 	if err != nil {
-		return nil
+		return out
 	}
 	defer rows.Close()
 	var extra []string
@@ -1031,7 +1116,7 @@ func (c *Catalog) publicationWarnings(ctx context.Context) []config.Warning {
 	for rows.Next() {
 		var schema, table string
 		if rows.Scan(&schema, &table) != nil {
-			return nil
+			return out
 		}
 		switch {
 		case schema == changes.Schema && table == changes.Table:
@@ -1041,7 +1126,6 @@ func (c *Catalog) publicationWarnings(ctx context.Context) []config.Warning {
 			extra = append(extra, pq.QuoteIdentifier(schema)+"."+pq.QuoteIdentifier(table))
 		}
 	}
-	var out []config.Warning
 	if hasOwn {
 		out = append(out, config.Warning{
 			Section: section,

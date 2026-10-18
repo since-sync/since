@@ -13,7 +13,11 @@ import (
 )
 
 // setup prints the SQL that prepares the database for Since. It never
-// connects: a database administrator reads the output and applies it.
+// connects: a database administrator reads the output and applies it. It
+// needs no secrets: only the schema, the tables and the publication are
+// read from the config file, so ${VAR} references that are not set (the
+// issuer, the JWKS, the SMTP password) and file:// references that cannot
+// be read are left alone.
 func setup(args []string) {
 	if code := runSetup(args, os.Stdout, os.Stderr, os.LookupEnv); code != 0 {
 		os.Exit(code)
@@ -25,6 +29,26 @@ func setup(args []string) {
 func runSetup(args []string, stdout, stderr io.Writer, lookup func(string) (string, bool)) int {
 	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	fs.Usage = func() {
+		fmt.Fprint(stderr, `Usage: since setup [-config FILE] [-role ROLE]
+
+Prints the SQL that prepares the database for Since. It never connects;
+a database administrator reads it and applies it:
+
+  since setup -config since.json -role since_rw | psql -v ON_ERROR_STOP=1 -U postgres -d mydb
+  since setup -config since.json -role since_rw > since-setup.sql   (give the file to your DBA)
+
+It needs no secrets. Only the schema, the tables and the feed publication
+are read from the config file, so ${VAR} and file:// references that cannot
+be resolved here are left alone. A file that does not parse, or whose
+tables, feed or changes sections are wrong, still fails.
+
+The script only adds: it never drops or removes anything and never changes
+a publication that exists, except to add the configured tables to it.
+
+`)
+		fs.PrintDefaults()
+	}
 	configPath := fs.String("config", "since.json", "path to the JSON config file")
 	role := fs.String("role", "", "database role Since connects as (default: SYNC_DB_USER, or the user in DATABASE_URL)")
 	if err := fs.Parse(args); err != nil {
@@ -34,7 +58,7 @@ func runSetup(args []string, stdout, stderr io.Writer, lookup func(string) (stri
 		return 2
 	}
 
-	cfg, err := config.Load(*configPath)
+	cfg, err := config.LoadForSetup(*configPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "since: %v\n", err)
 		return 1

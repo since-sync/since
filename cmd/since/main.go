@@ -346,7 +346,7 @@ func checkConfig(args []string) {
 		tables   map[string]config.TableInfo
 	)
 	if !*offline {
-		warnings, tables, catErr = catalogCheckTables(cfg, db)
+		warnings, tables, catErr = catalogCheckTables(cfg, db, true)
 	}
 	parents := cfg.Parents(tables)
 
@@ -418,7 +418,8 @@ func checkConfig(args []string) {
 // problem and returns ok=false on any; warnings are returned for the
 // caller to print (check-config) or log (serve).
 func validateCatalog(cfg *config.Config, db *config.Database, logWarnings bool) ([]config.Warning, bool) {
-	warnings, err := catalogCheck(cfg, db)
+	// Serve never runs the checks that read whole tables.
+	warnings, err := catalogCheck(cfg, db, false)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "since: %v\n", err)
 		return warnings, false
@@ -433,14 +434,16 @@ func validateCatalog(cfg *config.Config, db *config.Database, logWarnings bool) 
 
 // catalogCheck runs layer 2 against the live database and returns its
 // warnings, or every problem as one error.
-func catalogCheck(cfg *config.Config, db *config.Database) ([]config.Warning, error) {
-	w, _, err := catalogCheckTables(cfg, db)
+func catalogCheck(cfg *config.Config, db *config.Database, scan bool) ([]config.Warning, error) {
+	w, _, err := catalogCheckTables(cfg, db, scan)
 	return w, err
 }
 
 // catalogCheckTables runs the catalog check and also returns what the
-// catalog says about each configured table, for the summary.
-func catalogCheckTables(cfg *config.Config, db *config.Database) ([]config.Warning, map[string]config.TableInfo, error) {
+// catalog says about each configured table, for the summary. scan adds the
+// findings that read whole tables (the cross-scope counts): check-config
+// asks for them, serve does not.
+func catalogCheckTables(cfg *config.Config, db *config.Database, scan bool) ([]config.Warning, map[string]config.TableInfo, error) {
 	if !slices.Contains(connector.Types(), string(db.Type)) {
 		fmt.Fprintf(os.Stderr, "since: catalog checks for %s are not implemented yet; the file passed its own checks\n", db.Type)
 		return nil, nil, nil
@@ -450,7 +453,11 @@ func catalogCheckTables(cfg *config.Config, db *config.Database) ([]config.Warni
 		return nil, nil, fmt.Errorf("database: %w", err)
 	}
 	defer conn.Close()
-	w, err := cfg.ValidateCatalog(conn, conn.IndexStatement)
+	validate := cfg.ValidateCatalog
+	if scan {
+		validate = cfg.ValidateCatalogScan
+	}
+	w, err := validate(conn, conn.IndexStatement)
 	return w, conn.Tables(), err
 }
 

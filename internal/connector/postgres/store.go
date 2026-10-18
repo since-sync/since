@@ -16,12 +16,15 @@ package postgres
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lib/pq"
@@ -34,9 +37,39 @@ var _ changes.Store = (*Store)(nil)
 // Store is the Postgres changes.Store.
 type Store struct {
 	db *sql.DB
-	// ttl is how far Begin and Commit extend the lease. Acquire and
-	// Renew take their own ttl from the caller.
+	// ttl is how far Begin, Extend and Commit extend the lease. Acquire
+	// and Renew take their own ttl from the caller.
 	ttl time.Duration
+
+	// mu guards high: the highest position this store has seen committed,
+	// or the counter at its last Acquire. A counter found below it means
+	// the database went back under a running writer (changes.ErrRestored).
+	// It lives in memory only; a fresh process relies on the generation
+	// ids alone.
+	mu   sync.Mutex
+	high int64
+}
+
+// highest returns the counter regression guard's value.
+func (s *Store) highest() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.high
+}
+
+// raise records that positions up to pos were committed.
+func (s *Store) raise(pos int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.high = max(s.high, pos)
+}
+
+// reset sets the guard to the counter a new generation starts after; an
+// acquisition is how a writer accepts a counter that went back.
+func (s *Store) reset(pos int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.high = pos
 }
 
 // NewStore returns a store on db. leaseTTL is how long a write
@@ -80,6 +113,15 @@ const (
 	leaseLive = `data->>'owner' = $1 AND (data->>'expires')::timestamptz > clock_timestamp()`
 	leaseFree = `(data->>'owner' IS NULL OR data->>'owner' = $1 OR data->>'expires' IS NULL OR (data->>'expires')::timestamptz <= clock_timestamp())`
 )
+
+// newGenerationID returns a random 64-bit generation id in hex.
+func newGenerationID() (string, error) {
+	var b [changes.GenerationIDLength / 2]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("changes: generation id: %w", err)
+	}
+	return hex.EncodeToString(b[:]), nil
+}
 
 // ttlExpr is clock_timestamp() plus a duration given in microseconds as
 // the parameter named.
@@ -149,6 +191,13 @@ func counter(ctx context.Context, q querier, doc string) (int64, error) {
 
 // Acquire implements changes.Store.
 func (s *Store) Acquire(ctx context.Context, owner string, ttl time.Duration) (changes.Lease, bool, error) {
+	// The id is random, not derived from anything in the database, so a
+	// database restored to an earlier point can never hand it out again
+	// even when it hands out the same generation number.
+	id, err := newGenerationID()
+	if err != nil {
+		return changes.Lease{}, false, err
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return changes.Lease{}, false, storeErr(err)
@@ -168,7 +217,7 @@ func (s *Store) Acquire(ctx context.Context, owner string, ttl time.Duration) (c
 	// wait, which covers a concurrent acquisition the subquery's snapshot
 	// missed.
 	var (
-		lease   = changes.Lease{Owner: owner}
+		lease   = changes.Lease{Owner: owner, GenerationID: id}
 		expires time.Time
 	)
 	err = tx.QueryRowContext(ctx, `UPDATE `+qualifiedTable+` SET data = jsonb_build_object(
@@ -216,19 +265,21 @@ func (s *Store) Acquire(ctx context.Context, owner string, ttl time.Duration) (c
 	}
 
 	if _, err := tx.ExecContext(ctx, `INSERT INTO `+qualifiedTable+` (source_table, doc_id, scope, data)
-		VALUES ($1, $2, '', jsonb_build_object('start', $3::bigint, 'owner', $4::text, 'at', `+rfc3339("clock_timestamp()")+`))`,
-		changes.Bookkeeping, changes.GenerationDoc(lease.Generation), pos.Int64+1, owner); err != nil {
+		VALUES ($1, $2, '', jsonb_build_object('start', $3::bigint, 'owner', $4::text, 'at', `+rfc3339("clock_timestamp()")+`, 'id', $5::text))`,
+		changes.Bookkeeping, changes.GenerationDoc(lease.Generation), pos.Int64+1, owner, id); err != nil {
 		return changes.Lease{}, false, storeErr(err)
 	}
 	if err := tx.Commit(); err != nil {
 		return changes.Lease{}, false, storeErr(err)
 	}
+	s.reset(pos.Int64)
 	return lease, true, nil
 }
 
 // Renew implements changes.Store. It waits for owner's own running write
 // transaction, if any, rather than failing: that transaction extends the
-// lease itself when it commits.
+// lease itself (Extend, Commit). The feeder therefore skips Renew while it
+// holds a write transaction.
 func (s *Store) Renew(ctx context.Context, owner string, ttl time.Duration) (bool, error) {
 	res, err := s.db.ExecContext(ctx, extendLease, owner, micros(ttl))
 	if err != nil {
@@ -303,6 +354,17 @@ func (s *Store) Begin(ctx context.Context, owner string) (changes.WriteTx, error
 		tx.Rollback()
 		return nil, storeErr(err)
 	}
+	// The counter regression guard. Read under the fence, so no other
+	// writer can move the counter until this transaction ends.
+	pos, err := counter(ctx, tx, changes.DocPosition)
+	if err != nil {
+		tx.Rollback()
+		return nil, err
+	}
+	if pos < s.highest() {
+		tx.Rollback()
+		return nil, changes.ErrRestored
+	}
 	return &writeTx{s: s, tx: tx, owner: owner}, nil
 }
 
@@ -312,6 +374,16 @@ type writeTx struct {
 	tx    *sql.Tx
 	owner string
 	done  bool
+	// last is the last position this transaction reserved; Commit raises
+	// the store's guard to it.
+	last int64
+}
+
+// abort rolls the transaction back after a check refused it.
+func (w *writeTx) abort(err error) error {
+	w.tx.Rollback()
+	w.done = true
+	return err
 }
 
 var errTxDone = errors.New("changes: the write transaction has ended")
@@ -350,14 +422,36 @@ func (w *writeTx) NextPositions(ctx context.Context, n int) (first, last int64, 
 	err = w.tx.QueryRowContext(ctx, `UPDATE `+qualifiedTable+` SET data = jsonb_set(data, '{n}', to_jsonb((data->>'n')::bigint + $2::bigint))
 		WHERE `+bk("$1")+` RETURNING (data->>'n')::bigint`, changes.DocPosition, n).Scan(&last)
 	if errors.Is(err, sql.ErrNoRows) {
-		w.tx.Rollback()
-		w.done = true
-		return 0, 0, changes.ErrNotSetUp
+		return 0, 0, w.abort(changes.ErrNotSetUp)
 	}
 	if err != nil {
 		return 0, 0, w.fail(ctx, err)
 	}
-	return last - int64(n) + 1, last, nil
+	first = last - int64(n) + 1
+	// The counter was read again, after Begin's check: a restore can
+	// land between the two.
+	if first-1 < w.s.highest() {
+		return 0, 0, w.abort(changes.ErrRestored)
+	}
+	w.last = last
+	return first, last, nil
+}
+
+// Extend implements changes.WriteTx. The lease row is already locked by
+// this transaction, so the statement never waits; it only re-reads the
+// lease against the database clock.
+func (w *writeTx) Extend(ctx context.Context) error {
+	if w.done {
+		return errTxDone
+	}
+	res, err := w.tx.ExecContext(ctx, extendLease, w.owner, micros(w.s.ttl))
+	if err != nil {
+		return w.fail(ctx, err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return w.abort(changes.ErrLeaseLost)
+	}
+	return nil
 }
 
 // SetAppliedThrough implements changes.WriteTx.
@@ -365,18 +459,26 @@ func (w *writeTx) SetAppliedThrough(ctx context.Context, pos int64) error {
 	if w.done {
 		return errTxDone
 	}
-	var cur sql.NullInt64
-	err := w.tx.QueryRowContext(ctx, `SELECT (data->>'n')::bigint FROM `+qualifiedTable+` WHERE `+bk("$1")+` FOR UPDATE`, changes.DocAppliedThrough).Scan(&cur)
+	// The counter is read in the same statement; it includes this
+	// transaction's own reservations.
+	var cur, top sql.NullInt64
+	err := w.tx.QueryRowContext(ctx, `SELECT (data->>'n')::bigint,
+		(SELECT (data->>'n')::bigint FROM `+qualifiedTable+` WHERE `+bk("$2")+`)
+		FROM `+qualifiedTable+` WHERE `+bk("$1")+` FOR UPDATE`, changes.DocAppliedThrough, changes.DocPosition).Scan(&cur, &top)
 	if errors.Is(err, sql.ErrNoRows) {
-		w.tx.Rollback()
-		w.done = true
-		return changes.ErrNotSetUp
+		return w.abort(changes.ErrNotSetUp)
 	}
 	if err != nil {
 		return w.fail(ctx, err)
 	}
+	if !top.Valid {
+		return w.abort(changes.ErrNotSetUp)
+	}
 	if cur.Valid && pos < cur.Int64 {
 		return fmt.Errorf("changes: applied_through cannot move back from %d to %d", cur.Int64, pos)
+	}
+	if pos > top.Int64 {
+		return fmt.Errorf("changes: applied_through cannot move to %d, past the last position handed out (%d)", pos, top.Int64)
 	}
 	if _, err := w.tx.ExecContext(ctx, `UPDATE `+qualifiedTable+` SET data = jsonb_set(data, '{n}', to_jsonb($2::bigint)) WHERE `+bk("$1"),
 		changes.DocAppliedThrough, pos); err != nil {
@@ -462,14 +564,13 @@ func (w *writeTx) Commit(ctx context.Context) error {
 		return w.fail(ctx, err)
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
-		w.tx.Rollback()
-		w.done = true
-		return changes.ErrLeaseLost
+		return w.abort(changes.ErrLeaseLost)
 	}
 	w.done = true
 	if err := w.tx.Commit(); err != nil {
 		return redact(err)
 	}
+	w.s.raise(w.last)
 	return nil
 }
 
@@ -504,7 +605,7 @@ func (s *Store) PurgeHorizon(ctx context.Context) (int64, error) {
 // as the check that setup ran: a database without it has no generations
 // to speak of.
 func (s *Store) Generations(ctx context.Context) ([]changes.Generation, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT doc_id, (data->>'start')::bigint, coalesce(data->>'owner', ''), (data->>'at')::timestamptz
+	rows, err := s.db.QueryContext(ctx, `SELECT doc_id, (data->>'start')::bigint, coalesce(data->>'owner', ''), (data->>'at')::timestamptz, coalesce(data->>'id', '')
 		FROM `+qualifiedTable+`
 		WHERE source_table = $1 AND scope = '' AND (doc_id ~ '^generation:[0-9]{20}$' OR doc_id = $2)
 		ORDER BY doc_id COLLATE "C"`, changes.Bookkeeping, changes.DocLease)
@@ -522,8 +623,9 @@ func (s *Store) Generations(ctx context.Context) ([]changes.Generation, error) {
 			start sql.NullInt64
 			owner string
 			at    sql.NullTime
+			id    string
 		)
-		if err := rows.Scan(&doc, &start, &owner, &at); err != nil {
+		if err := rows.Scan(&doc, &start, &owner, &at, &id); err != nil {
 			return nil, storeErr(err)
 		}
 		if doc == changes.DocLease {
@@ -534,7 +636,7 @@ func (s *Store) Generations(ctx context.Context) ([]changes.Generation, error) {
 		if !ok {
 			continue
 		}
-		out = append(out, changes.Generation{Number: n, Start: start.Int64, Owner: owner, At: at.Time})
+		out = append(out, changes.Generation{Number: n, ID: id, Start: start.Int64, Owner: owner, At: at.Time})
 	}
 	if err := rows.Err(); err != nil {
 		return nil, storeErr(err)
@@ -545,44 +647,70 @@ func (s *Store) Generations(ctx context.Context) ([]changes.Generation, error) {
 	return out, nil
 }
 
+// Identity implements changes.Store. pg_control_system() is open to every
+// role, so the role Since connects as needs no grant for it.
+func (s *Store) Identity(ctx context.Context) (string, error) {
+	var id string
+	if err := s.db.QueryRowContext(ctx, systemIdentifier).Scan(&id); err != nil {
+		return "", storeErr(err)
+	}
+	return id, nil
+}
+
+const systemIdentifier = `SELECT system_identifier::text FROM pg_control_system()`
+
+// generationRows is the condition for generation rows.
+var generationRows = `source_table = ` + pq.QuoteLiteral(changes.Bookkeeping) + ` AND scope = '' AND doc_id ~ '^generation:[0-9]{20}$'`
+
 // Vouch implements changes.Store. Everything it compares is read in one
 // statement, so one snapshot: a generation starting between two reads
 // cannot make a good cursor look restored.
-func (s *Store) Vouch(ctx context.Context, gen, pos int64) (string, error) {
-	var horizon, counter, start, next sql.NullInt64
-	doc := changes.GenerationDoc(max(gen, 0))
-	row := func(where string) string {
-		return `SELECT (data->>'n')::bigint FROM ` + qualifiedTable + ` WHERE ` + where
+//
+// A generation's range ends before the lowest start of every later
+// generation, not only the next one. In a consistent history the two are
+// the same; after the counter was set back by hand under recorded
+// generations, the lower bound keeps an older generation from claiming
+// positions a newer one handed out again.
+func (s *Store) Vouch(ctx context.Context, identity, genID string, pos int64) (string, error) {
+	var (
+		horizon, counter, start, later sql.NullInt64
+		cluster                        string
+	)
+	row := func(doc string) string {
+		return `(SELECT (data->>'n')::bigint FROM ` + qualifiedTable + ` WHERE ` + bk(pq.QuoteLiteral(doc)) + `)`
 	}
-	err := s.db.QueryRowContext(ctx, `SELECT
-		(`+row(bk(pq.QuoteLiteral(changes.DocPurgeHorizon)))+`),
-		(`+row(bk(pq.QuoteLiteral(changes.DocPosition)))+`),
-		(SELECT (data->>'start')::bigint FROM `+qualifiedTable+` WHERE `+bk("$1")+`),
-		(SELECT (data->>'start')::bigint FROM `+qualifiedTable+`
-		  WHERE source_table = `+pq.QuoteLiteral(changes.Bookkeeping)+` AND scope = ''
-		    AND doc_id ~ '^generation:[0-9]{20}$' AND doc_id COLLATE "C" > $1
-		  ORDER BY doc_id COLLATE "C" LIMIT 1)`, doc).Scan(&horizon, &counter, &start, &next)
+	err := s.db.QueryRowContext(ctx, `WITH g AS (
+			SELECT doc_id, (data->>'start')::bigint AS start FROM `+qualifiedTable+`
+			 WHERE `+generationRows+` AND data->>'id' = $1
+			 ORDER BY doc_id COLLATE "C" DESC LIMIT 1)
+		SELECT `+row(changes.DocPurgeHorizon)+`, `+row(changes.DocPosition)+`, (`+systemIdentifier+`),
+			(SELECT start FROM g),
+			(SELECT min((data->>'start')::bigint) FROM `+qualifiedTable+`
+			  WHERE `+generationRows+` AND doc_id COLLATE "C" > (SELECT doc_id FROM g))`,
+		genID).Scan(&horizon, &counter, &cluster, &start, &later)
 	if err != nil {
 		return "", storeErr(err)
 	}
 	if !horizon.Valid || !counter.Valid {
 		return "", changes.ErrNotSetUp
 	}
-	if pos < horizon.Int64 {
-		return changes.ReasonPurged, nil
-	}
-	if gen < 1 || !start.Valid {
+	// Restored is decided first: against another history, the purge
+	// horizon says nothing about the cursor's position.
+	if identity != cluster || !start.Valid {
 		return changes.ReasonRestored, nil
 	}
-	// The newest generation runs up to the counter; an older one up to
-	// the next one's start. A counter set back by a restore leaves
+	// The newest generation runs up to the live counter; an older one up
+	// to the next one's start. A counter set back by a restore leaves
 	// cursors from the lost stretch beyond either bound.
 	end := counter.Int64
-	if next.Valid {
-		end = min(end, next.Int64-1)
+	if later.Valid {
+		end = min(end, later.Int64-1)
 	}
 	if pos > end {
 		return changes.ReasonRestored, nil
+	}
+	if pos < horizon.Int64 {
+		return changes.ReasonPurged, nil
 	}
 	return "", nil
 }

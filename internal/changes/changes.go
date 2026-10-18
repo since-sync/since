@@ -49,7 +49,14 @@ const (
 //   - DocFeedPosition: {"lsn": string}, the feed position last confirmed.
 //   - DocConfigHash: {"hash": string}, the synced-column and scope configuration.
 //   - DocSetupEnd: {"n": int}, the end position of the first setup scan.
-//   - GenerationDoc(n): {"start": int, "owner": string, "at": RFC 3339 timestamp}.
+//   - GenerationDoc(n): {"start": int, "owner": string, "at": RFC 3339 timestamp,
+//     "id": 16 hex digits}. The id is random and is what cursors carry; the
+//     number only orders the generations, and a restore can make it repeat.
+//
+// Purging (housekeeping, design section 11) must never touch Bookkeeping
+// rows: Vouch reads a generation's range from the start of every later
+// generation, so a missing generation row would widen the range before it
+// and vouch for cursors it should refuse.
 const (
 	DocLease          = "lease"
 	DocPosition       = "position"
@@ -93,6 +100,10 @@ const (
 	ReasonRestored = "restored"
 )
 
+// GenerationIDLength is the length of a generation id: a random 64-bit
+// number in lower-case hex.
+const GenerationIDLength = 16
+
 var (
 	// ErrLeaseLost is returned when a write is fenced: the owner no longer
 	// holds a live lease, so another instance may be writing. The caller
@@ -103,14 +114,25 @@ var (
 	// bookkeeping rows are missing. The fix is to run `since setup` and
 	// apply its output.
 	ErrNotSetUp = errors.New("changes: the since_changes table is not set up; run `since setup | psql` as a database administrator")
+	// ErrRestored is returned when the position counter in the database is
+	// lower than the highest position this process has seen committed: the
+	// database went back to an earlier point under a running writer. The
+	// caller must stop writing and Acquire again, which starts a new
+	// generation after the counter as it now stands. A WriteTx that
+	// returns it has already rolled back. It is the second line of
+	// defence; the generation id in every cursor is the first.
+	ErrRestored = errors.New("changes: the position counter went back; the database was restored, acquire the lease again")
 )
 
 // Lease is the writer lease as the holder sees it after acquiring it.
 type Lease struct {
 	// Owner is the instance id that holds the lease.
 	Owner string
-	// Generation is the generation this acquisition started (section 7).
+	// Generation is the number of the generation this acquisition started
+	// (section 7). It orders generations and nothing else.
 	Generation int64
+	// GenerationID is that generation's random id, the one cursors carry.
+	GenerationID string
 	// Expires is when the lease lapses unless renewed, by the database's
 	// clock.
 	Expires time.Time
@@ -120,9 +142,14 @@ type Lease struct {
 // Start up to the next generation's Start minus one; the newest
 // generation runs up to the current position counter.
 type Generation struct {
-	// Number identifies the generation, starting at 1 and increasing by
-	// one on every acquisition.
+	// Number orders the generations, starting at 1 and increasing by one
+	// on every acquisition. A database restored to an earlier point hands
+	// out the lost numbers again, so it never identifies a generation to a
+	// cursor; ID does.
 	Number int64
+	// ID is the generation's random 64-bit id in hex
+	// (GenerationIDLength digits). Cursors carry it.
+	ID string
 	// Start is the first position this generation may assign: the
 	// position counter at acquisition plus one.
 	Start int64
@@ -164,8 +191,23 @@ type Store interface {
 	// not hold a live lease, Begin returns ErrLeaseLost and no
 	// transaction is open. Every later write in the transaction happens
 	// under that fence, and Commit fails with ErrLeaseLost if the lease
-	// was lost meanwhile.
+	// was lost meanwhile. Begin returns ErrRestored, with no transaction
+	// open, when the position counter is below the highest position this
+	// store has seen committed.
+	//
+	// A write transaction holds the lease row's lock for its whole life,
+	// so it never runs longer than the configured transactionSeconds, and
+	// its caller calls WriteTx.Extend at least once per leaseSeconds/2.
+	// Renew would wait for that lock, so the feeder does not call Renew
+	// while it holds a write transaction; Extend takes its place.
 	Begin(ctx context.Context, owner string) (WriteTx, error)
+
+	// Identity is the identity of the database cluster (the Postgres
+	// system identifier). A cursor carries it and Vouch compares it: a
+	// cursor from another cluster is restored. It does not change on a
+	// failover to a physical standby or on a physical restore, which is
+	// why the generation id exists too.
+	Identity(ctx context.Context) (string, error)
 
 	// AppliedThrough is the last position pulls may serve (0 when
 	// nothing has been applied).
@@ -181,14 +223,17 @@ type Store interface {
 	// through (0 when nothing was purged).
 	PurgeHorizon(ctx context.Context) (int64, error)
 
-	// Vouch says whether a cursor made of generation gen and position pos
-	// can be trusted. It returns "" when it can, ReasonPurged when pos is
-	// below the purge horizon, and ReasonRestored when gen is unknown or
-	// pos lies beyond gen's recorded range (the counter, for the newest
-	// generation). A cursor at position 0 with generation 0 (a device
-	// that has never pulled) is the caller's to treat as a first pull and
-	// is not passed here.
-	Vouch(ctx context.Context, gen, pos int64) (reason string, err error)
+	// Vouch says whether a cursor made of the cluster identity, the
+	// generation id genID and position pos can be trusted. It returns
+	// ReasonRestored when identity is not this cluster's, when no
+	// generation has the id genID, or when pos lies beyond that
+	// generation's recorded range: the start of the next generation minus
+	// one, or the position counter for the newest one (a cursor past the
+	// live counter is restored too). Otherwise it returns ReasonPurged
+	// when pos is below the purge horizon, and "" when the cursor can be
+	// trusted. A device that has never pulled has no cursor; the caller
+	// treats it as a first pull and does not ask here.
+	Vouch(ctx context.Context, identity, genID string, pos int64) (reason string, err error)
 }
 
 // WriteTx is one fenced write transaction on the change table. It is not
@@ -202,10 +247,22 @@ type WriteTx interface {
 	// the first and last. The counter moves inside this transaction, so
 	// positions are contiguous across commits and a rolled-back
 	// transaction leaves no gap.
+	// It returns ErrRestored, and rolls back, when the counter it finds
+	// is below the highest position this store has seen committed.
 	NextPositions(ctx context.Context, n int) (first, last int64, err error)
 
+	// Extend checks owner's lease again and extends it by the store's
+	// lease length, on this transaction's own connection. It returns
+	// ErrLeaseLost, and rolls back, when the lease lapsed or passed to
+	// another owner. A transaction that runs longer than the lease calls
+	// it at least once per leaseSeconds/2; while the transaction runs,
+	// no one else can acquire. Like any statement, it also restarts the
+	// server's idle_in_transaction_session_timeout, which the store sets
+	// to the lease length.
+	Extend(ctx context.Context) error
+
 	// SetAppliedThrough moves applied_through to pos. It never moves
-	// backwards: a pos below the current value is an error.
+	// backwards, and never past the position counter: either is an error.
 	SetAppliedThrough(ctx context.Context, pos int64) error
 
 	// SetFeedPosition records the feed position (a Postgres LSN as text)
@@ -235,6 +292,10 @@ func quoteIdent(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`)
 // quoteLiteral quotes a Postgres string literal.
 func quoteLiteral(s string) string { return `'` + strings.ReplaceAll(s, `'`, `''`) + `'` }
 
+// SeedDocs lists the doc_ids of the bookkeeping rows SetupSQL seeds, in the
+// order it prints them. Check-config verifies each is present.
+var SeedDocs = []string{DocLease, DocPosition, DocAppliedThrough, DocPurgeHorizon}
+
 // Names of the indexes SetupSQL creates. Check-config looks for them by
 // these names.
 const (
@@ -248,7 +309,26 @@ const (
 // the since schema and change table, its indexes, autovacuum settings, the
 // role's grants, the bookkeeping rows, and the publication over the
 // listed tables. It is meant to be read and applied by a database
-// administrator; Since never applies it. Applying it again changes nothing.
+// administrator; Since never applies it. Applying it again changes nothing
+// that is already in place.
+//
+// The script only adds. The schema block is one transaction and the
+// publication block a second one, so a publication that needs the
+// administrator's attention (see below) leaves the schema block committed
+// and a rerun finishes the job. The publication block creates the
+// publication when it does not exist and otherwise adds the configured
+// tables that are missing from it, one guarded ALTER PUBLICATION ... ADD
+// TABLE each. It never sets the table list, never drops anything and never
+// changes the "publish" option of a publication that exists (check-config
+// warns about one that lacks truncate). A publication that exists FOR ALL
+// TABLES is refused with the exact steps to replace it, because it
+// publishes since.since_changes too, which the feed must never read.
+//
+// The seeded bookkeeping rows (source_table Bookkeeping) are state that
+// cannot be rebuilt: the position counter, the applied-through mark, the
+// purge horizon and the generation rows. Purging (retention) must never
+// touch rows of source_table Bookkeeping: the restore check in Vouch needs
+// every generation row to bound each generation's range.
 //
 // schema is the schema of the synced tables, role the login Since
 // connects as (empty skips the grants), tables the synced table names
@@ -261,8 +341,9 @@ func SetupSQL(schema, role string, tables []string, publication string) string {
 
 	qt := Schema + "." + Table
 	w("-- Generated by `since setup`. Review it, then apply it as a database\n")
-	w("-- administrator. Running it again changes nothing. Apply it with\n")
-	w("-- `psql -v ON_ERROR_STOP=1`; it runs as one transaction.\n\n")
+	w("-- administrator. It adds; it never removes: running it again changes\n")
+	w("-- nothing that is already in place. Apply it with `psql -v ON_ERROR_STOP=1`.\n")
+	w("-- It runs as two transactions: the schema first, then the publication.\n\n")
 	w("BEGIN;\n\n")
 
 	w("-- The schema and table Since owns. Nothing is added to your tables.\n")
@@ -302,8 +383,10 @@ func SetupSQL(schema, role string, tables []string, publication string) string {
 
 	w("-- Bookkeeping rows. Existing rows are never touched.\n")
 	w("INSERT INTO %s (source_table, doc_id, scope, data) VALUES\n", qt)
-	seeds := []struct{ doc, data string }{
-		{DocLease, `{}`}, {DocPosition, `{"n": 0}`}, {DocAppliedThrough, `{"n": 0}`}, {DocPurgeHorizon, `{"n": 0}`},
+	seedData := map[string]string{DocLease: `{}`, DocPosition: `{"n": 0}`, DocAppliedThrough: `{"n": 0}`, DocPurgeHorizon: `{"n": 0}`}
+	var seeds []struct{ doc, data string }
+	for _, doc := range SeedDocs {
+		seeds = append(seeds, struct{ doc, data string }{doc, seedData[doc]})
 	}
 	for i, s := range seeds {
 		end := ","
@@ -314,29 +397,50 @@ func SetupSQL(schema, role string, tables []string, publication string) string {
 	}
 	w("ON CONFLICT DO NOTHING;\n\n")
 
+	w("COMMIT;\n\n")
+
 	list := publicationTables(schema, tables)
 	pub := quoteIdent(publication)
 	if len(list) == 0 {
-		w("-- No tables are configured, so no publication is printed.\n\n")
-	} else {
-		joined := strings.Join(list, ", ")
-		w("-- The change feed reads this publication. It lists the synced tables\n")
-		w("-- explicitly and never since.%s. A publication of this name created\n", Table)
-		w("-- FOR ALL TABLES cannot be altered into this form: drop it first\n")
-		w("-- (DROP PUBLICATION %s;) and apply this again.\n", pub)
-		w("DO $since$\n")
-		w("BEGIN\n")
-		w("  IF NOT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = %s) THEN\n", quoteLiteral(publication))
-		w("    CREATE PUBLICATION %s FOR TABLE %s;\n", pub, joined)
-		w("  END IF;\n")
-		w("END\n")
-		w("$since$;\n")
-		w("ALTER PUBLICATION %s SET TABLE %s;\n", pub, joined)
-		w("ALTER PUBLICATION %s SET (publish = 'insert, update, delete, truncate');\n\n", pub)
+		w("-- No tables are configured, so no publication is printed.\n")
+		return b.String()
 	}
 
+	w("-- The change feed reads this publication. It lists the synced tables\n")
+	w("-- explicitly and never since.%s. A publication that exists is only\n", Table)
+	w("-- added to: missing tables are added, nothing is removed or changed. One\n")
+	w("-- created FOR ALL TABLES is refused below, because it would publish\n")
+	w("-- since.%s; follow the steps in the message. ADD TABLE takes a brief\n", Table)
+	w("-- ShareUpdateExclusive lock on each table (it blocks DDL and VACUUM on\n")
+	w("-- that table for a moment, never the application's writes).\n")
+	w("BEGIN;\n\n")
+	w("DO $since$\n")
+	w("BEGIN\n")
+	w("  IF NOT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = %s) THEN\n", quoteLiteral(publication))
+	w("    CREATE PUBLICATION %s FOR TABLE %s WITH (publish = 'insert, update, delete, truncate');\n", pub, strings.Join(list, ", "))
+	w("  ELSIF (SELECT puballtables FROM pg_publication WHERE pubname = %s) THEN\n", quoteLiteral(publication))
+	w("    RAISE EXCEPTION %s;\n", quoteLiteral(allTablesMessage(pub)))
+	w("  ELSE\n")
+	for _, t := range list {
+		w("    BEGIN\n")
+		w("      ALTER PUBLICATION %s ADD TABLE %s;\n", pub, t)
+		w("    EXCEPTION WHEN duplicate_object THEN NULL;\n")
+		w("    END;\n")
+	}
+	w("  END IF;\n")
+	w("END\n")
+	w("$since$;\n\n")
 	w("COMMIT;\n")
 	return b.String()
+}
+
+// allTablesMessage is the error a FOR ALL TABLES publication raises: the
+// three steps the administrator takes. pub is already quoted. The percent
+// sign is doubled because RAISE reads it as a placeholder.
+func allTablesMessage(pub string) string {
+	msg := fmt.Sprintf("publication %s is FOR ALL TABLES, which this script never drops or narrows. "+
+		"Do this: (1) stop Since; (2) run DROP PUBLICATION %s; (3) run this script again.", pub, pub)
+	return strings.ReplaceAll(msg, "%", "%%")
 }
 
 // publicationTables qualifies, quotes, sorts and de-duplicates the table
