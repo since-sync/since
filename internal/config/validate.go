@@ -66,6 +66,8 @@ func (c *Config) Validate() error {
 		v.addf("journal.retentionHours: must be a positive number of hours, got %d", c.Journal.RetentionHours)
 	}
 
+	c.validateChanges(&v)
+
 	for _, f := range []struct {
 		name string
 		n    int
@@ -92,6 +94,44 @@ func (c *Config) Validate() error {
 	}
 
 	return v.orNil()
+}
+
+// validateChanges checks the changes section. Defaults are already
+// applied, so a zero here can only mean the file asked for it.
+func (c *Config) validateChanges(v *ValidationError) {
+	ch := c.Changes
+	for _, f := range []struct {
+		name   string
+		n, max int
+		unit   string
+	}{
+		{"retentionDays", ch.RetentionDays, 0, "days"},
+		{"batchRows", ch.BatchRows, MaxBatchRows, "rows"},
+		{"transactionSeconds", ch.TransactionSeconds, MaxTransactionSeconds, "seconds"},
+		{"retryAfterSeconds", ch.RetryAfterSeconds, MaxRetryAfterSeconds, "seconds"},
+	} {
+		switch {
+		case f.n < 1:
+			v.addf("changes.%s: must be a positive number of %s, got %d", f.name, f.unit, f.n)
+		case f.max > 0 && f.n > f.max:
+			v.addf("changes.%s: must be from 1 to %d %s, got %d", f.name, f.max, f.unit, f.n)
+		}
+	}
+	lease, renew := ch.LeaseSeconds, ch.LeaseRenewSeconds
+	if lease < MinLeaseSeconds || lease > MaxLeaseSeconds {
+		v.addf("changes.leaseSeconds: must be from %d to %d seconds, got %d", MinLeaseSeconds, MaxLeaseSeconds, lease)
+	}
+	switch {
+	case renew < 1:
+		v.addf("changes.leaseRenewSeconds: must be a positive number of seconds, got %d", renew)
+	case renew*2 > lease:
+		// Two renewals fit in a lease, so one missed or slow renewal
+		// does not hand the lease to another instance.
+		v.addf("changes.leaseRenewSeconds: %d is too long for a %d second lease; renew at least twice per lease (at most %d)", renew, lease, lease/2)
+	}
+	if p := ch.LocalJournal.Path; p != strings.TrimSpace(p) || (!ch.LocalJournal.Off && strings.TrimSpace(p) == "") {
+		v.add("changes.localJournal: must be a file path without surrounding spaces, or false")
+	}
 }
 
 func (c *Config) validateAuth(v *ValidationError) {

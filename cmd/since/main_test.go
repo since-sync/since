@@ -120,6 +120,7 @@ func TestCheckConfigOffline(t *testing.T) {
 	}
 	for _, want := range []string{"config " + cfg + ": ok", "employees: scopes site_id, tenant_id (excludes password_hash)",
 		"alerts: email to ops@example.com, digest every 60 minutes", "catalog checks skipped (--offline)",
+		"changes: table since.since_changes, retention 90d, batches of 5000 rows, lease 15s renewed every 5s, local journal since.db",
 		"any audience (set auth.audience"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output missing %q:\n%s", want, out)
@@ -264,8 +265,16 @@ func TestServeLifecycle(t *testing.T) {
 	case <-time.After(20 * time.Second):
 		t.Fatalf("serve did not stop on SIGTERM\n%s", logs.String())
 	}
-	// Logs are JSON when stderr is not a terminal.
-	first, _, _ := strings.Cut(logs.String(), "\n")
+	// Logs are JSON when stderr is not a terminal. Catalog warnings print
+	// as plain lines before the logger starts, so the first JSON line is
+	// the first line that is not one of them.
+	var first string
+	for _, l := range strings.Split(logs.String(), "\n") {
+		if !strings.HasPrefix(l, "since: warning:") && !strings.HasPrefix(l, "      ") {
+			first = l
+			break
+		}
+	}
 	var line map[string]any
 	if json.Unmarshal([]byte(first), &line) != nil || line["msg"] == nil {
 		t.Errorf("first log line is not JSON: %s", first)
@@ -392,4 +401,114 @@ func (f *fakeSMTP) messages() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), f.got...)
+}
+
+const setupConfig = `{
+  "auth": { "issuer": "https://auth.example.com", "jwks": "secret:0123456789abcdef0123456789abcdef" },
+  "defaults": { "scopes": { "tenant_id": true } },
+  "feed": { "publication": "my_pub" },
+  "tables": { "sites": {}, "employees": {}, "audits": {} }%s
+}`
+
+// noDB clears every connection variable the test environment may carry.
+var noDB = []string{"SYNC_DB_TYPE=", "SYNC_DB_HOST=", "SYNC_DB_PORT=", "SYNC_DB_NAME=", "SYNC_DB_USER=",
+	"SYNC_DB_PASSWORD=", "SYNC_DB_SCHEMA=", "SYNC_DB_TLS=", "DATABASE_URL="}
+
+// since setup prints and never connects: the environment points at a port
+// nothing listens on and it still succeeds.
+func TestSetupPrintsSQLWithoutConnecting(t *testing.T) {
+	cfg := writeConfig(t, fmt.Sprintf(setupConfig, ""))
+	out, errOut, code := since(t, dbEnv(), "setup", "-config", cfg)
+	if code != 0 {
+		t.Fatalf("setup exit %d: %s", code, errOut)
+	}
+	for _, want := range []string{
+		"CREATE TABLE IF NOT EXISTS since.since_changes (",
+		`GRANT SELECT, INSERT, UPDATE, DELETE ON since.since_changes TO "since_rw";`,
+		`ALTER PUBLICATION "my_pub" SET TABLE "public"."audits", "public"."employees", "public"."sites";`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output missing %q:\n%s", want, out)
+		}
+	}
+	again, _, _ := since(t, dbEnv(), "setup", "--config", cfg)
+	if again != out {
+		t.Error("two runs printed different SQL")
+	}
+	if _, errOut, code := since(t, nil, "frobnicate"); code != 2 || !strings.Contains(errOut, "setup ") {
+		t.Errorf("usage should list setup: %d %s", code, errOut)
+	}
+}
+
+func TestSetupRoleResolution(t *testing.T) {
+	cfg := writeConfig(t, fmt.Sprintf(setupConfig, ""))
+	role := func(env []string, args ...string) (string, int, string) {
+		out, errOut, code := since(t, append(append([]string{}, noDB...), env...), append([]string{"setup", "-config", cfg}, args...)...)
+		for _, l := range strings.Split(out, "\n") {
+			if r, ok := strings.CutPrefix(l, "GRANT USAGE ON SCHEMA since TO "); ok {
+				return strings.TrimSuffix(r, ";"), code, errOut
+			}
+		}
+		return "", code, errOut
+	}
+	// Only the user variable: no complete database environment needed.
+	if r, code, e := role([]string{"SYNC_DB_USER=envrole"}); code != 0 || r != `"envrole"` {
+		t.Errorf("env role = %q %d %s", r, code, e)
+	}
+	// The flag wins over the environment.
+	if r, code, e := role([]string{"SYNC_DB_USER=envrole"}, "-role", "flagrole"); code != 0 || r != `"flagrole"` {
+		t.Errorf("flag role = %q %d %s", r, code, e)
+	}
+	// DATABASE_URL carries a user too.
+	if r, code, e := role([]string{"DATABASE_URL=postgres://urlrole:pw@db.example.com:5432/app"}); code != 0 || r != `"urlrole"` {
+		t.Errorf("url role = %q %d %s", r, code, e)
+	}
+	// Neither: say how to fix it.
+	if _, code, e := role(nil); code != 1 || !strings.Contains(e, "pass -role NAME or set SYNC_DB_USER") {
+		t.Errorf("no role = %d %s", code, e)
+	}
+	// Not a Postgres database.
+	if _, code, e := role([]string{"DATABASE_URL=mongodb://u:p@db.example.com/app"}); code != 1 || !strings.Contains(e, "prints SQL for Postgres") {
+		t.Errorf("mongodb = %d %s", code, e)
+	}
+}
+
+func TestSetupSchemaResolution(t *testing.T) {
+	tableLine := func(cfgBody string, env ...string) string {
+		cfg := writeConfig(t, cfgBody)
+		out, errOut, code := since(t, append(append([]string{}, noDB...), env...), "setup", "-config", cfg, "-role", "r")
+		if code != 0 {
+			t.Fatalf("setup exit %d: %s", code, errOut)
+		}
+		for _, l := range strings.Split(out, "\n") {
+			if strings.HasPrefix(l, "ALTER PUBLICATION") && strings.Contains(l, "SET TABLE") {
+				return l
+			}
+		}
+		t.Fatalf("no SET TABLE in:\n%s", out)
+		return ""
+	}
+	plain := fmt.Sprintf(setupConfig, "")
+	if l := tableLine(plain); !strings.Contains(l, `"public"."audits"`) {
+		t.Errorf("default schema: %s", l)
+	}
+	if l := tableLine(plain, "SYNC_DB_SCHEMA=fromenv"); !strings.Contains(l, `"fromenv"."audits"`) {
+		t.Errorf("env schema: %s", l)
+	}
+	withSchema := fmt.Sprintf(setupConfig, `, "schema": "fromconfig"`)
+	if l := tableLine(withSchema, "SYNC_DB_SCHEMA=fromenv"); !strings.Contains(l, `"fromconfig"."audits"`) || strings.Contains(l, "fromenv") {
+		t.Errorf("config schema must win: %s", l)
+	}
+}
+
+func TestSetupRejectsBadConfig(t *testing.T) {
+	cfg := writeConfig(t, `{"mode": "sideways"}`)
+	_, errOut, code := since(t, dbEnv(), "setup", "-config", cfg)
+	if code != 1 || !strings.Contains(errOut, "mode") {
+		t.Errorf("bad config = %d %s", code, errOut)
+	}
+	_, _, code = since(t, dbEnv(), "setup", "-nonsense")
+	if code != 2 {
+		t.Errorf("bad flag exit = %d, want 2", code)
+	}
 }

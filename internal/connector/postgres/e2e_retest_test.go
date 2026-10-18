@@ -78,6 +78,7 @@ func retestSchema(t *testing.T) *e2e {
 		`INSERT INTO public.rt_statuses (name) VALUES ('open'), ('closed')`,
 		`INSERT INTO public.rt_projects VALUES (u(700), u(1), 'red project', 10, NULL, '2026-10-24', 1), (u(710), u(2), 'blue project', 'NaN', NULL, NULL, 1)`,
 		`INSERT INTO public.rt_tasks VALUES (u(701), u(700), 'red task'), (u(711), u(710), 'blue task')`,
+		inPublication("public.rt_statuses", "public.rt_projects", "public.rt_tasks", "public.rt_comments"),
 	} {
 		if _, err := su.Exec(q); err != nil {
 			t.Fatalf("%s: %v", q, err)

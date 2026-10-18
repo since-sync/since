@@ -13,6 +13,7 @@ import (
 
 	"github.com/lib/pq"
 
+	"github.com/since-sync/since/internal/changes"
 	"github.com/since-sync/since/internal/config"
 )
 
@@ -544,5 +545,400 @@ func TestIntegerKeyTableIsRefused(t *testing.T) {
 	_, err = cfg.ValidateCatalog(cat, cat.IndexStatement)
 	if err == nil || !strings.Contains(err.Error(), `tables.tenants: primary key "id" is integer; Since requires a single-column UUID primary key`) {
 		t.Errorf("an integer key must be refused: %v", err)
+	}
+}
+
+// inPublication returns a statement that adds tables to since_pub and
+// tolerates their already being there, for tests that create a table of
+// their own and need the feed to see it. Dropping the table at the end of
+// the test takes it out of the publication again.
+func inPublication(tables ...string) string {
+	return fmt.Sprintf(`DO $$ BEGIN ALTER PUBLICATION since_pub ADD TABLE %s; EXCEPTION WHEN duplicate_object THEN NULL; END $$`, strings.Join(tables, ", "))
+}
+
+// fixtureTables are the public tables testdata/schema.sql lists in since_pub.
+var fixtureTables = []string{"assets", "audit_log", "employees", "gadgets", "shift_types", "sites", "tenants", "training_records", "work_orders"}
+
+// TestFixtureHasSetupSQL keeps the fixture honest: the since schema, the
+// grants and since_pub in testdata/schema.sql are what `since setup` prints
+// for the fixture tables and the test role, byte for byte.
+func TestFixtureHasSetupSQL(t *testing.T) {
+	b, err := os.ReadFile("testdata/schema.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := changes.SetupSQL("public", "since_rw", fixtureTables, "since_pub")
+	if !strings.Contains(string(b), want) {
+		t.Errorf("testdata/schema.sql does not contain the output of changes.SetupSQL for the fixture; regenerate that block:\n%s", want)
+	}
+}
+
+// throwawayDB creates an empty database of its own, so a test can drop
+// pieces of the since schema without disturbing the shared one in app. The
+// database is dropped when the test ends.
+func throwawayDB(t *testing.T) (*config.Database, *sql.DB) {
+	t.Helper()
+	base := testDB(t)
+	admin := *base
+	admin.Name = "postgres"
+	adm := superDB(t, &admin)
+	name := fmt.Sprintf("since_catalog_%d", rand.Int63())
+	if _, err := adm.Exec("CREATE DATABASE " + pq.QuoteIdentifier(name)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := adm.Exec("DROP DATABASE " + pq.QuoteIdentifier(name) + " WITH (FORCE)"); err != nil {
+			t.Errorf("drop database %s: %v", name, err)
+		}
+	})
+	db := *base
+	db.Name = name
+	return &db, superDB(t, &db)
+}
+
+func openThrowaway(t *testing.T, db *config.Database) *Catalog {
+	t.Helper()
+	cat, err := Open(context.Background(), db, testConfig(t, shiftTypesOnly))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cat.Close() })
+	return cat
+}
+
+func wantProblem(t *testing.T, err error, parts ...string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("expected a problem mentioning %q, got none", parts)
+	}
+	for _, p := range parts {
+		if !strings.Contains(err.Error(), p) {
+			t.Errorf("problem %q does not mention %q", err, p)
+		}
+	}
+}
+
+func TestSinceTableAgainstFixture(t *testing.T) {
+	db := testDB(t)
+	cat, err := Open(context.Background(), db, testConfig(t, good))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+	if err := cat.SinceTable(); err != nil {
+		t.Errorf("the fixture has the table setup creates: %v", err)
+	}
+}
+
+// Everything missing is a blocking problem that names `since setup`, and
+// applying its output clears them all.
+func TestSinceTableMissingPieces(t *testing.T) {
+	db, su := throwawayDB(t)
+	cat := openThrowaway(t, db)
+	apply := func() {
+		t.Helper()
+		if _, err := su.Exec(changes.SetupSQL("public", "since_rw", nil, "since_pub")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	wantProblem(t, cat.SinceTable(), `schema "since" does not exist`, "since setup")
+
+	if _, err := su.Exec(`CREATE SCHEMA since`); err != nil {
+		t.Fatal(err)
+	}
+	wantProblem(t, cat.SinceTable(), `"since"."since_changes"`, "does not exist", "since setup")
+	if _, err := su.Exec(`DROP SCHEMA since`); err != nil {
+		t.Fatal(err)
+	}
+
+	apply()
+	if err := cat.SinceTable(); err != nil {
+		t.Fatalf("after setup: %v", err)
+	}
+
+	// A missing index is named, whichever one.
+	for _, idx := range []string{changes.IndexLive, changes.IndexScopePosition, changes.IndexPosition, changes.IndexParent} {
+		if _, err := su.Exec(`DROP INDEX since.` + idx); err != nil {
+			t.Fatal(err)
+		}
+		wantProblem(t, cat.SinceTable(), idx, "is missing", "since setup")
+		apply()
+	}
+
+	// A missing grant names the privilege and `since setup`.
+	if _, err := su.Exec(`REVOKE INSERT, DELETE ON since.since_changes FROM since_rw`); err != nil {
+		t.Fatal(err)
+	}
+	wantProblem(t, cat.SinceTable(), "lacks INSERT, DELETE on", "since_rw", "since setup")
+	apply()
+	if _, err := su.Exec(`REVOKE USAGE ON SCHEMA since FROM since_rw`); err != nil {
+		t.Fatal(err)
+	}
+	wantProblem(t, cat.SinceTable(), "USAGE on schema", "since setup")
+	apply()
+	if err := cat.SinceTable(); err != nil {
+		t.Fatalf("after setup again: %v", err)
+	}
+
+	// The table dropped under an existing schema.
+	if _, err := su.Exec(`DROP TABLE since.since_changes`); err != nil {
+		t.Fatal(err)
+	}
+	wantProblem(t, cat.SinceTable(), "does not exist", "since setup")
+}
+
+// A table that exists but is not the one setup creates is reported for
+// what differs.
+func TestSinceTableWrongShape(t *testing.T) {
+	db, su := throwawayDB(t)
+	cat := openThrowaway(t, db)
+	if _, err := su.Exec(changes.SetupSQL("public", "since_rw", nil, "since_pub")); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := su.Exec(`ALTER TABLE since.since_changes DROP COLUMN txn`); err != nil {
+		t.Fatal(err)
+	}
+	wantProblem(t, cat.SinceTable(), `column "txn" is missing`)
+	if _, err := su.Exec(`ALTER TABLE since.since_changes ADD COLUMN txn text`); err != nil {
+		t.Fatal(err)
+	}
+	wantProblem(t, cat.SinceTable(), `column "txn" is text, not bigint`)
+	if _, err := su.Exec(`ALTER TABLE since.since_changes DROP COLUMN txn, ADD COLUMN txn bigint`); err != nil {
+		t.Fatal(err)
+	}
+
+	// The right name on the wrong columns, and the partial predicate.
+	for _, q := range []string{
+		`DROP INDEX since.` + changes.IndexScopePosition + `; CREATE INDEX ` + changes.IndexScopePosition + ` ON since.since_changes (position, scope)`,
+		`DROP INDEX since.` + changes.IndexLive + `; CREATE UNIQUE INDEX ` + changes.IndexLive + ` ON since.since_changes (source_table, doc_id)`,
+	} {
+		if _, err := su.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	err := cat.SinceTable()
+	wantProblem(t, err, changes.IndexScopePosition, changes.IndexLive, "is not the one `since setup` creates", "where NOT deleted")
+	if strings.Contains(err.Error(), changes.IndexPosition) {
+		t.Errorf("an intact index was reported: %v", err)
+	}
+}
+
+// ValidateCatalog turns the table check into a blocking problem.
+func TestValidateCatalogBlocksOnMissingSinceTable(t *testing.T) {
+	db, _ := throwawayDB(t)
+	cfg := testConfig(t, shiftTypesOnly)
+	cat, err := Open(context.Background(), db, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+	_, err = cfg.ValidateCatalog(cat, cat.IndexStatement)
+	wantProblem(t, err, "changes:", `schema "since" does not exist`, "since setup")
+}
+
+// feedWarnings returns the warnings about the publication.
+func feedWarnings(cat *Catalog) []config.Warning {
+	var out []config.Warning
+	for _, w := range cat.Warnings() {
+		if w.Section == "feed.publication" {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+func TestPublicationWarnings(t *testing.T) {
+	db := testDB(t)
+	cat, err := Open(context.Background(), db, testConfig(t, good))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+	su := superDB(t, db)
+	const ops = ` WITH (publish = 'insert, update, delete, truncate')`
+
+	// Exactly the configured tables: nothing to say.
+	cat.Publication = tempPublication(t, su, `FOR TABLE employees, training_records, assets, shift_types`+ops)
+	if w := feedWarnings(cat); len(w) != 0 {
+		t.Errorf("an exact publication warned: %v", w)
+	}
+
+	// FOR ALL TABLES warns, with the fix spelled out and Since's own
+	// table named.
+	cat.Publication = tempPublication(t, su, `FOR ALL TABLES`+ops)
+	w := feedWarnings(cat)
+	if len(w) != 1 || !strings.Contains(w[0].Message, "FOR ALL TABLES") || !strings.Contains(w[0].Message, `"since"."since_changes"`) ||
+		!strings.Contains(w[0].Fix, "DROP PUBLICATION "+pq.QuoteIdentifier(cat.Publication)) ||
+		!strings.Contains(w[0].Fix, `FOR TABLE "public"."assets", "public"."employees", "public"."shift_types", "public"."training_records"`) {
+		t.Errorf("FOR ALL TABLES: %+v", w)
+	}
+
+	// A table that is published but not configured gets the DROP TABLE.
+	cat.Publication = tempPublication(t, su, `FOR TABLE employees, training_records, assets, shift_types, sites, tenants`+ops)
+	w = feedWarnings(cat)
+	want := fmt.Sprintf(`ALTER PUBLICATION %s DROP TABLE "public"."sites", "public"."tenants";`, pq.QuoteIdentifier(cat.Publication))
+	if len(w) != 1 || w[0].Fix != want {
+		t.Errorf("extra tables: %+v, want fix %s", w, want)
+	}
+
+	// Since's own table is called out by name, apart from the others.
+	cat.Publication = tempPublication(t, su, `FOR TABLE employees, training_records, assets, shift_types, since.since_changes`+ops)
+	w = feedWarnings(cat)
+	want = fmt.Sprintf(`ALTER PUBLICATION %s DROP TABLE "since"."since_changes";`, pq.QuoteIdentifier(cat.Publication))
+	if len(w) != 1 || w[0].Fix != want || !strings.Contains(w[0].Message, `"since"."since_changes"`) {
+		t.Errorf("since_changes in publication: %+v", w)
+	}
+
+	// A missing table stays an error with ADD TABLE, as before.
+	cat.Publication = tempPublication(t, su, `FOR TABLE employees, assets, shift_types`+ops)
+	if err := cat.ChangeFeed(); err == nil || !strings.Contains(err.Error(), "ADD TABLE") {
+		t.Errorf("missing table: %v", err)
+	}
+	// A publication that does not exist is ChangeFeed's to report, not a warning.
+	cat.Publication = "nope"
+	if w := feedWarnings(cat); len(w) != 0 {
+		t.Errorf("missing publication warned: %v", w)
+	}
+}
+
+// crossScope builds a schema of its own with people who point at a mentor
+// and notes (scoped through their person) that point at a person.
+func crossScope(t *testing.T) (*config.Database, *config.Config, *sql.DB) {
+	t.Helper()
+	db := testDB(t)
+	su := superDB(t, db)
+	for _, q := range []string{
+		`DROP SCHEMA IF EXISTS xscope CASCADE`,
+		`CREATE SCHEMA xscope`,
+		`CREATE TABLE xscope.people (id uuid PRIMARY KEY, tenant_id int NOT NULL, site_id int NOT NULL,
+		   mentor_id uuid REFERENCES xscope.people (id))`,
+		`CREATE TABLE xscope.notes (id uuid PRIMARY KEY, person_id uuid NOT NULL REFERENCES xscope.people (id),
+		   about_id uuid REFERENCES xscope.people (id))`,
+		`GRANT USAGE ON SCHEMA xscope TO since_rw`,
+		`GRANT SELECT ON ALL TABLES IN SCHEMA xscope TO since_rw`,
+		// p1 and p3 are at site 7, p2 at site 8, p4 in another tenant.
+		`INSERT INTO xscope.people VALUES (u(1), 42, 7, NULL), (u(2), 42, 8, NULL), (u(3), 42, 7, NULL), (u(4), 43, 9, NULL)`,
+		// p1 -> p2 crosses a site; p3 -> p1 stays; p4 -> p1 differs in both
+		// scope columns and still counts once.
+		`UPDATE xscope.people SET mentor_id = u(2) WHERE id = u(1)`,
+		`UPDATE xscope.people SET mentor_id = u(1) WHERE id = u(3)`,
+		`UPDATE xscope.people SET mentor_id = u(1) WHERE id = u(4)`,
+		// A note of p1 about p2 crosses; a note of p1 about p3 does not;
+		// a note about nobody has no reference to check.
+		`INSERT INTO xscope.notes VALUES (u(10), u(1), u(2)), (u(11), u(1), u(3)), (u(12), u(1), NULL)`,
+	} {
+		if _, err := su.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { su.Exec(`DROP SCHEMA xscope CASCADE`) })
+	d := *db
+	d.Schema = "xscope"
+	cfg := testConfig(t, `{
+  "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
+  "defaults": { "scopes": { "tenant_id": true, "site_id": true } },
+  "tables": { "people": {}, "notes": { "scopeFk": { "person_id": "people" } } }
+}`)
+	return &d, cfg, su
+}
+
+func crossScopeWarnings(cat *Catalog) map[string]string {
+	out := map[string]string{}
+	for _, w := range cat.Warnings() {
+		if w.Table != "" {
+			out[w.Table] += w.Message + "\n"
+		}
+	}
+	return out
+}
+
+func TestCrossScopeReferencesAreCounted(t *testing.T) {
+	db, cfg, _ := crossScope(t)
+	cat, err := Open(context.Background(), db, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+
+	got := crossScopeWarnings(cat)
+	// Two people point at a mentor in another scope; each counts once even
+	// though the tenant also differs for one of them.
+	if want := "2 row(s) reference people rows in another scope through mentor_id; devices in people's scope will not receive them\n"; got["people"] != want {
+		t.Errorf("people: %q, want %q", got["people"], want)
+	}
+	// Notes are scoped by their person: the note about p2 crosses, the
+	// scopeFk column itself never does.
+	if want := "1 row(s) reference people rows in another scope through about_id; devices in notes's scope will not receive them\n"; got["notes"] != want {
+		t.Errorf("notes: %q, want %q", got["notes"], want)
+	}
+
+	// None of it blocks.
+	if _, err := cfg.ValidateCatalog(cat, cat.IndexStatement); err != nil && strings.Contains(err.Error(), "another scope") {
+		t.Errorf("a cross-scope reference blocked: %v", err)
+	}
+}
+
+// Once the stray references are fixed the warning goes away.
+func TestCrossScopeCleanWhenAligned(t *testing.T) {
+	db, cfg, su := crossScope(t)
+	for _, q := range []string{
+		`UPDATE xscope.people SET site_id = 7 WHERE id = u(2)`,
+		`UPDATE xscope.people SET tenant_id = 42, site_id = 7 WHERE id = u(4)`,
+	} {
+		if _, err := su.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cat, err := Open(context.Background(), db, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+	if got := crossScopeWarnings(cat); len(got) != 0 {
+		t.Errorf("aligned data warned: %v", got)
+	}
+}
+
+// Tables with no scope in common, or none at all, have nothing to compare.
+func TestCrossScopeSkipsUnscopedAndUnshared(t *testing.T) {
+	db, _, _ := crossScope(t)
+	cfg := testConfig(t, `{
+  "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
+  "tables": { "people": { "scopes": { "tenant_id": true } }, "notes": { "scopes": false } }
+}`)
+	cat, err := Open(context.Background(), db, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+	// people mentors share only tenant_id: p4 (tenant 43) points at p1
+	// (tenant 42), the others agree. notes is unscoped and skipped.
+	got := crossScopeWarnings(cat)
+	if want := "1 row(s) reference people rows in another scope through mentor_id; devices in people's scope will not receive them\n"; got["people"] != want || got["notes"] != "" {
+		t.Errorf("warnings: %v", got)
+	}
+}
+
+// A count that cannot finish in time is reported, not waited for.
+func TestCrossScopeCountTimesOut(t *testing.T) {
+	db, cfg, su := crossScope(t)
+	if _, err := su.Exec(`INSERT INTO xscope.people SELECT gen_random_uuid(), 42, g % 5, NULL FROM generate_series(1, 100000) g`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := su.Exec(`UPDATE xscope.people SET mentor_id = u(1) WHERE mentor_id IS NULL`); err != nil {
+		t.Fatal(err)
+	}
+	cat, err := Open(context.Background(), db, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+	old := crossScopeTimeout
+	crossScopeTimeout = time.Millisecond
+	defer func() { crossScopeTimeout = old }()
+	if got := crossScopeWarnings(cat)["people"]; !strings.Contains(got, "could not count") || !strings.Contains(got, "did not finish") {
+		t.Errorf("people: %q", got)
 	}
 }

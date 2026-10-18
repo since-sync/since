@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -20,6 +21,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/lib/pq"
 
+	"github.com/since-sync/since/internal/changes"
 	"github.com/since-sync/since/internal/config"
 )
 
@@ -33,7 +35,11 @@ type Catalog struct {
 	// from the config's feed section.
 	Publication string
 	// Slot is the replication slot the feed uses, from the config.
-	Slot   string
+	Slot string
+	// cfg is the configuration the catalog was opened for. Warnings reads
+	// the tables' scopes from it; nil (a catalog built by hand) skips the
+	// checks that need it.
+	cfg    *config.Config
 	tables map[string]config.TableInfo
 	role   string
 	// generated names the generated columns of each table, by table then
@@ -98,6 +104,7 @@ func Open(ctx context.Context, d *config.Database, cfg *config.Config) (*Catalog
 		return nil, redact(err)
 	}
 	c := &Catalog{db: db, schema: cfg.SchemaOr(d.Schema), role: d.User, tables: map[string]config.TableInfo{}, generated: map[string]map[string]bool{}, dsn: DSN(d), writeCap: cfg.Connections.WriteOr()}
+	c.cfg = cfg
 	c.Publication = cfg.Feed.Publication
 	c.Slot = cfg.Feed.Slot
 	if err := c.load(ctx, cfg.TableNames()); err != nil {
@@ -746,4 +753,456 @@ func redact(err error) error {
 	}
 	msg = pgURLPassword.ReplaceAllString(msg, "${1}<redacted>${2}")
 	return errors.New(msg)
+}
+
+// sinceTableColumns are the columns of since.since_changes the code reads
+// and writes, with the type format_type reports and whether NOT NULL is
+// required. They are the ones changes.SetupSQL creates.
+var sinceTableColumns = []struct {
+	name, typ string
+	notNull   bool
+}{
+	{"source_table", "text", true}, {"doc_id", "text", true}, {"scope", "text", true},
+	{"version", "text", false}, {"edits", "integer", false}, {"position", "bigint", false},
+	{"txn", "bigint", false}, {"changed_at", "timestamp with time zone", false},
+	{"parent", "text", false}, {"deleted", "boolean", true}, {"data", "jsonb", false},
+}
+
+// sinceTableIndexes are the four indexes, by name, with the key columns,
+// uniqueness and partial predicate changes.SetupSQL gives them.
+type sinceIndex struct {
+	name      string
+	columns   []string
+	unique    bool
+	predicate string
+}
+
+// describe renders the index's shape for a message.
+func (i sinceIndex) describe() string {
+	d := "columns " + strings.Join(i.columns, ", ")
+	if i.unique {
+		d += ", unique"
+	}
+	if i.predicate != "" {
+		d += ", where " + i.predicate
+	}
+	return d
+}
+
+var sinceTableIndexes = []sinceIndex{
+	{changes.IndexLive, []string{"source_table", "doc_id"}, true, "NOT deleted"},
+	{changes.IndexScopePosition, []string{"scope", "position"}, false, ""},
+	{changes.IndexPosition, []string{"position"}, false, ""},
+	{changes.IndexParent, []string{"source_table", "parent"}, false, "parent IS NOT NULL"},
+}
+
+// predicateKey reduces an index predicate to a form that compares equal
+// however Postgres parenthesizes and spaces it.
+func predicateKey(p string) string {
+	p = strings.ToLower(p)
+	for _, r := range []string{"(", ")", " "} {
+		p = strings.ReplaceAll(p, r, "")
+	}
+	return p
+}
+
+// SinceTable implements config.ChangeStore. It checks the schema and table
+// Since owns in the source database: that they exist, that the table has
+// the columns and primary key the code uses, that the four indexes are in
+// place by name and shape, and that the role may use them. Every problem is
+// reported; a missing object names `since setup`, which creates it, and a
+// table that exists but differs says what differs.
+func (c *Catalog) SinceTable() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	qt := pq.QuoteIdentifier(changes.Schema) + "." + pq.QuoteIdentifier(changes.Table)
+	setup := fmt.Sprintf("run `since setup -role %s | psql` as a database administrator", c.role)
+
+	var hasSchema bool
+	if err := c.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)`, changes.Schema).Scan(&hasSchema); err != nil {
+		return redact(err)
+	}
+	if !hasSchema {
+		return fmt.Errorf("schema %q does not exist, so there is no %s table; %s", changes.Schema, qt, setup)
+	}
+	var oid uint32
+	err := c.db.QueryRowContext(ctx, `
+	    SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+	    WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind = 'r'`, changes.Schema, changes.Table).Scan(&oid)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("table %s does not exist; %s", qt, setup)
+	}
+	if err != nil {
+		return redact(err)
+	}
+
+	var problems []string
+	add := func(format string, args ...any) { problems = append(problems, fmt.Sprintf(format, args...)) }
+	// needSetup is set by a missing index or grant, which `since setup`
+	// creates. The other findings mean the table differs from what it
+	// would create, and applying it again changes nothing there.
+	var needSetup bool
+
+	// Columns.
+	type col struct {
+		typ     string
+		notNull bool
+	}
+	have := map[string]col{}
+	rows, err := c.db.QueryContext(ctx, `
+	    SELECT attname, format_type(atttypid, atttypmod), attnotnull FROM pg_attribute
+	    WHERE attrelid = $1 AND attnum > 0 AND NOT attisdropped`, oid)
+	if err != nil {
+		return redact(err)
+	}
+	for rows.Next() {
+		var name string
+		var cl col
+		if err := rows.Scan(&name, &cl.typ, &cl.notNull); err != nil {
+			rows.Close()
+			return redact(err)
+		}
+		have[name] = cl
+	}
+	rows.Close()
+	for _, want := range sinceTableColumns {
+		got, ok := have[want.name]
+		switch {
+		case !ok:
+			add("column %q is missing", want.name)
+		case got.typ != want.typ:
+			add("column %q is %s, not %s", want.name, got.typ, want.typ)
+		case want.notNull && !got.notNull:
+			add("column %q must be NOT NULL", want.name)
+		}
+	}
+
+	// Primary key.
+	var pk []string
+	if err := c.db.QueryRowContext(ctx, `
+	    SELECT ARRAY(SELECT a.attname FROM unnest(con.conkey) WITH ORDINALITY k(attnum, ord)
+	                 JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum ORDER BY k.ord)
+	    FROM pg_constraint con WHERE con.conrelid = $1 AND con.contype = 'p'`, oid).Scan(pq.Array(&pk)); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return redact(err)
+	}
+	if strings.Join(pk, ",") != "source_table,doc_id,scope" {
+		add("the primary key must be (source_table, doc_id, scope), found (%s)", strings.Join(pk, ", "))
+	}
+
+	// Indexes, by name.
+	type index struct {
+		valid, unique bool
+		columns       []string
+		predicate     string
+	}
+	idx := map[string]index{}
+	rows, err = c.db.QueryContext(ctx, `
+	    SELECT ic.relname, i.indisvalid, i.indisunique,
+	           ARRAY(SELECT a.attname FROM unnest(i.indkey) WITH ORDINALITY k(attnum, ord)
+	                 LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+	                 WHERE k.ord <= i.indnkeyatts ORDER BY k.ord),
+	           COALESCE(pg_get_expr(i.indpred, i.indrelid), '')
+	    FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid WHERE i.indrelid = $1`, oid)
+	if err != nil {
+		return redact(err)
+	}
+	for rows.Next() {
+		var name string
+		var ix index
+		if err := rows.Scan(&name, &ix.valid, &ix.unique, pq.Array(&ix.columns), &ix.predicate); err != nil {
+			rows.Close()
+			return redact(err)
+		}
+		idx[name] = ix
+	}
+	rows.Close()
+	for _, want := range sinceTableIndexes {
+		got, ok := idx[want.name]
+		switch {
+		case !ok:
+			add("index %s is missing", pq.QuoteIdentifier(want.name))
+			needSetup = true
+		case !got.valid:
+			add("index %s is invalid (a failed CREATE INDEX CONCURRENTLY); drop it and run `since setup`", pq.QuoteIdentifier(want.name))
+		case strings.Join(got.columns, ",") != strings.Join(want.columns, ",") || got.unique != want.unique || predicateKey(got.predicate) != predicateKey(want.predicate):
+			add("index %s is not the one `since setup` creates (%s); drop it and run `since setup`", pq.QuoteIdentifier(want.name), want.describe())
+		}
+	}
+
+	// Grants. The role works with the table through plain statements, so
+	// it needs all four. The table is looked up by oid: a name would fail
+	// outright for a role without USAGE on the schema.
+	var usage bool
+	if err := c.db.QueryRowContext(ctx, `SELECT has_schema_privilege($1, $2, 'USAGE')`, c.role, changes.Schema).Scan(&usage); err != nil {
+		return redact(err)
+	}
+	var missing []string
+	if !usage {
+		missing = append(missing, "USAGE on schema "+pq.QuoteIdentifier(changes.Schema))
+	}
+	var perms []string
+	for _, p := range []string{"SELECT", "INSERT", "UPDATE", "DELETE"} {
+		var ok bool
+		if err := c.db.QueryRowContext(ctx, `SELECT has_table_privilege($1, $2::oid, $3)`, c.role, int64(oid), p).Scan(&ok); err != nil {
+			return redact(err)
+		}
+		if !ok {
+			perms = append(perms, p)
+		}
+	}
+	if len(perms) > 0 {
+		missing = append(missing, strings.Join(perms, ", ")+" on "+qt)
+	}
+	if len(missing) > 0 {
+		add("the database role %q lacks %s", c.role, strings.Join(missing, " and "))
+		needSetup = true
+	}
+
+	if len(problems) == 0 {
+		return nil
+	}
+	msg := fmt.Sprintf("%s: %s", qt, strings.Join(problems, "; "))
+	if needSetup {
+		msg += "; " + setup
+	}
+	return errors.New(msg)
+}
+
+// crossScopeTimeout bounds each cross-scope count. The count joins two
+// whole tables, which on a large database can be slow, and check-config
+// must not hang on it.
+var crossScopeTimeout = 30 * time.Second
+
+// Warnings implements config.Warner: findings about the publication and
+// about rows that reference rows in another scope. None blocks startup.
+func (c *Catalog) Warnings() []config.Warning {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	out := c.publicationWarnings(ctx)
+	return append(out, c.crossScopeWarnings(ctx)...)
+}
+
+// configuredNames lists the introspected tables, sorted.
+func (c *Catalog) configuredNames() []string {
+	names := make([]string, 0, len(c.tables))
+	for n := range c.tables {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// publicationWarnings checks what the publication holds beyond the
+// configured tables. A missing publication, a missing table and the rest
+// are errors reported by ChangeFeed; these only warn.
+func (c *Catalog) publicationWarnings(ctx context.Context) []config.Warning {
+	var allTables bool
+	err := c.db.QueryRowContext(ctx, `SELECT puballtables FROM pg_publication WHERE pubname = $1`, c.Publication).Scan(&allTables)
+	if err != nil {
+		return nil
+	}
+	section := "feed.publication"
+	pub := pq.QuoteIdentifier(c.Publication)
+	own := pq.QuoteIdentifier(changes.Schema) + "." + pq.QuoteIdentifier(changes.Table)
+
+	if allTables {
+		list := make([]string, 0, len(c.tables))
+		for _, n := range c.configuredNames() {
+			list = append(list, c.qualified(n))
+		}
+		fix := fmt.Sprintf("DROP PUBLICATION %s; CREATE PUBLICATION %s FOR TABLE %s WITH (publish = 'insert, update, delete, truncate');", pub, pub, strings.Join(list, ", "))
+		if len(list) == 0 {
+			fix = ""
+		}
+		return []config.Warning{{
+			Section: section,
+			Message: fmt.Sprintf("publication %s is FOR ALL TABLES, so it publishes every table in the database, including %s (Since's own writes) and any table added later; a later release will refuse it. List the synced tables explicitly (`since setup` prints the statements); the replication slot is not affected", c.Publication, own),
+			Fix:     fix,
+		}}
+	}
+
+	rows, err := c.db.QueryContext(ctx, `SELECT schemaname, tablename FROM pg_publication_tables WHERE pubname = $1 ORDER BY schemaname, tablename`, c.Publication)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var extra []string
+	var hasOwn bool
+	for rows.Next() {
+		var schema, table string
+		if rows.Scan(&schema, &table) != nil {
+			return nil
+		}
+		switch {
+		case schema == changes.Schema && table == changes.Table:
+			hasOwn = true
+		case schema == c.schema && c.hasTable(table):
+		default:
+			extra = append(extra, pq.QuoteIdentifier(schema)+"."+pq.QuoteIdentifier(table))
+		}
+	}
+	var out []config.Warning
+	if hasOwn {
+		out = append(out, config.Warning{
+			Section: section,
+			Message: fmt.Sprintf("publication %s includes %s; the feed must never read Since's own writes", c.Publication, own),
+			Fix:     fmt.Sprintf("ALTER PUBLICATION %s DROP TABLE %s;", pub, own),
+		})
+	}
+	if len(extra) > 0 {
+		out = append(out, config.Warning{
+			Section: section,
+			Message: fmt.Sprintf("publication %s also publishes %s, which no configured table uses; their changes are sent to Since and dropped", c.Publication, strings.Join(extra, ", ")),
+			Fix:     fmt.Sprintf("ALTER PUBLICATION %s DROP TABLE %s;", pub, strings.Join(extra, ", ")),
+		})
+	}
+	return out
+}
+
+func (c *Catalog) hasTable(name string) bool {
+	_, ok := c.tables[name]
+	return ok
+}
+
+// scopeSource says where a table's scope values come from: its own columns,
+// or its parent's through the scopeFk column.
+type scopeSource struct {
+	// names are the scope names the table is scoped by.
+	names []string
+	// parent is the table holding the columns when the scope is reached
+	// through a foreign key; empty when the table holds them itself.
+	parent string
+	fkCol  string
+}
+
+// scopeSourceOf resolves a table's scope one hop. ok is false for a table
+// in no resolvable scope (scopes false, a missing parent, or a parent that
+// is itself scoped through a key).
+func (c *Catalog) scopeSourceOf(name string) (scopeSource, bool) {
+	t, ok := c.cfg.Tables[name]
+	if !ok || t.Unscoped {
+		return scopeSource{}, false
+	}
+	if col, target, isFk := t.Fk(); isFk {
+		pt, ok := c.cfg.Tables[target]
+		if !ok || pt.Unscoped || len(pt.ScopeColumns()) == 0 || !c.hasTable(target) || len(c.tables[target].PrimaryKey) != 1 {
+			return scopeSource{}, false
+		}
+		return scopeSource{names: pt.ScopeColumns(), parent: target, fkCol: col}, true
+	}
+	if len(t.ScopeColumns()) == 0 {
+		return scopeSource{}, false
+	}
+	return scopeSource{names: t.ScopeColumns()}, true
+}
+
+// crossScopeWarnings counts, for every declared foreign key between two
+// configured tables, the rows that point at a row in another scope. A
+// device sees only its own scope, so such a row arrives with a reference
+// to a row the device never receives.
+func (c *Catalog) crossScopeWarnings(ctx context.Context) []config.Warning {
+	if c.cfg == nil {
+		return nil
+	}
+	var out []config.Warning
+	for _, x := range c.configuredNames() {
+		xs, ok := c.scopeSourceOf(x)
+		if !ok {
+			continue
+		}
+		ownFk := xs.fkCol
+		if col, _, isFk := c.cfg.Tables[x].Fk(); isFk {
+			ownFk = col
+		}
+		for _, fk := range c.tables[x].ForeignKeys {
+			y := fk.TargetTable
+			// A scopeFk column is the table's scope, so it agrees by
+			// construction.
+			if len(fk.Columns) == 1 && fk.Columns[0] == ownFk && ownFk != "" {
+				continue
+			}
+			if !c.hasTable(y) || len(fk.Columns) != len(fk.TargetColumns) {
+				continue
+			}
+			ys, ok := c.scopeSourceOf(y)
+			if !ok {
+				continue
+			}
+			shared := sharedNames(xs.names, ys.names)
+			if len(shared) == 0 {
+				continue
+			}
+			n, err := c.countCrossScope(ctx, x, xs, y, ys, fk, shared)
+			label := strings.Join(fk.Columns, ", ")
+			switch {
+			case err != nil:
+				out = append(out, config.Warning{
+					Table:   x,
+					Message: fmt.Sprintf("could not count rows that reference %s rows in another scope through %s: %v", y, label, err),
+				})
+			case n > 0:
+				out = append(out, config.Warning{
+					Table:   x,
+					Message: fmt.Sprintf("%d row(s) reference %s rows in another scope through %s; devices in %s's scope will not receive them", n, y, label, x),
+				})
+			}
+		}
+	}
+	return out
+}
+
+func sharedNames(a, b []string) []string {
+	var out []string
+	for _, n := range a {
+		if slices.Contains(b, n) {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// countCrossScope counts the rows of x whose foreign key points at a y row
+// that differs from them in any scope name the two share. A row counts
+// once however many names differ. The statement runs under a timeout of its
+// own so a large table cannot hold check-config.
+func (c *Catalog) countCrossScope(ctx context.Context, x string, xs scopeSource, y string, ys scopeSource, fk config.ForeignKey, shared []string) (int64, error) {
+	from := c.qualified(x) + " x"
+	xq := "x."
+	if xs.parent != "" {
+		from += fmt.Sprintf(" LEFT JOIN %s xp ON xp.%s = x.%s", c.qualified(xs.parent), pq.QuoteIdentifier(c.tables[xs.parent].PrimaryKey[0]), pq.QuoteIdentifier(xs.fkCol))
+		xq = "xp."
+	}
+	on := make([]string, len(fk.Columns))
+	for i := range fk.Columns {
+		on[i] = fmt.Sprintf("y.%s = x.%s", pq.QuoteIdentifier(fk.TargetColumns[i]), pq.QuoteIdentifier(fk.Columns[i]))
+	}
+	from += fmt.Sprintf(" JOIN %s y ON %s", c.qualified(y), strings.Join(on, " AND "))
+	yq := "y."
+	if ys.parent != "" {
+		from += fmt.Sprintf(" LEFT JOIN %s yp ON yp.%s = y.%s", c.qualified(ys.parent), pq.QuoteIdentifier(c.tables[ys.parent].PrimaryKey[0]), pq.QuoteIdentifier(ys.fkCol))
+		yq = "yp."
+	}
+	diff := make([]string, len(shared))
+	for i, n := range shared {
+		diff[i] = scopeExpr(xq, n) + " IS DISTINCT FROM " + scopeExpr(yq, n)
+	}
+	query := "SELECT count(*) FROM " + from + " WHERE " + strings.Join(diff, " OR ")
+
+	tx, err := c.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return 0, redact(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf("SET LOCAL statement_timeout = %d", crossScopeTimeout.Milliseconds())); err != nil {
+		return 0, redact(err)
+	}
+	var n int64
+	if err := tx.QueryRowContext(ctx, query).Scan(&n); err != nil {
+		var pqe *pq.Error
+		if errors.As(err, &pqe) && pqe.Code == "57014" {
+			return 0, fmt.Errorf("the count did not finish within %d seconds", int(crossScopeTimeout.Seconds()))
+		}
+		return 0, redact(err)
+	}
+	return n, nil
 }

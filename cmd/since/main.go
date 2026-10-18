@@ -20,6 +20,7 @@ import (
 
 	"github.com/since-sync/since/internal/api"
 	"github.com/since-sync/since/internal/auth"
+	"github.com/since-sync/since/internal/changes"
 	"github.com/since-sync/since/internal/config"
 	"github.com/since-sync/since/internal/connector"
 	// Connectors register themselves for their database type.
@@ -44,6 +45,8 @@ func main() {
 		serve(os.Args[2:])
 	case "check-config":
 		checkConfig(os.Args[2:])
+	case "setup":
+		setup(os.Args[2:])
 	case "schema":
 		os.Stdout.Write(config.Schema())
 	case "alert-test":
@@ -65,6 +68,7 @@ func usage() {
 Commands:
   serve          Start the sync server
   check-config   Validate configuration and database setup, then exit
+  setup          Print the SQL that prepares the database (never connects)
   schema         Print the JSON Schema for the config file
   alert-test     Send one test email through alerts.email
   version        Print version
@@ -351,6 +355,7 @@ func checkConfig(args []string) {
 	fmt.Printf("  auth: issuer %s, scope claim %q, %s\n", cfg.Auth.Issuer, cfg.Auth.ScopeClaim, describeAudience(cfg.Auth.Audience))
 	fmt.Printf("  journal: retention %dh, deleted keys %dd\n", cfg.Journal.RetentionHours, cfg.Journal.DeletedKeyDays)
 	fmt.Printf("  feed: publication %s, slot %s\n", cfg.Feed.Publication, cfg.Feed.Slot)
+	fmt.Printf("  changes: %s\n", describeChanges(cfg.Changes))
 	if e := cfg.Alerts.Email; e != nil {
 		fmt.Printf("  alerts: email to %s, digest every %d minutes (send a test with since alert-test)\n", strings.Join(e.To, ", "), e.DigestMinutes)
 	}
@@ -447,6 +452,17 @@ func catalogCheckTables(cfg *config.Config, db *config.Database) ([]config.Warni
 	defer conn.Close()
 	w, err := cfg.ValidateCatalog(conn, conn.IndexStatement)
 	return w, conn.Tables(), err
+}
+
+// describeChanges renders the changes section on one line for check-config
+// output: where the table is and the values that tune it.
+func describeChanges(c config.Changes) string {
+	journal := "local journal off"
+	if c.LocalJournal.Enabled() {
+		journal = "local journal " + c.LocalJournal.Path
+	}
+	return fmt.Sprintf("table %s.%s, retention %dd, batches of %d rows, lease %ds renewed every %ds, %s",
+		changes.Schema, changes.Table, c.RetentionDays, c.BatchRows, c.LeaseSeconds, c.LeaseRenewSeconds, journal)
 }
 
 // describeResolution renders a strategy on one line for check-config

@@ -106,16 +106,37 @@ type GeneratedColumn interface {
 	IsGenerated(table, column string) bool
 }
 
+// ChangeStore is implemented by catalogs whose database holds Since's
+// change table (the since schema). SinceTable reports everything missing or
+// wrong with it as one error: the schema, the table, its columns and
+// primary key, its indexes, and the role's grants. Every problem it names
+// carries its fix, and a missing object names `since setup`. A catalog that
+// does not implement it (a database without a change table yet) is not
+// checked.
+type ChangeStore interface {
+	SinceTable() error
+}
+
 // Warning is a layer-2 finding that does not block startup.
 type Warning struct {
-	Table   string
+	// Table is the configured table the finding is about. Empty when the
+	// finding is about something else, named by Section.
+	Table string
+	// Section names the part of the configuration or database a finding is
+	// about when it is not one table, such as "feed.publication" or
+	// "changes". Ignored when Table is set.
+	Section string
 	Message string
 	// Fix is a statement the operator can run as-is, when there is one.
 	Fix string
 }
 
 func (w Warning) String() string {
-	s := "tables." + w.Table + ": " + w.Message
+	prefix := "tables." + w.Table
+	if w.Table == "" && w.Section != "" {
+		prefix = w.Section
+	}
+	s := prefix + ": " + w.Message
 	if w.Fix != "" {
 		s += "\n      " + w.Fix
 	}
@@ -140,6 +161,11 @@ func (c *Config) ValidateCatalog(cat Catalog, dialect IndexDialect) ([]Warning, 
 
 	if err := cat.ChangeFeed(); err != nil {
 		v.addf("change feed: %v", err)
+	}
+	if cs, ok := cat.(ChangeStore); ok {
+		if err := cs.SinceTable(); err != nil {
+			v.addf("changes: %v", err)
+		}
 	}
 	if w, ok := cat.(Warner); ok {
 		warnings = append(warnings, w.Warnings()...)

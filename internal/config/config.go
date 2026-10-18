@@ -4,6 +4,7 @@ import (
 	"bytes"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"sort"
 	"strings"
 	"time"
@@ -77,7 +78,109 @@ type Config struct {
 	Connections Connections `json:"connections"`
 	// Pull bounds pull's pages.
 	Pull Pull `json:"pull"`
+	// Changes tunes the since_changes table: retention, batching, the
+	// writer lease and the local journal.
+	Changes Changes `json:"changes"`
 }
+
+// Changes tunes the since_changes table. Every field is optional and
+// takes its default when omitted. Only the lease values are used from
+// step 1 of the plan; the rest are parsed and validated now so later
+// steps do not change the shape of the file.
+type Changes struct {
+	// RetentionDays is how long deleted entries are kept before they are
+	// purged. Default 90.
+	RetentionDays int `json:"retentionDays,omitempty"`
+	// BatchRows is the most rows one feed write transaction carries.
+	// Default 5000.
+	BatchRows int `json:"batchRows,omitempty"`
+	// TransactionSeconds is the longest any Since transaction on
+	// since_changes may stay open. Default 30.
+	TransactionSeconds int `json:"transactionSeconds,omitempty"`
+	// LeaseSeconds is how long the writer lease lasts without a renewal.
+	// Default 15.
+	LeaseSeconds int `json:"leaseSeconds,omitempty"`
+	// LeaseRenewSeconds is how often the holder renews the lease. At most
+	// half of LeaseSeconds, so one missed renewal does not lose it.
+	// Default 5.
+	LeaseRenewSeconds int `json:"leaseRenewSeconds,omitempty"`
+	// RetryAfterSeconds is the Retry-After a pull sends with an empty
+	// page. Default 2.
+	RetryAfterSeconds int `json:"retryAfterSeconds,omitempty"`
+	// LocalJournal is the path of the local copy of since_changes, or
+	// false to turn it off. Default "since.db".
+	LocalJournal LocalJournal `json:"localJournal"`
+}
+
+// Defaults and bounds for the changes section.
+const (
+	DefaultRetentionDays      = 90
+	DefaultBatchRows          = 5000
+	DefaultTransactionSeconds = 30
+	DefaultLeaseSeconds       = 15
+	DefaultLeaseRenewSeconds  = 5
+	DefaultRetryAfterSeconds  = 2
+
+	MaxBatchRows          = 1000000
+	MaxTransactionSeconds = 3600
+	MinLeaseSeconds       = 2
+	MaxLeaseSeconds       = 300
+	MaxRetryAfterSeconds  = 60
+)
+
+// LocalJournal is the "localJournal" setting: a file path, or false for
+// no local journal. The zero value means the default path.
+type LocalJournal struct {
+	// Off is true when the file said false.
+	Off bool
+	// Path is the SQLite file; empty means DefaultJournalPath.
+	Path string
+}
+
+// UnmarshalJSON reads a path string or false.
+func (l *LocalJournal) UnmarshalJSON(b []byte) error {
+	var path string
+	if err := json.Unmarshal(b, &path); err == nil {
+		*l = LocalJournal{Path: path}
+		return nil
+	}
+	var on bool
+	if err := json.Unmarshal(b, &on); err != nil || on {
+		return errors.New("changes.localJournal: must be a file path, or false to turn the local journal off")
+	}
+	*l = LocalJournal{Off: true}
+	return nil
+}
+
+// MarshalJSON writes the path, or false.
+func (l LocalJournal) MarshalJSON() ([]byte, error) {
+	if l.Off {
+		return []byte("false"), nil
+	}
+	return json.Marshal(l.Path)
+}
+
+// Enabled reports whether a local journal is kept.
+func (l LocalJournal) Enabled() bool { return !l.Off }
+
+// Lease returns how long the writer lease lasts without a renewal.
+func (c Changes) Lease() time.Duration { return time.Duration(c.LeaseSeconds) * time.Second }
+
+// LeaseRenew returns how often the lease holder renews.
+func (c Changes) LeaseRenew() time.Duration { return time.Duration(c.LeaseRenewSeconds) * time.Second }
+
+// Transaction returns the longest a Since transaction may stay open.
+func (c Changes) Transaction() time.Duration {
+	return time.Duration(c.TransactionSeconds) * time.Second
+}
+
+// Retention returns how long deleted entries are kept.
+func (c Changes) Retention() time.Duration {
+	return time.Duration(c.RetentionDays) * 24 * time.Hour
+}
+
+// RetryAfter returns the Retry-After for an empty pull page.
+func (c Changes) RetryAfter() time.Duration { return time.Duration(c.RetryAfterSeconds) * time.Second }
 
 // Pull bounds pull's pages.
 type Pull struct {
@@ -438,6 +541,7 @@ func (c *Config) applyDefaults() {
 	if c.Feed.Slot == "" {
 		c.Feed.Slot = DefaultSlot
 	}
+	c.Changes.applyDefaults()
 	if e := c.Alerts.Email; e != nil && e.DigestMinutes == 0 {
 		e.DigestMinutes = DefaultDigestMinutes
 	}
@@ -494,5 +598,23 @@ func (c *Config) ResolveInherited(cat Catalog) {
 		}
 		t.inheritedExclude = kept
 		c.Tables[name] = t
+	}
+}
+
+func (c *Changes) applyDefaults() {
+	for _, f := range []struct {
+		n   *int
+		def int
+	}{
+		{&c.RetentionDays, DefaultRetentionDays}, {&c.BatchRows, DefaultBatchRows},
+		{&c.TransactionSeconds, DefaultTransactionSeconds}, {&c.LeaseSeconds, DefaultLeaseSeconds},
+		{&c.LeaseRenewSeconds, DefaultLeaseRenewSeconds}, {&c.RetryAfterSeconds, DefaultRetryAfterSeconds},
+	} {
+		if *f.n == 0 {
+			*f.n = f.def
+		}
+	}
+	if !c.LocalJournal.Off && c.LocalJournal.Path == "" {
+		c.LocalJournal.Path = DefaultJournalPath
 	}
 }

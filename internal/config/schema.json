@@ -203,6 +203,61 @@
         }
       }
     },
+    "changes": {
+      "description": "Tuning for the since_changes table that holds every change. Every field is optional.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "retentionDays": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 90,
+          "description": "How long deleted entries are kept before they are purged. A device offline longer than this must download again."
+        },
+        "batchRows": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000,
+          "default": 5000,
+          "description": "The most rows one feed write transaction carries. A larger source transaction is applied in several batches."
+        },
+        "transactionSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600,
+          "default": 30,
+          "description": "The longest any Since transaction on since_changes may stay open."
+        },
+        "leaseSeconds": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 300,
+          "default": 15,
+          "description": "How long the writer lease lasts without a renewal. Another instance takes over once it has expired."
+        },
+        "leaseRenewSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 5,
+          "description": "How often the instance holding the lease renews it. At most half of leaseSeconds."
+        },
+        "retryAfterSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60,
+          "default": 2,
+          "description": "The Retry-After a pull sends with an empty page, so devices wait before asking again."
+        },
+        "localJournal": {
+          "description": "This instance's local copy of since_changes, for checks and page selection. A file path, or false to turn it off. It is derived data and never the source of truth.",
+          "oneOf": [
+            { "type": "string", "minLength": 1 },
+            { "const": false }
+          ],
+          "default": "since.db"
+        }
+      }
+    },
     "alerts": {
       "description": "Operator notifications for what devices cannot see: push rejections, conflicts, overridden values, and events that affect every device.",
       "type": "object",

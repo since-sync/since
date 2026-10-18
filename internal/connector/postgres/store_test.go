@@ -1,0 +1,606 @@
+package postgres
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/rand"
+	"testing"
+	"time"
+
+	"github.com/lib/pq"
+
+	"github.com/since-sync/since/internal/changes"
+	"github.com/since-sync/since/internal/config"
+)
+
+// storeDatabase creates a database of its own for one test, dropped on
+// cleanup, and returns how the test role reaches it and a superuser
+// connection to it. With setup, the since schema is applied as `since
+// setup` prints it, with grants for since_rw and no publication.
+func storeDatabase(t *testing.T, setup bool) (*config.Database, *sql.DB) {
+	t.Helper()
+	base := testDB(t)
+	maint := *base
+	maint.Name = "postgres"
+	admin := superDB(t, &maint)
+	name := fmt.Sprintf("since_store_%d", rand.Int63())
+	if _, err := admin.Exec("CREATE DATABASE " + pq.QuoteIdentifier(name)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := admin.Exec("DROP DATABASE IF EXISTS " + pq.QuoteIdentifier(name) + " WITH (FORCE)"); err != nil {
+			t.Errorf("drop %s: %v", name, err)
+		}
+	})
+	d := *base
+	d.Name = name
+	su := superDB(t, &d)
+	if setup {
+		if _, err := su.Exec(changes.SetupSQL("public", d.User, nil, "since_pub")); err != nil {
+			t.Fatalf("setup: %v", err)
+		}
+	}
+	return &d, su
+}
+
+// openChangeStore opens a store as since_rw on its own pool, as a separate
+// instance of Since would.
+func openChangeStore(t *testing.T, d *config.Database, ttl time.Duration) *Store {
+	t.Helper()
+	db, err := sql.Open("postgres", DSN(d))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return NewStore(db, ttl)
+}
+
+func mustAcquire(t *testing.T, s *Store, owner string, ttl time.Duration) changes.Lease {
+	t.Helper()
+	lease, ok, err := s.Acquire(context.Background(), owner, ttl)
+	if err != nil || !ok {
+		t.Fatalf("%s: acquire = %v %v", owner, ok, err)
+	}
+	return lease
+}
+
+// writePositions reserves n positions for owner in one committed transaction.
+func writePositions(t *testing.T, s *Store, owner string, n int) (first, last int64) {
+	t.Helper()
+	ctx := context.Background()
+	tx, err := s.Begin(ctx, owner)
+	if err != nil {
+		t.Fatalf("%s: begin: %v", owner, err)
+	}
+	defer tx.Rollback(ctx)
+	first, last, err = tx.NextPositions(ctx, n)
+	if err != nil {
+		t.Fatalf("%s: next positions: %v", owner, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("%s: commit: %v", owner, err)
+	}
+	return first, last
+}
+
+func generations(t *testing.T, s *Store) []changes.Generation {
+	t.Helper()
+	gens, err := s.Generations(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return gens
+}
+
+// The leader is cut off mid-write: its connection dies with a write
+// transaction open and its lease runs out. The standby takes over and
+// continues the positions exactly where the last commit left them, and
+// the old leader's late commit is refused as fenced.
+func TestStoreHandoverAfterLeaderCutOff(t *testing.T) {
+	d, su := storeDatabase(t, true)
+	ctx := context.Background()
+	const ttl = time.Second
+	a, b := openChangeStore(t, d, ttl), openChangeStore(t, d, ttl)
+
+	if l := mustAcquire(t, a, "a", ttl); l.Generation != 1 || l.Owner != "a" {
+		t.Fatalf("a's lease = %+v", l)
+	}
+	if first, last := writePositions(t, a, "a", 3); first != 1 || last != 3 {
+		t.Fatalf("a's first write = %d..%d", first, last)
+	}
+
+	tx, err := a.Begin(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first, last, err := tx.NextPositions(ctx, 5); err != nil || first != 4 || last != 8 {
+		t.Fatalf("a's open write = %d..%d %v", first, last, err)
+	}
+	var pid int
+	if err := tx.(*writeTx).tx.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := su.Exec(`SELECT pg_terminate_backend($1)`, pid); err != nil {
+		t.Fatal(err)
+	}
+
+	// b may take over only once a's lease has run out.
+	deadline := time.Now().Add(10 * time.Second)
+	var lease changes.Lease
+	for {
+		l, ok, err := b.Acquire(ctx, "b", ttl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok {
+			lease = l
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("b never acquired the lease")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if lease.Generation != 2 {
+		t.Errorf("b's generation = %d, want 2", lease.Generation)
+	}
+	if first, last := writePositions(t, b, "b", 4); first != 4 || last != 7 {
+		t.Errorf("b's write = %d..%d, want 4..7 (right after a's last commit)", first, last)
+	}
+
+	if err := tx.Commit(ctx); !errors.Is(err, changes.ErrLeaseLost) {
+		t.Errorf("a's late commit = %v, want ErrLeaseLost", err)
+	}
+	if pos, err := a.Position(ctx); err != nil || pos != 7 {
+		t.Errorf("position = %d %v, want 7", pos, err)
+	}
+	gens := generations(t, a)
+	if len(gens) != 2 || gens[0].Start != 1 || gens[0].Owner != "a" || gens[1].Start != 4 || gens[1].Owner != "b" {
+		t.Errorf("generations = %+v", gens)
+	}
+	if _, err := a.Begin(ctx, "a"); !errors.Is(err, changes.ErrLeaseLost) {
+		t.Errorf("a's begin after handover = %v, want ErrLeaseLost", err)
+	}
+}
+
+// A leader that stalls inside a write transaction past its lease keeps
+// the standby out while the transaction runs (it holds the lease row),
+// and cannot commit once it resumes: the commit-time check reads the
+// database clock, not the transaction's start time.
+func TestStoreStalledWriterCannotCommit(t *testing.T) {
+	d, _ := storeDatabase(t, true)
+	ctx := context.Background()
+	const ttl = time.Second
+	a, b := openChangeStore(t, d, ttl), openChangeStore(t, d, ttl)
+	mustAcquire(t, a, "a", ttl)
+
+	tx, err := a.Begin(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first, last, err := tx.NextPositions(ctx, 2); err != nil || first != 1 || last != 2 {
+		t.Fatalf("a's write = %d..%d %v", first, last, err)
+	}
+
+	standby := make(chan error, 1)
+	go func() {
+		time.Sleep(1200 * time.Millisecond) // past a's lease
+		_, ok, err := b.Acquire(ctx, "b", ttl)
+		if err == nil && ok {
+			err = errors.New("b acquired the lease while a's write transaction was open")
+		}
+		standby <- err
+	}()
+	// Busy, not idle, so the server does not end the session.
+	if _, err := tx.(*writeTx).tx.ExecContext(ctx, `SELECT pg_sleep(3)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-standby; err != nil {
+		t.Error(err)
+	}
+	if err := tx.Commit(ctx); err != changes.ErrLeaseLost {
+		t.Errorf("a's late commit = %v, want ErrLeaseLost from the lease check itself", err)
+	}
+
+	if l := mustAcquire(t, b, "b", ttl); l.Generation != 2 {
+		t.Errorf("b's generation = %d", l.Generation)
+	}
+	if first, last := writePositions(t, b, "b", 1); first != 1 || last != 1 {
+		t.Errorf("b's write = %d..%d, want 1..1 (a's positions never committed)", first, last)
+	}
+	if gens := generations(t, b); len(gens) != 2 || gens[1].Start != 1 {
+		t.Errorf("generations = %+v", gens)
+	}
+}
+
+// A leader that goes quiet inside a write transaction (a hung process
+// whose connection stays up) does not lock the standby out for good: the
+// server ends the idle session once the lease would have lapsed.
+func TestStoreIdleWriterFreesTheLease(t *testing.T) {
+	d, _ := storeDatabase(t, true)
+	ctx := context.Background()
+	const ttl = time.Second
+	a, b := openChangeStore(t, d, ttl), openChangeStore(t, d, ttl)
+	mustAcquire(t, a, "a", ttl)
+	tx, err := a.Begin(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := tx.NextPositions(ctx, 4); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(1500 * time.Millisecond)
+	if l, ok, err := b.Acquire(ctx, "b", ttl); err != nil || !ok || l.Generation != 2 {
+		t.Fatalf("b's acquire = %+v %v %v", l, ok, err)
+	}
+	if first, _ := writePositions(t, b, "b", 1); first != 1 {
+		t.Errorf("b's first position = %d, want 1", first)
+	}
+	if err := tx.Commit(ctx); !errors.Is(err, changes.ErrLeaseLost) {
+		t.Errorf("a's late commit = %v, want ErrLeaseLost", err)
+	}
+}
+
+// Every acquisition records one generation starting right after the last
+// position handed out, including a holder reacquiring its own lease.
+func TestStoreGenerationPerAcquisition(t *testing.T) {
+	d, su := storeDatabase(t, true)
+	ctx := context.Background()
+	const ttl = 5 * time.Second
+	a, b := openChangeStore(t, d, ttl), openChangeStore(t, d, ttl)
+
+	before := time.Now().Add(-time.Minute)
+	if l := mustAcquire(t, a, "a", ttl); l.Generation != 1 || time.Until(l.Expires) <= 0 || time.Until(l.Expires) > ttl+time.Minute {
+		t.Errorf("first lease = %+v", l)
+	}
+	writePositions(t, a, "a", 3)
+	if l := mustAcquire(t, a, "a", ttl); l.Generation != 2 {
+		t.Errorf("reacquired generation = %d, want 2", l.Generation)
+	}
+	if ok, err := a.Renew(ctx, "a", ttl); err != nil || !ok {
+		t.Fatalf("renew = %v %v", ok, err)
+	}
+	if err := a.Release(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	if l := mustAcquire(t, b, "b", ttl); l.Generation != 3 {
+		t.Errorf("b's generation = %d, want 3", l.Generation)
+	}
+	writePositions(t, b, "b", 2)
+
+	gens := generations(t, b)
+	want := []changes.Generation{{Number: 1, Start: 1, Owner: "a"}, {Number: 2, Start: 4, Owner: "a"}, {Number: 3, Start: 4, Owner: "b"}}
+	if len(gens) != len(want) {
+		t.Fatalf("generations = %+v", gens)
+	}
+	for i, g := range gens {
+		if g.Number != want[i].Number || g.Start != want[i].Start || g.Owner != want[i].Owner || g.At.Before(before) {
+			t.Errorf("generation %d = %+v, want %+v", i, g, want[i])
+		}
+	}
+
+	// The documented JSON shapes.
+	var lease, gen string
+	su.QueryRow(`SELECT data::text FROM since.since_changes WHERE source_table = '~since' AND doc_id = 'lease'`).Scan(&lease)
+	su.QueryRow(`SELECT data::text FROM since.since_changes WHERE source_table = '~since' AND doc_id = $1`, changes.GenerationDoc(3)).Scan(&gen)
+	var l struct {
+		Owner      string    `json:"owner"`
+		Expires    time.Time `json:"expires"`
+		Generation int64     `json:"generation"`
+	}
+	var g struct {
+		Start int64     `json:"start"`
+		Owner string    `json:"owner"`
+		At    time.Time `json:"at"`
+	}
+	if err := json.Unmarshal([]byte(lease), &l); err != nil || l.Owner != "b" || l.Generation != 3 || l.Expires.IsZero() {
+		t.Errorf("lease row = %s %v", lease, err)
+	}
+	if err := json.Unmarshal([]byte(gen), &g); err != nil || g.Start != 4 || g.Owner != "b" || g.At.IsZero() {
+		t.Errorf("generation row = %s %v", gen, err)
+	}
+
+	// A lease row reset by hand never makes a generation number repeat.
+	if _, err := su.Exec(`UPDATE since.since_changes SET data = '{}' WHERE source_table = '~since' AND doc_id = 'lease'`); err != nil {
+		t.Fatal(err)
+	}
+	if l := mustAcquire(t, a, "a", ttl); l.Generation != 4 {
+		t.Errorf("generation after a reset lease row = %d, want 4", l.Generation)
+	}
+}
+
+func TestStoreVouch(t *testing.T) {
+	d, su := storeDatabase(t, true)
+	ctx := context.Background()
+	const ttl = 5 * time.Second
+	a, b := openChangeStore(t, d, ttl), openChangeStore(t, d, ttl)
+
+	mustAcquire(t, a, "a", ttl) // generation 1: 1..10
+	writePositions(t, a, "a", 10)
+	if err := a.Release(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	mustAcquire(t, b, "b", ttl) // generation 2: 11..15
+	writePositions(t, b, "b", 5)
+
+	tx, err := b.Begin(ctx, "b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Set(ctx, changes.DocPurgeHorizon, json.RawMessage(`{"n": 5}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if h, err := b.PurgeHorizon(ctx); err != nil || h != 5 {
+		t.Fatalf("purge horizon = %d %v", h, err)
+	}
+
+	check := func(gen, pos int64, want string) {
+		t.Helper()
+		got, err := a.Vouch(ctx, gen, pos)
+		if err != nil || got != want {
+			t.Errorf("Vouch(%d, %d) = %q %v, want %q", gen, pos, got, err, want)
+		}
+	}
+	check(1, 4, changes.ReasonPurged)    // below the horizon
+	check(2, 4, changes.ReasonPurged)    // below the horizon, whatever the generation
+	check(1, 5, "")                      // at the horizon
+	check(1, 10, "")                     // the end of generation 1
+	check(1, 11, changes.ReasonRestored) // beyond generation 1
+	check(2, 11, "")                     // inside generation 2
+	check(2, 15, "")                     // the counter
+	check(2, 16, changes.ReasonRestored) // beyond the counter
+	check(3, 12, changes.ReasonRestored) // unknown generation
+	check(0, 12, changes.ReasonRestored)
+	check(-1, 12, changes.ReasonRestored)
+
+	// A restore to an earlier point brings the counter back: cursors from
+	// the lost stretch now lie beyond their generation's range.
+	if _, err := su.Exec(`UPDATE since.since_changes SET data = '{"n": 12}' WHERE source_table = '~since' AND doc_id = 'position'`); err != nil {
+		t.Fatal(err)
+	}
+	check(2, 12, "")
+	check(2, 13, changes.ReasonRestored)
+	check(2, 15, changes.ReasonRestored)
+	check(1, 10, "")
+}
+
+func TestStoreRenewByNonOwnerFails(t *testing.T) {
+	d, _ := storeDatabase(t, true)
+	ctx := context.Background()
+	const ttl = 5 * time.Second
+	a, b := openChangeStore(t, d, ttl), openChangeStore(t, d, ttl)
+	mustAcquire(t, a, "a", ttl)
+
+	if ok, err := b.Renew(ctx, "b", ttl); err != nil || ok {
+		t.Errorf("renew by b = %v %v, want false", ok, err)
+	}
+	if _, ok, err := b.Acquire(ctx, "b", ttl); err != nil || ok {
+		t.Errorf("acquire by b = %v %v, want false", ok, err)
+	}
+	if err := b.Release(ctx, "b"); err != nil {
+		t.Errorf("release by b: %v", err)
+	}
+	if _, err := b.Begin(ctx, "b"); err != changes.ErrLeaseLost {
+		t.Errorf("begin by b = %v, want ErrLeaseLost", err)
+	}
+	if ok, err := a.Renew(ctx, "a", ttl); err != nil || !ok {
+		t.Errorf("renew by a = %v %v, want true (b's release must not free a's lease)", ok, err)
+	}
+	if err := a.Release(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := a.Renew(ctx, "a", ttl); err != nil || ok {
+		t.Errorf("renew after release = %v %v, want false", ok, err)
+	}
+	if gens := generations(t, a); len(gens) != 1 {
+		t.Errorf("renew and release recorded generations: %+v", gens)
+	}
+}
+
+func TestStoreAppliedThroughNeverMovesBack(t *testing.T) {
+	d, _ := storeDatabase(t, true)
+	ctx := context.Background()
+	const ttl = 5 * time.Second
+	s := openChangeStore(t, d, ttl)
+	mustAcquire(t, s, "a", ttl)
+
+	tx, err := s.Begin(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pos := range []int64{10, 10} {
+		if err := tx.SetAppliedThrough(ctx, pos); err != nil {
+			t.Fatalf("set %d: %v", pos, err)
+		}
+	}
+	if err := tx.SetAppliedThrough(ctx, 9); err == nil {
+		t.Error("moving back inside a transaction was allowed")
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	tx, err = s.Begin(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.SetAppliedThrough(ctx, 3); err == nil {
+		t.Error("moving back in a later transaction was allowed")
+	}
+	tx.Rollback(ctx)
+	if n, err := s.AppliedThrough(ctx); err != nil || n != 10 {
+		t.Errorf("applied through = %d %v, want 10", n, err)
+	}
+}
+
+func TestStoreRollbackLeavesNoGap(t *testing.T) {
+	d, _ := storeDatabase(t, true)
+	ctx := context.Background()
+	const ttl = 5 * time.Second
+	s := openChangeStore(t, d, ttl)
+	mustAcquire(t, s, "a", ttl)
+
+	tx, err := s.Begin(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first, last, err := tx.NextPositions(ctx, 5); err != nil || first != 1 || last != 5 {
+		t.Fatalf("reserved %d..%d %v", first, last, err)
+	}
+	if first, last, err := tx.NextPositions(ctx, 2); err != nil || first != 6 || last != 7 {
+		t.Fatalf("second reservation %d..%d %v", first, last, err)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Errorf("second rollback: %v", err)
+	}
+	if first, last := writePositions(t, s, "a", 3); first != 1 || last != 3 {
+		t.Errorf("after a rollback: %d..%d, want 1..3", first, last)
+	}
+	if pos, err := s.Position(ctx); err != nil || pos != 3 {
+		t.Errorf("position = %d %v", pos, err)
+	}
+}
+
+func TestStoreBookkeepingRows(t *testing.T) {
+	d, _ := storeDatabase(t, true)
+	ctx := context.Background()
+	const ttl = 5 * time.Second
+	s := openChangeStore(t, d, ttl)
+	mustAcquire(t, s, "a", ttl)
+
+	tx, err := s.Begin(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, ok, err := tx.Get(ctx, changes.DocFeedPosition); err != nil || ok {
+		t.Errorf("feed position before any write: %v %v", ok, err)
+	}
+	if err := tx.SetFeedPosition(ctx, "0/16B3748"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Set(ctx, changes.DocConfigHash, json.RawMessage(`{"hash": "abc"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Set(ctx, changes.DocConfigHash, json.RawMessage(`{"hash": "def"}`)); err != nil {
+		t.Fatal(err)
+	}
+	for _, doc := range []string{changes.DocLease, changes.DocPosition, changes.DocAppliedThrough, changes.GenerationDoc(9), "generation:9"} {
+		if err := tx.Set(ctx, doc, json.RawMessage(`{"n": 1}`)); err == nil {
+			t.Errorf("Set(%s) was allowed", doc)
+		}
+	}
+	for _, bad := range []string{`[1]`, `null`, `"x"`, `{`} {
+		if err := tx.Set(ctx, changes.DocSetupEnd, json.RawMessage(bad)); err == nil {
+			t.Errorf("Set(%s) was allowed", bad)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err == nil {
+		t.Error("a second commit succeeded")
+	}
+
+	tx, err = s.Begin(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	for doc, want := range map[string]string{changes.DocFeedPosition: "0/16B3748", changes.DocConfigHash: "def"} {
+		data, ok, err := tx.Get(ctx, doc)
+		var v map[string]string
+		if err == nil && ok {
+			err = json.Unmarshal(data, &v)
+		}
+		if err != nil || !ok || (v["lsn"] != want && v["hash"] != want) {
+			t.Errorf("Get(%s) = %s %v %v", doc, data, ok, err)
+		}
+	}
+}
+
+// Every method says ErrNotSetUp, rather than a raw database error, when
+// setup was never applied or its rows are gone.
+func TestStoreNotSetUp(t *testing.T) {
+	ctx := context.Background()
+	const ttl = 5 * time.Second
+	all := func(t *testing.T, s *Store) {
+		t.Helper()
+		if _, _, err := s.Acquire(ctx, "a", ttl); !errors.Is(err, changes.ErrNotSetUp) {
+			t.Errorf("Acquire: %v", err)
+		}
+		if _, err := s.Renew(ctx, "a", ttl); !errors.Is(err, changes.ErrNotSetUp) {
+			t.Errorf("Renew: %v", err)
+		}
+		if err := s.Release(ctx, "a"); !errors.Is(err, changes.ErrNotSetUp) {
+			t.Errorf("Release: %v", err)
+		}
+		if _, err := s.Begin(ctx, "a"); !errors.Is(err, changes.ErrNotSetUp) {
+			t.Errorf("Begin: %v", err)
+		}
+		if _, err := s.AppliedThrough(ctx); !errors.Is(err, changes.ErrNotSetUp) {
+			t.Errorf("AppliedThrough: %v", err)
+		}
+		if _, err := s.Position(ctx); !errors.Is(err, changes.ErrNotSetUp) {
+			t.Errorf("Position: %v", err)
+		}
+		if _, err := s.PurgeHorizon(ctx); !errors.Is(err, changes.ErrNotSetUp) {
+			t.Errorf("PurgeHorizon: %v", err)
+		}
+		if _, err := s.Generations(ctx); !errors.Is(err, changes.ErrNotSetUp) {
+			t.Errorf("Generations: %v", err)
+		}
+		if _, err := s.Vouch(ctx, 1, 1); !errors.Is(err, changes.ErrNotSetUp) {
+			t.Errorf("Vouch: %v", err)
+		}
+	}
+
+	t.Run("no schema", func(t *testing.T) {
+		d, _ := storeDatabase(t, false)
+		all(t, openChangeStore(t, d, ttl))
+	})
+	t.Run("no table", func(t *testing.T) {
+		d, su := storeDatabase(t, false)
+		if _, err := su.Exec(`CREATE SCHEMA since; GRANT USAGE ON SCHEMA since TO since_rw`); err != nil {
+			t.Fatal(err)
+		}
+		all(t, openChangeStore(t, d, ttl))
+	})
+	t.Run("no rows", func(t *testing.T) {
+		d, su := storeDatabase(t, true)
+		s := openChangeStore(t, d, ttl)
+		mustAcquire(t, s, "a", ttl)
+		// With the lease row left, a write transaction opens; the
+		// counters it needs are gone.
+		if _, err := su.Exec(`DELETE FROM since.since_changes WHERE doc_id IN ('position', 'applied_through')`); err != nil {
+			t.Fatal(err)
+		}
+		tx, err := s.Begin(ctx, "a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := tx.NextPositions(ctx, 1); !errors.Is(err, changes.ErrNotSetUp) {
+			t.Errorf("NextPositions: %v", err)
+		}
+		tx, err = s.Begin(ctx, "a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.SetAppliedThrough(ctx, 1); !errors.Is(err, changes.ErrNotSetUp) {
+			t.Errorf("SetAppliedThrough: %v", err)
+		}
+		if _, err := su.Exec(`DELETE FROM since.since_changes WHERE source_table = '~since'`); err != nil {
+			t.Fatal(err)
+		}
+		all(t, s)
+	})
+}

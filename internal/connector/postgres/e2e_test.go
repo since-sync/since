@@ -56,7 +56,17 @@ func newE2EWith(t *testing.T, src string) *e2e {
 	t.Helper()
 	dbc := testDB(t)
 	slot := fmt.Sprintf("since_e2e_%d", mathrand.Int63())
-	cfg := testConfig(t, strings.Replace(src, `"mode": "pull-push",`, fmt.Sprintf(`"mode": "pull-push", "feed": { "slot": %q },`, slot), 1))
+	// Each run gets its own slot. A config that already has a feed object
+	// (another publication) gets the slot inside it: a second "feed" key
+	// would win over the first and leave the run on the default slot name,
+	// which may exist on a shared server at an old position.
+	var withSlot string
+	if strings.Contains(src, `"feed": {`) {
+		withSlot = strings.Replace(src, `"feed": {`, fmt.Sprintf(`"feed": { "slot": %q,`, slot), 1)
+	} else {
+		withSlot = strings.Replace(src, `"mode": "pull-push",`, fmt.Sprintf(`"mode": "pull-push", "feed": { "slot": %q },`, slot), 1)
+	}
+	cfg := testConfig(t, withSlot)
 	cat, err := Open(context.Background(), dbc, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -475,6 +485,7 @@ func TestE2EPushEchoAndMissed(t *testing.T) {
 const hrCfg = `{
   "mode": "pull-push",
   "schema": "hr",
+  "feed": { "publication": "since_hr_pub" },
   "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
   "defaults": { "conflictResolution": "client", "scopes": { "tenant_id": true, "site_id": true } },
   "tables": { "badges": {} }
@@ -828,6 +839,7 @@ func TestE2EPullAppliesUnderForeignKeys(t *testing.T) {
 		`ALTER TABLE public.zz_orders REPLICA IDENTITY FULL`,
 		`ALTER TABLE public.aa_lines REPLICA IDENTITY FULL`,
 		`GRANT SELECT, INSERT, UPDATE ON public.zz_orders, public.aa_lines TO since_rw`,
+		inPublication("public.zz_orders", "public.aa_lines"),
 		`INSERT INTO public.zz_orders VALUES (u(400), 42, 7)`,
 		`INSERT INTO public.aa_lines VALUES (u(401), u(400), 'x'), (u(402), u(400), 'y')`,
 	} {
@@ -909,6 +921,7 @@ func TestE2EPushActorReachesTriggers(t *testing.T) {
 		`DROP TRIGGER IF EXISTS aud_stamp ON public.aud_items`,
 		`CREATE TRIGGER aud_stamp BEFORE INSERT OR UPDATE ON public.aud_items FOR EACH ROW EXECUTE FUNCTION public.aud_stamp()`,
 		`GRANT SELECT, INSERT, UPDATE ON public.aud_items TO since_rw`,
+		inPublication("public.aud_items"),
 	} {
 		if _, err := su.Exec(q); err != nil {
 			t.Fatal(err)
@@ -983,6 +996,7 @@ func TestE2EColumnGrantsProtectColumns(t *testing.T) {
 		`GRANT SELECT ON public.prot_items TO since_rw`,
 		`GRANT INSERT (id, tenant_id, site_id, note) ON public.prot_items TO since_rw`,
 		`GRANT UPDATE (note) ON public.prot_items TO since_rw`,
+		inPublication("public.prot_items"),
 		`INSERT INTO public.prot_items VALUES (u(420), 42, 7, 'a', now()), (u(421), 42, 7, 'b', NULL)`,
 	} {
 		if _, err := su.Exec(q); err != nil {
@@ -1186,6 +1200,7 @@ func TestE2ETriggerRefusalsAreRejectedPerChange(t *testing.T) {
 		   title text, state trig_state)`,
 		`ALTER TABLE public.trig_items REPLICA IDENTITY FULL`,
 		`GRANT SELECT, INSERT, UPDATE, DELETE ON public.trig_items TO since_rw`,
+		inPublication("public.trig_items"),
 		`CREATE OR REPLACE FUNCTION trig_items_rule() RETURNS trigger LANGUAGE plpgsql AS $$
 		 BEGIN
 		   IF NEW.title LIKE 'refuse%' THEN RAISE EXCEPTION 'cannot close without a meter reading (title=%)', NEW.title; END IF;
@@ -1308,6 +1323,7 @@ func TestE2EReadOnlyTableWithIntegerKey(t *testing.T) {
 		`CREATE TABLE IF NOT EXISTS public.int_lookup (id bigserial PRIMARY KEY, tenant_id int NOT NULL, name text)`,
 		`ALTER TABLE public.int_lookup REPLICA IDENTITY FULL`,
 		`GRANT SELECT ON public.int_lookup TO since_rw`,
+		inPublication("public.int_lookup"),
 		`INSERT INTO public.int_lookup (id, tenant_id, name) VALUES (1, 42, 'a'), (2, 42, 'b'), (10, 42, 'c'), (3, 43, 'other')`,
 	} {
 		if _, err := su.Exec(q); err != nil {
