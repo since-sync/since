@@ -2,7 +2,7 @@
 
 Builds design draft 4. MongoDB and SQL Server follow as their own plans once Postgres passes every gate below. Each step ends with its tests green and a commit; nothing moves on with a red test.
 
-**Beta gate after every step.** When a step's own tests are green and committed, the beta testers (the startup developer, the DBA and the chaos tester) test that step's build against their own databases. Their confirmed findings are fixed and retested before the next step starts. Each step's beta findings and fixes are recorded in [the log](since-changes-log.md).
+**Beta gate after every step.** When a step's own tests are green and committed, the beta testers (the startup developer, the DBA and the chaos tester) test that step's build against their own databases. Their findings go to the advisory panel, which weighs each one and the proposed fix against the design; agreed fixes are made and retested before the next step starts. Each step's beta findings and fixes are recorded in [the log](since-changes-log.md).
 
 ## Defaults (all configuration)
 
