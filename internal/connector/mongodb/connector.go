@@ -19,7 +19,10 @@ type Connector struct {
 	close func() error
 }
 
-var _ connector.Connector = (*Connector)(nil)
+var (
+	_ connector.Connector   = (*Connector)(nil)
+	_ connector.WireDecoder = (*Connector)(nil)
+)
 
 func init() {
 	connector.Register(config.MongoDB, func(ctx context.Context, d *config.Database, cfg *config.Config) (connector.Connector, error) {
@@ -38,6 +41,10 @@ func (c *Connector) Tables() map[string]config.TableInfo { return c.tables }
 func (c *Connector) IndexStatement(collection string, keys []string) string {
 	return IndexStatement(collection, keys)
 }
+
+// FromWire implements connector.WireDecoder. Push is not implemented for
+// MongoDB yet; until it is, values pass through as sent.
+func (c *Connector) FromWire(v any, _ config.Column) (any, error) { return v, nil }
 
 // Close implements connector.Connector.
 func (c *Connector) Close() error { return c.close() }

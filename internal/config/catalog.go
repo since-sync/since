@@ -212,6 +212,9 @@ func (c *Config) validateCatalog(cat Catalog, dialect IndexDialect, scan bool) (
 
 		// Columns the file names must exist, when the database can say.
 		known := !info.ColumnsUnknown
+		if known && c.PushEnabled() && t.IsWritable() {
+			warnings = append(warnings, moneyWarnings(name, t, info)...)
+		}
 		exists := func(col string) bool {
 			if !known {
 				return true
@@ -349,6 +352,30 @@ func (c *Config) validateCatalog(cat Catalog, dialect IndexDialect, scan bool) (
 	}
 
 	return warnings, v.orNil()
+}
+
+// moneyWarnings flags each synced money column of a writable table. Pull
+// delivers money as the database prints it ("$1,234.56", locale text, not
+// a number), so a device can only send back that string unchanged and can
+// never compose a new amount reliably; a numeric column syncs as a number.
+func moneyWarnings(table string, t Table, info TableInfo) []Warning {
+	names := make([]string, 0, len(info.Columns))
+	for col, ci := range info.Columns {
+		if !t.Excluded(col) && (ci.Type == "money" || ci.Base == "money") {
+			names = append(names, col)
+		}
+	}
+	sort.Strings(names)
+	out := make([]Warning, len(names))
+	for i, col := range names {
+		out[i] = Warning{
+			Table: table,
+			Message: fmt.Sprintf("column %q is money: devices receive it as text such as \"$1,234.56\" and can only send that string back unchanged, "+
+				"never an amount they composed; a numeric column syncs as a number", col),
+			Fix: fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s TYPE numeric(19,2) USING %s::numeric;", table, col, col),
+		}
+	}
+	return out
 }
 
 // keyProblem enforces Since's one hard requirement on a table: a

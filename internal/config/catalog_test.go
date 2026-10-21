@@ -325,3 +325,33 @@ func TestFKRanksAndApplyOrder(t *testing.T) {
 		t.Error("equal changes must keep their order")
 	}
 }
+
+// A money column on a table devices write warns, with the change to
+// numeric; on a read-only table, or excluded, it does not.
+func TestCatalogMoneyOnWritableTableWarns(t *testing.T) {
+	withMoney := func() fakeCatalog {
+		cat := goodCatalog()
+		e := cat.tables["employees"]
+		e.Columns["pay"] = Column{Kind: KindNumber, Type: "money"}
+		e.Columns["bonus"] = Column{Kind: KindNumber, Type: "bonus_amount", Base: "money"}
+		cat.tables["employees"] = e
+		return cat
+	}
+	warnings, problems := catalogProblems(t, mustParse(t, twoTables), withMoney())
+	if len(problems) > 0 {
+		t.Fatalf("money must warn, not fail: %v", problems)
+	}
+	if len(warnings) != 2 || !strings.Contains(warnings[0].String(), `column "bonus" is money`) ||
+		!strings.Contains(warnings[1].String(), "ALTER TABLE employees ALTER COLUMN pay TYPE numeric(19,2) USING pay::numeric;") {
+		t.Errorf("warnings = %v", warnings)
+	}
+
+	readOnly := strings.Replace(twoTables, `"exclude": ["password_hash"],`, `"exclude": ["password_hash", "bonus"], "writable": false,`, 1)
+	if warnings, _ := catalogProblems(t, mustParse(t, readOnly), withMoney()); len(warnings) != 0 {
+		t.Errorf("read-only table: %v", warnings)
+	}
+	excluded := strings.Replace(twoTables, `"exclude": ["password_hash"]`, `"exclude": ["password_hash", "pay", "bonus"]`, 1)
+	if warnings, _ := catalogProblems(t, mustParse(t, excluded), withMoney()); len(warnings) != 0 {
+		t.Errorf("excluded columns: %v", warnings)
+	}
+}

@@ -78,18 +78,46 @@ Each created or edited row becomes one change, the row whole:
 
 There is no `base`, `prev` or `version`; sending one gets `400`. A key the database does not hold is a new row; one it holds is decided by the table's strategy (see [Strategies](reference/api/push.md#strategies)).
 
-Send values in the form pull delivered them. A row pulled and pushed back unchanged writes nothing.
+Send values in the form pull delivered them. A row pulled and pushed back unchanged writes nothing: push converts what you send to the value the database would hold and compares it with the stored row, column by column, so an untouched value always matches.
 
-| Column type | Arrives as | Notes |
-| --- | --- | --- |
-| timestamp with time zone | RFC 3339 text with the offset the database renders, `"2026-10-20T14:30:00.123-07:00"` | Compare as instants, not as text. Push takes any RFC 3339 time; words such as `"yesterday"` are refused. |
-| timestamp (without time zone) | RFC 3339 text with `Z`, `"2026-10-20T14:30:00.123Z"` | The column has no zone; Since reads it as UTC and marks it so. |
-| date | `"2026-10-20"` | A calendar day, the same in every time zone. Parsing it with `new Date(...)` in JavaScript makes it midnight UTC, which a phone west of UTC shows as the day before; keep it as text or parse it as a local date. Push takes `YYYY-MM-DD` only: `toISOString()` of a local midnight is the day before in UTC, so it is refused rather than stored a day off. |
-| bigint, numeric, decimal | a JSON number with every digit, `9007199254740993`, `123456789012345678.91` | Many JSON parsers (JavaScript's `JSON.parse` and `response.json()`, Python's `json` for decimals) round numbers beyond about 15 significant digits. Use a parser that keeps them exact (`json-bigint` or `lossless-json` in JavaScript, `json.loads(..., parse_float=Decimal)` in Python, `UseNumber` in Go). A rounded value pushed back overwrites the exact one. |
-| NaN, Infinity in a numeric or floating-point column | the string `"NaN"`, `"Infinity"`, `"-Infinity"` | JSON has no such numbers. Send it back the same way. |
-| array | the database's array literal as text, `"{a,\"b c\"}"` | Not a JSON array; push it back in the same form. |
-| bytea, binary | standard base64 | |
-| json, jsonb | the JSON value itself | Numbers inside are exact too. |
+**The rule: store every value you did not edit exactly as it arrived, and send it back verbatim.** Do not reformat a time, round a number, re-encode bytes or turn a string into a number on the way through local storage. The table below gives a storage type per platform that keeps each form intact.
+
+### Wire forms by type
+
+| Postgres type | Arrives as | What you send back | Kotlin storage | Swift storage |
+| --- | --- | --- | --- | --- |
+| `smallint`, `integer`, `bigint` | a JSON number, every digit: `9007199254740993` | a JSON number with no fraction (a number as a string is accepted too) | `Long` | `Int64` |
+| `numeric`, `decimal` | a JSON number with every digit and its scale: `123456789012345678.91`, `1.50` | a JSON number, or a number as a string; never through a binary float | `BigDecimal` (stored as `String` in SQLite) | `Decimal`, or `String` beyond 38 digits |
+| `numeric` `NaN`, `Infinity`, `-Infinity` | the string `"NaN"`, `"Infinity"`, `"-Infinity"` | the same string | `String` alongside the number, or `BigDecimal?` plus a flag | `String` alongside the number |
+| `real`, `double precision` | a JSON number: `0.1`, `1e+15`, `4949593300000000` | a JSON number (or as a string) | `Double` | `Double` |
+| `real`, `double precision` `NaN`, `Infinity`, `-Infinity` | the string `"NaN"`, `"Infinity"`, `"-Infinity"` | the same string (JSON has no such numbers) | `Double` (`Double.NaN`, `Double.POSITIVE_INFINITY`), mapped back to the string | `Double` (`.nan`, `.infinity`), mapped back to the string |
+| `money` | text as the database prints it: `"$1,234.56"`, `"-$0.50"` | **only** the string pull delivered, unchanged | `String` | `String` |
+| `boolean` | `true`, `false` | `true` or `false` | `Boolean` | `Bool` |
+| `text`, `varchar`, `char(n)` | a string; `char(n)` keeps its trailing spaces | a string | `String` | `String` |
+| `uuid` | lowercase, hyphenated: `"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"` | a UUID string (capitals and braces are accepted) | `String` or `UUID` | `UUID` or `String` |
+| `bytea` | standard base64: `"AN5c"` | standard base64 | `ByteArray` | `Data` |
+| `date` | `"2026-10-20"` | `YYYY-MM-DD` | `LocalDate` | `String`, or `DateComponents` |
+| `date` BC, after year 9999, `infinity`, `-infinity` | the database's text: `"0044-03-15 BC"`, `"10000-01-01"`, `"infinity"` | the same string | `String` | `String` |
+| `timestamp with time zone` | RFC 3339 in UTC with `Z`: `"2026-10-20T21:30:00.123456Z"` | any RFC 3339 time; the same instant at another offset is the same value | `Instant` | `Date` (keeps microseconds only approximately: store the string too if the column is compared) |
+| `timestamp` (without time zone) | RFC 3339 with `Z`: `"2026-10-20T14:30:00.123Z"`; the column has no zone, Since reads it as UTC | any RFC 3339 time | `Instant` (or `LocalDateTime` at UTC) | `Date` |
+| `timestamp`, `timestamptz` `infinity`, `-infinity`, BC, after year 9999 | the string `"infinity"`, `"-infinity"`, or the database's text | the same string | `String` | `String` |
+| `time`, `timetz` | text: `"10:30:00.5"`, `"10:30:00+05:30"` | the string | `String` (or `LocalTime` for `time`) | `String` |
+| `interval` | text: `"1 day 02:03:04.5"` | the string | `String` | `String` |
+| `json`, `jsonb` | the JSON value itself; numbers inside exact | the JSON value | `String` holding the JSON, or a JSON tree with exact numbers | `Data` or `String` holding the JSON |
+| arrays | the database's array literal as text: `"{a,\"b c\"}"`, not a JSON array | the same literal as a string | `String` | `String` |
+| `oid` | text: `"16384"` | the string (a number is accepted) | `String` | `String` |
+| enums, `inet`, `cidr`, ranges, geometric, `xml`, any other type | the database's text: `"happy"`, `"10.0.0.1"`, `"[1,5)"` | the string; the database judges it | `String` | `String` |
+
+Notes:
+
+- **`timestamptz` is UTC with `Z`**, whatever zone the database or the user is in. Compare times as instants, not as text, and convert to local time only for display. Words such as `"yesterday"` are refused.
+- **Infinite timestamps and dates** arrive as the strings `infinity` and `-infinity`. Model the column as "a time or one of these strings" rather than failing to parse the row.
+- **`money` and `oid` round-trip only as the string pull delivered.** The device must never compose one (`"1234.56"` or a number for a money column): the text is the database's own money format (currency symbol, grouping), a number is refused as `malformed`, and a composed string is the database's to accept or refuse. If devices edit amounts, ask for the column to be `numeric`; `check-config` warns about money columns on writable tables.
+- **NaN and the infinities** in a `numeric`, `real` or `double precision` column travel as the strings `"NaN"`, `"Infinity"` and `"-Infinity"`, in both directions.
+- **Large numbers.** Many JSON parsers (JavaScript's `JSON.parse` and `response.json()`, Python's `json` for decimals, Swift's `JSONSerialization`) round numbers beyond about 15 significant digits. Use a parser that keeps them exact (`json-bigint` or `lossless-json` in JavaScript, `json.loads(..., parse_float=Decimal)` in Python, `UseNumber` in Go, `kotlinx.serialization` with `JsonPrimitive.content` into `BigDecimal`, a custom decoder that reads the raw number text in Swift). A rounded value pushed back overwrites the exact one.
+- **A JSON `null` and SQL `NULL` look the same.** In a `json` or `jsonb` column, the JSON value `null` and a SQL `NULL` both arrive as `null`, and both have the same row version. A device cannot tell them apart; pushing `null` back writes SQL `NULL` only if the column held something else.
+- **Dates are calendar days.** Parsing `"2026-10-20"` with `new Date(...)` in JavaScript makes it midnight UTC, which a phone west of UTC shows as the day before; keep it as text or parse it as a local date. Push takes `YYYY-MM-DD` only: `toISOString()` of a local midnight is the day before in UTC, so a full timestamp is refused rather than stored a day off.
+- A value that cannot be one of the column's values (a number for a text column, a string that is no time for a timestamp) is rejected as `malformed`, and `detail` names the column, its type and the forms it accepts.
 
 Only the columns whose values differ from the database's are written, and a row identical to the database's writes nothing.
 

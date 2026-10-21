@@ -5,11 +5,9 @@ package engine
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/big"
 	"sort"
 	"strings"
 	"time"
@@ -105,13 +103,33 @@ type Pusher struct {
 	// rank orders tables parents first along their foreign keys, so a
 	// push that creates a work order and its checklist works in any order.
 	rank map[string]int
+	// wire converts a pushed value to the form the connector reads the
+	// column in, so push compares like with like.
+	wire connector.WireDecoder
 }
 
 // NewPusher builds a Pusher. tables is the catalog's view, for primary keys
 // and column types.
 func NewPusher(cfg *config.Config, tables map[string]config.TableInfo, w connector.Writer, r connector.Reader, j journal.Store) *Pusher {
-	return &Pusher{cfg: cfg, tables: tables, writer: w, reader: r, journal: j, MaxChanges: 500, rank: cfg.FKRanks(tables)}
+	return &Pusher{cfg: cfg, tables: tables, writer: w, reader: r, journal: j, MaxChanges: 500, rank: cfg.FKRanks(tables), wire: wireDecoder(w, r)}
 }
+
+// wireDecoder is the connector's WireDecoder, found on the writer or the
+// reader (one connector is usually both), or one that passes values
+// through for a connector without one.
+func wireDecoder(w connector.Writer, r connector.Reader) connector.WireDecoder {
+	if d, ok := w.(connector.WireDecoder); ok {
+		return d
+	}
+	if d, ok := r.(connector.WireDecoder); ok {
+		return d
+	}
+	return asSent{}
+}
+
+type asSent struct{}
+
+func (asSent) FromWire(v any, _ config.Column) (any, error) { return v, nil }
 
 // order returns the indexes of changes in the order they are decided:
 // parent tables before the tables that reference them, and the request's
@@ -405,8 +423,8 @@ func (p *Pusher) prepare(ctx context.Context, cursor uint64, c PushChange) (prep
 			}
 			continue
 		}
-		if v, err = wireValue(info, col, v); err != nil {
-			return fail(reject(res, ReasonMalformed, err.Error()))
+		if v, err = p.wire.FromWire(v, info.Columns[col]); err != nil {
+			return fail(reject(res, ReasonMalformed, fmt.Sprintf("column %q is %v", col, err)))
 		}
 		values[col] = v
 	}
@@ -901,126 +919,9 @@ func conflictResult(r Result, current connector.Row) Result {
 	return r
 }
 
-// wireValue turns a value as JSON carries it back into the form pull read
-// it in, so push compares, hashes and writes what pull sent: binary columns
-// arrive as standard base64 (encoding/json's form for bytes), and time
-// columns as text. A time that does not parse is left as text for the
-// database to judge.
-func wireValue(info config.TableInfo, col string, v any) (any, error) {
-	if err := kindFits(info.Columns[col], col, v); err != nil {
-		return nil, err
-	}
-	s, ok := v.(string)
-	if !ok {
-		return v, nil
-	}
-	switch info.Columns[col].Kind {
-	case config.KindBinary:
-		b, err := base64.StdEncoding.DecodeString(s)
-		if err != nil {
-			return nil, fmt.Errorf("column %q is binary and takes base64", col)
-		}
-		return b, nil
-	case config.KindNumber:
-		if t := strings.TrimSpace(s); isJSONNumber(t) {
-			// A number sent as a string compares and hashes like the same
-			// number sent bare, so a retry of it is recognized.
-			return json.Number(t), nil
-		}
-	case config.KindTime:
-		t := strings.TrimSpace(s)
-		if t == "infinity" || t == "-infinity" {
-			return v, nil
-		}
-		if info.Columns[col].Type == "date" {
-			// A date is a calendar day, not a moment: a full timestamp
-			// would be cut to its UTC day, a day early or late for a user
-			// far from UTC.
-			d, err := time.Parse("2006-01-02", t)
-			if err != nil {
-				return nil, fmt.Errorf("column %q is a date and takes YYYY-MM-DD, not %q", col, s)
-			}
-			return d, nil
-		}
-		if tm, ok := parseTime(t); ok {
-			return tm, nil
-		}
-		if strings.HasPrefix(info.Columns[col].Type, "timestamp") {
-			// Not a time Since can read: the database would take words
-			// such as "yesterday" and store a moment nobody sent.
-			return nil, fmt.Errorf("column %q is %s and takes an RFC 3339 time such as 2026-10-24T09:30:00Z, not %q", col, info.Columns[col].Type, s)
-		}
-	}
-	return v, nil
-}
-
-// isJSONNumber reports whether s is a number as JSON writes it.
-func isJSONNumber(s string) bool {
-	if s == "" {
-		return false
-	}
-	var n json.Number
-	return json.Unmarshal([]byte(s), &n) == nil && string(n) == s
-}
-
-// kindFits refuses a JSON value that cannot be a value of the column, so
-// true or 123 is never stored as the text "true" or "123" by accident.
-// Null fits any column; json columns and columns of unknown type take any
-// value, and the database has the last word on the rest.
-func kindFits(c config.Column, col string, v any) error {
-	bad := false
-	switch x := v.(type) {
-	case bool:
-		bad = c.Kind != config.KindBool && c.Kind != config.KindJSON && c.Kind != config.KindUnknown
-	case json.Number, float64:
-		switch c.Kind {
-		case config.KindString, config.KindUUID, config.KindBinary, config.KindBool:
-			bad = true
-		}
-	case string:
-		switch c.Kind {
-		case config.KindBool:
-			bad = true
-		case config.KindNumber:
-			// A number as text, or NaN and the infinities as pull delivers
-			// them, so a row sent back unchanged is accepted.
-			_, ok := new(big.Rat).SetString(strings.TrimSpace(x))
-			bad = !ok && !nonFinite(x)
-		}
-	case map[string]any, []any:
-		bad = c.Kind != config.KindJSON && c.Kind != config.KindUnknown
-	}
-	if bad {
-		return fmt.Errorf("column %q is %s; %s is not one of its values", col, c.Type, jsonKind(v))
-	}
-	return nil
-}
-
-// nonFinite reports whether s is NaN or an infinity as pull spells them.
-func nonFinite(s string) bool {
-	switch s {
-	case "NaN", "Infinity", "-Infinity":
-		return true
-	}
-	return false
-}
-
-func jsonKind(v any) string {
-	switch v.(type) {
-	case string:
-		return "a string"
-	case bool:
-		return "a boolean"
-	case json.Number, float64:
-		return "a number"
-	case map[string]any:
-		return "an object"
-	case []any:
-		return "an array"
-	}
-	return fmt.Sprintf("%T", v)
-}
-
+// sameValue compares a column's value in the database's row with the
+// pushed one, both in the form the connector reads the column in (the
+// pushed one through its WireDecoder), by their canonical encoding.
 func sameValue(a, b any) bool {
 	return len(version.Diff(version.Row{"v": a}, version.Row{"v": b})) == 0
 }

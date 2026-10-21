@@ -65,3 +65,17 @@ Also: purging must never touch `~since` rows (the range check needs every genera
 - JSON scalars: a bare scalar in a `json`/`jsonb` column hashes under its own tag (a JSON `null` like SQL NULL); objects and arrays are tag 7. Stated in the spec as v1 behaviour, since changing it would change the frozen layout.
 - `time` and `timetz` are strings (tag 4) as the spec says; before they were parsed as times. Any other type not in the table, `oid` included, hashes as text.
 - `ParentScope` still reads scope values through lib/pq; it serves scope checks, not hashing or the wire.
+
+### Step 2 beta findings and fixes
+
+Three testers tested 1e0e423: versions identical across feed, pull and push result for every type, byte-identical under changed server and role defaults, no end-to-end regression (first sync of 600k rows 27.0 s against 30.5 s before; one tester saw +25 to 40 percent on incremental pages, re-measured in step 5 where pull is rewritten). The panel reviewed the findings and the fix unanimously.
+
+| Finding | Fix |
+| --- | --- |
+| Medium (all): a `money` column could not be pushed back (pull delivers the string the spec requires; push treated money as a number) | Push no longer converts wire values itself. `pgtext.FromWire` is the one inverse of `Decode`: it maps a JSON wire value to the value the database's text output gives for that column type. Push's checks and diff use it through `connector.WireDecoder` (MongoDB passes values through), so both sides of every comparison come from the one encoder |
+| Medium (all): an unchanged push rewrote the row for `oid`, floats at or above 1e15, and NaN or infinite floats (tags differed between the wire and the stored value) | Same fix: numbers for float columns parse to float64 through `version.Number`; numeric and bigint never pass through float64; NaN and infinity spellings accepted for float and numeric columns |
+| Low (chaos): BC dates, years past 9999 and infinite timestamps could not be pushed back | Same fix: tag 4 types, out-of-range and infinite dates pass through as strings verbatim; the database stays the last word |
+| Low (chaos): the vectors test did not round-trip through a real push, and left throwaway databases behind after failed runs | The test now pulls and pushes every vector and chaos case back unchanged on both push paths, expects `applied` with nothing written, and proves it with a logical slot that shows no changes; the throwaway database is named per process and stragglers are dropped at start |
+| Low (all): client-facing wire forms not in the client guide | A per-type wire table: what arrives, what you send back, Kotlin and Swift storage types; the rules: store and resend untouched values verbatim, `timestamptz` arrives as UTC with `Z`, infinite times are the string `infinity`, a JSON `null` looks like SQL NULL on the wire, money and oid round-trip only as the string pull delivered |
+
+Also from the panel: a `FromWire` refusal names the column, its type and the accepted forms and never quotes the value; check-config warns about a money column on a writable table and suggests numeric; a `timestamp` without zone sent with an offset is stored as the same instant in UTC; some refusals moved from the database's `constraint` to push's `malformed` (a fraction for an integer, a non-UUID string for a uuid).

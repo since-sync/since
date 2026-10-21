@@ -12,6 +12,7 @@ import (
 	"context"
 	"strings"
 
+	"github.com/since-sync/since/internal/config"
 	"github.com/since-sync/since/internal/version"
 )
 
@@ -91,6 +92,19 @@ var SkippedError = &ConstraintError{
 	Constraint: "skipped",
 	Detail:     "the database skipped this write: a trigger returned NULL, or a row-level security policy hides the row",
 	LogDetail:  "the database skipped this write: a trigger returned NULL, or a row-level security policy hides the row",
+}
+
+// WireDecoder is implemented by a connector whose column types need a
+// pushed value converted before push compares it with the database's row:
+// FromWire maps a value as the request body carries it (decoded with
+// UseNumber) to the Go value the connector's own reads give for that
+// value once stored, so both sides of the comparison come from one
+// encoder and a row sent back untouched writes nothing. The value it
+// returns is also what the connector is handed to write. Its error names
+// the column's type and the forms it accepts; push prefixes the column.
+// Without it, push compares and writes values as sent.
+type WireDecoder interface {
+	FromWire(v any, col config.Column) (any, error)
 }
 
 // Writer is the write side of a connector: everything push needs.

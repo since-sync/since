@@ -13,6 +13,7 @@ import (
 
 	"github.com/since-sync/since/internal/config"
 	"github.com/since-sync/since/internal/connector"
+	"github.com/since-sync/since/internal/connector/postgres/pgtext"
 	"github.com/since-sync/since/internal/version"
 )
 
@@ -148,6 +149,12 @@ func toParam(v any, col config.Column) any {
 		return string(b)
 	case json.Number:
 		return string(x)
+	case float64:
+		// lib/pq would print an infinity as "+Inf", which Postgres
+		// does not read.
+		return pgtext.FloatText(x)
+	case version.Date:
+		return x.String()
 	case time.Time:
 		return x
 	case []byte:

@@ -39,7 +39,7 @@ CREATE TABLE vectors (
   c_text text, c_varchar varchar(20), c_char char(3), c_uuid uuid, c_bytea bytea,
   c_date date, c_ts timestamp, c_tstz timestamptz, c_time time, c_timetz timetz,
   c_interval interval, c_json json, c_jsonb jsonb, c_text_arr text[], c_enum wp4_mood,
-  c_inet inet, c_domain wp4_posint
+  c_inet inet, c_domain wp4_posint, c_oid oid
 );
 ALTER TABLE vectors REPLICA IDENTITY FULL;
 CREATE PUBLICATION wp4_pub FOR TABLE vectors;
@@ -97,9 +97,42 @@ var vectorCases = []vectorCase{
 	{"domain over integer", "c_domain", "5"},
 }
 
+// chaosCases are values beyond the spec's table that the beta found
+// pushes rewriting or refusing: they take every path the vectors take and
+// the push round trip.
+var chaosCases = []vectorCase{
+	{"oid", "c_oid", "16384"},
+	{"numeric 1e15", "c_numeric", "1e15"},
+	{"real 1e15", "c_real", "1e15"},
+	{"double precision 4949593300000000", "c_float8", "4949593300000000"},
+	{"double precision 2^53", "c_float8", "9007199254740992"},
+	{"bigint 2^53", "c_bigint", "9007199254740992"},
+	{"real NaN", "c_real", "'NaN'"},
+	{"real Infinity", "c_real", "'Infinity'"},
+	{"real -Infinity", "c_real", "'-Infinity'"},
+	{"money negative", "c_money", "-0.5"},
+	{"date BC", "c_date", "'0044-03-15 BC'"},
+	{"date year 10000", "c_date", "'10000-01-01'"},
+	{"date infinity", "c_date", "'infinity'"},
+	{"date -infinity", "c_date", "'-infinity'"},
+	{"timestamp infinity", "c_ts", "'infinity'"},
+	{"timestamp BC", "c_ts", "'0044-03-15 10:00:00 BC'"},
+	{"timestamp year 10000", "c_ts", "'10000-01-01 00:00:00'"},
+	{"timestamptz infinity", "c_tstz", "'infinity'"},
+	{"timestamptz -infinity", "c_tstz", "'-infinity'"},
+	{"timestamptz BC", "c_tstz", "'0044-03-15 10:00:00+00 BC'"},
+	{"timestamptz year 10000", "c_tstz", "'10000-01-01 00:00:00+00'"},
+	{"jsonb null", "c_jsonb", "'null'"},
+	{"jsonb string", "c_jsonb", `'"x"'`},
+}
+
+// allCases is the vectors, then the chaos cases.
+func allCases() []vectorCase { return append(append([]vectorCase(nil), vectorCases...), chaosCases...) }
+
 const vectorsCfg = `{
+  "mode": "pull-push",
   "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
-  "tables": { "vectors": { "scopes": { "tenant": true } } }
+  "tables": { "vectors": { "scopes": { "tenant": true }, "conflictResolution": "client" } }
 }`
 
 // vectorRead is what one path made of one case's row.
@@ -117,26 +150,22 @@ type vectorRead struct {
 // version, and they must keep giving it after the database's defaults for
 // DateStyle, TimeZone, extra_float_digits, IntervalStyle and bytea_output
 // are changed, since every connection pins its own.
+//
+// Each row is also pulled and pushed back unchanged, as a device sends
+// it: every push must come back applied with nothing written, and the
+// change stream must carry no change for it, so the feed journals
+// nothing and no device receives the row again.
 func TestVectorsAgreeOnEveryPath(t *testing.T) {
 	base := testDB(t)
 	su := superDB(t, base)
-	name := fmt.Sprintf("since_wp4_%d", rand.Int63())
+	dropStragglers(t, su)
+	name := vectorsDBName(os.Getpid())
 	if _, err := su.Exec("CREATE DATABASE " + pq.QuoteIdentifier(name)); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		// The temporary slot is dropped when its replication connection
-		// closes, a moment after Close returns; until then the database
-		// cannot be dropped.
-		var err error
-		for i := 0; i < 50; i++ {
-			if _, err = su.Exec("DROP DATABASE IF EXISTS " + pq.QuoteIdentifier(name) + " WITH (FORCE)"); err == nil || !strings.Contains(err.Error(), "replication slot") {
-				break
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
-		if err != nil {
-			t.Errorf("drop database %s: %v", name, err)
+		if err := dropDatabase(su, name); err != nil {
+			t.Errorf("the throwaway database %s is left on the server: %v", name, err)
 		}
 	})
 	d := *base
@@ -150,10 +179,24 @@ func TestVectorsAgreeOnEveryPath(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	first := readVectors(t, &d, owner, 0)
+	cases := allCases()
+	first := readVectors(t, &d, owner, cases, 0)
+	pushBackUnchanged(t, &d, owner, cases, 0)
 
-	for _, set := range []string{"DateStyle = 'SQL, DMY'", "TimeZone = 'Asia/Kolkata'", "extra_float_digits = 0",
-		"IntervalStyle = 'sql_standard'", "bytea_output = 'escape'"} {
+	flipped := []string{"DateStyle = 'SQL, DMY'", "TimeZone = 'Asia/Kolkata'", "extra_float_digits = 0",
+		"IntervalStyle = 'sql_standard'", "bytea_output = 'escape'"}
+	// A locale whose money text differs from C's, when the server has one.
+	for _, loc := range []string{"de_DE.UTF-8", "de_DE.utf8", "fr_FR.UTF-8", "en_GB.UTF-8"} {
+		if _, err := su.Exec("SET lc_monetary = " + pq.QuoteLiteral(loc)); err == nil {
+			flipped = append(flipped, "lc_monetary = "+pq.QuoteLiteral(loc))
+			break
+		}
+	}
+	su.Exec("RESET lc_monetary")
+	if len(flipped) == 5 {
+		t.Log("no locale other than C on the server: lc_monetary is not flipped")
+	}
+	for _, set := range flipped {
 		if _, err := su.Exec("ALTER DATABASE " + pq.QuoteIdentifier(name) + " SET " + set); err != nil {
 			t.Fatal(err)
 		}
@@ -175,9 +218,10 @@ func TestVectorsAgreeOnEveryPath(t *testing.T) {
 		t.Fatalf("the flipped defaults did not take: %q", row)
 	}
 
-	second := readVectors(t, &d, owner, 1000)
+	second := readVectors(t, &d, owner, cases, 1000)
+	pushBackUnchanged(t, &d, owner, cases, 1000)
 
-	for i, c := range vectorCases {
+	for i, c := range cases {
 		a, b := first[i], second[i]
 		if oneColumn(a.value) != oneColumn(b.value) || string(a.rawText) != string(b.rawText) {
 			t.Errorf("%s %s: under the flipped defaults the feed sent %q (%s), before %q (%s)",
@@ -201,7 +245,7 @@ func TestVectorsAgreeOnEveryPath(t *testing.T) {
 	}
 
 	if out := os.Getenv("SINCE_VECTORS_OUT"); out != "" {
-		if err := os.WriteFile(out, []byte(vectorTable(first)), 0o644); err != nil {
+		if err := os.WriteFile(out, []byte(vectorTable(first[:len(vectorCases)])), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -210,7 +254,7 @@ func TestVectorsAgreeOnEveryPath(t *testing.T) {
 // readVectors inserts every case under ids offset+1 and up, and reads each
 // row back on all three paths, failing the test where they disagree. It
 // returns the feed's reading of each case.
-func readVectors(t *testing.T, d *config.Database, owner *sql.DB, offset int) []vectorRead {
+func readVectors(t *testing.T, d *config.Database, owner *sql.DB, cases []vectorCase, offset int) []vectorRead {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -241,15 +285,15 @@ func readVectors(t *testing.T, d *config.Database, owner *sql.DB, offset int) []
 	if err != nil {
 		t.Fatal(err)
 	}
-	keys := make([]string, len(vectorCases))
-	for i, c := range vectorCases {
+	keys := make([]string, len(cases))
+	for i, c := range cases {
 		id := offset + i + 1
 		keys[i] = fmt.Sprint(id)
 		if _, err := owner.Exec(fmt.Sprintf("INSERT INTO vectors (id, %s) VALUES (%d, %s)", pq.QuoteIdentifier(c.col), id, c.literal)); err != nil {
 			t.Fatalf("%s: %v", c.label, err)
 		}
 	}
-	feed := streamInserts(t, ctx, repl, slot.SlotName, slot.ConsistentPoint, info, len(vectorCases))
+	feed := streamInserts(t, ctx, repl, slot.SlotName, slot.ConsistentPoint, info, len(cases))
 
 	// Pull and rebuild: the reader's SELECT.
 	pulled, err := r.Fetch(ctx, "vectors", keys)
@@ -272,8 +316,8 @@ func readVectors(t *testing.T, d *config.Database, owner *sql.DB, offset int) []
 		t.Fatal(err)
 	}
 
-	out := make([]vectorRead, len(vectorCases))
-	for i, c := range vectorCases {
+	out := make([]vectorRead, len(cases))
+	for i, c := range cases {
 		key := keys[i]
 		f, ok := feed[key]
 		p, pok := pull[key]

@@ -234,7 +234,7 @@ func textParam(v any, col config.Column) []byte {
 	case bool:
 		return []byte(strconv.FormatBool(x))
 	case float64:
-		return []byte(strconv.FormatFloat(x, 'f', -1, 64))
+		return []byte(pgtext.FloatText(x))
 	case int:
 		return []byte(strconv.Itoa(x))
 	case int64:
