@@ -1,0 +1,666 @@
+package apply
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/since-sync/since/internal/changes"
+	"github.com/since-sync/since/internal/config"
+)
+
+// The test schema: sites carry their own scope, employees reach scope
+// through sites (scopeFk), notes reference employees through a declared
+// foreign key, nodes form a hierarchy, statuses are unscoped.
+func testConfig() *config.Config {
+	return &config.Config{Tables: map[string]config.Table{
+		"sites":     {Scopes: map[string]bool{"tenant_id": true, "site_id": true}},
+		"employees": {ScopeFk: map[string]string{"site_id": "sites"}, Exclude: []string{"secret"}},
+		"notes":     {Scopes: map[string]bool{"tenant_id": true}},
+		"nodes":     {Scopes: map[string]bool{"tenant_id": true}},
+		"statuses":  {Unscoped: true},
+	}}
+}
+
+func testCatalog() map[string]config.TableInfo {
+	return map[string]config.TableInfo{
+		"sites":     {PrimaryKey: []string{"id"}},
+		"employees": {PrimaryKey: []string{"id"}},
+		"notes": {PrimaryKey: []string{"id"}, ForeignKeys: []config.ForeignKey{
+			{Columns: []string{"employee_id"}, TargetTable: "employees", TargetColumns: []string{"id"}}}},
+		"nodes": {PrimaryKey: []string{"id"}, ForeignKeys: []config.ForeignKey{
+			{Columns: []string{"parent_id"}, TargetTable: "nodes", TargetColumns: []string{"id"}}}},
+		"statuses": {PrimaryKey: []string{"id"}},
+	}
+}
+
+var commitAt = time.Date(2026, 10, 21, 12, 0, 0, 0, time.UTC)
+
+func newApplier(opts Options) *Applier { return New(testConfig(), testCatalog(), opts) }
+
+// apply runs one transaction and fails the test on an error.
+func apply(t *testing.T, a *Applier, db *fakeDB, list ...Change) (int64, int64) {
+	t.Helper()
+	first, last, err := a.Apply(context.Background(), db.begin, Txn{Changes: list, CommitAt: commitAt, FeedPosition: "0/1"})
+	if err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	return first, last
+}
+
+func site(id string, tenant, siteN int64, name string) Change {
+	return Change{Table: "sites", Op: Insert, Key: id, Values: map[string]any{"id": id, "tenant_id": tenant, "site_id": siteN, "name": name}}
+}
+
+func emp(id, siteID, name string) Change {
+	vals := map[string]any{"id": id, "name": name, "site_id": nil}
+	if siteID != "" {
+		vals["site_id"] = siteID
+	}
+	return Change{Table: "employees", Op: Insert, Key: id, Values: vals}
+}
+
+func node(id, parent string) Change {
+	vals := map[string]any{"id": id, "tenant_id": int64(1), "parent_id": nil}
+	if parent != "" {
+		vals["parent_id"] = parent
+	}
+	return Change{Table: "nodes", Op: Insert, Key: id, Values: vals}
+}
+
+func update(c Change) Change { c.Op = Update; return c }
+
+func del(table, key string) Change { return Change{Table: table, Op: Delete, OldKey: key} }
+
+func mustLive(t *testing.T, db *fakeDB, table, doc string) changes.Entry {
+	t.Helper()
+	e, ok := db.live(table, doc)
+	if !ok {
+		t.Fatalf("%s/%s: no live entry", table, doc)
+	}
+	return e
+}
+
+func row(t *testing.T, db *fakeDB, table, doc, scope string) changes.Entry {
+	t.Helper()
+	e, ok := db.rows[pk{table, doc, scope}]
+	if !ok {
+		t.Fatalf("%s/%s at %q: no row", table, doc, scope)
+	}
+	return e
+}
+
+const scopeA = "site_id:7,tenant_id:42"
+const scopeB = "site_id:8,tenant_id:42"
+
+func TestInsertScopes(t *testing.T) {
+	db := newFakeDB()
+	a := newApplier(Options{})
+	first, last := apply(t, a, db,
+		site("s1", 42, 7, "north"),
+		emp("e1", "s1", "ann"),
+		Change{Table: "statuses", Op: Insert, Key: "open", Values: map[string]any{"id": "open"}},
+		Change{Table: "sites", Op: Insert, Key: "s2", Values: map[string]any{"id": "s2", "tenant_id": int64(42), "site_id": nil}},
+		emp("e2", "", "orphan"),
+		Change{Table: "ignored", Op: Insert, Key: "x", Values: map[string]any{"id": "x"}},
+	)
+	if first != 1 || last != 5 {
+		t.Fatalf("positions %d..%d, want 1..5", first, last)
+	}
+	s1 := mustLive(t, db, "sites", "s1")
+	if s1.Scope != scopeA || s1.Version == nil || s1.Edits != 1 || s1.Txn != 1 || !s1.ChangedAt.Equal(commitAt) {
+		t.Fatalf("s1 = %+v", s1)
+	}
+	e1 := mustLive(t, db, "employees", "e1")
+	if e1.Scope != scopeA || e1.Parent == nil || *e1.Parent != "s1" || e1.Txn != 1 {
+		t.Fatalf("e1 = %+v", e1)
+	}
+	if e1.Position < s1.Position {
+		t.Fatalf("child at %d before its parent at %d", e1.Position, s1.Position)
+	}
+	if got := mustLive(t, db, "statuses", "open").Scope; got != changes.ScopeEveryone {
+		t.Fatalf("unscoped scope %q", got)
+	}
+	if got := mustLive(t, db, "sites", "s2").Scope; got != changes.ScopeNone {
+		t.Fatalf("NULL scope column gave %q", got)
+	}
+	if e2 := mustLive(t, db, "employees", "e2"); e2.Scope != changes.ScopeNone || e2.Parent != nil {
+		t.Fatalf("e2 = %+v", e2)
+	}
+	if db.applied != 5 || db.feed != "0/1" {
+		t.Fatalf("applied_through %d, feed %q", db.applied, db.feed)
+	}
+}
+
+func TestExcludedColumnsDoNotChangeVersion(t *testing.T) {
+	db := newFakeDB()
+	a := newApplier(Options{})
+	apply(t, a, db, site("s1", 42, 7, "n"), emp("e1", "s1", "ann"))
+	before := mustLive(t, db, "employees", "e1")
+	c := update(emp("e1", "s1", "ann"))
+	c.Values["secret"] = "changed"
+	if first, _ := apply(t, a, db, c); first != 0 {
+		t.Fatalf("an excluded column wrote an entry")
+	}
+	if after := mustLive(t, db, "employees", "e1"); after != before {
+		t.Fatalf("entry changed: %+v", after)
+	}
+}
+
+func TestNoOp(t *testing.T) {
+	db := newFakeDB()
+	waits := 0
+	a := newApplier(Options{WaitVisible: func(context.Context, Txn) error { waits++; return nil }})
+	apply(t, a, db, site("s1", 42, 7, "north"), emp("e1", "s1", "ann"))
+	before := db.all()
+	first, last, err := a.Apply(context.Background(), db.begin, Txn{Changes: []Change{update(site("s1", 42, 7, "north")), update(emp("e1", "s1", "ann"))}, CommitAt: commitAt.Add(time.Hour), FeedPosition: "0/2"})
+	if err != nil || first != 0 || last != 0 {
+		t.Fatalf("no-op Apply = %d, %d, %v", first, last, err)
+	}
+	after := db.all()
+	if fmt.Sprint(before) != fmt.Sprint(after) {
+		t.Fatalf("a no-op changed entries:\n%v\n%v", before, after)
+	}
+	if db.applied != 2 || db.counter != 2 || db.feed != "0/2" {
+		t.Fatalf("applied %d counter %d feed %q", db.applied, db.counter, db.feed)
+	}
+	if waits != 1 {
+		t.Fatalf("WaitVisible ran %d times, want once (not for the no-op)", waits)
+	}
+}
+
+func TestVersionChange(t *testing.T) {
+	db := newFakeDB()
+	a := newApplier(Options{})
+	apply(t, a, db, site("s1", 42, 7, "north"))
+	v1 := *mustLive(t, db, "sites", "s1").Version
+	first, last := apply(t, a, db, update(site("s1", 42, 7, "south")))
+	if first != 2 || last != 2 {
+		t.Fatalf("positions %d..%d", first, last)
+	}
+	e := mustLive(t, db, "sites", "s1")
+	if *e.Version == v1 || e.Edits != 2 || e.Position != 2 || e.Scope != scopeA {
+		t.Fatalf("after update %+v", e)
+	}
+	if len(db.rows) != 1 {
+		t.Fatalf("an update in place left %d rows", len(db.rows))
+	}
+}
+
+func TestMoveWritesExitRow(t *testing.T) {
+	db := newFakeDB()
+	a := newApplier(Options{})
+	apply(t, a, db, site("s1", 42, 7, "north"))
+	apply(t, a, db, update(site("s1", 42, 8, "north")))
+	old := row(t, db, "sites", "s1", scopeA)
+	live := mustLive(t, db, "sites", "s1")
+	if !old.Deleted || old.Position != 2 || old.Txn != 2 {
+		t.Fatalf("exit row %+v", old)
+	}
+	if live.Scope != scopeB || live.Position != 3 || live.Txn != 2 || live.Edits != 2 {
+		t.Fatalf("live row %+v", live)
+	}
+	// Back to the first scope: the deleted row there comes back to life.
+	apply(t, a, db, update(site("s1", 42, 7, "north")))
+	back := mustLive(t, db, "sites", "s1")
+	if back.Scope != scopeA || back.Position != 5 {
+		t.Fatalf("came back as %+v", back)
+	}
+	if e := row(t, db, "sites", "s1", scopeB); !e.Deleted || e.Position != 4 {
+		t.Fatalf("second exit row %+v", e)
+	}
+}
+
+func TestParentMoveRescopesChildren(t *testing.T) {
+	db := newFakeDB()
+	a := newApplier(Options{})
+	_, before := apply(t, a, db, site("s1", 42, 7, "north"), emp("e1", "s1", "ann"), emp("e2", "s1", "bob"))
+	apply(t, a, db, update(site("s1", 42, 8, "north")))
+	sOld := row(t, db, "sites", "s1", scopeA)
+	sNew := mustLive(t, db, "sites", "s1")
+	for _, id := range []string{"e1", "e2"} {
+		exit := row(t, db, "employees", id, scopeA)
+		live := mustLive(t, db, "employees", id)
+		if !exit.Deleted || live.Scope != scopeB || *live.Parent != "s1" {
+			t.Fatalf("%s: exit %+v live %+v", id, exit, live)
+		}
+		// Exits: children before parents. Upserts: parents before children.
+		if exit.Position > sOld.Position {
+			t.Fatalf("%s exit at %d after the parent's exit at %d", id, exit.Position, sOld.Position)
+		}
+		if live.Position < sNew.Position {
+			t.Fatalf("%s live at %d before the parent's live row at %d", id, live.Position, sNew.Position)
+		}
+		if live.Version == nil || *live.Version != *row(t, db, "employees", id, scopeA).Version {
+			t.Fatalf("%s: a rescope changed the version", id)
+		}
+		if live.Txn != before+1 || exit.Txn != before+1 {
+			t.Fatalf("%s: txn %d and %d, want the transaction's first position %d", id, exit.Txn, live.Txn, before+1)
+		}
+	}
+	if db.applied != db.counter {
+		t.Fatalf("applied_through %d, counter %d", db.applied, db.counter)
+	}
+}
+
+func TestChildBeforeParentInOneTransaction(t *testing.T) {
+	db := newFakeDB()
+	a := newApplier(Options{})
+	apply(t, a, db, emp("e1", "s9", "ann"), site("s9", 42, 7, "late"))
+	e := mustLive(t, db, "employees", "e1")
+	s := mustLive(t, db, "sites", "s9")
+	if e.Scope != scopeA {
+		t.Fatalf("child scope %q: it must take the parent's from the same transaction", e.Scope)
+	}
+	if s.Position >= e.Position {
+		t.Fatalf("parent at %d, child at %d", s.Position, e.Position)
+	}
+}
+
+func TestChildMovesToAnotherParent(t *testing.T) {
+	db := newFakeDB()
+	a := newApplier(Options{})
+	apply(t, a, db, site("s1", 42, 7, "a"), site("s2", 42, 8, "b"), emp("e1", "s1", "ann"))
+	apply(t, a, db, update(emp("e1", "s2", "ann")))
+	if exit := row(t, db, "employees", "e1", scopeA); !exit.Deleted {
+		t.Fatalf("no exit row: %+v", exit)
+	}
+	live := mustLive(t, db, "employees", "e1")
+	if live.Scope != scopeB || *live.Parent != "s2" {
+		t.Fatalf("live %+v", live)
+	}
+	// A parent change within the same scope rewrites the row: the parent
+	// is part of the entry.
+	apply(t, a, db, site("s3", 42, 8, "c"))
+	before := mustLive(t, db, "employees", "e1").Position
+	apply(t, a, db, update(emp("e1", "s3", "ann")))
+	after := mustLive(t, db, "employees", "e1")
+	if after.Position == before || *after.Parent != "s3" || after.Scope != scopeB {
+		t.Fatalf("parent change: %+v", after)
+	}
+}
+
+func TestDeleteRescopesChildren(t *testing.T) {
+	db := newFakeDB()
+	a := newApplier(Options{})
+	apply(t, a, db, site("s1", 42, 7, "north"), emp("e1", "s1", "ann"))
+	apply(t, a, db, del("sites", "s1"))
+	s := row(t, db, "sites", "s1", scopeA)
+	if !s.Deleted || s.Scope != scopeA {
+		t.Fatalf("deleted parent %+v", s)
+	}
+	exit := row(t, db, "employees", "e1", scopeA)
+	live := mustLive(t, db, "employees", "e1")
+	if !exit.Deleted || live.Scope != changes.ScopeNone || *live.Parent != "s1" {
+		t.Fatalf("child exit %+v live %+v", exit, live)
+	}
+	if exit.Position > s.Position {
+		t.Fatalf("child exit at %d after the parent's delete at %d", exit.Position, s.Position)
+	}
+
+	// Undelete: the parent comes back and takes its children with it.
+	apply(t, a, db, site("s1", 42, 7, "north"))
+	back := mustLive(t, db, "sites", "s1")
+	child := mustLive(t, db, "employees", "e1")
+	if back.Scope != scopeA || child.Scope != scopeA || child.Position < back.Position {
+		t.Fatalf("after undelete parent %+v child %+v", back, child)
+	}
+}
+
+func TestDeleteChildAndParentTogether(t *testing.T) {
+	db := newFakeDB()
+	a := newApplier(Options{})
+	apply(t, a, db, site("s1", 42, 7, "north"), emp("e1", "s1", "ann"),
+		Change{Table: "notes", Op: Insert, Key: "n1", Values: map[string]any{"id": "n1", "tenant_id": int64(42), "employee_id": "e1"}})
+	apply(t, a, db, del("sites", "s1"), del("employees", "e1"), del("notes", "n1"))
+	n := row(t, db, "notes", "n1", "tenant_id:42")
+	e := row(t, db, "employees", "e1", scopeA)
+	s := row(t, db, "sites", "s1", scopeA)
+	if !(n.Deleted && e.Deleted && s.Deleted) {
+		t.Fatalf("not all deleted: %+v %+v %+v", n, e, s)
+	}
+	if !(n.Position < e.Position && e.Position < s.Position) {
+		t.Fatalf("delete order notes %d, employees %d, sites %d: want children first", n.Position, e.Position, s.Position)
+	}
+	if _, ok := db.live("employees", "e1"); ok {
+		t.Fatalf("a deleted child was rescoped instead")
+	}
+}
+
+func TestTruncate(t *testing.T) {
+	db := newFakeDB()
+	a := newApplier(Options{BatchRows: 2})
+	apply(t, a, db, site("s1", 42, 7, "a"), site("s2", 42, 8, "b"), site("s3", 42, 7, "c"),
+		emp("e1", "s1", "ann"), emp("e2", "s2", "bob"), emp("e3", "", "cy"))
+	before := db.counter
+	commits := db.commits
+	first, last := apply(t, a, db, Change{Table: "sites", Op: Truncate})
+	if first != before+1 {
+		t.Fatalf("first %d, want %d", first, before+1)
+	}
+	for _, id := range []string{"s1", "s2", "s3"} {
+		if _, ok := db.live("sites", id); ok {
+			t.Fatalf("site %s still live", id)
+		}
+	}
+	for _, id := range []string{"e1", "e2", "e3"} {
+		e := mustLive(t, db, "employees", id)
+		if e.Scope != changes.ScopeNone {
+			t.Fatalf("%s at %q after its parent table was truncated", id, e.Scope)
+		}
+	}
+	// Children leave their scope before their parents are deleted.
+	for _, id := range []string{"e1", "e2"} {
+		exit := row(t, db, "employees", id, map[string]string{"e1": scopeA, "e2": scopeB}[id])
+		if !exit.Deleted || exit.Position >= row(t, db, "sites", "s1", scopeA).Position {
+			t.Fatalf("%s exit %+v", id, exit)
+		}
+		if exit.Txn != first {
+			t.Fatalf("%s txn %d, want %d", id, exit.Txn, first)
+		}
+	}
+	if last != db.counter || db.applied != last {
+		t.Fatalf("last %d counter %d applied %d", last, db.counter, db.applied)
+	}
+	if db.commits-commits < 3 {
+		t.Fatalf("%d commits for a truncate in batches of 2", db.commits-commits)
+	}
+	for i, at := range db.appliedAt[len(db.appliedAt)-(db.commits-commits) : len(db.appliedAt)-1] {
+		if at != before {
+			t.Fatalf("applied_through moved to %d in batch %d, before the last batch", at, i)
+		}
+	}
+}
+
+func TestTruncateThenInsert(t *testing.T) {
+	db := newFakeDB()
+	a := newApplier(Options{})
+	apply(t, a, db, site("s1", 42, 7, "a"), site("s2", 42, 8, "b"), emp("e1", "s1", "ann"))
+	apply(t, a, db,
+		update(site("s2", 42, 8, "dropped by the truncate")),
+		Change{Table: "sites", Op: Truncate},
+		site("s1", 42, 8, "again"),
+	)
+	if _, ok := db.live("sites", "s2"); ok {
+		t.Fatalf("s2 survived the truncate")
+	}
+	s1 := mustLive(t, db, "sites", "s1")
+	if s1.Scope != scopeB || s1.Edits != 1 {
+		t.Fatalf("s1 after truncate and insert %+v", s1)
+	}
+	e1 := mustLive(t, db, "employees", "e1")
+	if e1.Scope != scopeB || e1.Position < s1.Position {
+		t.Fatalf("e1 must follow its re-inserted parent: %+v (parent at %d)", e1, s1.Position)
+	}
+}
+
+func TestPrimaryKeyChange(t *testing.T) {
+	db := newFakeDB()
+	a := newApplier(Options{})
+	apply(t, a, db, site("s1", 42, 7, "a"), emp("e1", "s1", "ann"))
+	c := update(site("s1-new", 42, 7, "a"))
+	c.OldKey = "s1"
+	apply(t, a, db, c)
+	if _, ok := db.live("sites", "s1"); ok {
+		t.Fatalf("old key still live")
+	}
+	if old := row(t, db, "sites", "s1", scopeA); !old.Deleted {
+		t.Fatalf("old key row %+v", old)
+	}
+	if n := mustLive(t, db, "sites", "s1-new"); n.Scope != scopeA {
+		t.Fatalf("new key %+v", n)
+	}
+	// The child still names the old key: it has no live parent now.
+	if e := mustLive(t, db, "employees", "e1"); e.Scope != changes.ScopeNone {
+		t.Fatalf("child of the old key at %q", e.Scope)
+	}
+}
+
+func TestUnknownVersion(t *testing.T) {
+	db := newFakeDB()
+	a := newApplier(Options{})
+	apply(t, a, db, site("s1", 42, 7, "a"))
+	c := update(site("s1", 42, 7, "a"))
+	delete(c.Values, "name")
+	c.Unknown = true
+	first, _ := apply(t, a, db, c)
+	e := mustLive(t, db, "sites", "s1")
+	if first == 0 || e.Version != nil || e.Scope != scopeA {
+		t.Fatalf("unknown version: first %d entry %+v", first, e)
+	}
+	// Unknown is always a write, even when nothing else changed.
+	if again, _ := apply(t, a, db, c); again == 0 {
+		t.Fatalf("an unknown version wrote nothing")
+	}
+	// A full image in the same transaction fills the omitted value in.
+	full := update(site("s1", 42, 7, "b"))
+	apply(t, a, db, full, c)
+	if e := mustLive(t, db, "sites", "s1"); e.Version == nil {
+		t.Fatalf("the omitted value was in the transaction's earlier image; version should be known")
+	}
+	// A scope column omitted as unchanged keeps the scope.
+	noScope := update(site("s1", 42, 7, "a"))
+	delete(noScope.Values, "site_id")
+	noScope.Unknown = true
+	apply(t, a, db, noScope)
+	if e := mustLive(t, db, "sites", "s1"); e.Scope != scopeA {
+		t.Fatalf("scope %q after an omitted scope column", e.Scope)
+	}
+}
+
+func TestSelfReferencingOrder(t *testing.T) {
+	db := newFakeDB()
+	a := newApplier(Options{})
+	// Grandchild first, root last, in source order.
+	apply(t, a, db, node("c", "b"), node("b", "a"), node("x", "outside"), node("a", ""))
+	pa := mustLive(t, db, "nodes", "a").Position
+	pb := mustLive(t, db, "nodes", "b").Position
+	pc := mustLive(t, db, "nodes", "c").Position
+	if !(pa < pb && pb < pc) {
+		t.Fatalf("positions a %d, b %d, c %d: want root first", pa, pb, pc)
+	}
+	// A cycle inside one transaction does not hang.
+	apply(t, a, db, node("p", "q"), node("q", "p"))
+}
+
+func TestBatchesAndPositions(t *testing.T) {
+	db := newFakeDB()
+	a := newApplier(Options{BatchRows: 3})
+	var list []Change
+	for i := range 10 {
+		list = append(list, site(fmt.Sprintf("s%02d", i), 42, int64(i), "x"))
+	}
+	first, last := apply(t, a, db, list...)
+	if first != 1 || last != 10 {
+		t.Fatalf("positions %d..%d", first, last)
+	}
+	seen := map[int64]bool{}
+	for _, e := range db.all() {
+		if e.Txn != 1 {
+			t.Fatalf("%s txn %d, want 1", e.DocID, e.Txn)
+		}
+		seen[e.Position] = true
+	}
+	for p := int64(1); p <= 10; p++ {
+		if !seen[p] {
+			t.Fatalf("position %d missing", p)
+		}
+	}
+	if len(db.writes) != 4 {
+		t.Fatalf("%d write transactions, want 4", len(db.writes))
+	}
+	for i, w := range db.writes {
+		if w > 3 {
+			t.Fatalf("batch %d wrote %d rows", i, w)
+		}
+	}
+	for i, at := range db.appliedAt[:3] {
+		if at != 0 {
+			t.Fatalf("applied_through %d after batch %d", at, i)
+		}
+	}
+	if db.applied != 10 {
+		t.Fatalf("applied_through %d", db.applied)
+	}
+}
+
+func TestReplayAfterFailedBatch(t *testing.T) {
+	db := newFakeDB()
+	a := newApplier(Options{BatchRows: 2})
+	apply(t, a, db, site("s1", 42, 7, "a"), emp("e1", "s1", "x"), emp("e2", "s1", "y"))
+	applied := db.applied
+	txn := Txn{CommitAt: commitAt, FeedPosition: "0/9", Changes: []Change{
+		update(site("s1", 42, 8, "a")), emp("e3", "s1", "z"), site("s2", 42, 9, "b"), emp("e4", "s2", "w"),
+	}}
+	db.failCommit = db.commits + 2
+	if _, _, err := a.Apply(context.Background(), db.begin, txn); !errors.Is(err, errFakeCommit) {
+		t.Fatalf("Apply = %v, want the commit failure", err)
+	}
+	if db.applied != applied || db.feed == "0/9" {
+		t.Fatalf("a failed Apply moved applied_through to %d or the feed to %q", db.applied, db.feed)
+	}
+	if _, last, err := a.Apply(context.Background(), db.begin, txn); err != nil || last != db.counter {
+		t.Fatalf("replay = %d, %v (counter %d)", last, err, db.counter)
+	}
+	if db.applied != db.counter || db.feed != "0/9" {
+		t.Fatalf("applied %d counter %d feed %q", db.applied, db.counter, db.feed)
+	}
+	for _, id := range []string{"e1", "e2", "e3"} {
+		if e := mustLive(t, db, "employees", id); e.Scope != scopeB {
+			t.Fatalf("%s at %q", id, e.Scope)
+		}
+	}
+	if e := mustLive(t, db, "employees", "e4"); e.Scope != "site_id:9,tenant_id:42" {
+		t.Fatalf("e4 at %q", e.Scope)
+	}
+	positions := map[int64]string{}
+	for k, e := range db.rows {
+		if prev, dup := positions[e.Position]; dup {
+			t.Fatalf("position %d held by %s and %v", e.Position, prev, k)
+		}
+		positions[e.Position] = fmt.Sprint(k)
+	}
+	// A third run changes nothing.
+	if first, _, err := a.Apply(context.Background(), db.begin, txn); err != nil || first != 0 {
+		t.Fatalf("third run = %d, %v", first, err)
+	}
+}
+
+func TestWaitVisibleError(t *testing.T) {
+	db := newFakeDB()
+	boom := errors.New("not visible")
+	a := newApplier(Options{WaitVisible: func(context.Context, Txn) error { return boom }})
+	if _, _, err := a.Apply(context.Background(), db.begin, Txn{Changes: []Change{site("s1", 42, 7, "a")}}); !errors.Is(err, boom) {
+		t.Fatalf("Apply = %v", err)
+	}
+	if db.counter != 0 || len(db.rows) != 0 {
+		t.Fatalf("wrote before the visibility wait")
+	}
+}
+
+func TestExtendOnLongBatch(t *testing.T) {
+	db := newFakeDB()
+	a := newApplier(Options{ExtendEvery: time.Nanosecond})
+	apply(t, a, db, site("s1", 42, 7, "a"), site("s2", 42, 8, "b"))
+	if db.extends == 0 {
+		t.Fatalf("Extend never called")
+	}
+}
+
+func TestDeleteOfUnknownDocument(t *testing.T) {
+	db := newFakeDB()
+	a := newApplier(Options{})
+	if first, _ := apply(t, a, db, del("sites", "never")); first != 0 {
+		t.Fatalf("a delete without an entry wrote one")
+	}
+	// Insert and delete in one transaction: nothing to tell anyone.
+	if first, _ := apply(t, a, db, site("s1", 42, 7, "a"), del("sites", "s1")); first != 0 {
+		t.Fatalf("insert then delete wrote an entry")
+	}
+}
+
+// TestReplayAfterEveryBatch fails the commit of each batch in turn, then
+// applies the same transaction again: the result is the clean run's, with
+// no position used twice and applied_through only at the end.
+func TestReplayAfterEveryBatch(t *testing.T) {
+	setup := []Change{site("s1", 42, 7, "a"), site("s2", 42, 8, "b"), emp("e1", "s1", "x"), emp("e2", "s1", "y"), emp("e3", "s2", "z"),
+		node("r", ""), node("k", "r")}
+	txn := Txn{CommitAt: commitAt, FeedPosition: "0/9", Changes: []Change{
+		update(site("s1", 42, 9, "a")), del("sites", "s2"), emp("e4", "s1", "w"), update(emp("e2", "s3", "y")),
+		site("s3", 42, 10, "c"), node("k2", "k"), {Table: "statuses", Op: Truncate},
+	}}
+	live := func(db *fakeDB) string {
+		var out []string
+		for _, e := range db.all() {
+			if !e.Deleted {
+				out = append(out, e.SourceTable+"/"+e.DocID+"@"+e.Scope)
+			}
+		}
+		return fmt.Sprint(out)
+	}
+	clean := newFakeDB()
+	a := newApplier(Options{BatchRows: 2})
+	apply(t, a, clean, setup...)
+	if _, _, err := a.Apply(context.Background(), clean.begin, txn); err != nil {
+		t.Fatal(err)
+	}
+	want := live(clean)
+	for k := 1; ; k++ {
+		db := newFakeDB()
+		apply(t, a, db, setup...)
+		start := db.applied
+		db.failCommit = db.commits + k
+		_, _, err := a.Apply(context.Background(), db.begin, txn)
+		if err == nil {
+			if k < 4 {
+				t.Fatalf("only %d batches: the test needs more", k-1)
+			}
+			break // k is past the last batch
+		}
+		if db.applied != start {
+			t.Fatalf("batch %d: applied_through moved on a failed Apply", k)
+		}
+		if _, _, err := a.Apply(context.Background(), db.begin, txn); err != nil {
+			t.Fatalf("batch %d: replay: %v", k, err)
+		}
+		if got := live(db); got != want {
+			t.Fatalf("batch %d failed, replay left\n%s\nwant\n%s", k, got, want)
+		}
+		if db.applied != db.counter {
+			t.Fatalf("batch %d: applied %d counter %d", k, db.applied, db.counter)
+		}
+		seen := map[int64]bool{}
+		for _, e := range db.all() {
+			if seen[e.Position] {
+				t.Fatalf("batch %d: position %d twice", k, e.Position)
+			}
+			seen[e.Position] = true
+		}
+	}
+}
+
+// TestReplayWithNothingLeftToWrite: the attempt that failed committed every
+// entry write and only its last step failed. The replay writes nothing,
+// yet applied_through must cover the positions the first attempt used.
+func TestReplayWithNothingLeftToWrite(t *testing.T) {
+	db := newFakeDB()
+	a := newApplier(Options{BatchRows: 2})
+	apply(t, a, db, site("s1", 42, 7, "a"), site("s2", 42, 8, "b"), site("s3", 42, 9, "c"))
+	txn := Txn{CommitAt: commitAt, FeedPosition: "0/7", Changes: []Change{{Table: "sites", Op: Truncate}}}
+	// Truncate batches commit on their own; fail the final transaction.
+	db.failCommit = db.commits + 3
+	if _, _, err := a.Apply(context.Background(), db.begin, txn); !errors.Is(err, errFakeCommit) {
+		t.Fatalf("Apply = %v", err)
+	}
+	if db.applied != 3 || db.counter != 6 {
+		t.Fatalf("applied %d counter %d after the failure", db.applied, db.counter)
+	}
+	if _, _, err := a.Apply(context.Background(), db.begin, txn); err != nil {
+		t.Fatal(err)
+	}
+	if db.applied != 6 || db.counter != 6 || db.feed != "0/7" {
+		t.Fatalf("applied %d counter %d feed %q after the replay", db.applied, db.counter, db.feed)
+	}
+}

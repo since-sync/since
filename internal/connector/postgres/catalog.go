@@ -486,14 +486,18 @@ func (c *Catalog) ChangeFeed() error {
 		quoted[i] = c.qualified(n)
 	}
 
-	var pubInsert, pubUpdate, pubDelete, pubTruncate bool
-	err := c.db.QueryRow(`SELECT pubinsert, pubupdate, pubdelete, pubtruncate FROM pg_publication WHERE pubname = $1`, c.Publication).
-		Scan(&pubInsert, &pubUpdate, &pubDelete, &pubTruncate)
+	var pubInsert, pubUpdate, pubDelete, pubTruncate, pubAll bool
+	err := c.db.QueryRow(`SELECT pubinsert, pubupdate, pubdelete, pubtruncate, puballtables FROM pg_publication WHERE pubname = $1`, c.Publication).
+		Scan(&pubInsert, &pubUpdate, &pubDelete, &pubTruncate, &pubAll)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return fmt.Errorf("publication %q does not exist; %s", c.Publication, c.setupHint())
 	case err != nil:
 		return redact(err)
+	case pubAll:
+		// FOR ALL TABLES would publish since.since_changes, so the feed
+		// would read its own writes and write them again without end.
+		return errors.New(c.allTablesError())
 	case !pubInsert || !pubUpdate || !pubDelete:
 		// A missing truncate is only a warning (see publicationWarnings):
 		// the publication may be someone's on purpose, and `since setup`
@@ -1097,6 +1101,16 @@ func hasAll[V any](m map[string]V, keys ...string) bool {
 	return true
 }
 
+// allTablesError explains a FOR ALL TABLES publication and the three steps
+// that replace it with one over the configured tables. The replication
+// slot is not affected, so no change is lost.
+func (c *Catalog) allTablesError() string {
+	pub := pq.QuoteIdentifier(c.Publication)
+	return fmt.Sprintf("publication %s is FOR ALL TABLES, so it would publish %s, Since's own writes, and the feed would read them back. "+
+		"Do this: (1) stop Since; (2) run DROP PUBLICATION %s; (3) run `since setup` (it creates the publication over the configured tables only). The replication slot is not affected",
+		pub, pq.QuoteIdentifier(changes.Schema)+"."+pq.QuoteIdentifier(changes.Table), pub)
+}
+
 // setupHint tells the operator how to run `since setup`: piped to psql by
 // an administrator, or written to a file for a DBA. When the publication
 // is FOR ALL TABLES the script would stop at it, so the steps that clear
@@ -1164,19 +1178,8 @@ func (c *Catalog) publicationWarnings(ctx context.Context) []config.Warning {
 	own := pq.QuoteIdentifier(changes.Schema) + "." + pq.QuoteIdentifier(changes.Table)
 
 	if allTables {
-		list := make([]string, 0, len(c.tables))
-		for _, n := range c.configuredNames() {
-			list = append(list, c.qualified(n))
-		}
-		fix := fmt.Sprintf("DROP PUBLICATION %s; CREATE PUBLICATION %s FOR TABLE %s WITH (publish = 'insert, update, delete, truncate');", pub, pub, strings.Join(list, ", "))
-		if len(list) == 0 {
-			fix = ""
-		}
-		return []config.Warning{{
-			Section: section,
-			Message: fmt.Sprintf("publication %s is FOR ALL TABLES, so it publishes every table in the database, including %s (Since's own writes) and any table added later; a later release will refuse it. `since setup` never drops or narrows a publication and stops at this one: stop Since, run DROP PUBLICATION %s;, then run `since setup` (it creates the publication over the configured tables); the replication slot is not affected", c.Publication, own, pub),
-			Fix:     fix,
-		}}
+		// ChangeFeed refuses this publication with the steps to replace it.
+		return nil
 	}
 
 	var out []config.Warning

@@ -714,3 +714,250 @@ func (s *Store) Vouch(ctx context.Context, identity, genID string, pos int64) (s
 	}
 	return "", nil
 }
+
+// entryColumns are the columns of an entry, in the order scanEntry reads.
+const entryColumns = `source_table, doc_id, scope, version, coalesce(edits, 0), coalesce(position, 0), coalesce(txn, 0), changed_at, parent, deleted`
+
+// notBookkeeping is the condition every entry read adds: entries only,
+// never Since's own bookkeeping rows.
+var notBookkeeping = `source_table <> ` + pq.QuoteLiteral(changes.Bookkeeping)
+
+// scanEntries reads rows selected with entryColumns.
+func scanEntries(rows *sql.Rows) ([]changes.Entry, error) {
+	defer rows.Close()
+	var out []changes.Entry
+	for rows.Next() {
+		var (
+			e       changes.Entry
+			version sql.NullString
+			parent  sql.NullString
+			at      sql.NullTime
+		)
+		if err := rows.Scan(&e.SourceTable, &e.DocID, &e.Scope, &version, &e.Edits, &e.Position, &e.Txn, &at, &parent, &e.Deleted); err != nil {
+			return nil, err
+		}
+		if version.Valid {
+			e.Version = &version.String
+		}
+		if parent.Valid {
+			e.Parent = &parent.String
+		}
+		e.ChangedAt = at.Time
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// queryEntries runs a select of entryColumns in the transaction.
+func (w *writeTx) queryEntries(ctx context.Context, query string, args ...any) ([]changes.Entry, error) {
+	if w.done {
+		return nil, errTxDone
+	}
+	rows, err := w.tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, w.fail(ctx, err)
+	}
+	out, err := scanEntries(rows)
+	if err != nil {
+		return nil, w.fail(ctx, err)
+	}
+	return out, nil
+}
+
+// Lookup implements changes.WriteTx. The partial unique index on live rows
+// answers it.
+func (w *writeTx) Lookup(ctx context.Context, table string, docIDs []string) (map[string]changes.Entry, error) {
+	out := make(map[string]changes.Entry, len(docIDs))
+	if len(docIDs) == 0 {
+		return out, nil
+	}
+	if table == changes.Bookkeeping {
+		return nil, errors.New("changes: Lookup reads entries, not bookkeeping rows")
+	}
+	list, err := w.queryEntries(ctx, `SELECT `+entryColumns+` FROM `+qualifiedTable+`
+		WHERE source_table = $1 AND doc_id = ANY($2::text[]) AND NOT deleted`, table, pq.Array(docIDs))
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range list {
+		out[e.DocID] = e
+	}
+	return out, nil
+}
+
+// Children implements changes.WriteTx, on the (source_table, parent) index.
+// Per document it returns the live row, else the newest deleted row when
+// that lies above applied_through and the document has no live row at all
+// (a move an interrupted attempt left half done).
+func (w *writeTx) Children(ctx context.Context, childTables []string, parentKey string) ([]changes.Entry, error) {
+	if len(childTables) == 0 {
+		return nil, nil
+	}
+	return w.queryEntries(ctx, `SELECT DISTINCT ON (source_table, doc_id) `+entryColumns+` FROM `+qualifiedTable+` AS c
+		WHERE source_table = ANY($1::text[]) AND parent = $2 AND `+notBookkeeping+`
+		  AND (NOT deleted OR (position > (SELECT (data->>'n')::bigint FROM `+qualifiedTable+` WHERE `+bk("$3")+`)
+		       AND NOT EXISTS (SELECT 1 FROM `+qualifiedTable+` AS l WHERE l.source_table = c.source_table AND l.doc_id = c.doc_id AND NOT l.deleted)))
+		ORDER BY source_table, doc_id, deleted, position DESC`, pq.Array(childTables), parentKey, changes.DocAppliedThrough)
+}
+
+// ScopedChildren implements changes.WriteTx.
+func (w *writeTx) ScopedChildren(ctx context.Context, childTable string, limit int) ([]changes.Entry, error) {
+	if limit < 1 {
+		return nil, fmt.Errorf("changes: ScopedChildren limit %d", limit)
+	}
+	if childTable == changes.Bookkeeping {
+		return nil, errors.New("changes: ScopedChildren reads entries, not bookkeeping rows")
+	}
+	return w.queryEntries(ctx, `SELECT `+entryColumns+` FROM `+qualifiedTable+`
+		WHERE source_table = $1 AND parent IS NOT NULL AND scope <> '' AND NOT deleted
+		ORDER BY doc_id LIMIT $2`, childTable, limit)
+}
+
+// entryRow is an entry as the JSON Upsert sends; jsonb_to_recordset turns
+// it back into typed columns, so a batch of any size is one parameter.
+type entryRow struct {
+	SourceTable string  `json:"source_table"`
+	DocID       string  `json:"doc_id"`
+	Scope       string  `json:"scope"`
+	Version     *string `json:"version"`
+	Edits       int64   `json:"edits"`
+	Position    int64   `json:"position"`
+	Txn         int64   `json:"txn"`
+	ChangedAt   *string `json:"changed_at"`
+	Parent      *string `json:"parent"`
+	Deleted     bool    `json:"deleted"`
+	Ord         int     `json:"ord"`
+}
+
+// Upsert implements changes.WriteTx. One INSERT cannot touch the same row
+// twice, so entries are sent in runs without a repeated primary key; the
+// runs go in order, which keeps the caller's order where it matters.
+func (w *writeTx) Upsert(ctx context.Context, entries []changes.Entry) error {
+	for len(entries) > 0 {
+		n := distinctRun(entries)
+		if err := w.upsertRun(ctx, entries[:n]); err != nil {
+			return err
+		}
+		entries = entries[n:]
+	}
+	return nil
+}
+
+// distinctRun is the length of the longest prefix of entries with no
+// primary key twice.
+func distinctRun(entries []changes.Entry) int {
+	type pk struct{ table, doc, scope string }
+	seen := make(map[pk]bool, len(entries))
+	for i, e := range entries {
+		k := pk{e.SourceTable, e.DocID, e.Scope}
+		if seen[k] {
+			return i
+		}
+		seen[k] = true
+	}
+	return len(entries)
+}
+
+func (w *writeTx) upsertRun(ctx context.Context, entries []changes.Entry) error {
+	if w.done {
+		return errTxDone
+	}
+	rows := make([]entryRow, len(entries))
+	for i, e := range entries {
+		if e.SourceTable == changes.Bookkeeping || e.SourceTable == "" {
+			return fmt.Errorf("changes: Upsert of an entry with source_table %q", e.SourceTable)
+		}
+		r := entryRow{SourceTable: e.SourceTable, DocID: e.DocID, Scope: e.Scope, Version: e.Version, Edits: e.Edits,
+			Position: e.Position, Txn: e.Txn, Parent: e.Parent, Deleted: e.Deleted, Ord: i}
+		if !e.ChangedAt.IsZero() {
+			at := e.ChangedAt.UTC().Format(time.RFC3339Nano)
+			r.ChangedAt = &at
+		}
+		rows[i] = r
+	}
+	data, err := json.Marshal(rows)
+	if err != nil {
+		return err
+	}
+	// ORDER BY ord keeps the caller's order for the index writes, so two
+	// writers can never lock the same rows in opposite orders.
+	_, err = w.tx.ExecContext(ctx, `INSERT INTO `+qualifiedTable+` (source_table, doc_id, scope, version, edits, position, txn, changed_at, parent, deleted)
+		SELECT source_table, doc_id, scope, version, edits, position, txn, changed_at, parent, deleted
+		  FROM jsonb_to_recordset($1::jsonb) AS x(source_table text, doc_id text, scope text, version text, edits integer,
+		       position bigint, txn bigint, changed_at timestamptz, parent text, deleted boolean, ord integer)
+		 ORDER BY ord
+		ON CONFLICT (source_table, doc_id, scope) DO UPDATE SET
+		  version = EXCLUDED.version, edits = EXCLUDED.edits, position = EXCLUDED.position, txn = EXCLUDED.txn,
+		  changed_at = EXCLUDED.changed_at, parent = EXCLUDED.parent, deleted = EXCLUDED.deleted`, string(data))
+	if err != nil {
+		return w.fail(ctx, err)
+	}
+	return nil
+}
+
+// MarkDeleted implements changes.WriteTx.
+func (w *writeTx) MarkDeleted(ctx context.Context, table, docID, scope string, position, txn int64, at time.Time) error {
+	if w.done {
+		return errTxDone
+	}
+	if table == changes.Bookkeeping {
+		return errors.New("changes: MarkDeleted of a bookkeeping row")
+	}
+	_, err := w.tx.ExecContext(ctx, `UPDATE `+qualifiedTable+` SET deleted = true, position = $4, txn = $5, changed_at = $6, edits = coalesce(edits, 0) + 1
+		WHERE source_table = $1 AND doc_id = $2 AND scope = $3 AND NOT deleted`, table, docID, scope, position, txn, at)
+	if err != nil {
+		return w.fail(ctx, err)
+	}
+	return nil
+}
+
+// MarkTableDeleted implements changes.WriteTx. The rows are picked and
+// locked first, so the reservation is exactly as large as the rows marked
+// and the counter keeps no gap.
+func (w *writeTx) MarkTableDeleted(ctx context.Context, table string, txn int64, at time.Time, limit int) (n int, first, last int64, err error) {
+	if w.done {
+		return 0, 0, 0, errTxDone
+	}
+	if limit < 1 {
+		return 0, 0, 0, fmt.Errorf("changes: MarkTableDeleted limit %d", limit)
+	}
+	if table == changes.Bookkeeping {
+		return 0, 0, 0, errors.New("changes: MarkTableDeleted of the bookkeeping rows")
+	}
+	rows, err := w.tx.QueryContext(ctx, `SELECT doc_id, scope FROM `+qualifiedTable+`
+		WHERE source_table = $1 AND NOT deleted ORDER BY doc_id LIMIT $2 FOR UPDATE`, table, limit)
+	if err != nil {
+		return 0, 0, 0, w.fail(ctx, err)
+	}
+	var docs, scopes []string
+	for rows.Next() {
+		var d, s string
+		if err := rows.Scan(&d, &s); err != nil {
+			rows.Close()
+			return 0, 0, 0, w.fail(ctx, err)
+		}
+		docs, scopes = append(docs, d), append(scopes, s)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, 0, 0, w.fail(ctx, err)
+	}
+	if len(docs) == 0 {
+		return 0, 0, 0, nil
+	}
+	first, last, err = w.NextPositions(ctx, len(docs))
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	if txn <= 0 {
+		txn = first
+	}
+	_, err = w.tx.ExecContext(ctx, `UPDATE `+qualifiedTable+` AS c SET deleted = true, position = $2 + p.i - 1, txn = $3, changed_at = $4, edits = coalesce(c.edits, 0) + 1
+		FROM unnest($5::text[], $6::text[]) WITH ORDINALITY AS p(doc_id, scope, i)
+		WHERE c.source_table = $1 AND c.doc_id = p.doc_id AND c.scope = p.scope`,
+		table, first, txn, at, pq.Array(docs), pq.Array(scopes))
+	if err != nil {
+		return 0, 0, 0, w.fail(ctx, err)
+	}
+	return len(docs), first, last, nil
+}

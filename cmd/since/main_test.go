@@ -3,8 +3,13 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"math/rand"
 	"net"
 	"net/http"
@@ -16,6 +21,11 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	_ "github.com/lib/pq"
+
+	"github.com/since-sync/since/internal/changes"
+	"github.com/since-sync/since/internal/observe"
 )
 
 // These tests run the built binary the way an operator does: commands,
@@ -232,6 +242,23 @@ func TestServeLifecycle(t *testing.T) {
 		if strings.Contains(body, "since_feed_up 1") {
 			if !strings.Contains(body, "since_journal_bytes") {
 				t.Errorf("stats gauges missing:\n%s", body)
+			}
+			// The feed also writes since_changes: this instance takes the
+			// lease and the three gauges say so.
+			for !strings.Contains(body, "since_changes_lease_held 1") {
+				if time.Now().After(deadline) {
+					t.Fatalf("the writer lease was never held:\n%s\nlogs:\n%s", body, logs.String())
+				}
+				time.Sleep(100 * time.Millisecond)
+				body = get(t, "http://"+addr+"/metrics")
+			}
+			for _, want := range []string{"# TYPE since_changes_applied_through gauge", "# TYPE since_changes_feed_lag_seconds gauge", "# TYPE since_changes_lease_held gauge"} {
+				if !strings.Contains(body, want) {
+					t.Errorf("missing %q in:\n%s", want, body)
+				}
+			}
+			if !strings.Contains(logs.String(), "writer lease held") || !strings.Contains(logs.String(), `"generation id"`) {
+				t.Errorf("the lease owner and generation were not logged:\n%s", logs.String())
 			}
 			break
 		}
@@ -537,5 +564,171 @@ func TestSetupRejectsBadConfig(t *testing.T) {
 	_, _, code = since(t, dbEnv(), "setup", "-nonsense")
 	if code != 2 {
 		t.Errorf("bad flag exit = %d, want 2", code)
+	}
+}
+
+// A FOR ALL TABLES publication would feed Since its own writes: check-config
+// refuses it and names the three steps.
+func TestCheckConfigRefusesAllTablesPublication(t *testing.T) {
+	hp := os.Getenv("SINCE_TEST_PG")
+	if hp == "" {
+		t.Skip("SINCE_TEST_PG not set")
+	}
+	host, port, _ := strings.Cut(hp, ":")
+	if port == "" {
+		port = "5432"
+	}
+	su, err := sql.Open("postgres", fmt.Sprintf("host=%s port=%s user=postgres password=postgres dbname=app sslmode=disable", host, port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer su.Close()
+	pub := fmt.Sprintf("since_main_all_%d", rand.Int63())
+	if _, err := su.Exec("CREATE PUBLICATION " + pub + " FOR ALL TABLES"); err != nil {
+		t.Fatal(err)
+	}
+	defer su.Exec("DROP PUBLICATION " + pub)
+
+	cfg := writeConfig(t, fmt.Sprintf(baseConfig, `,
+  "feed": { "publication": "`+pub+`" }`))
+	_, errOut, code := since(t, dbEnv(), "check-config", "--config", cfg)
+	if code != 1 {
+		t.Fatalf("exit %d, want 1\n%s", code, errOut)
+	}
+	for _, want := range []string{"FOR ALL TABLES", "(1) stop Since;", `(2) run DROP PUBLICATION "` + pub + `";`, "(3) run `since setup`"} {
+		if !strings.Contains(errOut, want) {
+			t.Errorf("stderr lacks %q:\n%s", want, errOut)
+		}
+	}
+}
+
+// fakeStore and fakeTx stand in for the Postgres store: only what the
+// observing wrapper looks at is implemented.
+type fakeStore struct {
+	changes.Store
+	acquire func() (changes.Lease, bool, error)
+	renew   func() (bool, error)
+	begin   func() (changes.WriteTx, error)
+}
+
+func (f *fakeStore) Acquire(context.Context, string, time.Duration) (changes.Lease, bool, error) {
+	return f.acquire()
+}
+func (f *fakeStore) Renew(context.Context, string, time.Duration) (bool, error) { return f.renew() }
+func (f *fakeStore) Release(context.Context, string) error                      { return nil }
+func (f *fakeStore) Begin(context.Context, string) (changes.WriteTx, error)     { return f.begin() }
+
+type fakeTx struct {
+	changes.WriteTx
+	commitErr error
+}
+
+func (*fakeTx) Upsert(context.Context, []changes.Entry) error { return nil }
+func (*fakeTx) MarkDeleted(context.Context, string, string, string, int64, int64, time.Time) error {
+	return nil
+}
+func (*fakeTx) MarkTableDeleted(context.Context, string, int64, time.Time, int) (int, int64, int64, error) {
+	return 3, 1, 3, nil
+}
+func (*fakeTx) SetAppliedThrough(context.Context, int64) error { return nil }
+func (f *fakeTx) Commit(context.Context) error                 { return f.commitErr }
+
+func TestObservedStoreReportsGauges(t *testing.T) {
+	obs := observe.New(slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+	obs.TrackChanges()
+	m := obs.Metrics()
+	tx := &fakeTx{}
+	renewOK := true
+	st := &observedStore{
+		Store: &fakeStore{
+			acquire: func() (changes.Lease, bool, error) {
+				return changes.Lease{Owner: "me", Generation: 4, GenerationID: "abcd"}, true, nil
+			},
+			renew: func() (bool, error) { return renewOK, nil },
+			begin: func() (changes.WriteTx, error) { return tx, nil },
+		},
+		obs: obs, log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	ctx := context.Background()
+
+	if _, ok, err := st.Acquire(ctx, "me", time.Minute); !ok || err != nil || m.Value(observe.GaugeChangesLeaseHeld) != 1 {
+		t.Fatalf("acquire: ok %v err %v lease_held %v", ok, err, m.Value(observe.GaugeChangesLeaseHeld))
+	}
+
+	// A transaction that writes entries and moves applied_through reports
+	// both when it commits, and the lag counts from the entries' commit time.
+	w, err := st.Begin(ctx, "me")
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().Add(-30 * time.Second)
+	w.Upsert(ctx, []changes.Entry{{ChangedAt: at.Add(-time.Minute)}, {ChangedAt: at}})
+	w.SetAppliedThrough(ctx, 17)
+	if m.Value(observe.GaugeChangesAppliedThrough) != 0 {
+		t.Error("applied_through moved before the commit")
+	}
+	if err := w.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.Value(observe.GaugeChangesAppliedThrough); got != 17 {
+		t.Errorf("applied_through = %v, want 17", got)
+	}
+	if lag := m.Value(observe.GaugeChangesFeedLag); lag < 30 || lag > 40 {
+		t.Errorf("lag = %v seconds, want about 30", lag)
+	}
+
+	// A batch that does not move applied_through reports nothing; one that
+	// fails to commit reports nothing either.
+	w, _ = st.Begin(ctx, "me")
+	w.MarkDeleted(ctx, "t", "d", "s", 1, 1, time.Now())
+	w.Commit(ctx)
+	if m.Value(observe.GaugeChangesAppliedThrough) != 17 || m.Value(observe.GaugeChangesFeedLag) < 30 {
+		t.Error("a batch without a final write changed the gauges")
+	}
+	tx.commitErr = errors.New("boom")
+	w, _ = st.Begin(ctx, "me")
+	w.MarkTableDeleted(ctx, "t", 1, time.Now(), 10)
+	w.SetAppliedThrough(ctx, 99)
+	if err := w.Commit(ctx); err == nil {
+		t.Fatal("commit error swallowed")
+	}
+	if m.Value(observe.GaugeChangesAppliedThrough) != 17 {
+		t.Error("a failed commit moved applied_through")
+	}
+	if m.Value(observe.GaugeChangesLeaseHeld) != 1 {
+		t.Error("a failed commit that is not a fence lost the lease gauge")
+	}
+
+	// Losing the lease, by any route, drops the gauge.
+	tx.commitErr = changes.ErrLeaseLost
+	w, _ = st.Begin(ctx, "me")
+	if err := w.Commit(ctx); !errors.Is(err, changes.ErrLeaseLost) || m.Value(observe.GaugeChangesLeaseHeld) != 0 {
+		t.Errorf("fenced commit: err %v lease_held %v", err, m.Value(observe.GaugeChangesLeaseHeld))
+	}
+	st.Acquire(ctx, "me", time.Minute)
+	renewOK = false
+	if ok, _ := st.Renew(ctx, "me", time.Minute); ok || m.Value(observe.GaugeChangesLeaseHeld) != 0 {
+		t.Errorf("lost renewal: ok %v lease_held %v", ok, m.Value(observe.GaugeChangesLeaseHeld))
+	}
+	st.Acquire(ctx, "me", time.Minute)
+	st.Store.(*fakeStore).begin = func() (changes.WriteTx, error) { return nil, changes.ErrRestored }
+	if _, err := st.Begin(ctx, "me"); !errors.Is(err, changes.ErrRestored) || m.Value(observe.GaugeChangesLeaseHeld) != 0 {
+		t.Errorf("restored: err %v lease_held %v", err, m.Value(observe.GaugeChangesLeaseHeld))
+	}
+	st.Acquire(ctx, "me", time.Minute)
+	st.Release(ctx, "me")
+	if m.Value(observe.GaugeChangesLeaseHeld) != 0 {
+		t.Error("release left lease_held at 1")
+	}
+}
+
+func TestInstanceID(t *testing.T) {
+	host, _ := os.Hostname()
+	a, b := instanceID(), instanceID()
+	if a == b {
+		t.Errorf("two instance ids are equal: %s", a)
+	}
+	if !strings.HasPrefix(a, host+"-") || len(a) != len(host)+1+8 {
+		t.Errorf("instance id %q is not the host name %q and 8 hex digits", a, host)
 	}
 }

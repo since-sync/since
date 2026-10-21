@@ -360,10 +360,33 @@ func TestChangeFeedRequiresUpdateAndDelete(t *testing.T) {
 	defer cat.Close()
 
 	su := superDB(t, db)
-	cat.Publication = tempPublication(t, su, "FOR ALL TABLES WITH (publish = 'insert')")
+	cat.Publication = tempPublication(t, su, "FOR TABLE employees, training_records, assets, shift_types WITH (publish = 'insert')")
 	err = cat.ChangeFeed()
 	if err == nil || !strings.Contains(err.Error(), "must publish insert, update, delete and truncate") || !strings.Contains(err.Error(), "'insert, update, delete, truncate'") {
 		t.Errorf("expected a publish-ops error, got %v", err)
+	}
+}
+
+// A FOR ALL TABLES publication would publish since.since_changes and so
+// feed Since its own writes: it is refused, with the three steps.
+func TestChangeFeedRefusesAllTablesPublication(t *testing.T) {
+	db := testDB(t)
+	cat, err := Open(context.Background(), db, testConfig(t, good))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+	su := superDB(t, db)
+	cat.Publication = tempPublication(t, su, `FOR ALL TABLES WITH (publish = 'insert, update, delete, truncate')`)
+	err = cat.ChangeFeed()
+	if err == nil {
+		t.Fatal("a FOR ALL TABLES publication must be an error")
+	}
+	pub := pq.QuoteIdentifier(cat.Publication)
+	for _, want := range []string{"FOR ALL TABLES", `"since"."since_changes"`, "(1) stop Since;", "(2) run DROP PUBLICATION " + pub + ";", "(3) run `since setup`", "slot is not affected"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error lacks %q: %v", want, err)
+		}
 	}
 }
 
@@ -810,19 +833,16 @@ func TestPublicationWarnings(t *testing.T) {
 		t.Errorf("an exact publication warned: %v", w)
 	}
 
-	// FOR ALL TABLES warns, with the fix spelled out and Since's own
-	// table named.
+	// FOR ALL TABLES is an error in ChangeFeed (see
+	// TestChangeFeedRefusesAllTablesPublication), so it adds no warning.
 	cat.Publication = tempPublication(t, su, `FOR ALL TABLES`+ops)
-	w := feedWarnings(cat)
-	if len(w) != 1 || !strings.Contains(w[0].Message, "FOR ALL TABLES") || !strings.Contains(w[0].Message, `"since"."since_changes"`) ||
-		!strings.Contains(w[0].Fix, "DROP PUBLICATION "+pq.QuoteIdentifier(cat.Publication)) ||
-		!strings.Contains(w[0].Fix, `FOR TABLE "public"."assets", "public"."employees", "public"."shift_types", "public"."training_records"`) {
-		t.Errorf("FOR ALL TABLES: %+v", w)
+	if w := feedWarnings(cat); len(w) != 0 {
+		t.Errorf("FOR ALL TABLES warned as well as failing: %+v", w)
 	}
 
 	// A table that is published but not configured gets the DROP TABLE.
 	cat.Publication = tempPublication(t, su, `FOR TABLE employees, training_records, assets, shift_types, sites, tenants`+ops)
-	w = feedWarnings(cat)
+	w := feedWarnings(cat)
 	want := fmt.Sprintf(`ALTER PUBLICATION %s DROP TABLE "public"."sites", "public"."tenants";`, pq.QuoteIdentifier(cat.Publication))
 	if len(w) != 1 || w[0].Fix != want {
 		t.Errorf("extra tables: %+v, want fix %s", w, want)

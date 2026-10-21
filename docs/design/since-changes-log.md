@@ -79,3 +79,28 @@ Three testers tested 1e0e423: versions identical across feed, pull and push resu
 | Low (all): client-facing wire forms not in the client guide | A per-type wire table: what arrives, what you send back, Kotlin and Swift storage types; the rules: store and resend untouched values verbatim, `timestamptz` arrives as UTC with `Z`, infinite times are the string `infinity`, a JSON `null` looks like SQL NULL on the wire, money and oid round-trip only as the string pull delivered |
 
 Also from the panel: a `FromWire` refusal names the column, its type and the accepted forms and never quotes the value; check-config warns about a money column on a writable table and suggests numeric; a `timestamp` without zone sent with an offset is stored as the same instant in UTC; some refusals moved from the database's `constraint` to push's `malformed` (a fraction for an integer, a non-UUID string for a uuid).
+
+## Step 3: the feeder writes since_changes
+
+**Built**
+- `internal/changes/apply`: the database-neutral applier. For one decoded source transaction it reads the entries it needs through short read transactions, works out each document's row before and after, and writes the differences in the design's order (deletes and scope exits children first, then upserts parents first, self-referencing tables by depth), in batches of `batchRows`, each a fenced write transaction. `applied_through` and the feed position move in the last transaction, after the visibility wait. A failed batch is simply applied again: committed batches compare equal and write nothing, and a replay moves `applied_through` over the positions the failed attempt used. A half-moved child (exit row committed, live row not) is found and given its live row back.
+- The store's change operations (`Lookup`, `Children`, `ScopedChildren`, `Upsert`, `MarkDeleted`, `MarkTableDeleted`) on the fenced write transaction; `config.Hash` of the synced columns, scopes and scopeFk per table, from the catalog.
+- The Postgres feeder: each session takes the lease (a new generation), renews it except while a write transaction is open (the wrapper extends at half a lease), decodes pgoutput into applier changes through `pgtext` (key-only old rows suffice; an unchanged TOAST column makes the version unknown; a TRUNCATE is one change per table; the `since` schema is never decoded), applies each committed transaction to `since_changes` first and then to the old journal, and confirms the slot position only once both hold it. Keepalives advance the feed position at most once per status interval. A lost slot sets the `rebuild` bookkeeping row (step 4 performs the rebuild) instead of rotating an epoch.
+- serve: the Postgres store from the catalog, an owner id per start, the feeder with the applier, gauges `since_changes_applied_through`, `since_changes_feed_lag_seconds` and `since_changes_lease_held`; a `FOR ALL TABLES` publication is now an error from check-config and serve, with the three steps.
+
+**Bridge.** Pull and check still read the old journal until step 5. Both are fed from the same stream; nothing in the new code depends on the journal.
+
+**Tests that gate it**
+- Applier unit tests against a fake store that enforces one live row per document: every rule in design section 5, batches smaller than the transaction with contiguous positions, a failed commit at every batch in turn followed by a replay equal to a clean run, the visibility wait, Extend, excluded columns.
+- Postgres integration: every store operation, a scope move inside one transaction against the partial unique index, the applier end to end.
+- Feeder: decode cases (inserts, key-only updates and deletes, primary key changes, composite keys, excluded and TOAST columns, TRUNCATE, the `since` schema); rules on a throwaway database built from the fixture (child before parent, scope move with the child following, key-only delete, key change, TRUNCATE); 20k rows in one transaction applied in batches of 1,000 with `applied_through` moving once, with a failed third commit and a failed final commit; a lost slot marks a rebuild; a standby waits for the lease; the visibility wait against the database; renewal skipped while a write transaction is open; the session ends when the lease is lost.
+
+**Decisions during the build**
+- Lookups live on `WriteTx`, so the applier reads under the same lease fence it writes under.
+- `MarkTableDeleted` reserves its own positions, so a TRUNCATE cannot leave a gap in the counter.
+- The visibility wait runs before the first write, so no write transaction stays open while waiting.
+- Scope keys: values are percent-escaped (`%`, `:`, `,`) inside the canonical key, so a value containing a comma cannot collide with another scope. Pull builds keys from tokens the same way in step 5.
+- The config hash is stored at session start; a change logs a warning now and triggers the rebuild in step 4.
+- The 32-bit stream xid is widened with the epoch of the current snapshot's xmax for `pg_visible_in_snapshot`; the wait gives up after `transactionSeconds` and logs once.
+- Known limit, carried forward: the applier takes a whole source transaction in memory, so the plan's 10M-row memory test waits for a streaming applier (the plan's step 3 memory test is deferred to that work).
+- Test cleanup note: an inactive slot from an earlier session (`since_e2e_7123949073276238916`) had been holding WAL on the shared test server; dropped.

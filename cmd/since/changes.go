@@ -1,0 +1,203 @@
+package main
+
+// This file connects the since_changes feed to the server: the instance id
+// the writer lease is held under, the store, and the reporting of the
+// since_changes gauges. The feeder (internal/connector/postgres) knows
+// nothing of metrics; the store it writes through is wrapped here, so what
+// the gauges show is what the store did.
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"log/slog"
+	"os"
+	"time"
+
+	"github.com/since-sync/since/internal/changes"
+	"github.com/since-sync/since/internal/connector/postgres"
+	"github.com/since-sync/since/internal/observe"
+)
+
+// instanceID names this process in the writer lease: the host name and a
+// random suffix, so two instances on one host (or a restart that finds its
+// own old lease still live) are told apart. The suffix is fresh per start.
+func instanceID() string {
+	host, err := os.Hostname()
+	if err != nil || host == "" {
+		host = "since"
+	}
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		// A failing random source is not a reason to refuse to start; the
+		// clock still tells two starts apart.
+		return host + "-" + hex.EncodeToString([]byte(time.Now().Format("0405.000")))
+	}
+	return host + "-" + hex.EncodeToString(b[:])
+}
+
+// changeStorer is a connector that can keep since_changes. The Postgres
+// connector is the only one today.
+type changeStorer interface {
+	ChangeStore(leaseTTL time.Duration) *postgres.Store
+}
+
+// changeFeeder is a feed that can write since_changes next to the journal.
+type changeFeeder interface {
+	WriteChanges(store changes.Store, owner string)
+}
+
+// observedStore reports the writer lease and applied_through to the
+// observer as the store works.
+type observedStore struct {
+	changes.Store
+	obs *observe.Observer
+	log *slog.Logger
+}
+
+func (s *observedStore) Acquire(ctx context.Context, owner string, ttl time.Duration) (changes.Lease, bool, error) {
+	lease, ok, err := s.Store.Acquire(ctx, owner, ttl)
+	if err == nil && ok {
+		s.obs.ChangesLease(true)
+		s.log.Info("writer lease held", "owner", lease.Owner, "generation", lease.Generation, "generation id", lease.GenerationID)
+	}
+	return lease, ok, err
+}
+
+func (s *observedStore) Renew(ctx context.Context, owner string, ttl time.Duration) (bool, error) {
+	ok, err := s.Store.Renew(ctx, owner, ttl)
+	if err == nil && !ok {
+		s.obs.ChangesLease(false)
+	}
+	return ok, err
+}
+
+func (s *observedStore) Release(ctx context.Context, owner string) error {
+	err := s.Store.Release(ctx, owner)
+	s.obs.ChangesLease(false)
+	return err
+}
+
+// lostLease reports whether err says this instance no longer writes.
+func lostLease(err error) bool {
+	return errors.Is(err, changes.ErrLeaseLost) || errors.Is(err, changes.ErrRestored)
+}
+
+func (s *observedStore) Begin(ctx context.Context, owner string) (changes.WriteTx, error) {
+	tx, err := s.Store.Begin(ctx, owner)
+	if err != nil {
+		if lostLease(err) {
+			s.obs.ChangesLease(false)
+		}
+		return nil, err
+	}
+	return &observedTx{WriteTx: tx, s: s}, nil
+}
+
+// observedTx notes the newest source commit time a write transaction
+// carries and, when it moves applied_through and commits, reports both.
+type observedTx struct {
+	changes.WriteTx
+	s       *observedStore
+	through int64
+	at      time.Time
+}
+
+func (t *observedTx) note(at time.Time) {
+	if at.After(t.at) {
+		t.at = at
+	}
+}
+
+func (t *observedTx) Upsert(ctx context.Context, entries []changes.Entry) error {
+	err := t.WriteTx.Upsert(ctx, entries)
+	if err == nil {
+		for _, e := range entries {
+			t.note(e.ChangedAt)
+		}
+	}
+	return t.fenced(err)
+}
+
+func (t *observedTx) MarkDeleted(ctx context.Context, table, docID, scope string, position, txn int64, at time.Time) error {
+	err := t.WriteTx.MarkDeleted(ctx, table, docID, scope, position, txn, at)
+	if err == nil {
+		t.note(at)
+	}
+	return t.fenced(err)
+}
+
+func (t *observedTx) MarkTableDeleted(ctx context.Context, table string, txn int64, at time.Time, limit int) (int, int64, int64, error) {
+	n, first, last, err := t.WriteTx.MarkTableDeleted(ctx, table, txn, at, limit)
+	if err == nil && n > 0 {
+		t.note(at)
+	}
+	return n, first, last, t.fenced(err)
+}
+
+func (t *observedTx) SetAppliedThrough(ctx context.Context, pos int64) error {
+	err := t.WriteTx.SetAppliedThrough(ctx, pos)
+	if err == nil {
+		t.through = pos
+	}
+	return t.fenced(err)
+}
+
+func (t *observedTx) Commit(ctx context.Context) error {
+	err := t.WriteTx.Commit(ctx)
+	if err == nil && t.through > 0 {
+		t.s.obs.ChangesApplied(t.through, t.at)
+	}
+	return t.fenced(err)
+}
+
+// fenced passes err on, noting a lost lease on the way.
+func (t *observedTx) fenced(err error) error {
+	if lostLease(err) {
+		t.s.obs.ChangesLease(false)
+	}
+	return err
+}
+
+// wireChanges makes the feed write since_changes when the connector keeps
+// it, and starts the gauges. The old journal feed keeps running beside it
+// (the bridge until pull reads since_changes). It returns the owner id, or
+// "" when the connector has no change store.
+func wireChanges(conn any, feed any, leaseTTL time.Duration, obs *observe.Observer, log *slog.Logger) (owner string, store changes.Store) {
+	cs, ok := conn.(changeStorer)
+	if !ok {
+		return "", nil
+	}
+	cf, ok := feed.(changeFeeder)
+	if !ok {
+		return "", nil
+	}
+	owner = instanceID()
+	obs.TrackChanges()
+	store = &observedStore{Store: cs.ChangeStore(leaseTTL), obs: obs, log: log}
+	cf.WriteChanges(store, owner)
+	return owner, store
+}
+
+// trackAppliedThrough keeps the applied_through gauge current on an
+// instance that is not the writer (a standby), whose store never commits
+// a move itself. It also seeds the gauge at startup.
+func trackAppliedThrough(ctx context.Context, store changes.Store, obs *observe.Observer, every time.Duration) {
+	read := func() {
+		if n, err := store.AppliedThrough(ctx); err == nil {
+			obs.ChangesApplied(n, time.Time{})
+		}
+	}
+	read()
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			read()
+		}
+	}
+}

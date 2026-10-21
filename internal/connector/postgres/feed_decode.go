@@ -3,7 +3,9 @@ package postgres
 import (
 	"github.com/jackc/pglogrepl"
 
+	"github.com/since-sync/since/internal/changes/apply"
 	"github.com/since-sync/since/internal/config"
+	"github.com/since-sync/since/internal/connector"
 	"github.com/since-sync/since/internal/connector/postgres/pgtext"
 )
 
@@ -37,4 +39,46 @@ func tupleValues(rel *pglogrepl.RelationMessage, tuple *pglogrepl.TupleData, inf
 		}
 	}
 	return values, toasted
+}
+
+// changeOf decodes one pgoutput change into the applier's form. oldTup is
+// the old row or old key the stream carried (nil when none: an insert, or
+// an update that kept its key under REPLICA IDENTITY DEFAULT); newTup is
+// the new row (nil for a delete). Keys are rendered the way the reader
+// renders them, so an entry's doc id matches what pull and push use.
+// Values keeps only the synced columns, the input of the version; Unknown
+// is set when one of them was an unchanged TOAST value the stream left out.
+func changeOf(rel *pglogrepl.RelationMessage, info config.TableInfo, t config.Table, op apply.Op, oldTup, newTup *pglogrepl.TupleData) apply.Change {
+	c := apply.Change{Table: rel.RelationName, Op: op}
+	if oldTup != nil {
+		old, _ := tupleValues(rel, oldTup, info)
+		c.OldKey = keyText(info, old)
+	}
+	if newTup == nil {
+		return c
+	}
+	vals, toasted := tupleValues(rel, newTup, info)
+	c.Key = keyText(info, vals)
+	for name := range vals {
+		if t.Excluded(name) {
+			delete(vals, name)
+		}
+	}
+	for _, name := range toasted {
+		if !t.Excluded(name) {
+			c.Unknown = true
+		}
+	}
+	c.Values = vals
+	return c
+}
+
+// keyText joins the primary key columns' text in the catalog's declared
+// order, as the reader does.
+func keyText(info config.TableInfo, vals map[string]any) string {
+	parts := make([]string, len(info.PrimaryKey))
+	for i, col := range info.PrimaryKey {
+		parts[i] = asText(vals[col])
+	}
+	return connector.JoinKey(parts)
 }

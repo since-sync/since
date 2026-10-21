@@ -7,9 +7,12 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pglogrepl"
 
+	"github.com/since-sync/since/internal/changes"
+	"github.com/since-sync/since/internal/changes/apply"
 	"github.com/since-sync/since/internal/config"
 	"github.com/since-sync/since/internal/connector"
 	"github.com/since-sync/since/internal/connector/postgres/pgtext"
@@ -595,5 +598,112 @@ func TestMapReparentReachesTheOldParentsEarlierScope(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %s in %q", want, got)
 		}
+	}
+}
+
+// collectTx runs one transaction through a collecting mapper and returns
+// what the applier would receive.
+func (h *mapHarness) collectTx(msgs ...pglogrepl.Message) (apply.Txn, bool) {
+	h.t.Helper()
+	h.m.collect = true
+	h.feed(&pglogrepl.BeginMessage{FinalLSN: 100, Xid: 4242})
+	for _, m := range msgs {
+		h.feed(m)
+	}
+	at := time.Date(2026, 10, 21, 8, 0, 0, 0, time.UTC)
+	if _, _, act := h.feed(&pglogrepl.CommitMessage{CommitLSN: 100, TransactionEndLSN: 108, CommitTime: at}); act != actCommit {
+		h.t.Fatalf("commit action = %v", act)
+	}
+	txn, rotate := h.m.takeTxn()
+	if txn.XID != "4242" || !txn.CommitAt.Equal(at) {
+		h.t.Errorf("txn xid %q at %v", txn.XID, txn.CommitAt)
+	}
+	return txn, rotate
+}
+
+func TestCollectDecodesForTheApplier(t *testing.T) {
+	h := newMapHarness(t)
+	txn, rotate := h.collectTx(
+		&pglogrepl.InsertMessage{RelationID: 1, Tuple: tuple("1", "42", "7", "Ana", "secret", "\x00NULL")},
+		// REPLICA IDENTITY DEFAULT: an update that kept its key carries
+		// no old tuple; one that changed it carries the old key ('K').
+		&pglogrepl.UpdateMessage{RelationID: 1, NewTuple: tuple("1", "42", "8", "Ana", "secret", "n")},
+		&pglogrepl.UpdateMessage{RelationID: 1, OldTupleType: 'K', OldTuple: tuple("1", "\x00NULL", "\x00NULL", "\x00NULL", "\x00NULL", "\x00NULL"),
+			NewTuple: tuple("2", "42", "8", "Ana", "secret", "n")},
+		&pglogrepl.DeleteMessage{RelationID: 1, OldTupleType: 'K', OldTuple: tuple("2", "\x00NULL", "\x00NULL", "\x00NULL", "\x00NULL", "\x00NULL")},
+		&pglogrepl.InsertMessage{RelationID: 4, Tuple: tuple("x", "y", "42")},
+		&pglogrepl.InsertMessage{RelationID: 5, Tuple: tuple("2026-01-01", "me")},
+	)
+	if rotate {
+		t.Error("no truncate, yet rotate")
+	}
+	if len(txn.Changes) != 5 {
+		t.Fatalf("changes = %+v", txn.Changes)
+	}
+	ins, upd, rekey, del, pair := txn.Changes[0], txn.Changes[1], txn.Changes[2], txn.Changes[3], txn.Changes[4]
+	emp := mapTables["employees"].Columns
+	if ins.Op != apply.Insert || ins.Table != "employees" || ins.Key != "1" || ins.OldKey != "" || ins.Unknown {
+		t.Errorf("insert = %+v", ins)
+	}
+	if _, ok := ins.Values["password_hash"]; ok {
+		t.Error("an excluded column reached the applier")
+	}
+	if want := (map[string]any{"id": pgtext.Decode([]byte("1"), false, emp["id"]), "tenant_id": pgtext.Decode([]byte("42"), false, emp["tenant_id"]),
+		"site_id": pgtext.Decode([]byte("7"), false, emp["site_id"]), "first_name": "Ana", "notes": nil}); version.Of(ins.Values) != version.Of(want) {
+		t.Errorf("insert values = %v", ins.Values)
+	}
+	if upd.Op != apply.Update || upd.OldKey != "" || upd.Key != "1" {
+		t.Errorf("update = %+v", upd)
+	}
+	if rekey.OldKey != "1" || rekey.Key != "2" {
+		t.Errorf("key change = %+v", rekey)
+	}
+	if del.Op != apply.Delete || del.OldKey != "2" || del.Key != "" || del.Values != nil {
+		t.Errorf("delete = %+v", del)
+	}
+	// The key in the catalog's declared order (b, a), as the reader joins it.
+	if pair.Key != connector.JoinKey([]string{"y", "x"}) {
+		t.Errorf("composite key = %q", pair.Key)
+	}
+}
+
+func TestCollectToastMarksUnknownOnlyForSyncedColumns(t *testing.T) {
+	h := newMapHarness(t)
+	txn, _ := h.collectTx(
+		&pglogrepl.UpdateMessage{RelationID: 1, NewTuple: tuple("1", "42", "7", "Ana", "\x00TOAST", "n")},
+		&pglogrepl.UpdateMessage{RelationID: 1, NewTuple: tuple("1", "42", "7", "Ana", "s", "\x00TOAST")},
+	)
+	if len(txn.Changes) != 2 || txn.Changes[0].Unknown || !txn.Changes[1].Unknown {
+		t.Errorf("changes = %+v (an excluded TOAST column is not unknown, a synced one is)", txn.Changes)
+	}
+}
+
+func TestCollectTruncateAndSinceSchema(t *testing.T) {
+	h := newMapHarness(t)
+	// A relation in Since's own schema, named like a synced table: never
+	// decoded, whatever the configuration says.
+	own := rel(9, "employees", "id", "tenant_id", "site_id", "first_name", "password_hash", "notes")
+	own.Namespace = changes.Schema
+	h.feed(own)
+	txn, rotate := h.collectTx(
+		&pglogrepl.InsertMessage{RelationID: 9, Tuple: tuple("1", "42", "7", "Ana", "s", "n")},
+		&pglogrepl.TruncateMessage{RelationIDs: []uint32{9, 5, 2, 1}},
+	)
+	if !rotate {
+		t.Error("a truncate of configured tables must rotate the journal at commit")
+	}
+	if len(txn.Changes) != 2 || txn.Changes[0].Op != apply.Truncate || txn.Changes[0].Table != "training_records" ||
+		txn.Changes[1].Op != apply.Truncate || txn.Changes[1].Table != "employees" {
+		t.Errorf("changes = %+v", txn.Changes)
+	}
+}
+
+func TestCollectOffKeepsNothing(t *testing.T) {
+	h := newMapHarness(t)
+	h.feed(&pglogrepl.BeginMessage{Xid: 1})
+	h.feed(&pglogrepl.InsertMessage{RelationID: 1, Tuple: tuple("1", "42", "7", "Ana", "s", "n")})
+	h.feed(&pglogrepl.CommitMessage{TransactionEndLSN: 8})
+	if txn, _ := h.m.takeTxn(); len(txn.Changes) != 0 {
+		t.Errorf("a mapper without the applier collected %+v", txn.Changes)
 	}
 }

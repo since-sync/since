@@ -187,6 +187,12 @@ func run(cfg *config.Config, db *config.Database, listen string, warnings []conf
 	if err != nil {
 		return fmt.Errorf("the %s connector cannot follow changes: %w", db.Type, err)
 	}
+	// The feed also writes since_changes, as the instance named owner. The
+	// journal feed above keeps running until pull reads since_changes.
+	if owner, changeStore := wireChanges(conn, feed, cfg.Changes.Lease(), obs, log); changeStore != nil {
+		log.Info("the feed writes since_changes", "owner", owner, "lease seconds", cfg.Changes.LeaseSeconds)
+		go trackAppliedThrough(ctx, changeStore, obs, 10*time.Second)
+	}
 	puller := engine.NewPuller(cfg, conn.Tables(), conn, store)
 	var pusher *engine.Pusher
 	if cfg.PushEnabled() {

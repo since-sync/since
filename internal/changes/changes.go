@@ -49,6 +49,10 @@ const (
 //   - DocFeedPosition: {"lsn": string}, the feed position last confirmed.
 //   - DocConfigHash: {"hash": string}, the synced-column and scope configuration.
 //   - DocSetupEnd: {"n": int}, the end position of the first setup scan.
+//   - DocRebuild: {"reason": string, "from": string}, present while
+//     since_changes no longer matches the source (the slot was lost, or
+//     the table was never fed); the rebuild removes it. A row of its own,
+//     because every applied transaction rewrites DocFeedPosition.
 //   - GenerationDoc(n): {"start": int, "owner": string, "at": RFC 3339 timestamp,
 //     "id": 16 hex digits}. The id is random and is what cursors carry; the
 //     number only orders the generations, and a restore can make it repeat.
@@ -65,6 +69,7 @@ const (
 	DocPurgeHorizon   = "purge_horizon"
 	DocConfigHash     = "config_hash"
 	DocSetupEnd       = "setup_end"
+	DocRebuild        = "rebuild"
 
 	generationPrefix = "generation:"
 	generationDigits = 20
@@ -284,6 +289,114 @@ type WriteTx interface {
 
 	// Rollback abandons the transaction.
 	Rollback(ctx context.Context) error
+
+	// The change operations below read and write entries (rows of a synced
+	// table, never Bookkeeping rows). They live on the write transaction,
+	// not on Store, because the applier must see its own uncommitted
+	// writes and must read under the same fence it writes under.
+
+	// Lookup returns the live entries (deleted = false) of the given
+	// documents of table, keyed by doc id. A document without a live
+	// entry is absent from the map.
+	Lookup(ctx context.Context, table string, docIDs []string) (map[string]Entry, error)
+
+	// Children returns the live entries of the given child tables whose
+	// Parent is parentKey: the scopeFk children of one parent row. The
+	// store knows nothing of the configuration, so the caller names the
+	// child tables (those whose scopeFk targets the parent's table).
+	//
+	// It also returns, with Deleted set, each such child that has no live
+	// entry and whose newest entry is deleted at a position above
+	// applied_through: a move that an interrupted attempt at the current
+	// source transaction left half done (its old-scope row committed, its
+	// new live row did not). The applier gives it its live row back.
+	Children(ctx context.Context, childTables []string, parentKey string) ([]Entry, error)
+
+	// ScopedChildren returns at most limit live entries of childTable that
+	// have a Parent and a scope other than "". After a TRUNCATE of the
+	// parent table every one of them must move to scope "", and the
+	// caller pages through them by calling it again after rescoping each
+	// page (rescoped rows no longer match).
+	ScopedChildren(ctx context.Context, childTable string, limit int) ([]Entry, error)
+
+	// Upsert inserts each entry, or replaces the row with the same
+	// (SourceTable, DocID, Scope), in slice order. Every field is written
+	// as given: the caller sets Position, Txn, Edits and Deleted. A live
+	// entry must not collide with a live row of the same document under
+	// another scope (the partial unique index): the caller marks that
+	// row deleted first, in the same transaction.
+	Upsert(ctx context.Context, entries []Entry) error
+
+	// MarkDeleted marks the live row (table, docID, scope) deleted at
+	// position, in source transaction txn, at commit time at, and adds
+	// one to its Edits. It is the delete of a document and the old-scope
+	// row of a move. It does nothing when no such live row exists.
+	MarkDeleted(ctx context.Context, table, docID, scope string, position, txn int64, at time.Time) error
+
+	// MarkTableDeleted marks at most limit live rows of table deleted (a
+	// TRUNCATE), each at a new position, and reserves those positions
+	// itself so the counter has no gap: n rows marked at first..last, in
+	// doc id order (first and last are 0 when n is 0). txn is the position of
+	// the first change of the source transaction; 0 means this call makes
+	// the first change, and txn becomes first. The caller repeats it,
+	// committing between calls, until n < limit.
+	MarkTableDeleted(ctx context.Context, table string, txn int64, at time.Time, limit int) (n int, first, last int64, err error)
+}
+
+// Scope keys of the entries that do not come from scope columns.
+const (
+	// ScopeEveryone is the scope of an unscoped table's documents
+	// ("scopes": false): every token reads it.
+	ScopeEveryone = "*"
+	// ScopeNone is the scope of a document no device may read: a scope
+	// column is NULL, or a scopeFk child has no live parent.
+	ScopeNone = ""
+)
+
+// ScopeKey is the canonical scope key of a document: its "column:value"
+// scope entries, sorted, joined with commas (site_id:7,tenant_id:42). Pull
+// builds the keys a token can read with the same function. A value's
+// '%', ':' and ',' are percent-escaped, so a value holding a comma or a
+// colon cannot read as another scope.
+func ScopeKey(entries []string) string {
+	sorted := make([]string, len(entries))
+	for i, e := range entries {
+		col, val, ok := strings.Cut(e, ":")
+		if !ok {
+			sorted[i] = e
+			continue
+		}
+		sorted[i] = col + ":" + scopeEscaper.Replace(val)
+	}
+	slices.Sort(sorted)
+	return strings.Join(sorted, ",")
+}
+
+var scopeEscaper = strings.NewReplacer("%", "%25", ":", "%3A", ",", "%2C")
+
+// Entry is one row of since_changes as the applier reads and writes it.
+// Bookkeeping rows are not entries.
+type Entry struct {
+	SourceTable string
+	DocID       string
+	// Scope is the canonical scope key: "*" for an unscoped table, ""
+	// for a document in no scope (a scopeFk child without a live parent).
+	Scope string
+	// Version is nil when unknown (an unchanged TOAST value was omitted
+	// from the feed).
+	Version *string
+	// Edits counts the changes of the document; server-internal.
+	Edits int64
+	// Position is the entry's cursor position.
+	Position int64
+	// Txn is the position of the first change of the same source
+	// transaction.
+	Txn int64
+	// ChangedAt is the source transaction's commit time.
+	ChangedAt time.Time
+	// Parent is the scopeFk parent's key, for a child; nil otherwise.
+	Parent  *string
+	Deleted bool
 }
 
 // quoteIdent quotes a Postgres identifier.

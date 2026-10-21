@@ -1,0 +1,584 @@
+package apply
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"slices"
+	"sort"
+	"time"
+
+	"github.com/since-sync/since/internal/changes"
+	"github.com/since-sync/since/internal/config"
+	"github.com/since-sync/since/internal/connector"
+	"github.com/since-sync/since/internal/scope"
+	"github.com/since-sync/since/internal/version"
+)
+
+// planner works out, per document, the entry before and after the
+// transaction. It reads since_changes and never writes.
+type planner struct {
+	a      *Applier
+	at     time.Time
+	reader *reader
+	docs   map[ref]*doc
+	// order lists docs in the order they were added, for determinism.
+	order []*doc
+	// replay is true when an earlier attempt left positions beyond
+	// applied_through (see detectReplay).
+	replay bool
+	// position and applied are the counter and applied_through when the
+	// plan began.
+	position, applied int64
+	// truncated maps each table truncated in the transaction to the
+	// index of its (last) TRUNCATE.
+	truncated map[string]int
+}
+
+func (p *planner) add(d *doc) {
+	p.docs[d.ref] = d
+	p.order = append(p.order, d)
+}
+
+// collapse keeps the last change of each document. A TRUNCATE discards
+// the table's earlier changes: they are gone with it. A primary key change
+// becomes a delete of the old key and an upsert of the new one.
+func (p *planner) collapse(list []Change) error {
+	for i := range list {
+		c := &list[i]
+		if _, ok := p.a.cfg.Tables[c.Table]; !ok {
+			continue
+		}
+		switch c.Op {
+		case Truncate:
+			p.truncated[c.Table] = i
+			for _, d := range p.order {
+				if d.table == c.Table {
+					delete(p.docs, d.ref)
+				}
+			}
+			p.order = slices.DeleteFunc(p.order, func(d *doc) bool { return d.table == c.Table })
+		case Delete:
+			key := either(c.OldKey, c.Key)
+			if key == "" {
+				continue
+			}
+			p.own(ref{c.Table, key}, c, i)
+		case Insert, Update:
+			if c.Key == "" {
+				continue
+			}
+			if c.OldKey != "" && c.OldKey != c.Key {
+				p.own(ref{c.Table, c.OldKey}, &Change{Table: c.Table, Op: Delete, OldKey: c.OldKey}, i)
+			}
+			p.own(ref{c.Table, c.Key}, c, i)
+		}
+	}
+	return nil
+}
+
+// either returns a when it is not empty, else b.
+func either(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}
+
+// own records c as the latest change of the document r. An update that
+// lacks an unchanged large value borrows it from an earlier full image of
+// the same document in this transaction: the value did not change.
+func (p *planner) own(r ref, c *Change, i int) {
+	d, ok := p.docs[r]
+	if !ok {
+		d = &doc{ref: r}
+		p.add(d)
+	} else {
+		// The latest change decides both the content and the place
+		// among rows of the same rank.
+		p.order = slices.DeleteFunc(p.order, func(x *doc) bool { return x == d })
+		p.order = append(p.order, d)
+	}
+	next := *c
+	if next.Op == Update && next.Unknown && d.own != nil && d.own.Op != Delete {
+		merged := maps.Clone(d.own.Values)
+		if merged == nil {
+			merged = map[string]any{}
+		}
+		maps.Copy(merged, next.Values)
+		next.Values = merged
+		next.Unknown = d.own.Unknown
+	}
+	d.own = &next
+	d.seq = i
+}
+
+// plan fills orig and final for every document, adding the scopeFk
+// children of parents that appear, disappear or move.
+func (p *planner) plan(ctx context.Context) error {
+	if err := p.detectReplay(ctx); err != nil {
+		return err
+	}
+	if err := p.loadOrig(ctx, p.order); err != nil {
+		return err
+	}
+	// Documents with their own scope first: children take their parent's
+	// final scope.
+	for _, d := range p.order {
+		if _, _, fk := p.a.cfg.Tables[d.table].Fk(); !fk {
+			p.finalOwn(d)
+		}
+	}
+	if err := p.rescopeChildren(ctx); err != nil {
+		return err
+	}
+	return p.finalChildren(ctx)
+}
+
+// detectReplay sets replay when positions were handed out beyond
+// applied_through: an earlier attempt at this transaction committed some
+// of its batches and failed. Its children may then sit half moved under a
+// parent that already looks settled, so every changed parent's children
+// are read, not only those of parents that move.
+func (p *planner) detectReplay(ctx context.Context) error {
+	tx, err := p.reader.get(ctx, 1)
+	if err != nil {
+		return err
+	}
+	var n [2]int64
+	for i, doc := range []string{changes.DocPosition, changes.DocAppliedThrough} {
+		data, ok, err := tx.Get(ctx, doc)
+		if err != nil {
+			p.reader.drop()
+			return err
+		}
+		var v struct {
+			N int64 `json:"n"`
+		}
+		if ok {
+			if err := json.Unmarshal(data, &v); err != nil {
+				return fmt.Errorf("apply: bookkeeping row %s: %w", doc, err)
+			}
+		}
+		n[i] = v.N
+	}
+	p.position, p.applied = n[0], n[1]
+	p.replay = n[0] > n[1]
+	return nil
+}
+
+// loadOrig reads the live entries of docs, by table, in chunks.
+func (p *planner) loadOrig(ctx context.Context, docs []*doc) error {
+	byTable := map[string][]*doc{}
+	for _, d := range docs {
+		byTable[d.table] = append(byTable[d.table], d)
+	}
+	for _, table := range sortedKeys(byTable) {
+		list := byTable[table]
+		ids := make([]string, len(list))
+		for i, d := range list {
+			ids[i] = d.doc
+		}
+		found, err := p.lookup(ctx, table, ids)
+		if err != nil {
+			return err
+		}
+		for _, d := range list {
+			if e, ok := found[d.doc]; ok {
+				d.orig = p.adjust(e)
+			}
+		}
+	}
+	return nil
+}
+
+// lookup reads live entries in chunks of the batch size.
+func (p *planner) lookup(ctx context.Context, table string, ids []string) (map[string]changes.Entry, error) {
+	out := map[string]changes.Entry{}
+	for len(ids) > 0 {
+		n := min(len(ids), p.a.opts.BatchRows)
+		tx, err := p.reader.get(ctx, n)
+		if err != nil {
+			return nil, err
+		}
+		found, err := tx.Lookup(ctx, table, ids[:n])
+		if err != nil {
+			p.reader.drop()
+			return nil, err
+		}
+		maps.Copy(out, found)
+		ids = ids[n:]
+	}
+	return out, nil
+}
+
+// adjust is the entry as it stands once the transaction's TRUNCATEs have
+// run: gone when its table was truncated, moved to no scope when its
+// scopeFk parent's table was. Nil means no live entry.
+func (p *planner) adjust(e changes.Entry) *changes.Entry {
+	if _, ok := p.truncated[e.SourceTable]; ok {
+		return nil
+	}
+	if _, parent, ok := p.a.cfg.Tables[e.SourceTable].Fk(); ok {
+		if _, gone := p.truncated[parent]; gone && e.Parent != nil && e.Scope != changes.ScopeNone {
+			e.Scope = changes.ScopeNone
+			e.Edits++
+		}
+	}
+	return &e
+}
+
+// finalOwn sets the final state of a document of a table with its own
+// scope columns (or none: scopes false).
+func (p *planner) finalOwn(d *doc) {
+	c := d.own
+	if c == nil || c.Op == Delete {
+		d.final = state{}
+		return
+	}
+	t := p.a.cfg.Tables[d.table]
+	values := p.synced(t, c.Values)
+	d.final = state{live: true, scope: p.scopeOf(t, c, values, d.orig)}
+	p.setVersion(d, values)
+}
+
+// synced drops columns the table excludes, so the version is the one pull
+// computes whatever the feeder passed.
+func (p *planner) synced(t config.Table, values map[string]any) map[string]any {
+	out := make(map[string]any, len(values))
+	for k, v := range values {
+		if !t.Excluded(k) {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func (p *planner) setVersion(d *doc, values map[string]any) {
+	if d.own.Unknown {
+		d.unknown = true
+		d.final.version = nil
+		return
+	}
+	v := version.Of(version.Row(values))
+	d.final.version = &v
+}
+
+// scopeOf is the canonical scope key of a row of a table with its own
+// scope: "*" for scopes false, "" when a scope column is NULL. A scope
+// column the stream omitted (an unchanged large value) keeps the scope
+// the entry had.
+func (p *planner) scopeOf(t config.Table, c *Change, values map[string]any, orig *changes.Entry) string {
+	if t.Unscoped {
+		return changes.ScopeEveryone
+	}
+	if c.Unknown && orig != nil {
+		for _, col := range t.ScopeColumns() {
+			base, _, _ := config.SplitScope(col)
+			if _, ok := values[base]; !ok {
+				return orig.Scope
+			}
+		}
+	}
+	stamped, ok := scope.Stamp(t, scope.RowFrom(t, values))
+	if !ok {
+		return changes.ScopeNone
+	}
+	return changes.ScopeKey(stamped)
+}
+
+// moved reports whether a parent's children must follow it: it appeared,
+// disappeared or changed scope.
+func moved(d *doc) bool {
+	if d.orig == nil {
+		return d.final.live
+	}
+	return !d.final.live || d.final.scope != d.orig.Scope
+}
+
+// rescopeChildren adds, for every parent that moved, its live children
+// the transaction does not change itself: they take the parent's final
+// scope, or none when it is gone.
+func (p *planner) rescopeChildren(ctx context.Context) error {
+	parents := slices.Clone(p.order)
+	for _, d := range parents {
+		kids := p.a.children[d.table]
+		if len(kids) == 0 || (!moved(d) && !p.replay) {
+			continue
+		}
+		tx, err := p.reader.get(ctx, 1)
+		if err != nil {
+			return err
+		}
+		list, err := tx.Children(ctx, kids, d.doc)
+		if err != nil {
+			p.reader.drop()
+			return err
+		}
+		to := changes.ScopeNone
+		if d.final.live {
+			to = d.final.scope
+		}
+		for _, e := range list {
+			r := ref{e.SourceTable, e.DocID}
+			if _, ok := p.docs[r]; ok {
+				continue
+			}
+			adjusted := p.adjust(e)
+			if adjusted == nil {
+				continue
+			}
+			// A deleted entry here is a move an earlier attempt cut short:
+			// its old-scope row committed, its live row did not. It has no
+			// live entry, and it gets one now.
+			orig := adjusted
+			if e.Deleted {
+				orig = nil
+			}
+			p.add(&doc{ref: r, orig: orig, seq: d.seq,
+				final: state{live: true, scope: to, version: adjusted.Version, parent: adjusted.Parent}})
+		}
+	}
+	return nil
+}
+
+// finalChildren sets the final state of the scopeFk children the
+// transaction changes itself: the parent's final scope, read from this
+// transaction when it changes the parent, else from since_changes.
+func (p *planner) finalChildren(ctx context.Context) error {
+	type need struct {
+		d   *doc
+		key string
+	}
+	var pending []need
+	lookups := map[string][]string{}
+	for _, d := range p.order {
+		col, parent, fk := p.a.cfg.Tables[d.table].Fk()
+		if !fk || d.own == nil {
+			continue
+		}
+		if d.own.Op == Delete {
+			d.final = state{}
+			continue
+		}
+		t := p.a.cfg.Tables[d.table]
+		values := p.synced(t, d.own.Values)
+		d.final = state{live: true, scope: changes.ScopeNone}
+		p.setVersion(d, values)
+		v, ok := values[col]
+		if !ok && d.own.Unknown && d.orig != nil {
+			// The key column was omitted as unchanged: keep the parent.
+			if d.orig.Parent == nil {
+				continue
+			}
+			key := *d.orig.Parent
+			d.final.parent = &key
+		} else {
+			if v == nil {
+				continue
+			}
+			key := p.a.opts.KeyText(v)
+			d.final.parent = &key
+		}
+		key := *d.final.parent
+		if pd, ok := p.docs[ref{parent, key}]; ok && pd.own != nil {
+			if pd.final.live {
+				d.final.scope = pd.final.scope
+			}
+			continue
+		}
+		pending = append(pending, need{d, key})
+		lookups[parent] = append(lookups[parent], key)
+	}
+	found := map[ref]*changes.Entry{}
+	for _, table := range sortedKeys(lookups) {
+		ids := slices.Compact(slices.Sorted(slices.Values(lookups[table])))
+		got, err := p.lookup(ctx, table, ids)
+		if err != nil {
+			return err
+		}
+		for id, e := range got {
+			found[ref{table, id}] = p.adjust(e)
+		}
+	}
+	for _, n := range pending {
+		_, parent, _ := p.a.cfg.Tables[n.d.table].Fk()
+		if e := found[ref{parent, n.key}]; e != nil {
+			n.d.final.scope = e.Scope
+		}
+	}
+	return nil
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// opKind is the kind of one planned write.
+type opKind int
+
+const (
+	// opMark marks a live row deleted: a delete, or the old-scope row of
+	// a move.
+	opMark opKind = iota
+	// opUpsert writes the live row.
+	opUpsert
+	// opTruncate marks every live row of a table deleted, in batches.
+	opTruncate
+	// opOrphan moves every live child of a truncated parent table to no
+	// scope, in batches.
+	opOrphan
+)
+
+// op is one planned write. Positions are assigned when it is written.
+type op struct {
+	kind  opKind
+	entry changes.Entry // opMark: table, doc and scope; opUpsert: the row
+	table string        // opTruncate, opOrphan
+	rank  int
+	depth int
+	seq   int
+}
+
+// ops turns the plan into writes, in the order of design section 5.
+func (p *planner) ops() []op {
+	p.depths()
+	var del, up []op
+	for table, i := range p.truncated {
+		del = append(del, op{kind: opTruncate, table: table, rank: p.a.ranks[table], seq: i})
+		for _, child := range p.a.children[table] {
+			del = append(del, op{kind: opOrphan, table: child, rank: p.a.ranks[child], seq: i})
+		}
+	}
+	for _, d := range p.order {
+		o, f := d.orig, d.final
+		rank := p.a.ranks[d.table]
+		base := op{rank: rank, depth: d.depth, seq: d.seq}
+		if o != nil && (!f.live || f.scope != o.Scope) {
+			m := base
+			m.kind = opMark
+			m.entry = changes.Entry{SourceTable: d.table, DocID: d.doc, Scope: o.Scope}
+			del = append(del, m)
+		}
+		if !f.live {
+			continue
+		}
+		if o != nil && f.scope == o.Scope && !d.unknown && samePtr(f.version, o.Version) && samePtr(f.parent, o.Parent) {
+			continue
+		}
+		edits := int64(1)
+		if o != nil {
+			edits = o.Edits + 1
+		}
+		u := base
+		u.kind = opUpsert
+		u.entry = changes.Entry{SourceTable: d.table, DocID: d.doc, Scope: f.scope, Version: f.version,
+			Edits: edits, ChangedAt: p.at, Parent: f.parent}
+		up = append(up, u)
+	}
+	// Deletes: children before parents, the bulk operations of a rank
+	// before single rows (a row deleted after a TRUNCATE of its parent's
+	// table must find its entry already moved), deeper rows first.
+	slices.SortStableFunc(del, func(x, y op) int {
+		if c := compare(y.rank, x.rank); c != 0 {
+			return c
+		}
+		if c := compare(bulk(y), bulk(x)); c != 0 {
+			return c
+		}
+		if c := compare(y.depth, x.depth); c != 0 {
+			return c
+		}
+		return compare(x.seq, y.seq)
+	})
+	// Upserts: parents before children, shallower rows first.
+	slices.SortStableFunc(up, func(x, y op) int {
+		if c := compare(x.rank, y.rank); c != 0 {
+			return c
+		}
+		if c := compare(x.depth, y.depth); c != 0 {
+			return c
+		}
+		return compare(x.seq, y.seq)
+	})
+	return append(del, up...)
+}
+
+func bulk(o op) int {
+	if o.kind == opTruncate || o.kind == opOrphan {
+		return 1
+	}
+	return 0
+}
+
+func compare(a, b int) int {
+	switch {
+	case a < b:
+		return -1
+	case a > b:
+		return 1
+	}
+	return 0
+}
+
+func samePtr(a, b *string) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+// depths sets, in each self-referencing table, every changed row's depth
+// below the rows of the same table this transaction also writes: a row
+// whose parent is not in the transaction has depth 0.
+func (p *planner) depths() {
+	parentOf := map[ref]ref{}
+	for _, d := range p.order {
+		cols, ok := p.a.selfFk[d.table]
+		if !ok || d.own == nil || d.own.Values == nil {
+			continue
+		}
+		parts := make([]string, len(cols))
+		complete := true
+		for i, c := range cols {
+			v, ok := d.own.Values[c]
+			if !ok || v == nil {
+				complete = false
+				break
+			}
+			parts[i] = p.a.opts.KeyText(v)
+		}
+		if complete {
+			parentOf[d.ref] = ref{d.table, connector.JoinKey(parts)}
+		}
+	}
+	memo := map[ref]int{}
+	var depth func(r ref, seen map[ref]bool) int
+	depth = func(r ref, seen map[ref]bool) int {
+		if v, ok := memo[r]; ok {
+			return v
+		}
+		parent, ok := parentOf[r]
+		if !ok || seen[r] {
+			return 0
+		}
+		if pd, ok := p.docs[parent]; !ok || pd.own == nil {
+			return 0
+		}
+		seen[r] = true
+		v := depth(parent, seen) + 1
+		memo[r] = v
+		return v
+	}
+	for _, d := range p.order {
+		if _, ok := parentOf[d.ref]; ok {
+			d.depth = depth(d.ref, map[ref]bool{})
+		}
+	}
+}

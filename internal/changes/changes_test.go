@@ -318,3 +318,17 @@ func TestSetupSQLRefusesAllTablesPublication(t *testing.T) {
 		t.Errorf("publication tables = %q", tables)
 	}
 }
+
+func TestScopeKeyEscapesValues(t *testing.T) {
+	a := ScopeKey([]string{"site:a,b", "tenant:1"})
+	b := ScopeKey([]string{"site:a", "b,tenant:1"})
+	if a == b {
+		t.Fatalf("two different scopes share a key: %q", a)
+	}
+	if got := ScopeKey([]string{"tenant_id:42", "site_id:7"}); got != "site_id:7,tenant_id:42" {
+		t.Errorf("plain values: %q", got)
+	}
+	if got := ScopeKey([]string{"name:a:b%c"}); got != "name:a%3Ab%25c" {
+		t.Errorf("escaped: %q", got)
+	}
+}

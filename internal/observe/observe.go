@@ -77,6 +77,7 @@ type Observer struct {
 	metrics *Metrics
 	mail    *Mailer
 	stats   *Stats
+	changes *changesState
 
 	devMu     sync.Mutex
 	devSeen   map[string]time.Time // devices with push problems, last seen
