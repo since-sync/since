@@ -44,6 +44,10 @@ type Column struct {
 	Kind Kind
 	// Type is the database's own type name, for messages.
 	Type string
+	// Base is the type a domain column's values follow (the domain's
+	// base type, through any domains it is defined over), in the same
+	// spelling as Type. Empty for a column that is not of a domain type.
+	Base string
 	// NoInsert and NoUpdate mark a column the server's database role has
 	// no privilege to insert or update (a column-level grant leaves it
 	// out). Devices cannot write it that way: push refuses such a change

@@ -158,6 +158,12 @@ func (f *Feed) session(ctx context.Context) (streamed bool, err error) {
 		return false, redact(err)
 	}
 	defer conn.Close(context.Background())
+	// pgoutput prints every value under this walsender's session
+	// settings, which DSN sets in options; a feed that hashed text printed
+	// any other way would give rows versions the readers never compute.
+	if err := checkConnSession(ctx, conn); err != nil {
+		return false, &setupError{err}
+	}
 
 	start, err := f.startPosition(ctx, conn)
 	if err != nil {

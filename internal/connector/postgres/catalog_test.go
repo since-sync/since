@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/since-sync/since/internal/changes"
 	"github.com/since-sync/since/internal/config"
+	"github.com/since-sync/since/internal/connector/postgres/pgtext"
 )
 
 // These tests need a live Postgres with the schema in testdata/schema.sql
@@ -210,6 +212,48 @@ func TestDSNEscapesPassword(t *testing.T) {
 	dsn := DSN(d)
 	if strings.Contains(dsn, "p@ss w/rd#1") || !strings.Contains(dsn, "sslmode=require") {
 		t.Errorf("dsn = %q", dsn)
+	}
+}
+
+// The session settings travel in options, after any of the operator's own
+// so a repeated -c cannot undo them, and extra_float_digits also as a
+// startup parameter, since lib/pq otherwise sends its own value of 2.
+func TestDSNPinsSessionSettings(t *testing.T) {
+	d := &config.Database{Type: config.Postgres, Host: "h", Port: 5432, Name: "d", User: "u", Password: "p",
+		Params: map[string]string{"options": "-c statement_timeout=5000", "extra_float_digits": "0"}}
+	u, err := url.Parse(DSN(d))
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := u.Query()
+	if got, want := q.Get("options"), "-c statement_timeout=5000 "+pgtext.Options(); got != want {
+		t.Errorf("options = %q, want %q", got, want)
+	}
+	if got := q.Get("extra_float_digits"); got != "3" {
+		t.Errorf("extra_float_digits = %q, want 3", got)
+	}
+	d.Params = nil
+	if got := must(url.Parse(DSN(d))).Query().Get("options"); got != pgtext.Options() {
+		t.Errorf("options = %q", got)
+	}
+}
+
+func must[T any](v T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return v
+}
+
+// A startup parameter outranks options, so a connection parameter naming
+// TimeZone wins over the pinned UTC. Open must refuse such a session,
+// naming the setting, rather than hash text printed under another zone.
+func TestOpenRefusesSessionWithoutPinnedSettings(t *testing.T) {
+	db := testDB(t)
+	db.Params = map[string]string{"TimeZone": "Asia/Kolkata"}
+	_, err := Open(context.Background(), db, testConfig(t, good))
+	if err == nil || !strings.Contains(err.Error(), "TimeZone") || !strings.Contains(err.Error(), "Asia/Kolkata") {
+		t.Fatalf("Open = %v, want a refusal naming TimeZone", err)
 	}
 }
 

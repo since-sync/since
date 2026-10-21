@@ -23,6 +23,7 @@ import (
 
 	"github.com/since-sync/since/internal/changes"
 	"github.com/since-sync/since/internal/config"
+	"github.com/since-sync/since/internal/connector/postgres/pgtext"
 )
 
 // Catalog answers config.Catalog from pg_catalog and information_schema.
@@ -51,6 +52,9 @@ type Catalog struct {
 	// they are tracked here so a misconfigured exclude naming one gets a
 	// clearer message than "does not exist".
 	generated map[string]map[string]bool
+	// output names each column's output function, by table then column,
+	// for textExpr.
+	output map[string]map[string]string
 
 	// dsn and push serve the push path: idle pgconn connections, opened
 	// on first use, so a push can pipeline its writes in one round trip.
@@ -87,8 +91,65 @@ func DSN(d *config.Database) string {
 	for k, v := range d.Params {
 		q.Set(k, v)
 	}
+	// The session settings row versions depend on go in options, which
+	// both drivers pass to the server in the startup packet, so every
+	// pooled, push and replication connection has them from its first
+	// statement. They come after any options of the operator's own, so a
+	// repeated -c cannot undo them.
+	opts := pgtext.Options()
+	if own := strings.TrimSpace(q.Get("options")); own != "" {
+		opts = own + " " + opts
+	}
+	q.Set("options", opts)
+	// lib/pq sends extra_float_digits=2 as a startup parameter of its own
+	// unless the connection string names one, and a startup parameter
+	// outranks options. Name it, with the value options sets.
+	q.Set("extra_float_digits", "3")
 	u.RawQuery = q.Encode()
 	return u.String()
+}
+
+// checkSession reads the session settings back on one connection and
+// fails, naming each one, if any did not take. query runs one statement
+// and returns its single row as text.
+func checkSession(query func(sql string) ([]string, error)) error {
+	got, err := query(pgtext.CheckQuery())
+	if err != nil {
+		return fmt.Errorf("read session settings: %w", redact(err))
+	}
+	return pgtext.Check(got)
+}
+
+// checkSQLSession runs checkSession over the database/sql pool.
+func checkSQLSession(ctx context.Context, db *sql.DB) error {
+	return checkSession(func(q string) ([]string, error) {
+		got := make([]string, len(pgtext.Session))
+		ptrs := make([]any, len(got))
+		for i := range got {
+			ptrs[i] = &got[i]
+		}
+		return got, db.QueryRowContext(ctx, q).Scan(ptrs...)
+	})
+}
+
+// checkConnSession runs checkSession over one pgconn connection, a push
+// or a replication connection.
+func checkConnSession(ctx context.Context, pc *pgconn.PgConn) error {
+	return checkSession(func(q string) ([]string, error) {
+		res, err := pc.Exec(ctx, q).ReadAll()
+		if err != nil {
+			return nil, err
+		}
+		if len(res) != 1 || len(res[0].Rows) != 1 {
+			return nil, errors.New("no row")
+		}
+		row := res[0].Rows[0]
+		got := make([]string, len(row))
+		for i, v := range row {
+			got[i] = string(v)
+		}
+		return got, nil
+	})
 }
 
 // Open connects with the given connection and loads the catalog for the
@@ -106,7 +167,11 @@ func Open(ctx context.Context, d *config.Database, cfg *config.Config) (*Catalog
 		db.Close()
 		return nil, redact(err)
 	}
-	c := &Catalog{db: db, schema: cfg.SchemaOr(d.Schema), role: d.User, dbName: d.Name, tables: map[string]config.TableInfo{}, generated: map[string]map[string]bool{}, dsn: DSN(d), writeCap: cfg.Connections.WriteOr()}
+	if err := checkSQLSession(ctx, db); err != nil {
+		db.Close()
+		return nil, err
+	}
+	c := &Catalog{db: db, schema: cfg.SchemaOr(d.Schema), role: d.User, dbName: d.Name, tables: map[string]config.TableInfo{}, generated: map[string]map[string]bool{}, output: map[string]map[string]string{}, dsn: DSN(d), writeCap: cfg.Connections.WriteOr()}
 	c.cfg = cfg
 	c.Publication = cfg.Feed.Publication
 	c.Slot = cfg.Feed.Slot
@@ -193,6 +258,13 @@ func (c *Catalog) pushConn(ctx context.Context) (*pgconn.PgConn, error) {
 		if err != nil {
 			<-c.slots
 			return nil, redact(err)
+		}
+		// A push reads back the rows it writes and hashes them, so its
+		// connection is checked like the pool's.
+		if err := checkConnSession(ctx, pc); err != nil {
+			pc.Close(context.Background())
+			<-c.slots
+			return nil, err
 		}
 		return pc, nil
 	}
@@ -602,26 +674,41 @@ func (c *Catalog) loadTable(ctx context.Context, name string) (config.TableInfo,
 	// <> ''): before Postgres 18, pgoutput never sends them and
 	// pg_publication_tables.attnames never lists them, so Since cannot
 	// sync them and must not expect them in the WAL or the publication.
+	//
+	// base is a domain's base type, followed through domains over
+	// domains, for pgtext's type rules. out is the type's output function
+	// (a domain has its base type's), schema-qualified, which the reader
+	// calls on every column so it receives the text pgoutput sends.
 	rows, err := c.db.QueryContext(ctx, `
 	    SELECT a.attname, format_type(a.atttypid, a.atttypmod), t.typcategory,
 	           has_column_privilege(a.attrelid, a.attnum, 'INSERT'),
-	           has_column_privilege(a.attrelid, a.attnum, 'UPDATE')
+	           has_column_privilege(a.attrelid, a.attnum, 'UPDATE'),
+	           COALESCE((WITH RECURSIVE d(id) AS (
+	                         SELECT t.typbasetype WHERE t.typtype = 'd'
+	                         UNION ALL
+	                         SELECT b.typbasetype FROM d JOIN pg_type b ON b.oid = d.id WHERE b.typtype = 'd')
+	                     SELECT format_type(d.id, NULL) FROM d JOIN pg_type b ON b.oid = d.id WHERE b.typtype <> 'd'), ''),
+	           quote_ident(pn.nspname) || '.' || quote_ident(p.proname)
 	    FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid
+	    JOIN pg_proc p ON p.oid = t.typoutput JOIN pg_namespace pn ON pn.oid = p.pronamespace
 	    WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = ''
 	    ORDER BY a.attnum`, oid)
 	if err != nil {
 		return info, false, err
 	}
+	out := map[string]string{}
 	for rows.Next() {
-		var col, typ, cat string
+		var col, typ, cat, base, outFn string
 		var ins, upd bool
-		if err := rows.Scan(&col, &typ, &cat, &ins, &upd); err != nil {
+		if err := rows.Scan(&col, &typ, &cat, &ins, &upd, &base, &outFn); err != nil {
 			rows.Close()
 			return info, false, err
 		}
-		info.Columns[col] = config.Column{Kind: kindOf(cat, typ), Type: typ, NoInsert: !ins, NoUpdate: !upd}
+		info.Columns[col] = config.Column{Kind: kindOf(cat, typ), Type: typ, Base: base, NoInsert: !ins, NoUpdate: !upd}
+		out[col] = outFn
 	}
 	rows.Close()
+	c.output[name] = out
 
 	// Generated column names, tracked separately (not in info.Columns,
 	// since they are never synced) so a misconfigured exclude naming one

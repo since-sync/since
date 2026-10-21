@@ -16,12 +16,14 @@ import (
 
 	"github.com/since-sync/since/internal/config"
 	"github.com/since-sync/since/internal/connector"
+	"github.com/since-sync/since/internal/connector/postgres/pgtext"
 	"github.com/since-sync/since/internal/version"
 )
 
 // A push runs on one pgconn connection in one transaction. Rows are read
-// and returned in text format and decoded with the feed's decodeText, so a
-// row's version is byte for byte the version pull and the feed compute.
+// and returned in text format and decoded with pgtext, as the feed and
+// pull decode them, so a row's version is byte for byte the version pull
+// and the feed compute.
 
 // BeginBatch implements connector.BatchWriter.
 func (r *Reader) BeginBatch(ctx context.Context) (connector.Batch, error) {
@@ -214,11 +216,7 @@ func (b *pgBatch) writeSQL(w connector.Write) (string, [][]byte) {
 func (b *pgBatch) decodeRow(table string, cols []string, info config.TableInfo, raw [][]byte) connector.Row {
 	vals := make(version.Row, len(cols))
 	for i, c := range cols {
-		if raw[i] == nil {
-			vals[c] = nil
-			continue
-		}
-		vals[c] = decodeText(raw[i], info.Columns[c])
+		vals[c] = pgtext.Decode(raw[i], raw[i] == nil, info.Columns[c])
 	}
 	return connector.Row{Table: table, Key: asText(vals[info.PrimaryKey[0]]), Values: vals, Version: version.Of(vals)}
 }

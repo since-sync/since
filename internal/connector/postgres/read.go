@@ -14,6 +14,7 @@ import (
 
 	"github.com/since-sync/since/internal/config"
 	"github.com/since-sync/since/internal/connector"
+	"github.com/since-sync/since/internal/connector/postgres/pgtext"
 	"github.com/since-sync/since/internal/version"
 )
 
@@ -87,7 +88,7 @@ func (r *Reader) Snapshot(ctx context.Context, table string, scopeCols, scopeVal
 
 	var sb strings.Builder
 	args := []any{}
-	sb.WriteString("SELECT " + strings.Join(quoteAll(cols, "t."), ", ") + " FROM " + r.qualified(table) + " t")
+	sb.WriteString("SELECT " + r.textList(table, cols, "t.") + " FROM " + r.qualified(table) + " t")
 
 	// Scope: on this table, or on the parent through the foreign key.
 	var where []string
@@ -190,7 +191,7 @@ func (r *Reader) Fetch(ctx context.Context, table string, keys []string) ([]conn
 			}
 			where = "(" + strings.Join(quoteAll(pk, ""), ", ") + ") IN (" + strings.Join(tuples, ", ") + ")"
 		}
-		q := "SELECT " + strings.Join(quoteAll(cols, ""), ", ") + " FROM " + r.qualified(table) + " WHERE " + where
+		q := "SELECT " + r.textList(table, cols, "") + " FROM " + r.qualified(table) + " WHERE " + where
 		rows, err := r.db.QueryContext(ctx, q, args...)
 		if keyCannotMatch(err) && len(chunk) == 1 {
 			continue
@@ -232,7 +233,7 @@ func (r *Reader) ChildRows(ctx context.Context, table, fkCol, parentKey string, 
 	info := r.tables[table]
 	cols := r.Columns(table)
 	pk := info.PrimaryKey[0]
-	base := "SELECT " + strings.Join(quoteAll(cols, ""), ", ") + " FROM " + r.qualified(table) +
+	base := "SELECT " + r.textList(table, cols, "") + " FROM " + r.qualified(table) +
 		" WHERE " + pq.QuoteIdentifier(fkCol) + " = $1::" + colType(info, fkCol)
 	after := ""
 	for {
@@ -336,6 +337,35 @@ func (r *Reader) Invalidate(table, key string) {
 	r.parentMu.Unlock()
 }
 
+// textList is the select list for cols: each column through its type's
+// output function, so the row arrives as the text Postgres prints for it,
+// exactly what pgoutput sends the feed. lib/pq would otherwise parse
+// booleans, integers, floats and the date and time types into Go values,
+// a second conversion that would have to agree with pgtext's. The output
+// functions return cstring, which lib/pq hands over as raw bytes.
+func (r *Reader) textList(table string, cols []string, prefix string) string {
+	out := make([]string, len(cols))
+	for i, c := range cols {
+		out[i] = r.textExpr(table, c, prefix)
+	}
+	return strings.Join(out, ", ")
+}
+
+func (r *Reader) textExpr(table, col, prefix string) string {
+	ref := prefix + pq.QuoteIdentifier(col)
+	if fn := r.cat.output[table][col]; fn != "" {
+		return fn + "(" + ref + ")"
+	}
+	// Every synced column is loaded with its output function. One that
+	// was not is selected bare: a cast to text is not the output text for
+	// every type (a boolean casts to "true", a char(n) loses its padding),
+	// so rather than hash the wrong text, a value lib/pq parses fails
+	// decodeScanned.
+	return ref
+}
+
+// scanRows reads rows selected with textList and decodes every value with
+// pgtext, the decoder the feed and push use.
 func (r *Reader) scanRows(rows *sql.Rows, table string, cols []string, info config.TableInfo, capHint int) ([]connector.Row, error) {
 	out := make([]connector.Row, 0, capHint)
 	dest := make([]any, len(cols))
@@ -349,7 +379,11 @@ func (r *Reader) scanRows(rows *sql.Rows, table string, cols []string, info conf
 		}
 		vals := make(version.Row, len(cols))
 		for i, c := range cols {
-			vals[c] = normalize(dest[i], info.Columns[c])
+			v, err := decodeScanned(dest[i], info.Columns[c])
+			if err != nil {
+				return nil, fmt.Errorf("%s.%s: %w", table, c, err)
+			}
+			vals[c] = v
 		}
 		keyParts := make([]string, len(info.PrimaryKey))
 		for i, pkc := range info.PrimaryKey {
@@ -360,39 +394,21 @@ func (r *Reader) scanRows(rows *sql.Rows, table string, cols []string, info conf
 	return out, rows.Err()
 }
 
-// normalize converts what lib/pq returned into the value kinds the version
-// package canonicalizes: numerics as exact decimal text, uuid and text as
-// strings, json as decoded JSON, bytea as bytes, timestamps as time.Time.
-func normalize(v any, col config.Column) any {
+// decodeScanned hands one scanned text value to pgtext. lib/pq returns a
+// cstring as bytes and a text as a string; NULL is nil.
+func decodeScanned(v any, col config.Column) (any, error) {
 	switch x := v.(type) {
 	case nil:
-		return nil
+		return pgtext.Decode(nil, true, col), nil
 	case []byte:
-		switch {
-		case col.Type == "bytea":
-			return x
-		case col.Type == "json" || col.Type == "jsonb":
-			if j, ok := decodeJSON(x); ok {
-				return j
-			}
-			return string(x)
-		case col.Kind == config.KindNumber:
-			return numberValue(string(x))
-		default:
-			return string(x)
-		}
+		return pgtext.Decode(x, false, col), nil
 	case string:
-		if col.Kind == config.KindNumber {
-			return numberValue(x)
-		}
-		return x
-	case time.Time:
-		if col.Type == "date" {
-			return version.Date(time.Date(x.Year(), x.Month(), x.Day(), 0, 0, 0, 0, time.UTC))
-		}
-		return x
+		return pgtext.Decode([]byte(x), false, col), nil
 	}
-	return v
+	// The driver parsed the value itself: the select list was not built
+	// with textList, and decoding its Go value would be a second
+	// conversion.
+	return nil, fmt.Errorf("read as %T, not as text", v)
 }
 
 func asText(v any) string {
@@ -459,58 +475,4 @@ func (r *Reader) LiveColumns(table string) ([]string, error) {
 func keyCannotMatch(err error) bool {
 	var pe *pq.Error
 	return errors.As(err, &pe) && pe.Code.Class() == "22"
-}
-
-// numberValue is a numeric column's value: a json.Number, kept exact, when
-// the text is a JSON number. NaN, the infinities and money's currency
-// formatting are not, and travel as strings; a json.Number holding them
-// would make the whole page fail to encode.
-func numberValue(s string) any {
-	if isJSONNumber(s) {
-		return json.Number(s)
-	}
-	return s
-}
-
-func isJSONNumber(s string) bool {
-	i := 0
-	if i < len(s) && s[i] == '-' {
-		i++
-	}
-	if i >= len(s) {
-		return false
-	}
-	if s[i] == '0' {
-		i++
-	} else if s[i] >= '1' && s[i] <= '9' {
-		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
-			i++
-		}
-	} else {
-		return false
-	}
-	if i < len(s) && s[i] == '.' {
-		i++
-		start := i
-		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
-			i++
-		}
-		if i == start {
-			return false
-		}
-	}
-	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
-		i++
-		if i < len(s) && (s[i] == '+' || s[i] == '-') {
-			i++
-		}
-		start := i
-		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
-			i++
-		}
-		if i == start {
-			return false
-		}
-	}
-	return i == len(s)
 }

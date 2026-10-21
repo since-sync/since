@@ -49,14 +49,54 @@ A string that looks like a number is still a string (tag 4). `"10"` and `10` are
 
 ## Timestamps
 
-Converted to UTC before formatting, so the same instant hashes the same whatever zone the driver attached. Date-only columns hash as timestamps at midnight UTC; on the wire they are plain dates (`"2026-10-20"`), which hash the same. Time-only columns are strings in `HH:MM:SS[.fraction]`.
+Converted to UTC before formatting, so the same instant hashes the same whatever zone the driver attached. Date-only columns hash as timestamps at midnight UTC; on the wire they are plain dates (`"2026-10-20"`), which hash the same. Time-only columns (`time` and `timetz`) are strings, tag 4, exactly as Postgres prints them (`10:30:00.5`, `10:30:00+05:30`); they are not timestamps.
 
 ## Per-database notes
 
-- **PostgreSQL**: `numeric` arrives as text and takes the exact-decimal path. `uuid` is a string in canonical lowercase hyphenated form. `bytea` is bytes. `json`/`jsonb` are tag 7, so `jsonb`'s own key reordering does not matter. Arrays are tag 7 as JSON arrays.
+- **PostgreSQL**: see [Postgres session settings](#postgres-session-settings) and [Postgres types](#postgres-types) below. In short, `numeric` takes the exact-decimal path, `uuid` is a lowercase hyphenated string, `bytea` is bytes, and `json`/`jsonb` objects and arrays are tag 7, so `jsonb`'s own key reordering does not matter.
 - **MongoDB**: `ObjectId` is a string of 24 lowercase hex digits. `Decimal128` is exact decimal text. `Date` is a timestamp. `Binary` is bytes. Embedded documents and arrays are tag 7. `_id` is included like any other field.
 - **MySQL**: `DECIMAL` is exact decimal text; `TINYINT(1)` is an integer, not a boolean, unless the driver reports it as boolean; `JSON` is tag 7.
 - **SQL Server**: `uniqueidentifier` is a lowercase string; `datetimeoffset` is converted to UTC; `bit` is boolean.
+
+## Postgres session settings
+
+The server reads every Postgres value as Postgres's own text output, under settings it pins on every connection it opens (the replication connection included), so the text cannot vary with the server's or role's defaults:
+
+```
+DateStyle = ISO, TimeZone = UTC, IntervalStyle = postgres,
+extra_float_digits = 3, lc_monetary = C, bytea_output = hex,
+client_encoding = UTF8
+```
+
+A client that computes versions from Postgres text must use the same settings. The driver `lib/pq` forces `DateStyle` to `ISO, MDY`; that is accepted, since ISO output is unaffected by the `MDY` field.
+
+## Postgres types
+
+| Postgres type | Tag | Value |
+| --- | --- | --- |
+| `smallint`, `integer`, `bigint` | 2 | decimal |
+| `numeric` | 2 if integral at any size, else 3 | exact digits; `10.00` is the integer `10`, `0.50` is `0.5` |
+| `numeric` `NaN`, `Infinity`, `-Infinity` | 4 | that spelling |
+| `real`, `double precision` | 2 if integral and below 10^15, else 3 | shortest round-trip decimal of the float64; `-0` is `0`; `NaN`, `Infinity`, `-Infinity` spelled so, tag 3 |
+| `money` | 4 | output text with `lc_monetary = C` |
+| `boolean` | 1 | |
+| `text`, `varchar`, `char(n)` | 4 | as stored; `char(n)` keeps its padding |
+| `uuid` | 4 | lowercase, hyphenated |
+| `bytea` | 5 | raw bytes |
+| `date` | 6 | that day at midnight UTC |
+| `timestamp` | 6 | read as UTC |
+| `timestamptz` | 6 | converted to UTC |
+| `time`, `timetz` | 4 | output text (`HH:MM:SS[.fraction]`, with offset for `timetz`); strings, not timestamps |
+| `interval` | 4 | output text with `IntervalStyle = postgres` |
+| `json`, `jsonb` | 7 | parsed and re-serialized canonically; key order and whitespace never matter |
+| arrays of any type | 4 | the array literal as Postgres prints it (`{a,"b c"}`) |
+| enums | 4 | the label |
+| `inet`, `cidr`, `macaddr`, bit strings, ranges, geometric, `xml`, `tsvector`, `hstore`, composites, any other type | 4 | output text |
+| domains | the base type's rule | |
+
+A `json` or `jsonb` value that is a bare scalar (a string, number, boolean or `null`) is the one exception to the `json` row: it hashes under that scalar's own tag (4, 2 or 3, 1, 0), not tag 7, so a JSON `null` hashes like SQL `NULL`. Only objects and arrays are tag 7. Arrays of any type are not JSON: they are the Postgres array literal, tag 4.
+
+The full set of test vectors, one per row above, is in [the version spec](../../design/spec-version.md#type-vectors) and in `internal/version/testdata/vectors.json`.
 
 ## Test vector
 

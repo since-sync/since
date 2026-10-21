@@ -62,7 +62,7 @@ func (t *pgTx) Get(ctx context.Context, table, key string) (connector.Row, bool,
 	if err != nil {
 		return connector.Row{}, false, err
 	}
-	q := "SELECT " + strings.Join(quoteAll(cols, ""), ", ") + " FROM " + t.r.qualified(table) + " WHERE " + where + " FOR UPDATE"
+	q := "SELECT " + t.r.textList(table, cols, "") + " FROM " + t.r.qualified(table) + " WHERE " + where + " FOR UPDATE"
 	rows, err := t.tx.QueryContext(ctx, q, args...)
 	if err != nil {
 		return connector.Row{}, false, redact(err)
@@ -91,7 +91,7 @@ func (t *pgTx) Insert(ctx context.Context, table string, values map[string]any) 
 		args[i] = toParam(values[c], info.Columns[c])
 	}
 	q := "INSERT INTO " + t.r.qualified(table) + " (" + strings.Join(quoteAll(names, ""), ", ") + ") VALUES (" +
-		strings.Join(ph, ", ") + ") RETURNING " + strings.Join(quoteAll(cols, ""), ", ")
+		strings.Join(ph, ", ") + ") RETURNING " + t.r.textList(table, cols, "")
 	return t.returning(ctx, q, args, table, cols, info)
 }
 
@@ -116,7 +116,7 @@ func (t *pgTx) Update(ctx context.Context, table, key string, set map[string]any
 	}
 	args = append(args, kargs...)
 	q := "UPDATE " + t.r.qualified(table) + " SET " + strings.Join(assigns, ", ") + " WHERE " + where +
-		" RETURNING " + strings.Join(quoteAll(cols, ""), ", ")
+		" RETURNING " + t.r.textList(table, cols, "")
 	return t.returning(ctx, q, args, table, cols, info)
 }
 

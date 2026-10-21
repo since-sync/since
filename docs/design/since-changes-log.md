@@ -45,3 +45,23 @@ Three testers (startup developer, DBA, chaos) tested 028fcb3; the advisory panel
 Also: purging must never touch `~since` rows (the range check needs every generation row); `Vouch` checks `restored` before `purged`; a generation's range ends at the lowest start of any later generation; getting-started creates the publication through `since setup` and shows the SQL in full; `examples/todo/setup.sql` no longer creates a `FOR ALL TABLES` publication. Left for step 9: `docs/connectors/postgres.md` and `docs/troubleshooting.md` still show the old publication form.
 
 **Step 1 retest (ae01186):** all three testers confirm every finding fixed and nothing broken. The chaos harness ran 407 commits and 1,198 positions across racing writers with connection kills, forced expiry and batches extended past the lease: contiguous positions, no overlapping owners, `applied_through` monotonic. The DBA's hot-backup restore with a fresh process answered `restored` throughout. Step 1 is closed. Note for step 9 docs: mention `set -o pipefail` with the piped setup form.
+
+## Step 2: one canonical encoder from Postgres text
+
+**Built**
+- `internal/connector/postgres/pgtext`: the one place a Postgres text value becomes the Go value `version.Canonical` hashes, following the type table of spec-version.md. The v1 layout in `internal/version` is untouched.
+- Every path hands the encoder Postgres's own text: the feed's pgoutput tuples, pull and rebuild reads (each column selected through its type's output function, so lib/pq returns raw text), and push's locked and returned rows. The old per-path conversions (`decodeText`, `normalize`, `numberValue`) are gone.
+- Session settings pinned on every connection through `DSN()` options (`DateStyle=ISO`, `TimeZone=UTC`, `IntervalStyle=postgres`, `extra_float_digits=3`, `lc_monetary=C`, `bytea_output=hex`, `client_encoding=UTF8`), including the replication connection; a self-check at open, on each push connection and before streaming fails naming any setting that did not take.
+- Spec and reference updated: the type vectors (54), the session settings, and the JSON scalar exception.
+
+**Tests that gate it**
+- Unit tests for every row of the type table, NULL versus empty, both bytea forms, type-name normalization.
+- `TestVectorsAgreeOnEveryPath`: in a throwaway database, every case read three ways (reader SELECT, push text read, pgoutput tuple from a temporary slot) gives identical versions, and still does after the database's defaults for DateStyle, TimeZone, extra_float_digits, IntervalStyle and bytea_output are changed.
+- `TestSpecVectors` in `internal/version`: the vectors file checked against the encoder without a database.
+
+**Decisions during the build**
+- Rows are read through each column type's output function (`pg_catalog.boolout(...)` and so on) rather than `::text`, which prints some types differently (booleans, `char(n)` padding, `inet`). The catalog records each column's output function and its base type through domains (`Column.Base`).
+- lib/pq sends its own `extra_float_digits=2` and forces `DateStyle` to `ISO, MDY`; the DSN sets `extra_float_digits=3` directly as well, and the MDY order is accepted since ISO output does not use it.
+- JSON scalars: a bare scalar in a `json`/`jsonb` column hashes under its own tag (a JSON `null` like SQL NULL); objects and arrays are tag 7. Stated in the spec as v1 behaviour, since changing it would change the frozen layout.
+- `time` and `timetz` are strings (tag 4) as the spec says; before they were parsed as times. Any other type not in the table, `oid` included, hashes as text.
+- `ParentScope` still reads scope values through lib/pq; it serves scope checks, not hashing or the wire.

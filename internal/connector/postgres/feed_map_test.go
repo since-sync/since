@@ -12,6 +12,7 @@ import (
 
 	"github.com/since-sync/since/internal/config"
 	"github.com/since-sync/since/internal/connector"
+	"github.com/since-sync/since/internal/connector/postgres/pgtext"
 	"github.com/since-sync/since/internal/journal"
 	"github.com/since-sync/since/internal/version"
 )
@@ -169,9 +170,9 @@ func TestMapInsertStampsAndHashes(t *testing.T) {
 		t.Fatalf("act=%v pos=%v entries=%v", act, pos, entries)
 	}
 	e := entries[0]
-	want := version.Of(map[string]any{"id": decodeText([]byte("1"), mapTables["employees"].Columns["id"]),
-		"tenant_id": decodeText([]byte("42"), mapTables["employees"].Columns["tenant_id"]),
-		"site_id":   decodeText([]byte("7"), mapTables["employees"].Columns["site_id"]), "first_name": "Ana", "notes": nil})
+	want := version.Of(map[string]any{"id": pgtext.Decode([]byte("1"), false, mapTables["employees"].Columns["id"]),
+		"tenant_id": pgtext.Decode([]byte("42"), false, mapTables["employees"].Columns["tenant_id"]),
+		"site_id":   pgtext.Decode([]byte("7"), false, mapTables["employees"].Columns["site_id"]), "first_name": "Ana", "notes": nil})
 	if e.Table != "employees" || e.Key != "1" || e.Op != journal.Insert || strings.Join(e.Scopes, ",") != "site_id:7,tenant_id:42" || e.Version != want {
 		t.Errorf("entry = %+v (want version %s without the excluded column)", e, want)
 	}
@@ -324,9 +325,9 @@ func TestMapToastedExcludedColumnSkipsFetch(t *testing.T) {
 	if len(entries) != 1 || h.src.fetches != 0 {
 		t.Errorf("toasted excluded column must compute the version from the tuple: entries=%+v fetches=%d", entries, h.src.fetches)
 	}
-	want := version.Of(map[string]any{"id": decodeText([]byte("1"), mapTables["employees"].Columns["id"]),
-		"tenant_id": decodeText([]byte("42"), mapTables["employees"].Columns["tenant_id"]),
-		"site_id":   decodeText([]byte("7"), mapTables["employees"].Columns["site_id"]), "first_name": "Ana", "notes": "n"})
+	want := version.Of(map[string]any{"id": pgtext.Decode([]byte("1"), false, mapTables["employees"].Columns["id"]),
+		"tenant_id": pgtext.Decode([]byte("42"), false, mapTables["employees"].Columns["tenant_id"]),
+		"site_id":   pgtext.Decode([]byte("7"), false, mapTables["employees"].Columns["site_id"]), "first_name": "Ana", "notes": "n"})
 	if entries[0].Version != want {
 		t.Errorf("version = %s, want %s", entries[0].Version, want)
 	}
