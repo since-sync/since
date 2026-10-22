@@ -47,6 +47,8 @@ func main() {
 		checkConfig(os.Args[2:])
 	case "setup":
 		setup(os.Args[2:])
+	case "rebuild":
+		rebuildCmd(os.Args[2:])
 	case "schema":
 		os.Stdout.Write(config.Schema())
 	case "alert-test":
@@ -69,6 +71,7 @@ Commands:
   serve          Start the sync server
   check-config   Validate configuration and database setup, then exit
   setup          Print the SQL that prepares the database (never connects)
+  rebuild        Make since_changes equal to the synced tables now
   schema         Print the JSON Schema for the config file
   alert-test     Send one test email through alerts.email
   version        Print version

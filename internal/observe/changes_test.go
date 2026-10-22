@@ -21,6 +21,11 @@ func TestChangesGaugesAbsentUntilTracked(t *testing.T) {
 	nilObs.ChangesLease(true)
 	nilObs.ChangesSessionFailed()
 	nilObs.ChangesFeed(nil)
+	nilObs.ChangesRebuild(true, time.Now(), 1)
+	o.ChangesRebuild(true, time.Now(), 1)
+	if strings.Contains(o.Metrics().Render(), "since_changes_") {
+		t.Errorf("an untracked observer rendered the rebuild series")
+	}
 }
 
 // fakeProgress is a feed's progress set by hand.
@@ -99,5 +104,61 @@ func TestChangesGauges(t *testing.T) {
 	o.ChangesLease(false)
 	if m.Value(GaugeChangesLeaseHeld) != 0 {
 		t.Error("lease_held did not drop")
+	}
+}
+
+func TestChangesRebuildSeries(t *testing.T) {
+	o := New(quiet(), nil)
+	o.TrackChanges()
+	m := o.Metrics()
+	out := m.Render()
+	for _, want := range []string{
+		"# TYPE since_changes_rebuild_running gauge\nsince_changes_rebuild_running 0\n",
+		"# TYPE since_changes_rebuild_rows_written_total counter\nsince_changes_rebuild_rows_written_total 0\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+
+	t0 := time.Date(2026, 10, 21, 12, 0, 0, 0, time.UTC)
+	o.ChangesRebuild(true, t0, 0)
+	o.ChangesRebuild(true, t0, 40)
+	o.ChangesRebuild(true, t0, 40) // polled again, nothing new
+	o.ChangesRebuild(true, t0, 100)
+	if m.Value(GaugeChangesRebuildRunning) != 1 || m.Value(CounterChangesRebuildRowsWritten) != 100 {
+		t.Errorf("running: %s", m.Render())
+	}
+	o.ChangesRebuild(false, t0, 100)
+	if m.Value(GaugeChangesRebuildRunning) != 0 || m.Value(CounterChangesRebuildRowsWritten) != 100 {
+		t.Errorf("finished: %s", m.Render())
+	}
+
+	// A second rebuild counts from zero and the counter never goes back.
+	t1 := t0.Add(time.Hour)
+	o.ChangesRebuild(true, t1, 7)
+	o.ChangesRebuild(false, t1, 9)
+	if m.Value(GaugeChangesRebuildRunning) != 0 || m.Value(CounterChangesRebuildRowsWritten) != 109 {
+		t.Errorf("second rebuild: %s", m.Render())
+	}
+}
+
+// While a rebuild runs the feed reports its start as the oldest
+// unapplied time and is not caught up, so the lag gauge is the age of the
+// rebuild.
+func TestChangesLagDuringRebuild(t *testing.T) {
+	o := New(quiet(), nil)
+	o.TrackChanges()
+	now := time.Date(2026, 10, 21, 12, 0, 0, 0, time.UTC)
+	o.changes.now = func() time.Time { return now }
+	p := &fakeProgress{oldest: now.Add(-90 * time.Second), keepalive: now}
+	o.ChangesFeed(p)
+	m := o.Metrics()
+	if m.Value(GaugeChangesCaughtUp) != 0 || m.Value(GaugeChangesFeedLag) != 90 {
+		t.Errorf("rebuilding: %s", m.Render())
+	}
+	now = now.Add(30 * time.Second)
+	if m.Value(GaugeChangesFeedLag) != 120 {
+		t.Errorf("lag grows with the rebuild: %s", m.Render())
 	}
 }

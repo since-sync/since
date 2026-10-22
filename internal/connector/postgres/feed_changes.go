@@ -23,6 +23,7 @@ import (
 	"github.com/jackc/pglogrepl"
 
 	"github.com/since-sync/since/internal/changes"
+	"github.com/since-sync/since/internal/changes/rebuild"
 )
 
 // changeSide holds what a feed needs to write since_changes: the store,
@@ -469,11 +470,50 @@ func pollVisible(ctx context.Context, visible func(context.Context) (bool, error
 	}
 }
 
+// configHash reads the configuration hash stored in DocConfigHash, ""
+// when none is.
+func (c *changeSide) configHash(ctx context.Context) (string, error) {
+	tx, err := c.Begin(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback(ctx)
+	data, found, err := tx.Get(ctx, changes.DocConfigHash)
+	if err != nil || !found {
+		return "", err
+	}
+	var stored struct {
+		Hash string `json:"hash"`
+	}
+	if err := json.Unmarshal(data, &stored); err != nil {
+		return "", fmt.Errorf("since_changes config hash %s: %w", data, err)
+	}
+	return stored.Hash, nil
+}
+
+// markRebuild sets the rebuild mark with reason, from the feed position
+// from, replacing any mark and its progress.
+func (c *changeSide) markRebuild(ctx context.Context, reason, from string) error {
+	data, err := json.Marshal(rebuildMark{Reason: reason, From: from})
+	if err != nil {
+		return err
+	}
+	tx, err := c.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if err := tx.Set(ctx, changes.DocRebuild, data); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
 // storeConfigHash records the configuration's hash in DocConfigHash and
-// returns the one it replaced ("" when there was none). A different
-// stored hash means the entries were written under another synced-column
-// or scope configuration; step 4 rebuilds then, and until it exists the
-// caller only warns.
+// returns the one it replaced ("" when there was none). The feed stores
+// it at the start of a session only when none is stored; otherwise the
+// rebuild stores it when it ends, so a stored hash always describes the
+// entries.
 func (c *changeSide) storeConfigHash(ctx context.Context, hash string) (old string, err error) {
 	tx, err := c.Begin(ctx)
 	if err != nil {
@@ -553,8 +593,36 @@ type progress struct {
 	// transaction and when it was applied.
 	appliedCommit, appliedAt time.Time
 	// rebuildFrom is when the running rebuild started, zero when none
-	// runs. The rebuild (step 4) sets it; until then nothing does.
+	// runs.
 	rebuildFrom time.Time
+	// rebuildWritten counts the entries the rebuilds of this process
+	// wrote.
+	rebuildWritten int64
+	// lastRebuild is what the last rebuild of this process did.
+	lastRebuild rebuild.Result
+}
+
+// rebuildStarted records that a rebuild started at.
+func (p *progress) rebuildStarted(at time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.rebuildFrom = at
+}
+
+// rebuildEnded records that the running rebuild ended, finished or not,
+// and what it did.
+func (p *progress) rebuildEnded(res rebuild.Result) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.rebuildFrom = time.Time{}
+	p.lastRebuild = res
+}
+
+// rebuildWrote adds the entries a rebuild batch wrote.
+func (p *progress) rebuildWrote(n int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.rebuildWritten += n
 }
 
 func newProgress() *progress { return &progress{keepaliveAt: time.Now()} }

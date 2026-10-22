@@ -768,8 +768,22 @@ const empScope7, empScope8 = "site_id:7,tenant_id:42", "site_id:8,tenant_id:42"
 func TestFeedChangesRules(t *testing.T) {
 	r := newChangesRun(t, 5000)
 	r.start()
-	if _, why, _ := r.feedState(); !strings.Contains(why, "never been fed") {
-		t.Errorf("a first start marks since_changes for a rebuild; rebuild = %q", why)
+	// A first start is a first setup: the rebuild fills since_changes
+	// with the rows already in the tables before the feed streams, clears
+	// its mark and records where it ended.
+	if res := r.feed.lastRebuild(); res.Reason != changes.RebuildNeverFed || !res.FirstSetup || res.Written == 0 {
+		t.Errorf("first start rebuild %+v", res)
+	}
+	if _, why, _ := r.feedState(); why != "" {
+		t.Errorf("the rebuild mark is still set after the first setup: %q", why)
+	}
+	if e, ok := r.entry("employees", uid(1)); !ok || e.scope != empScope7 || e.version != r.readerVersion("employees", uid(1)) {
+		t.Errorf("a seeded row after the first setup: %+v %v", e, ok)
+	}
+	var setupEnd int64
+	r.su.QueryRow(`SELECT (data->>'n')::bigint FROM since.since_changes WHERE source_table = '~since' AND doc_id = $1`, changes.DocSetupEnd).Scan(&setupEnd)
+	if pos, _ := r.counters(); setupEnd == 0 || setupEnd != pos {
+		t.Errorf("setup end %d, counter %d", setupEnd, pos)
 	}
 	var hash string
 	r.su.QueryRow(`SELECT data->>'hash' FROM since.since_changes WHERE source_table = '~since' AND doc_id = 'config_hash'`).Scan(&hash)
@@ -842,8 +856,8 @@ func TestFeedChangesRules(t *testing.T) {
 		t.Error("the old key is not deleted")
 	}
 
-	// TRUNCATE marks every row of the table deleted. The seeded rows
-	// were never fed (that is the rebuild's job), so the test adds two.
+	// TRUNCATE marks every row of the table deleted, the seeded rows the
+	// first setup wrote and two more.
 	r.exec(`INSERT INTO shift_types VALUES (u(200), 42, 'Early'), (u(201), 43, 'Late')`)
 	r.waitFor("the shift types", func() bool { _, ok := r.entry("shift_types", uid(201)); return ok })
 	r.exec(`TRUNCATE shift_types`)
@@ -996,25 +1010,26 @@ func TestFeedChangesBatchCount(t *testing.T) {
 }
 
 // A slot lost under the feed: since_changes resumes from the new slot,
-// marked as needing a rebuild, with no epoch of its own to rotate.
-func TestFeedChangesSlotLostMarksRebuild(t *testing.T) {
+// with no epoch of its own to rotate, after a rebuild that recovers what
+// the lost slot never delivered.
+func TestFeedChangesSlotLostRebuilds(t *testing.T) {
 	r := newChangesRun(t, 5000)
 	r.start()
-	// Clear the first start's mark, as a rebuild would.
-	r.exec(`DELETE FROM since.since_changes WHERE source_table = '~since' AND doc_id = $1`, changes.DocRebuild)
 	r.settle()
 	r.stop()
 	r.exec(`SELECT pg_drop_replication_slot($1)`, r.slot)
 	r.exec(`INSERT INTO shift_types VALUES (u(400), 42, 'Lost')`)
 	r.start()
-	_, why, _ := r.feedState()
-	if !strings.Contains(why, "slot is past") {
-		t.Errorf("rebuild = %q, want the lost-slot reason", why)
+	if res := r.feed.lastRebuild(); !strings.Contains(res.Reason, "slot is past") || res.FirstSetup {
+		t.Errorf("rebuild %+v, want the lost-slot reason", res)
+	}
+	if _, why, _ := r.feedState(); why != "" {
+		t.Errorf("the rebuild mark is still set: %q", why)
+	}
+	if _, ok := r.entry("shift_types", uid(400)); !ok {
+		t.Error("the row written while the slot was gone has no entry")
 	}
 	r.settle()
-	if _, why2, _ := r.feedState(); why2 != why {
-		t.Errorf("the rebuild mark must stay until the rebuild clears it: %q", why2)
-	}
 	r.checkInvariants()
 }
 

@@ -49,10 +49,14 @@ const (
 //   - DocFeedPosition: {"lsn": string}, the feed position last confirmed.
 //   - DocConfigHash: {"hash": string}, the synced-column and scope configuration.
 //   - DocSetupEnd: {"n": int}, the end position of the first setup scan.
-//   - DocRebuild: {"reason": string, "from": string}, present while
-//     since_changes no longer matches the source (the slot was lost, or
-//     the table was never fed); the rebuild removes it. A row of its own,
-//     because every applied transaction rewrites DocFeedPosition.
+//   - DocRebuild: {"reason": string, "from": string, "progress": object},
+//     present while since_changes no longer matches the source (the slot
+//     was lost, the table was never fed, the configuration changed, or an
+//     operator asked for a rebuild); the rebuild removes it when it ends.
+//     A row of its own, because every applied transaction rewrites
+//     DocFeedPosition. progress is where a running rebuild got to (see
+//     package rebuild); it counts only for the reason and configuration
+//     hash it was recorded under, so a new reason starts the scan again.
 //   - GenerationDoc(n): {"start": int, "owner": string, "at": RFC 3339 timestamp,
 //     "id": 16 hex digits}. The id is random and is what cursors carry; the
 //     number only orders the generations, and a restore can make it repeat.
@@ -80,6 +84,19 @@ const (
 
 	generationPrefix = "generation:"
 	generationDigits = 20
+)
+
+// Reasons a rebuild is marked with (the reason of DocRebuild), apart from
+// a lost replication slot, whose reason names the positions in question.
+const (
+	// RebuildNeverFed: since_changes has never been fed. Its rebuild is the
+	// first setup, and records DocSetupEnd when it ends.
+	RebuildNeverFed = "since_changes has never been fed; rows already in the synced tables are not in it"
+	// RebuildConfigChanged: the synced-column or scope configuration
+	// differs from the one since_changes was written under (DocConfigHash).
+	RebuildConfigChanged = "config-changed"
+	// RebuildOnDemand: an operator ran `since rebuild`.
+	RebuildOnDemand = "on-demand"
 )
 
 // GenerationDoc returns the doc id of generation n. The number is zero
@@ -286,6 +303,14 @@ type Reader interface {
 	// source transaction left half done (its old-scope row committed, its
 	// new live row did not). The applier gives it its live row back.
 	Children(ctx context.Context, childTable string, parentKeys []string) ([]Entry, error)
+
+	// LiveKeys returns the doc ids of at most limit live entries of table,
+	// those after the doc id after points at (nil for the first page), in
+	// the database's own order of the doc_id column. It pages through a
+	// table's entries and nothing more: the order is never compared with
+	// the source's key order. The rebuild uses it to find entries whose
+	// row no longer exists.
+	LiveKeys(ctx context.Context, table string, after *string, limit int) ([]string, error)
 }
 
 // ReadTx is one read transaction (Store.BeginRead): a single snapshot,
@@ -340,6 +365,11 @@ type WriteTx interface {
 	// Set creates or replaces the data of a bookkeeping row. data must be
 	// a JSON object.
 	Set(ctx context.Context, docID string, data json.RawMessage) error
+
+	// Remove deletes a bookkeeping row Set wrote (the rebuild mark when the
+	// rebuild ends). It does nothing when the row does not exist. The rows
+	// the store keeps itself and the seeded rows cannot be removed.
+	Remove(ctx context.Context, docID string) error
 
 	// Commit makes the transaction's writes visible, after checking the
 	// lease once more. It returns ErrLeaseLost if the lease lapsed or

@@ -75,6 +75,13 @@ func quoteAll(cols []string, prefix string) []string {
 
 // Snapshot implements connector.Reader.
 func (r *Reader) Snapshot(ctx context.Context, table string, scopeCols, scopeVals []string, after *string, limit int) ([]connector.Row, string, bool, error) {
+	return r.page(ctx, table, true, scopeCols, scopeVals, after, limit)
+}
+
+// page is Snapshot. Unscoped, it reads every row of the table with no
+// scope filter and no join to a scopeFk parent, so a child whose parent
+// is missing is read too: the rebuild's scan.
+func (r *Reader) page(ctx context.Context, table string, scoped bool, scopeCols, scopeVals []string, after *string, limit int) ([]connector.Row, string, bool, error) {
 	t, ok := r.cfg.Tables[table]
 	if !ok {
 		return nil, "", false, fmt.Errorf("table %q is not configured", table)
@@ -92,7 +99,11 @@ func (r *Reader) Snapshot(ctx context.Context, table string, scopeCols, scopeVal
 
 	// Scope: on this table, or on the parent through the foreign key.
 	var where []string
-	if fkCol, parent, isFk := t.Fk(); isFk {
+	fkCol, parent, isFk := t.Fk()
+	switch {
+	case !scoped:
+		// The rebuild reads the whole table.
+	case isFk:
 		pinfo := r.tables[parent]
 		ptarget := pinfo.PrimaryKey
 		for _, fk := range info.ForeignKeys {
@@ -105,7 +116,7 @@ func (r *Reader) Snapshot(ctx context.Context, table string, scopeCols, scopeVal
 			args = append(args, scopeVals[i])
 			where = append(where, fmt.Sprintf("%s = $%d", scopeExpr("p.", c), len(args)))
 		}
-	} else {
+	default:
 		for i, c := range scopeCols {
 			args = append(args, scopeVals[i])
 			where = append(where, fmt.Sprintf("%s = $%d", scopeExpr("t.", c), len(args)))
@@ -171,26 +182,7 @@ func (r *Reader) Fetch(ctx context.Context, table string, keys []string) ([]conn
 		end := min(start+batch, len(keys))
 		chunk := keys[start:end]
 
-		var where string
-		var args []any
-		if len(pk) == 1 {
-			args = append(args, pq.Array(chunk))
-			// The keys arrive as text and are cast to the column's type, so
-			// the comparison uses the primary key index.
-			where = fmt.Sprintf("%s = ANY($1::text[]::%s[])", pq.QuoteIdentifier(pk[0]), colType(info, pk[0]))
-		} else {
-			tuples := make([]string, len(chunk))
-			for i, k := range chunk {
-				parts := connector.SplitKey(k)
-				ph := make([]string, len(parts))
-				for j, p := range parts {
-					args = append(args, p)
-					ph[j] = fmt.Sprintf("$%d::%s", len(args), colType(info, pk[j]))
-				}
-				tuples[i] = "(" + strings.Join(ph, ", ") + ")"
-			}
-			where = "(" + strings.Join(quoteAll(pk, ""), ", ") + ") IN (" + strings.Join(tuples, ", ") + ")"
-		}
+		where, args := keysWhere(info, chunk)
 		q := "SELECT " + r.textList(table, cols, "") + " FROM " + r.qualified(table) + " WHERE " + where
 		rows, err := r.db.QueryContext(ctx, q, args...)
 		if keyCannotMatch(err) && len(chunk) == 1 {
@@ -219,6 +211,29 @@ func (r *Reader) Fetch(ctx context.Context, table string, keys []string) ([]conn
 		out = append(out, got...)
 	}
 	return out, nil
+}
+
+// keysWhere is the condition that selects the rows with the given keys,
+// and its arguments.
+func keysWhere(info config.TableInfo, keys []string) (string, []any) {
+	pk := info.PrimaryKey
+	if len(pk) == 1 {
+		// The keys arrive as text and are cast to the column's type, so
+		// the comparison uses the primary key index.
+		return fmt.Sprintf("%s = ANY($1::text[]::%s[])", pq.QuoteIdentifier(pk[0]), colType(info, pk[0])), []any{pq.Array(keys)}
+	}
+	var args []any
+	tuples := make([]string, len(keys))
+	for i, k := range keys {
+		parts := connector.SplitKey(k)
+		ph := make([]string, len(parts))
+		for j, p := range parts {
+			args = append(args, p)
+			ph[j] = fmt.Sprintf("$%d::%s", len(args), colType(info, pk[min(j, len(pk)-1)]))
+		}
+		tuples[i] = "(" + strings.Join(ph, ", ") + ")"
+	}
+	return "(" + strings.Join(quoteAll(pk, ""), ", ") + ") IN (" + strings.Join(tuples, ", ") + ")", args
 }
 
 // childPage bounds how many child rows revocation holds in memory at once.

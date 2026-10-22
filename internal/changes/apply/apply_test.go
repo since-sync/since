@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/since-sync/since/internal/changes"
+	"github.com/since-sync/since/internal/changes/changestest"
 	"github.com/since-sync/since/internal/config"
 )
 
@@ -41,7 +42,7 @@ var commitAt = time.Date(2026, 10, 21, 12, 0, 0, 0, time.UTC)
 func newApplier(opts Options) *Applier { return New(testConfig(), testCatalog(), opts) }
 
 // apply runs one transaction and fails the test on an error.
-func apply(t *testing.T, a *Applier, db *fakeDB, list ...Change) (int64, int64) {
+func apply(t *testing.T, a *Applier, db *changestest.DB, list ...Change) (int64, int64) {
 	t.Helper()
 	first, last, err := a.Apply(context.Background(), db, Txn{Changes: list, CommitAt: commitAt, FeedPosition: "0/1"})
 	if err != nil {
@@ -74,18 +75,18 @@ func update(c Change) Change { c.Op = Update; return c }
 
 func del(table, key string) Change { return Change{Table: table, Op: Delete, OldKey: key} }
 
-func mustLive(t *testing.T, db *fakeDB, table, doc string) changes.Entry {
+func mustLive(t *testing.T, db *changestest.DB, table, doc string) changes.Entry {
 	t.Helper()
-	e, ok := db.live(table, doc)
+	e, ok := db.Live(table, doc)
 	if !ok {
 		t.Fatalf("%s/%s: no live entry", table, doc)
 	}
 	return e
 }
 
-func row(t *testing.T, db *fakeDB, table, doc, scope string) changes.Entry {
+func row(t *testing.T, db *changestest.DB, table, doc, scope string) changes.Entry {
 	t.Helper()
-	e, ok := db.rows[pk{table, doc, scope}]
+	e, ok := db.Rows[changestest.Key{Table: table, Doc: doc, Scope: scope}]
 	if !ok {
 		t.Fatalf("%s/%s at %q: no row", table, doc, scope)
 	}
@@ -96,7 +97,7 @@ const scopeA = "site_id:7,tenant_id:42"
 const scopeB = "site_id:8,tenant_id:42"
 
 func TestInsertScopes(t *testing.T) {
-	db := newFakeDB()
+	db := changestest.New()
 	a := newApplier(Options{})
 	first, last := apply(t, a, db,
 		site("s1", 42, 7, "north"),
@@ -129,13 +130,13 @@ func TestInsertScopes(t *testing.T) {
 	if e2 := mustLive(t, db, "employees", "e2"); e2.Scope != changes.ScopeNone || e2.Parent != nil {
 		t.Fatalf("e2 = %+v", e2)
 	}
-	if db.applied != 5 || db.feed != "0/1" {
-		t.Fatalf("applied_through %d, feed %q", db.applied, db.feed)
+	if db.Applied != 5 || db.Feed != "0/1" {
+		t.Fatalf("applied_through %d, feed %q", db.Applied, db.Feed)
 	}
 }
 
 func TestExcludedColumnsDoNotChangeVersion(t *testing.T) {
-	db := newFakeDB()
+	db := changestest.New()
 	a := newApplier(Options{})
 	apply(t, a, db, site("s1", 42, 7, "n"), emp("e1", "s1", "ann"))
 	before := mustLive(t, db, "employees", "e1")
@@ -150,21 +151,21 @@ func TestExcludedColumnsDoNotChangeVersion(t *testing.T) {
 }
 
 func TestNoOp(t *testing.T) {
-	db := newFakeDB()
+	db := changestest.New()
 	waits := 0
 	a := newApplier(Options{WaitVisible: func(context.Context, Txn) error { waits++; return nil }})
 	apply(t, a, db, site("s1", 42, 7, "north"), emp("e1", "s1", "ann"))
-	before := db.all()
+	before := db.All()
 	first, last, err := a.Apply(context.Background(), db, Txn{Changes: []Change{update(site("s1", 42, 7, "north")), update(emp("e1", "s1", "ann"))}, CommitAt: commitAt.Add(time.Hour), FeedPosition: "0/2"})
 	if err != nil || first != 0 || last != 0 {
 		t.Fatalf("no-op Apply = %d, %d, %v", first, last, err)
 	}
-	after := db.all()
+	after := db.All()
 	if fmt.Sprint(before) != fmt.Sprint(after) {
 		t.Fatalf("a no-op changed entries:\n%v\n%v", before, after)
 	}
-	if db.applied != 2 || db.counter != 2 || db.feed != "0/2" {
-		t.Fatalf("applied %d counter %d feed %q", db.applied, db.counter, db.feed)
+	if db.Applied != 2 || db.Counter != 2 || db.Feed != "0/2" {
+		t.Fatalf("applied %d counter %d feed %q", db.Applied, db.Counter, db.Feed)
 	}
 	if waits != 1 {
 		t.Fatalf("WaitVisible ran %d times, want once (not for the no-op)", waits)
@@ -172,7 +173,7 @@ func TestNoOp(t *testing.T) {
 }
 
 func TestVersionChange(t *testing.T) {
-	db := newFakeDB()
+	db := changestest.New()
 	a := newApplier(Options{})
 	apply(t, a, db, site("s1", 42, 7, "north"))
 	v1 := *mustLive(t, db, "sites", "s1").Version
@@ -184,13 +185,13 @@ func TestVersionChange(t *testing.T) {
 	if *e.Version == v1 || e.Edits != 2 || e.Position != 2 || e.Scope != scopeA {
 		t.Fatalf("after update %+v", e)
 	}
-	if len(db.rows) != 1 {
-		t.Fatalf("an update in place left %d rows", len(db.rows))
+	if len(db.Rows) != 1 {
+		t.Fatalf("an update in place left %d rows", len(db.Rows))
 	}
 }
 
 func TestMoveWritesExitRow(t *testing.T) {
-	db := newFakeDB()
+	db := changestest.New()
 	a := newApplier(Options{})
 	apply(t, a, db, site("s1", 42, 7, "north"))
 	apply(t, a, db, update(site("s1", 42, 8, "north")))
@@ -214,7 +215,7 @@ func TestMoveWritesExitRow(t *testing.T) {
 }
 
 func TestParentMoveRescopesChildren(t *testing.T) {
-	db := newFakeDB()
+	db := changestest.New()
 	a := newApplier(Options{})
 	_, before := apply(t, a, db, site("s1", 42, 7, "north"), emp("e1", "s1", "ann"), emp("e2", "s1", "bob"))
 	apply(t, a, db, update(site("s1", 42, 8, "north")))
@@ -240,13 +241,13 @@ func TestParentMoveRescopesChildren(t *testing.T) {
 			t.Fatalf("%s: txn %d and %d, want the transaction's first position %d", id, exit.Txn, live.Txn, before+1)
 		}
 	}
-	if db.applied != db.counter {
-		t.Fatalf("applied_through %d, counter %d", db.applied, db.counter)
+	if db.Applied != db.Counter {
+		t.Fatalf("applied_through %d, counter %d", db.Applied, db.Counter)
 	}
 }
 
 func TestChildBeforeParentInOneTransaction(t *testing.T) {
-	db := newFakeDB()
+	db := changestest.New()
 	a := newApplier(Options{})
 	apply(t, a, db, emp("e1", "s9", "ann"), site("s9", 42, 7, "late"))
 	e := mustLive(t, db, "employees", "e1")
@@ -260,7 +261,7 @@ func TestChildBeforeParentInOneTransaction(t *testing.T) {
 }
 
 func TestChildMovesToAnotherParent(t *testing.T) {
-	db := newFakeDB()
+	db := changestest.New()
 	a := newApplier(Options{})
 	apply(t, a, db, site("s1", 42, 7, "a"), site("s2", 42, 8, "b"), emp("e1", "s1", "ann"))
 	apply(t, a, db, update(emp("e1", "s2", "ann")))
@@ -283,7 +284,7 @@ func TestChildMovesToAnotherParent(t *testing.T) {
 }
 
 func TestDeleteRescopesChildren(t *testing.T) {
-	db := newFakeDB()
+	db := changestest.New()
 	a := newApplier(Options{})
 	apply(t, a, db, site("s1", 42, 7, "north"), emp("e1", "s1", "ann"))
 	apply(t, a, db, del("sites", "s1"))
@@ -310,7 +311,7 @@ func TestDeleteRescopesChildren(t *testing.T) {
 }
 
 func TestDeleteChildAndParentTogether(t *testing.T) {
-	db := newFakeDB()
+	db := changestest.New()
 	a := newApplier(Options{})
 	apply(t, a, db, site("s1", 42, 7, "north"), emp("e1", "s1", "ann"),
 		Change{Table: "notes", Op: Insert, Key: "n1", Values: map[string]any{"id": "n1", "tenant_id": int64(42), "employee_id": "e1"}})
@@ -324,24 +325,24 @@ func TestDeleteChildAndParentTogether(t *testing.T) {
 	if !(n.Position < e.Position && e.Position < s.Position) {
 		t.Fatalf("delete order notes %d, employees %d, sites %d: want children first", n.Position, e.Position, s.Position)
 	}
-	if _, ok := db.live("employees", "e1"); ok {
+	if _, ok := db.Live("employees", "e1"); ok {
 		t.Fatalf("a deleted child was rescoped instead")
 	}
 }
 
 func TestTruncate(t *testing.T) {
-	db := newFakeDB()
+	db := changestest.New()
 	a := newApplier(Options{BatchRows: 2})
 	apply(t, a, db, site("s1", 42, 7, "a"), site("s2", 42, 8, "b"), site("s3", 42, 7, "c"),
 		emp("e1", "s1", "ann"), emp("e2", "s2", "bob"), emp("e3", "", "cy"))
-	before := db.counter
-	commits := db.commits
+	before := db.Counter
+	commits := db.Commits
 	first, last := apply(t, a, db, Change{Table: "sites", Op: Truncate})
 	if first != before+1 {
 		t.Fatalf("first %d, want %d", first, before+1)
 	}
 	for _, id := range []string{"s1", "s2", "s3"} {
-		if _, ok := db.live("sites", id); ok {
+		if _, ok := db.Live("sites", id); ok {
 			t.Fatalf("site %s still live", id)
 		}
 	}
@@ -361,13 +362,13 @@ func TestTruncate(t *testing.T) {
 			t.Fatalf("%s txn %d, want %d", id, exit.Txn, first)
 		}
 	}
-	if last != db.counter || db.applied != last {
-		t.Fatalf("last %d counter %d applied %d", last, db.counter, db.applied)
+	if last != db.Counter || db.Applied != last {
+		t.Fatalf("last %d counter %d applied %d", last, db.Counter, db.Applied)
 	}
-	if db.commits-commits < 3 {
-		t.Fatalf("%d commits for a truncate in batches of 2", db.commits-commits)
+	if db.Commits-commits < 3 {
+		t.Fatalf("%d commits for a truncate in batches of 2", db.Commits-commits)
 	}
-	for i, at := range db.appliedAt[len(db.appliedAt)-(db.commits-commits) : len(db.appliedAt)-1] {
+	for i, at := range db.AppliedAt[len(db.AppliedAt)-(db.Commits-commits) : len(db.AppliedAt)-1] {
 		if at != before {
 			t.Fatalf("applied_through moved to %d in batch %d, before the last batch", at, i)
 		}
@@ -375,7 +376,7 @@ func TestTruncate(t *testing.T) {
 }
 
 func TestTruncateThenInsert(t *testing.T) {
-	db := newFakeDB()
+	db := changestest.New()
 	a := newApplier(Options{})
 	apply(t, a, db, site("s1", 42, 7, "a"), site("s2", 42, 8, "b"), emp("e1", "s1", "ann"))
 	apply(t, a, db,
@@ -383,7 +384,7 @@ func TestTruncateThenInsert(t *testing.T) {
 		Change{Table: "sites", Op: Truncate},
 		site("s1", 42, 8, "again"),
 	)
-	if _, ok := db.live("sites", "s2"); ok {
+	if _, ok := db.Live("sites", "s2"); ok {
 		t.Fatalf("s2 survived the truncate")
 	}
 	s1 := mustLive(t, db, "sites", "s1")
@@ -397,13 +398,13 @@ func TestTruncateThenInsert(t *testing.T) {
 }
 
 func TestPrimaryKeyChange(t *testing.T) {
-	db := newFakeDB()
+	db := changestest.New()
 	a := newApplier(Options{})
 	apply(t, a, db, site("s1", 42, 7, "a"), emp("e1", "s1", "ann"))
 	c := update(site("s1-new", 42, 7, "a"))
 	c.OldKey = "s1"
 	apply(t, a, db, c)
-	if _, ok := db.live("sites", "s1"); ok {
+	if _, ok := db.Live("sites", "s1"); ok {
 		t.Fatalf("old key still live")
 	}
 	if old := row(t, db, "sites", "s1", scopeA); !old.Deleted {
@@ -419,7 +420,7 @@ func TestPrimaryKeyChange(t *testing.T) {
 }
 
 func TestUnknownVersion(t *testing.T) {
-	db := newFakeDB()
+	db := changestest.New()
 	a := newApplier(Options{})
 	apply(t, a, db, site("s1", 42, 7, "a"))
 	c := update(site("s1", 42, 7, "a"))
@@ -451,7 +452,7 @@ func TestUnknownVersion(t *testing.T) {
 }
 
 func TestSelfReferencingOrder(t *testing.T) {
-	db := newFakeDB()
+	db := changestest.New()
 	a := newApplier(Options{})
 	// Grandchild first, root last, in source order.
 	apply(t, a, db, node("c", "b"), node("b", "a"), node("x", "outside"), node("a", ""))
@@ -466,7 +467,7 @@ func TestSelfReferencingOrder(t *testing.T) {
 }
 
 func TestBatchesAndPositions(t *testing.T) {
-	db := newFakeDB()
+	db := changestest.New()
 	a := newApplier(Options{BatchRows: 3})
 	var list []Change
 	for i := range 10 {
@@ -477,7 +478,7 @@ func TestBatchesAndPositions(t *testing.T) {
 		t.Fatalf("positions %d..%d", first, last)
 	}
 	seen := map[int64]bool{}
-	for _, e := range db.all() {
+	for _, e := range db.All() {
 		if e.Txn != 1 {
 			t.Fatalf("%s txn %d, want 1", e.DocID, e.Txn)
 		}
@@ -488,44 +489,44 @@ func TestBatchesAndPositions(t *testing.T) {
 			t.Fatalf("position %d missing", p)
 		}
 	}
-	if len(db.writes) != 4 {
-		t.Fatalf("%d write transactions, want 4", len(db.writes))
+	if len(db.Writes) != 4 {
+		t.Fatalf("%d write transactions, want 4", len(db.Writes))
 	}
-	for i, w := range db.writes {
+	for i, w := range db.Writes {
 		if w > 3 {
 			t.Fatalf("batch %d wrote %d rows", i, w)
 		}
 	}
-	for i, at := range db.appliedAt[:3] {
+	for i, at := range db.AppliedAt[:3] {
 		if at != 0 {
 			t.Fatalf("applied_through %d after batch %d", at, i)
 		}
 	}
-	if db.applied != 10 {
-		t.Fatalf("applied_through %d", db.applied)
+	if db.Applied != 10 {
+		t.Fatalf("applied_through %d", db.Applied)
 	}
 }
 
 func TestReplayAfterFailedBatch(t *testing.T) {
-	db := newFakeDB()
+	db := changestest.New()
 	a := newApplier(Options{BatchRows: 2})
 	apply(t, a, db, site("s1", 42, 7, "a"), emp("e1", "s1", "x"), emp("e2", "s1", "y"))
-	applied := db.applied
+	applied := db.Applied
 	txn := Txn{CommitAt: commitAt, FeedPosition: "0/9", Changes: []Change{
 		update(site("s1", 42, 8, "a")), emp("e3", "s1", "z"), site("s2", 42, 9, "b"), emp("e4", "s2", "w"),
 	}}
-	db.failCommit = db.commits + 2
-	if _, _, err := a.Apply(context.Background(), db, txn); !errors.Is(err, errFakeCommit) {
+	db.FailCommit = db.Commits + 2
+	if _, _, err := a.Apply(context.Background(), db, txn); !errors.Is(err, changestest.ErrCommit) {
 		t.Fatalf("Apply = %v, want the commit failure", err)
 	}
-	if db.applied != applied || db.feed == "0/9" {
-		t.Fatalf("a failed Apply moved applied_through to %d or the feed to %q", db.applied, db.feed)
+	if db.Applied != applied || db.Feed == "0/9" {
+		t.Fatalf("a failed Apply moved applied_through to %d or the feed to %q", db.Applied, db.Feed)
 	}
-	if _, last, err := a.Apply(context.Background(), db, txn); err != nil || last != db.counter {
-		t.Fatalf("replay = %d, %v (counter %d)", last, err, db.counter)
+	if _, last, err := a.Apply(context.Background(), db, txn); err != nil || last != db.Counter {
+		t.Fatalf("replay = %d, %v (counter %d)", last, err, db.Counter)
 	}
-	if db.applied != db.counter || db.feed != "0/9" {
-		t.Fatalf("applied %d counter %d feed %q", db.applied, db.counter, db.feed)
+	if db.Applied != db.Counter || db.Feed != "0/9" {
+		t.Fatalf("applied %d counter %d feed %q", db.Applied, db.Counter, db.Feed)
 	}
 	for _, id := range []string{"e1", "e2", "e3"} {
 		if e := mustLive(t, db, "employees", id); e.Scope != scopeB {
@@ -536,7 +537,7 @@ func TestReplayAfterFailedBatch(t *testing.T) {
 		t.Fatalf("e4 at %q", e.Scope)
 	}
 	positions := map[int64]string{}
-	for k, e := range db.rows {
+	for k, e := range db.Rows {
 		if prev, dup := positions[e.Position]; dup {
 			t.Fatalf("position %d held by %s and %v", e.Position, prev, k)
 		}
@@ -549,28 +550,28 @@ func TestReplayAfterFailedBatch(t *testing.T) {
 }
 
 func TestWaitVisibleError(t *testing.T) {
-	db := newFakeDB()
+	db := changestest.New()
 	boom := errors.New("not visible")
 	a := newApplier(Options{WaitVisible: func(context.Context, Txn) error { return boom }})
 	if _, _, err := a.Apply(context.Background(), db, Txn{Changes: []Change{site("s1", 42, 7, "a")}}); !errors.Is(err, boom) {
 		t.Fatalf("Apply = %v", err)
 	}
-	if db.counter != 0 || len(db.rows) != 0 {
+	if db.Counter != 0 || len(db.Rows) != 0 {
 		t.Fatalf("wrote before the visibility wait")
 	}
 }
 
 func TestExtendOnLongBatch(t *testing.T) {
-	db := newFakeDB()
+	db := changestest.New()
 	a := newApplier(Options{ExtendEvery: time.Nanosecond})
 	apply(t, a, db, site("s1", 42, 7, "a"), site("s2", 42, 8, "b"))
-	if db.extends == 0 {
+	if db.Extends == 0 {
 		t.Fatalf("Extend never called")
 	}
 }
 
 func TestDeleteOfUnknownDocument(t *testing.T) {
-	db := newFakeDB()
+	db := changestest.New()
 	a := newApplier(Options{})
 	if first, _ := apply(t, a, db, del("sites", "never")); first != 0 {
 		t.Fatalf("a delete without an entry wrote one")
@@ -591,16 +592,16 @@ func TestReplayAfterEveryBatch(t *testing.T) {
 		update(site("s1", 42, 9, "a")), del("sites", "s2"), emp("e4", "s1", "w"), update(emp("e2", "s3", "y")),
 		site("s3", 42, 10, "c"), node("k2", "k"), {Table: "statuses", Op: Truncate},
 	}}
-	live := func(db *fakeDB) string {
+	live := func(db *changestest.DB) string {
 		var out []string
-		for _, e := range db.all() {
+		for _, e := range db.All() {
 			if !e.Deleted {
 				out = append(out, e.SourceTable+"/"+e.DocID+"@"+e.Scope)
 			}
 		}
 		return fmt.Sprint(out)
 	}
-	clean := newFakeDB()
+	clean := changestest.New()
 	a := newApplier(Options{BatchRows: 2})
 	apply(t, a, clean, setup...)
 	if _, _, err := a.Apply(context.Background(), clean, txn); err != nil {
@@ -608,10 +609,10 @@ func TestReplayAfterEveryBatch(t *testing.T) {
 	}
 	want := live(clean)
 	for k := 1; ; k++ {
-		db := newFakeDB()
+		db := changestest.New()
 		apply(t, a, db, setup...)
-		start := db.applied
-		db.failCommit = db.commits + k
+		start := db.Applied
+		db.FailCommit = db.Commits + k
 		_, _, err := a.Apply(context.Background(), db, txn)
 		if err == nil {
 			if k < 4 {
@@ -619,7 +620,7 @@ func TestReplayAfterEveryBatch(t *testing.T) {
 			}
 			break // k is past the last batch
 		}
-		if db.applied != start {
+		if db.Applied != start {
 			t.Fatalf("batch %d: applied_through moved on a failed Apply", k)
 		}
 		if _, _, err := a.Apply(context.Background(), db, txn); err != nil {
@@ -628,11 +629,11 @@ func TestReplayAfterEveryBatch(t *testing.T) {
 		if got := live(db); got != want {
 			t.Fatalf("batch %d failed, replay left\n%s\nwant\n%s", k, got, want)
 		}
-		if db.applied != db.counter {
-			t.Fatalf("batch %d: applied %d counter %d", k, db.applied, db.counter)
+		if db.Applied != db.Counter {
+			t.Fatalf("batch %d: applied %d counter %d", k, db.Applied, db.Counter)
 		}
 		seen := map[int64]bool{}
-		for _, e := range db.all() {
+		for _, e := range db.All() {
 			if seen[e.Position] {
 				t.Fatalf("batch %d: position %d twice", k, e.Position)
 			}
@@ -650,70 +651,70 @@ func TestReplayAfterEveryBatch(t *testing.T) {
 // entry write and only its last step failed. The replay writes nothing,
 // yet applied_through must cover the positions the first attempt used.
 func TestReplayWithNothingLeftToWrite(t *testing.T) {
-	db := newFakeDB()
+	db := changestest.New()
 	a := newApplier(Options{BatchRows: 2})
 	apply(t, a, db, site("s1", 42, 7, "a"), site("s2", 42, 8, "b"), site("s3", 42, 9, "c"))
 	txn := Txn{CommitAt: commitAt, FeedPosition: "0/7", Changes: []Change{{Table: "sites", Op: Truncate}}}
 	// Truncate batches commit on their own; fail the final transaction.
-	db.failCommit = db.commits + 3
-	if _, _, err := a.Apply(context.Background(), db, txn); !errors.Is(err, errFakeCommit) {
+	db.FailCommit = db.Commits + 3
+	if _, _, err := a.Apply(context.Background(), db, txn); !errors.Is(err, changestest.ErrCommit) {
 		t.Fatalf("Apply = %v", err)
 	}
-	if db.applied != 3 || db.counter != 6 {
-		t.Fatalf("applied %d counter %d after the failure", db.applied, db.counter)
+	if db.Applied != 3 || db.Counter != 6 {
+		t.Fatalf("applied %d counter %d after the failure", db.Applied, db.Counter)
 	}
 	if _, _, err := a.Apply(context.Background(), db, txn); err != nil {
 		t.Fatal(err)
 	}
-	if db.applied != 6 || db.counter != 6 || db.feed != "0/7" {
-		t.Fatalf("applied %d counter %d feed %q after the replay", db.applied, db.counter, db.feed)
+	if db.Applied != 6 || db.Counter != 6 || db.Feed != "0/7" {
+		t.Fatalf("applied %d counter %d feed %q after the replay", db.Applied, db.Counter, db.Feed)
 	}
 }
 
 // The plan is read in one read transaction, whatever its size, and no
 // write transaction is opened to read.
 func TestPlanReadsInOneReadTransaction(t *testing.T) {
-	db := newFakeDB()
+	db := changestest.New()
 	a := newApplier(Options{BatchRows: 2})
 	var list []Change
 	for i := range 9 {
 		list = append(list, site(fmt.Sprintf("s%d", i), 42, int64(i), "a"), emp(fmt.Sprintf("e%d", i), fmt.Sprintf("s%d", i), "x"))
 	}
 	apply(t, a, db, list...)
-	if db.reads != 1 {
-		t.Fatalf("%d read transactions for one plan, want 1", db.reads)
+	if db.Reads != 1 {
+		t.Fatalf("%d read transactions for one plan, want 1", db.Reads)
 	}
 	// Every write transaction wrote: none was opened only to read.
-	if db.begins != len(db.writes) {
-		t.Fatalf("%d write transactions opened, %d committed writes", db.begins, len(db.writes))
+	if db.Begins != len(db.Writes) {
+		t.Fatalf("%d write transactions opened, %d committed writes", db.Begins, len(db.Writes))
 	}
 }
 
 // A plan read under one counter and written after the counter moved is
 // refused by the write transaction's check, and planned again.
 func TestStalePlanIsPlannedAgain(t *testing.T) {
-	db := newFakeDB()
+	db := changestest.New()
 	a := newApplier(Options{BatchRows: 2})
 	apply(t, a, db, site("s1", 42, 7, "a"), emp("e1", "s1", "x"))
 	// Another writer commits a transaction between the plan and the
 	// first write: the counter and applied_through move by one.
-	db.beforeWrite = func(db *fakeDB) {
-		db.beforeWrite = nil
-		db.mu.Lock()
-		defer db.mu.Unlock()
-		db.counter++
-		db.applied = db.counter
-		db.rows[pk{"statuses", "other", changes.ScopeEveryone}] = changes.Entry{SourceTable: "statuses", DocID: "other",
-			Scope: changes.ScopeEveryone, Position: db.counter, Txn: db.counter, Edits: 1}
+	db.BeforeWrite = func(db *changestest.DB) {
+		db.BeforeWrite = nil
+		db.Mu.Lock()
+		defer db.Mu.Unlock()
+		db.Counter++
+		db.Applied = db.Counter
+		db.Rows[changestest.Key{Table: "statuses", Doc: "other", Scope: changes.ScopeEveryone}] = changes.Entry{SourceTable: "statuses", DocID: "other",
+			Scope: changes.ScopeEveryone, Position: db.Counter, Txn: db.Counter, Edits: 1}
 	}
-	reads := db.reads
+	reads := db.Reads
 	first, last := apply(t, a, db, update(site("s1", 42, 8, "a")))
-	if db.stale != 1 || db.reads-reads != 2 {
-		t.Fatalf("%d stale refusals and %d plans, want 1 and 2", db.stale, db.reads-reads)
+	if db.Stale != 1 || db.Reads-reads != 2 {
+		t.Fatalf("%d stale refusals and %d plans, want 1 and 2", db.Stale, db.Reads-reads)
 	}
 	// The second plan starts after the other writer's position.
-	if first != 4 || last != 7 || db.applied != 7 || db.counter != 7 {
-		t.Fatalf("positions %d..%d, applied %d, counter %d; want 4..7 applied through 7", first, last, db.applied, db.counter)
+	if first != 4 || last != 7 || db.Applied != 7 || db.Counter != 7 {
+		t.Fatalf("positions %d..%d, applied %d, counter %d; want 4..7 applied through 7", first, last, db.Applied, db.Counter)
 	}
 	if e := mustLive(t, db, "employees", "e1"); e.Scope != scopeB {
 		t.Fatalf("e1 at %q after the re-plan", e.Scope)
@@ -721,16 +722,16 @@ func TestStalePlanIsPlannedAgain(t *testing.T) {
 
 	// A plan that is stale every time is an error after maxPlans tries.
 	var moves int
-	var mover func(db *fakeDB)
-	mover = func(db *fakeDB) {
+	var mover func(db *changestest.DB)
+	mover = func(db *changestest.DB) {
 		moves++
-		db.mu.Lock()
-		db.counter++
-		db.applied = db.counter
-		db.mu.Unlock()
-		db.beforeWrite = mover
+		db.Mu.Lock()
+		db.Counter++
+		db.Applied = db.Counter
+		db.Mu.Unlock()
+		db.BeforeWrite = mover
 	}
-	db.beforeWrite = mover
+	db.BeforeWrite = mover
 	if _, _, err := a.Apply(context.Background(), db, Txn{Changes: []Change{update(site("s1", 42, 9, "a"))}, CommitAt: commitAt}); !errors.Is(err, changes.ErrStalePlan) {
 		t.Fatalf("Apply = %v, want ErrStalePlan", err)
 	}
@@ -743,7 +744,7 @@ func TestStalePlanIsPlannedAgain(t *testing.T) {
 // child table for a batch of parents: never one query per parent.
 func TestReplayReadsChildrenInBatches(t *testing.T) {
 	const parents = 60
-	db := newFakeDB()
+	db := changestest.New()
 	a := newApplier(Options{BatchRows: 100})
 	var setup, moves []Change
 	for i := range parents {
@@ -755,17 +756,17 @@ func TestReplayReadsChildrenInBatches(t *testing.T) {
 	txn := Txn{CommitAt: commitAt, FeedPosition: "0/9", Changes: moves}
 	// Batches of 100 writes: 60 parents and 60 children, each moving,
 	// make 240 writes; the second batch's commit fails.
-	db.failCommit = db.commits + 2
-	if _, _, err := a.Apply(context.Background(), db, txn); !errors.Is(err, errFakeCommit) {
+	db.FailCommit = db.Commits + 2
+	if _, _, err := a.Apply(context.Background(), db, txn); !errors.Is(err, changestest.ErrCommit) {
 		t.Fatalf("Apply = %v", err)
 	}
-	queries := db.queries
+	queries := db.Queries
 	if _, _, err := a.Apply(context.Background(), db, txn); err != nil {
 		t.Fatal(err)
 	}
 	// Two bookkeeping reads, one lookup of the sites and one read of
 	// their children.
-	if got := db.queries - queries; got > 4 {
+	if got := db.Queries - queries; got > 4 {
 		t.Fatalf("the replay made %d queries for %d parents", got, parents)
 	}
 	for i := range parents {
@@ -773,7 +774,7 @@ func TestReplayReadsChildrenInBatches(t *testing.T) {
 			t.Fatalf("es%d at %q after the replay", i, e.Scope)
 		}
 	}
-	if db.applied != db.counter {
-		t.Fatalf("applied %d counter %d", db.applied, db.counter)
+	if db.Applied != db.Counter {
+		t.Fatalf("applied %d counter %d", db.Applied, db.Counter)
 	}
 }

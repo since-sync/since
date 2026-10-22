@@ -1152,3 +1152,64 @@ func TestRebuildWarning(t *testing.T) {
 		}
 	}
 }
+
+// check-config says the next start rebuilds when the configuration's hash
+// is not the stored one, with the planner's row estimate and no
+// configuration values; nothing when they match or none is stored.
+func TestHashWarning(t *testing.T) {
+	d, su := storeDatabase(t, true)
+	s := openChangeStore(t, d, time.Minute)
+	if _, err := su.Exec(`CREATE TABLE public.items (id int PRIMARY KEY, secret_note text)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := su.Exec(`INSERT INTO public.items SELECT g, 'x' FROM generate_series(1, 500) g`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := su.Exec(`ANALYZE public.items`); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{Tables: map[string]config.Table{"items": {}}}
+	tables := map[string]config.TableInfo{"items": {}}
+	c := &Catalog{db: s.db, schema: "public", cfg: cfg, tables: tables}
+	ctx := context.Background()
+
+	if w := c.hashWarnings(ctx); len(w) != 0 {
+		t.Fatalf("no stored hash, warnings %v", w)
+	}
+	store := func(hash string) {
+		t.Helper()
+		mustAcquire(t, s, "w", time.Minute)
+		tx, err := s.Begin(ctx, "w")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Set(ctx, changes.DocConfigHash, []byte(`{"hash": "`+hash+`"}`)); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store(cfg.Hash(tables))
+	if w := c.hashWarnings(ctx); len(w) != 0 {
+		t.Fatalf("same hash, warnings %v", w)
+	}
+	store("00000000000000000000000000000000")
+	w := c.hashWarnings(ctx)
+	if len(w) != 1 || w[0].Section != "changes" {
+		t.Fatalf("warnings %v", w)
+	}
+	for _, want := range []string{"the next serve start rebuilds since_changes", "500 rows will be compared", "estimate", "keep their cursors"} {
+		if !strings.Contains(w[0].Message, want) {
+			t.Errorf("warning %q lacks %q", w[0].Message, want)
+		}
+	}
+	for _, secret := range []string{"000000000000", "secret_note", "items"} {
+		if strings.Contains(w[0].Message, secret) {
+			t.Errorf("warning %q leaks %q", w[0].Message, secret)
+		}
+	}
+	if got := (&Catalog{db: s.db, schema: "public", tables: tables}).hashWarnings(ctx); len(got) != 0 {
+		t.Errorf("a catalog without a config reported %v", got)
+	}
+}

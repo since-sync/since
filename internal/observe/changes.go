@@ -32,6 +32,13 @@ const (
 	// error while writing since_changes: reconnects, lost leases, and a
 	// transaction that cannot be applied, which repeats.
 	CounterChangesFailedSessions = "since_changes_failed_sessions_total"
+	// GaugeChangesRebuildRunning is 1 while a rebuild of since_changes
+	// runs; the lag gauge is then the age of its start.
+	GaugeChangesRebuildRunning = "since_changes_rebuild_running"
+	// CounterChangesRebuildRowsWritten counts entries rebuilds wrote,
+	// over the life of the process: only rows that differed from the
+	// source are written, so a rebuild of a healthy table adds nothing.
+	CounterChangesRebuildRowsWritten = "since_changes_rebuild_rows_written_total"
 )
 
 // FeedProgress is what the feed tells the since_changes gauges. The
@@ -55,6 +62,12 @@ type changesState struct {
 	mu   sync.Mutex
 	feed FeedProgress
 	now  func() time.Time
+
+	// rebuildStart and rebuildWritten are what the last ChangesRebuild
+	// saw, so the counter takes only the growth of one rebuild and a new
+	// rebuild (another start time) counts from zero.
+	rebuildStart   time.Time
+	rebuildWritten int64
 }
 
 // TrackChanges starts the since_changes series at zero. The feeder's
@@ -70,6 +83,8 @@ func (o *Observer) TrackChanges() {
 	o.metrics.Set(GaugeChangesAppliedThrough, 0)
 	o.metrics.Set(GaugeChangesLeaseHeld, 0)
 	o.metrics.Add(CounterChangesFailedSessions, 0)
+	o.metrics.Set(GaugeChangesRebuildRunning, 0)
+	o.metrics.Add(CounterChangesRebuildRowsWritten, 0)
 	o.metrics.SetFunc(GaugeChangesCaughtUp, st.caughtUp)
 	o.metrics.SetFunc(GaugeChangesFeedLag, st.lag)
 	o.metrics.SetFunc(GaugeChangesLastKeepaliveAge, st.keepaliveAge)
@@ -163,4 +178,33 @@ func (o *Observer) ChangesSessionFailed() {
 		return
 	}
 	o.metrics.Inc(CounterChangesFailedSessions)
+}
+
+// ChangesRebuild reports the feed's rebuild: whether one runs, when it
+// started and how many entries it has written so far (the figures of the
+// latest rebuild, running or finished). It may be called as often as
+// convenient: the counter takes only what was written since the last
+// call, and a rebuild with a new start time counts from zero.
+func (o *Observer) ChangesRebuild(running bool, startedAt time.Time, written int64) {
+	if o == nil || o.changes == nil {
+		return
+	}
+	v := 0.0
+	if running {
+		v = 1
+	}
+	o.metrics.Set(GaugeChangesRebuildRunning, v)
+	s := o.changes
+	s.mu.Lock()
+	if !startedAt.Equal(s.rebuildStart) {
+		s.rebuildStart, s.rebuildWritten = startedAt, 0
+	}
+	delta := written - s.rebuildWritten
+	if delta > 0 {
+		s.rebuildWritten = written
+	}
+	s.mu.Unlock()
+	if delta > 0 {
+		o.metrics.Add(CounterChangesRebuildRowsWritten, float64(delta))
+	}
 }

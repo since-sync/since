@@ -166,7 +166,47 @@ func wireChanges(conn any, feed any, leaseTTL time.Duration, obs *observe.Observ
 	if p, ok := feed.(observe.FeedProgress); ok {
 		obs.ChangesFeed(p)
 	}
+	if r, ok := feed.(rebuildProgress); ok {
+		// For the life of the process, like the feed itself.
+		go reportRebuild(context.Background(), r, obs, rebuildReportEvery)
+	}
 	return owner, store
+}
+
+// rebuildProgress is what a feed tells about its rebuild of since_changes:
+// whether one runs, when it started and how many entries it has written
+// (the figures of the latest rebuild, running or finished). The Postgres
+// feed implements it. While one runs, the feed's OldestUnapplied is the
+// rebuild's start, so the lag gauge needs no case of its own here.
+type rebuildProgress interface {
+	Rebuild() (running bool, startedAt time.Time, written int64)
+}
+
+// rebuildReportEvery is how often the rebuild series are refreshed. A
+// rebuild is long and its figures change slowly, so a second is plenty.
+const rebuildReportEvery = time.Second
+
+// reportRebuild feeds the rebuild gauge and counter from the feed until
+// ctx ends. It reports once at once, so the series are right from the
+// first scrape, and once more on the way out so a rebuild that finished
+// in the last interval is counted.
+func reportRebuild(ctx context.Context, r rebuildProgress, obs *observe.Observer, every time.Duration) {
+	report := func() {
+		running, started, written := r.Rebuild()
+		obs.ChangesRebuild(running, started, written)
+	}
+	report()
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			report()
+			return
+		case <-t.C:
+			report()
+		}
+	}
 }
 
 // trackAppliedThrough keeps the applied_through gauge current on an

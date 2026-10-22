@@ -25,6 +25,7 @@ import (
 	_ "github.com/lib/pq"
 
 	"github.com/since-sync/since/internal/changes"
+	"github.com/since-sync/since/internal/connector/postgres"
 	"github.com/since-sync/since/internal/observe"
 )
 
@@ -770,5 +771,104 @@ func TestInstanceID(t *testing.T) {
 	}
 	if !strings.HasPrefix(a, host+"-") || len(a) != len(host)+1+8 {
 		t.Errorf("instance id %q is not the host name %q and 8 hex digits", a, host)
+	}
+}
+
+// fakeConn and fakeFeed stand in for the Postgres connector and feed:
+// the progress the gauges read is set by hand under a mutex.
+type fakeConn struct{}
+
+func (fakeConn) ChangeStore(time.Duration) *postgres.Store { return nil }
+
+type fakeFeed struct {
+	mu      sync.Mutex
+	caught  bool
+	oldest  time.Time
+	running bool
+	started time.Time
+	written int64
+}
+
+func (f *fakeFeed) WriteChanges(changes.Store, string) {}
+func (f *fakeFeed) CaughtUp() bool                     { f.mu.Lock(); defer f.mu.Unlock(); return f.caught }
+func (f *fakeFeed) OldestUnapplied() (time.Time, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.oldest, !f.oldest.IsZero()
+}
+func (f *fakeFeed) LastKeepalive() time.Time { return time.Now() }
+func (f *fakeFeed) LastApplied() (time.Time, time.Time) {
+	return time.Time{}, time.Time{}
+}
+func (f *fakeFeed) Rebuild() (bool, time.Time, int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.running, f.started, f.written
+}
+func (f *fakeFeed) set(fn func(*fakeFeed)) { f.mu.Lock(); fn(f); f.mu.Unlock() }
+
+// The wrapper reports a rebuild's running flag and rows written from the
+// feed, and the lag gauge during a rebuild is the age of its start.
+func TestWireChangesReportsRebuild(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	obs := observe.New(log, nil)
+	m := obs.Metrics()
+	feed := &fakeFeed{}
+	if owner, store := wireChanges(fakeConn{}, feed, time.Minute, obs, log); owner == "" || store == nil {
+		t.Fatalf("wireChanges = %q %v", owner, store)
+	}
+	waitFor := func(what string, ok func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for !ok() {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s:\n%s", what, m.Render())
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	waitFor("series at zero", func() bool {
+		return strings.Contains(m.Render(), "since_changes_rebuild_running 0")
+	})
+
+	start := time.Now().Add(-45 * time.Second)
+	feed.set(func(f *fakeFeed) { f.running, f.started, f.written, f.oldest = true, start, 120, start })
+	waitFor("running and written", func() bool {
+		return m.Value(observe.GaugeChangesRebuildRunning) == 1 && m.Value(observe.CounterChangesRebuildRowsWritten) == 120
+	})
+	if lag := m.Value(observe.GaugeChangesFeedLag); lag < 45 || lag > 60 {
+		t.Errorf("lag during a rebuild = %v, want the age of its start (about 45)", lag)
+	}
+	if m.Value(observe.GaugeChangesOldestUnapplied) != float64(start.UnixNano())/1e9 {
+		t.Errorf("oldest unapplied is not the rebuild start: %s", m.Render())
+	}
+
+	feed.set(func(f *fakeFeed) { f.running, f.written, f.oldest, f.caught = false, 150, time.Time{}, true })
+	waitFor("finished", func() bool {
+		return m.Value(observe.GaugeChangesRebuildRunning) == 0 && m.Value(observe.CounterChangesRebuildRowsWritten) == 150
+	})
+	if m.Value(observe.GaugeChangesFeedLag) != 0 {
+		t.Errorf("lag after the rebuild = %v", m.Value(observe.GaugeChangesFeedLag))
+	}
+}
+
+// reportRebuild reports once at start, on every tick, and a last time
+// when its context ends.
+func TestReportRebuildFinalReport(t *testing.T) {
+	obs := observe.New(slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+	obs.TrackChanges()
+	feed := &fakeFeed{running: true, started: time.Now(), written: 5}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { reportRebuild(ctx, feed, obs, time.Hour); close(done) }()
+	m := obs.Metrics()
+	for m.Value(observe.GaugeChangesRebuildRunning) != 1 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	feed.set(func(f *fakeFeed) { f.running, f.written = false, 9 })
+	cancel()
+	<-done
+	if m.Value(observe.GaugeChangesRebuildRunning) != 0 || m.Value(observe.CounterChangesRebuildRowsWritten) != 9 {
+		t.Errorf("after the last report: %s", m.Render())
 	}
 }

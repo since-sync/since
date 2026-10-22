@@ -87,7 +87,9 @@ type Txn struct {
 	// CommitAt is the source commit time; every entry written gets it.
 	CommitAt time.Time
 	// XID identifies the source transaction for the visibility wait. The
-	// applier does not read it.
+	// applier does not read it. It is empty for a synthetic transaction
+	// (a rebuild batch, read from committed rows), and the feeder's
+	// WaitVisible then waits for nothing.
 	XID string
 	// FeedPosition, when not empty, is recorded with SetFeedPosition in
 	// the same transaction that moves applied_through.

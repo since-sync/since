@@ -123,3 +123,22 @@ Three testers tested a656fd7: the step 2 fixes hold; every rule of design sectio
 - A SIGHUP is a clean shutdown; there is no configuration reload.
 - No status endpoint: caught-up is in the metrics only.
 - The rebuild marker and the config hash warning stay as hooks for step 4.
+
+## Step 4: the rebuild
+
+**Built**
+- `internal/changes/rebuild`: the database-neutral rebuild. It scans every synced table in short batches by primary key, parents before children, and feeds each batch to the applier as a synthetic source transaction (no XID, so no visibility wait); the applier writes only differences, moves scopes with exit rows and rescopes children, so a rebuild is a scan feeding the applier and nothing more. Then the deletes: each table's live entries are paged by key and the source asked which keys still exist; the missing ones are applied as deletes, children before parents. One closing write transaction clears the rebuild mark, stores the configuration hash and, on a first setup, records `setup_end`. Progress (phase, table, last key) is kept in the rebuild mark every ten batches; an interrupted rebuild resumes there if the reason and the configuration hash are the ones it was recorded under, otherwise it starts over (always safe: only differences are written).
+- `Reader.ScanTable` and `Reader.Exists` for Postgres: keyset paging without the scope join (so a child whose parent is missing is read too), one short statement per page, read through the one encoder, so every version equals the feeder's.
+- The feeder runs a rebuild under the lease, after the slot exists and before streaming resumes, when a session starts with the rebuild mark set (first setup, lost slot) or with a changed configuration hash (reason `config-changed`). `since rebuild -config F` runs one on demand: it waits for the lease while serve holds it, runs, releases, and logs its exit like serve.
+- Metrics `since_changes_rebuild_running` and `since_changes_rebuild_rows_written_total`; while a rebuild runs the lag gauge is the age of its start. check-config reports a pending rebuild with its reason and a changed configuration hash with the planner's estimate of the rows the next start will compare.
+
+**Tests that gate it**
+- Unit, against the shared fake store (`internal/changes/changestest`): first-setup fill equal to a feed-built table, a second run writes nothing, a changed row, deletes children first, a scope move with the child following, a child whose parent was never fed, keys whose text order differs from the source order, interrupt and resume, progress under another reason or hash restarts, resume inside the delete phase, the mark replaced while a rebuild runs.
+- Postgres integration on a throwaway fixture database: first setup equals the feed-built table (rows, versions, scopes, parents); slot lost under load, then the table equals the source, rows changed in the gap get new positions, unchanged rows keep theirs and an old cursor is still vouched for; a column excluded rebuilds exactly the rows whose version changed; a 100,000-row table rebuilt in 53 write transactions, the longest 146 ms, with a rerun writing nothing; `since rebuild` waits for the lease.
+
+**Decisions during the build**
+- The store contract gains `LiveKeys` (page live entries by key) and `Remove` (clear a bookkeeping row).
+- The configuration hash is stored when a rebuild finishes, or at start only when none is stored; a changed hash does not replace an existing mark, the progress check restarts the scan instead.
+- The rebuild-needed message now says the rebuild runs at once (under the lease, before streaming), not at the next start.
+- An empty XID really skips the visibility wait now (it did not before).
+- Test server note: an abandoned inactive slot from an earlier chaos database was retaining 25 GB of WAL and filled the disk during a run; dropped. The next beta brief asks each tester to drop the slots of databases they no longer use.

@@ -1,0 +1,558 @@
+package postgres
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"math/rand"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/since-sync/since/internal/changes"
+	"github.com/since-sync/since/internal/changes/rebuild"
+)
+
+// The rebuild against a database of its own, built from the fixture
+// (changesDatabase): the first setup, a lost slot, a changed
+// configuration, and a large table.
+
+// synced is the configured tables of pushCfg.
+var synced = []string{"assets", "employees", "shift_types", "training_records"}
+
+// entryState is a live entry without its position, to compare tables
+// built in different ways.
+type entryState struct{ scope, version, parent string }
+
+// liveEntries reads every live entry of the synced tables, with its
+// position.
+func (r *changesRun) liveEntries() (map[string]entryState, map[string]int64) {
+	r.t.Helper()
+	rows, err := r.su.Query(`SELECT source_table, doc_id, scope, coalesce(version, ''), coalesce(parent, ''), position
+		FROM since.since_changes WHERE source_table <> '~since' AND NOT deleted`)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	defer rows.Close()
+	states, positions := map[string]entryState{}, map[string]int64{}
+	for rows.Next() {
+		var table, doc string
+		var e entryState
+		var pos int64
+		if err := rows.Scan(&table, &doc, &e.scope, &e.version, &e.parent, &pos); err != nil {
+			r.t.Fatal(err)
+		}
+		states[table+"/"+doc], positions[table+"/"+doc] = e, pos
+	}
+	if err := rows.Err(); err != nil {
+		r.t.Fatal(err)
+	}
+	return states, positions
+}
+
+// checkEqualsSource checks that the live entries are exactly the source
+// rows, each with the version pull computes, and returns how many rows
+// the source holds.
+func (r *changesRun) checkEqualsSource() int {
+	r.t.Helper()
+	ctx := context.Background()
+	reader := NewReader(r.cat, r.cfg)
+	states, _ := r.liveEntries()
+	n := 0
+	for _, table := range r.cfg.TableNames() {
+		var after *string
+		for {
+			rows, last, more, err := reader.ScanTable(ctx, table, after, 1000)
+			if err != nil {
+				r.t.Fatal(err)
+			}
+			for _, row := range rows {
+				n++
+				e, ok := states[table+"/"+row.Key]
+				if !ok {
+					r.t.Errorf("%s/%s: no live entry", table, row.Key)
+					continue
+				}
+				if want := r.readerVersion(table, row.Key); e.version != want {
+					r.t.Errorf("%s/%s: version %q, pull computes %q", table, row.Key, e.version, want)
+				}
+				delete(states, table+"/"+row.Key)
+			}
+			if !more || len(rows) == 0 {
+				break
+			}
+			after = &last
+		}
+	}
+	for k := range states {
+		r.t.Errorf("%s: a live entry without a source row", k)
+	}
+	return n
+}
+
+// The first setup fills since_changes with the entries the feed writes
+// for the same rows: delete every row and insert it again, and the feed's
+// live entries equal the rebuild's.
+func TestRebuildFirstSetupEqualsFeed(t *testing.T) {
+	r := newChangesRun(t, 5000)
+	r.start()
+	rebuilt, _ := r.liveEntries()
+	if len(rebuilt) == 0 {
+		t.Fatal("the first setup wrote nothing")
+	}
+	r.checkEqualsSource()
+
+	r.exec(`CREATE SCHEMA scratch`)
+	for _, table := range synced {
+		r.exec(fmt.Sprintf(`CREATE TABLE scratch.%s AS SELECT * FROM public.%s`, table, table))
+	}
+	inTx := func(stmts ...string) {
+		t.Helper()
+		tx, err := r.su.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		for _, q := range append([]string{`SET LOCAL session_replication_role = replica`}, stmts...) {
+			if _, err := tx.Exec(q); err != nil {
+				t.Fatalf("%s: %v", q, err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var del, ins []string
+	for _, table := range synced {
+		del = append(del, `DELETE FROM public.`+table)
+		ins = append(ins, fmt.Sprintf(`INSERT INTO public.%s SELECT * FROM scratch.%s`, table, table))
+	}
+	inTx(del...)
+	r.waitFor("the deletes", func() bool { s, _ := r.liveEntries(); return len(s) == 0 })
+	inTx(ins...)
+	r.waitFor("the inserts", func() bool { s, _ := r.liveEntries(); return len(s) == len(rebuilt) })
+	fed, _ := r.liveEntries()
+	for k, want := range rebuilt {
+		if got := fed[k]; got != want {
+			t.Errorf("%s: fed %+v, rebuilt %+v", k, got, want)
+		}
+	}
+	r.settle()
+	r.checkInvariants()
+}
+
+// A slot lost under load: the restart rebuilds, since_changes equals the
+// source, every row changed while the slot was gone has a new position,
+// every row that did not change keeps its position, and a cursor from
+// before is still vouched for.
+func TestRebuildSlotLostUnderLoad(t *testing.T) {
+	r := newChangesRun(t, 5000)
+	r.start()
+	r.settle()
+	_, before := r.liveEntries()
+	top, _ := r.counters()
+	ctx := context.Background()
+	gens, err := r.pg.Generations(ctx)
+	if err != nil || len(gens) == 0 {
+		t.Fatal(gens, err)
+	}
+	identity, err := r.pg.Identity(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.stop()
+	r.exec(`SELECT pg_drop_replication_slot($1)`, r.slot)
+
+	// Changes the lost slot never delivers.
+	r.exec(`UPDATE employees SET title = 'gap' WHERE id = u(4)`)
+	r.exec(`UPDATE employees SET site_id = 8 WHERE id = u(1)`) // its training record follows
+	r.exec(`DELETE FROM training_records WHERE id = u(2)`)
+	r.exec(`INSERT INTO shift_types VALUES (u(500), 42, 'Gap')`)
+	changed := map[string]bool{
+		"employees/" + uid(4): true, "employees/" + uid(1): true, "training_records/" + uid(1): true,
+		"training_records/" + uid(2): true, "shift_types/" + uid(500): true,
+	}
+
+	// Load during the restart and the rebuild, on rows of its own.
+	load := map[string]bool{}
+	for i := int64(0); i < 50; i++ {
+		load["shift_types/"+uid(700000+i)] = true
+	}
+	var stopLoad atomic.Bool
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := int64(0); !stopLoad.Load(); i++ {
+			r.su.Exec(`INSERT INTO shift_types VALUES (u(700000 + $1), 43, 'load') ON CONFLICT (id) DO UPDATE SET name = 'load again'`, i%50)
+			time.Sleep(2 * time.Millisecond)
+		}
+	}()
+	r.start()
+	time.Sleep(200 * time.Millisecond)
+	stopLoad.Store(true)
+	wg.Wait()
+	r.settle()
+
+	res := r.feed.lastRebuild()
+	if !strings.Contains(res.Reason, "slot is past") {
+		t.Errorf("rebuild %+v, want the lost-slot reason", res)
+	}
+	r.checkEqualsSource()
+	_, after := r.liveEntries()
+	for k, p := range before {
+		if load[k] {
+			continue
+		}
+		q, live := after[k]
+		switch {
+		case changed[k] && live && q <= top:
+			t.Errorf("%s changed while the slot was gone but kept position %d", k, q)
+		case !changed[k] && q != p:
+			t.Errorf("%s did not change but moved from %d to %d (live %v)", k, p, q, live)
+		}
+	}
+	if q := after["shift_types/"+uid(500)]; q <= top {
+		t.Errorf("the row inserted while the slot was gone is at %d", q)
+	}
+	if e, _ := r.entry("training_records", uid(1)); e.scope != empScope8 {
+		t.Errorf("the child of the moved employee = %+v", e)
+	}
+	if !r.deletedIn("training_records", uid(2), empScope7) {
+		t.Error("the row deleted while the slot was gone is not marked deleted")
+	}
+	if reason, err := r.pg.Vouch(ctx, identity, gens[len(gens)-1].ID, top); err != nil || reason != "" {
+		t.Errorf("a cursor from before the loss: %q %v, want vouched for", reason, err)
+	}
+	r.checkInvariants()
+}
+
+// restartWith stops the feed and starts it again under another
+// configuration (the same database).
+func (r *changesRun) restartWith(src string) {
+	r.t.Helper()
+	r.stop()
+	cfg := testConfig(r.t, src)
+	cat, err := Open(context.Background(), r.d, cfg)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	r.t.Cleanup(func() { cat.Close() })
+	r.cfg, r.cat = cfg, cat
+	r.pg = cat.ChangeStore(cfg.Changes.Lease())
+	r.store = &faultStore{Store: r.pg}
+	r.start()
+}
+
+// A configuration change (a column excluded) rebuilds exactly the rows
+// whose version changed.
+func TestRebuildConfigChanged(t *testing.T) {
+	r := newChangesRun(t, 5000)
+	src := strings.Replace(pushCfg, `"mode": "pull-push",`, fmt.Sprintf(`"mode": "pull-push", "feed": { "slot": %q }, "changes": { "batchRows": 5000 },`, r.slot), 1)
+	r.start()
+	r.settle()
+	states, before := r.liveEntries()
+	oldHash := r.cfg.Hash(r.cat.tables)
+
+	r.restartWith(strings.Replace(src, `"exclude": ["password_hash"]`, `"exclude": ["password_hash", "notes"]`, 1))
+	res := r.feed.lastRebuild()
+	if res.Reason != changes.RebuildConfigChanged || res.FirstSetup {
+		t.Fatalf("rebuild %+v, want config-changed", res)
+	}
+	var hash string
+	r.su.QueryRow(`SELECT data->>'hash' FROM since.since_changes WHERE source_table = '~since' AND doc_id = 'config_hash'`).Scan(&hash)
+	if hash != r.cfg.Hash(r.cat.tables) || hash == oldHash {
+		t.Errorf("stored hash %q, want the new configuration's", hash)
+	}
+	if _, why, _ := r.feedState(); why != "" {
+		t.Errorf("the rebuild mark is still set: %q", why)
+	}
+	_, after := r.liveEntries()
+	rewritten := 0
+	for k, p := range before {
+		table, doc, _ := strings.Cut(k, "/")
+		versionChanged := r.readerVersion(table, doc) != states[k].version
+		if moved := after[k] != p; moved != versionChanged {
+			t.Errorf("%s: version changed %v, position %d -> %d", k, versionChanged, p, after[k])
+		}
+		if versionChanged {
+			rewritten++
+			if table != "employees" {
+				t.Errorf("%s: a table whose configuration did not change was rewritten", k)
+			}
+		}
+	}
+	if rewritten == 0 || int64(rewritten) != res.Written {
+		t.Errorf("%d versions changed, the rebuild wrote %d", rewritten, res.Written)
+	}
+	r.checkEqualsSource()
+	r.checkInvariants()
+
+	// The next start finds the stored hash equal: no rebuild.
+	r.restartWith(strings.Replace(src, `"exclude": ["password_hash"]`, `"exclude": ["password_hash", "notes"]`, 1))
+	if res := r.feed.lastRebuild(); res.Reason != "" {
+		t.Errorf("a rebuild ran with an unchanged configuration: %+v", res)
+	}
+}
+
+// timedStore records how long every Since transaction stays open.
+type timedStore struct {
+	changes.Store
+	mu                  sync.Mutex
+	longestWrite        time.Duration
+	longestRead         time.Duration
+	writes, entryWrites int
+}
+
+func (s *timedStore) note(d time.Duration, write bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if write {
+		s.writes++
+		s.longestWrite = max(s.longestWrite, d)
+	} else {
+		s.longestRead = max(s.longestRead, d)
+	}
+}
+
+func (s *timedStore) Begin(ctx context.Context, owner string) (changes.WriteTx, error) {
+	tx, err := s.Store.Begin(ctx, owner)
+	if err != nil {
+		return nil, err
+	}
+	return &timedTx{WriteTx: tx, s: s, began: time.Now()}, nil
+}
+
+func (s *timedStore) BeginRead(ctx context.Context) (changes.ReadTx, error) {
+	tx, err := s.Store.BeginRead(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &timedRead{ReadTx: tx, s: s, began: time.Now()}, nil
+}
+
+type timedTx struct {
+	changes.WriteTx
+	s     *timedStore
+	began time.Time
+	done  bool
+}
+
+func (t *timedTx) end() {
+	if !t.done {
+		t.done = true
+		t.s.note(time.Since(t.began), true)
+	}
+}
+
+func (t *timedTx) Upsert(ctx context.Context, e []changes.Entry) error {
+	t.s.mu.Lock()
+	t.s.entryWrites += len(e)
+	t.s.mu.Unlock()
+	return t.WriteTx.Upsert(ctx, e)
+}
+
+func (t *timedTx) Commit(ctx context.Context) error   { defer t.end(); return t.WriteTx.Commit(ctx) }
+func (t *timedTx) Rollback(ctx context.Context) error { defer t.end(); return t.WriteTx.Rollback(ctx) }
+
+type timedRead struct {
+	changes.ReadTx
+	s     *timedStore
+	began time.Time
+	done  bool
+}
+
+func (t *timedRead) Rollback(ctx context.Context) error {
+	if !t.done {
+		t.done = true
+		t.s.note(time.Since(t.began), false)
+	}
+	return t.ReadTx.Rollback(ctx)
+}
+
+// A table of 100,000 rows is rebuilt in batches, with no Since transaction
+// open longer than the configured limit. Its integer keys sort differently
+// as text ('10' before '9'), which must not make the delete phase mark a
+// live entry deleted. A second rebuild, on demand, writes nothing.
+func TestRebuildLargeTable(t *testing.T) {
+	if testing.Short() {
+		t.Skip("rebuilds 100,000 rows")
+	}
+	const rows, batch = 100000, 5000
+	d, su := changesDatabase(t)
+	for _, q := range []string{
+		`CREATE TABLE public.counters (id integer PRIMARY KEY, tenant_id integer NOT NULL, n integer)`,
+		`ALTER TABLE public.counters REPLICA IDENTITY FULL`,
+		`GRANT SELECT ON public.counters TO since_rw`,
+		`ALTER PUBLICATION since_pub ADD TABLE public.counters`,
+		fmt.Sprintf(`INSERT INTO public.counters SELECT g, 42 + g %% 2, g FROM generate_series(1, %d) g`, rows),
+	} {
+		if _, err := su.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	slot := fmt.Sprintf("since_test_%d", rand.Int63())
+	src := strings.Replace(pushCfg, `"mode": "pull-push",`, fmt.Sprintf(`"mode": "pull-push", "feed": { "slot": %q }, "changes": { "batchRows": %d },`, slot, batch), 1)
+	src = strings.Replace(src, `"tables": {`, `"tables": {
+    "counters": { "scopes": { "tenant_id": true }, "writable": false },`, 1)
+	cfg := testConfig(t, src)
+	cat, err := Open(context.Background(), d, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cat.Close() })
+	pg := cat.ChangeStore(cfg.Changes.Lease())
+	timed := &timedStore{Store: pg}
+	r := &changesRun{t: t, d: d, su: su, cfg: cfg, cat: cat, pg: pg, store: &faultStore{Store: timed}, jstore: openStore(t), slot: slot}
+	began := time.Now()
+	r.start()
+	t.Logf("first setup of %d rows in %v", rows, time.Since(began).Round(time.Millisecond))
+
+	res := r.feed.lastRebuild()
+	if !res.FirstSetup || res.Scanned < rows || res.Deleted != 0 {
+		t.Errorf("first setup %+v", res)
+	}
+	var n int
+	su.QueryRow(`SELECT count(*) FROM since.since_changes WHERE source_table = 'counters' AND NOT deleted`).Scan(&n)
+	if n != rows {
+		t.Errorf("%d live counters entries, want %d", n, rows)
+	}
+	if e, ok := r.entry("counters", "10"); !ok || e.scope != "tenant_id:42" {
+		t.Errorf("counters/10 = %+v %v", e, ok)
+	}
+	timed.mu.Lock()
+	longestWrite, longestRead, writes := timed.longestWrite, timed.longestRead, timed.writes
+	timed.mu.Unlock()
+	limit := cfg.Changes.Transaction()
+	t.Logf("%d write transactions, longest %v; longest plan read %v", writes, longestWrite, longestRead)
+	if longestWrite >= limit || longestRead >= limit {
+		t.Errorf("a transaction ran %v (write) or %v (read), the limit is %v", longestWrite, longestRead, limit)
+	}
+	if writes < rows/batch {
+		t.Errorf("%d write transactions for %d rows in batches of %d", writes, rows, batch)
+	}
+
+	// On demand, with the feed stopped: nothing differs, nothing is
+	// written, no live entry is marked deleted.
+	r.stop()
+	before, _ := r.counters()
+	f := NewFeed(cat, cfg, d, NewReader(cat, cfg), nil, quietLog())
+	f.WriteChanges(pg, "rebuild-test")
+	again, err := f.RebuildNow(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Reason != changes.RebuildOnDemand || again.Written != 0 || again.Deleted != 0 || again.Checked < rows {
+		t.Errorf("on-demand rebuild %+v", again)
+	}
+	if after, _ := r.counters(); after != before {
+		t.Errorf("the counter moved from %d to %d", before, after)
+	}
+	if running, _, written := f.Rebuild(); running || written != 0 {
+		t.Errorf("Rebuild() after the end: running %v, written %d", running, written)
+	}
+	var mark sql.NullString
+	su.QueryRow(`SELECT data::text FROM since.since_changes WHERE source_table = '~since' AND doc_id = $1`, changes.DocRebuild).Scan(&mark)
+	if mark.Valid {
+		t.Errorf("the rebuild mark is still set: %s", mark.String)
+	}
+}
+
+// since rebuild waits while another instance holds the lease, and runs
+// once it is released.
+func TestRebuildNowWaitsForTheLease(t *testing.T) {
+	r := newChangesRun(t, 5000)
+	ctx := context.Background()
+	if _, ok, err := r.pg.Acquire(ctx, "serve", time.Minute); !ok || err != nil {
+		t.Fatalf("acquire as serve: %v %v", ok, err)
+	}
+	f := NewFeed(r.cat, r.cfg, r.d, NewReader(r.cat, r.cfg), nil, quietLog())
+	f.WriteChanges(r.pg, "rebuild-test")
+	done := make(chan error, 1)
+	var res rebuild.Result
+	go func() {
+		var err error
+		res, err = f.RebuildNow(ctx)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("the rebuild ran while another instance held the lease: %v", err)
+	case <-time.After(time.Second):
+	}
+	if err := r.pg.Release(ctx, "serve"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the rebuild did not run after the release")
+	}
+	// Nothing was ever fed: the on-demand rebuild fills the table, and the
+	// first start of the feed still runs its first setup, which then
+	// writes nothing.
+	if res.Reason != changes.RebuildOnDemand || res.Written == 0 {
+		t.Errorf("rebuild %+v", res)
+	}
+	if _, ok, _ := r.pg.Acquire(ctx, "next", time.Minute); !ok {
+		t.Error("the lease was not released")
+	}
+	r.pg.Release(ctx, "next")
+	r.start()
+	if first := r.feed.lastRebuild(); !first.FirstSetup || first.Written != 0 {
+		t.Errorf("first setup after the on-demand rebuild: %+v", first)
+	}
+	r.checkEqualsSource()
+}
+
+// While a rebuild runs, the feed reports it and its start is the oldest
+// unapplied change; the written count only grows.
+func TestFeedRebuildProgress(t *testing.T) {
+	f := &Feed{progress: newProgress()}
+	if running, at, n := f.Rebuild(); running || !at.IsZero() || n != 0 {
+		t.Fatalf("a new feed: %v %v %d", running, at, n)
+	}
+	start := time.Now().Add(-time.Minute)
+	f.progress.rebuildStarted(start)
+	f.progress.rebuildWrote(5)
+	f.progress.rebuildWrote(7)
+	if running, at, n := f.Rebuild(); !running || !at.Equal(start) || n != 12 {
+		t.Fatalf("running: %v %v %d", running, at, n)
+	}
+	if at, ok := f.OldestUnapplied(); !ok || !at.Equal(start) {
+		t.Fatalf("oldest unapplied while rebuilding: %v %v", at, ok)
+	}
+	f.progress.rebuildEnded(rebuild.Result{Reason: "r"})
+	if running, _, n := f.Rebuild(); running || n != 12 {
+		t.Fatalf("ended: %v %d", running, n)
+	}
+	if _, ok := f.OldestUnapplied(); ok {
+		t.Fatal("nothing unapplied after the rebuild")
+	}
+	if f.lastRebuild().Reason != "r" {
+		t.Fatal("the last rebuild is not recorded")
+	}
+}
+
+func TestRebuildReason(t *testing.T) {
+	for _, c := range []struct {
+		mark         *rebuildMark
+		stored, hash string
+		want         string
+	}{
+		{nil, "", "h", ""},
+		{nil, "h", "h", ""},
+		{nil, "old", "h", changes.RebuildConfigChanged},
+		{&rebuildMark{Reason: "lost"}, "old", "h", "lost"},
+		{&rebuildMark{Reason: changes.RebuildNeverFed}, "", "h", changes.RebuildNeverFed},
+	} {
+		if got := rebuildReason(c.mark, c.stored, c.hash); got != c.want {
+			t.Errorf("rebuildReason(%v, %q, %q) = %q, want %q", c.mark, c.stored, c.hash, got, c.want)
+		}
+	}
+}

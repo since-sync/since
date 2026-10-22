@@ -86,6 +86,11 @@ func (f *Feed) WriteChanges(store changes.Store, owner string) {
 // waitVisible is the applier's visibility hook: it waits until the
 // source transaction can be seen by the sessions pulls run in.
 func (f *Feed) waitVisible(ctx context.Context, t apply.Txn) error {
+	if t.XID == "" {
+		// A synthetic transaction (a rebuild batch): what it writes was
+		// read from committed rows, so there is nothing to wait for.
+		return nil
+	}
 	xid, err := strconv.ParseUint(t.XID, 10, 32)
 	if err != nil {
 		return fmt.Errorf("visibility wait: transaction id %q: %w", t.XID, err)
@@ -267,8 +272,17 @@ func (f *Feed) session(ctx context.Context) (streamed bool, err error) {
 	}
 	start, fPos := jPos, jPos
 	if f.side != nil {
-		if fPos, err = f.changesStart(ctx, slotStart); err != nil {
+		var reason string
+		if fPos, reason, err = f.changesStart(ctx, slotStart); err != nil {
 			return false, sideErr(err)
+		}
+		// The slot exists, so every change committed after its start is
+		// replayed once streaming begins; the rebuild runs first, under the
+		// lease, and the overlap writes nothing for rows it left equal.
+		if reason != "" {
+			if _, err := f.runRebuild(ctx, reason); err != nil {
+				return false, sideErr(fmt.Errorf("since_changes rebuild: %w", err))
+			}
 		}
 		start = min(jPos, fPos)
 	}
@@ -475,52 +489,75 @@ func sideErr(err error) error {
 	return err
 }
 
-// changesStart decides where since_changes resumes: its own recorded feed
+// changesStart decides where since_changes resumes, and whether it must
+// be rebuilt before streaming. It resumes at its own recorded feed
 // position, unless the slot is past it (the slot was lost and created
 // again, or something else acknowledged beyond it) or there is none (the
-// feed never wrote since_changes). Then changes are missing from it, and
-// it resumes at the slot, marked as needing a rebuild, which step 4
-// performs. There is no epoch to rotate: cursors stay valid, and the
-// rebuild writes only what differs.
-func (f *Feed) changesStart(ctx context.Context, slot pglogrepl.LSN) (pglogrepl.LSN, error) {
+// feed never wrote since_changes). Then changes are missing from it: it
+// resumes at the slot, marked as needing a rebuild. There is no epoch to
+// rotate: cursors stay valid, and the rebuild writes only what differs.
+//
+// A configuration hash that differs from the stored one marks a rebuild
+// too (config-changed), unless one is marked already: that rebuild
+// compares every row under the new configuration anyway, and progress it
+// made under the old one does not count. reason is the rebuild to run,
+// "" for none.
+func (f *Feed) changesStart(ctx context.Context, slot pglogrepl.LSN) (start pglogrepl.LSN, reason string, err error) {
 	hash := f.cfg.Hash(f.cat.tables)
-	old, err := f.side.storeConfigHash(ctx, hash)
+	stored, err := f.side.configHash(ctx)
 	if err != nil {
-		return 0, err
-	}
-	if old != "" && old != hash {
-		f.log.Warn("the synced-column or scope configuration changed since since_changes was last written; its entries need a rebuild", "was", old, "now", hash)
+		return 0, "", err
 	}
 	lsn, ok, mark, err := f.side.feedPosition(ctx)
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
+	start = lsn
 	var why string
 	switch {
 	case ok && lsn >= slot:
 		if mark != nil {
 			f.rebuildNeeded(mark.Reason, mark.From, mark.Reason != neverFedReason)
 		}
-		return lsn, nil
 	case !ok:
 		why = neverFedReason
 	default:
 		why = "the replication slot is past since_changes' feed position " + lsn.String() + "; the changes in between are lost"
 	}
-	if err := f.side.setFeedPosition(ctx, slot, why); err != nil {
-		return 0, err
+	if why != "" {
+		if err := f.side.setFeedPosition(ctx, slot, why); err != nil {
+			return 0, "", err
+		}
+		f.rebuildNeeded(why, slot.String(), ok)
+		mark, start = &rebuildMark{Reason: why, From: slot.String()}, slot
 	}
-	f.rebuildNeeded(why, slot.String(), ok)
-	return slot, nil
+	switch {
+	case stored == "":
+		// Nothing stored yet: the first start, or entries written before
+		// the hash was kept. Nothing to compare with.
+		if _, err := f.side.storeConfigHash(ctx, hash); err != nil {
+			return 0, "", err
+		}
+	case stored != hash && mark == nil:
+		f.log.Warn("the synced-column or scope configuration changed since since_changes was last written; rebuilding it before the feed resumes",
+			"was", stored, "now", hash)
+		if err := f.side.markRebuild(ctx, changes.RebuildConfigChanged, start.String()); err != nil {
+			return 0, "", err
+		}
+		mark = &rebuildMark{Reason: changes.RebuildConfigChanged, From: start.String()}
+	case stored != hash:
+		f.log.Info("the synced-column or scope configuration changed too; the pending rebuild covers it", "was", stored, "now", hash)
+	}
+	return start, rebuildReason(mark, stored, hash), nil
 }
 
 // RebuildNeededMessage is what the rebuild-needed event says: what will
 // happen and what the operator does about it.
-const RebuildNeededMessage = "since_changes needs a rebuild: it will be rebuilt at the next start and devices keep their cursors. " +
-	"Nothing needs doing, or run `since rebuild` to do it now"
+const RebuildNeededMessage = "since_changes needs a rebuild: it is rebuilt now, before the feed resumes, and devices keep their cursors. " +
+	"Nothing needs doing; if it is interrupted, the next start (or `since rebuild`) finishes it"
 
 // neverFedReason is the rebuild mark of a first-ever start.
-const neverFedReason = "since_changes has never been fed; rows already in the synced tables are not in it"
+const neverFedReason = changes.RebuildNeverFed
 
 // rebuildNeeded reports, once per start, that the rebuild mark is set.
 // Sessions (reconnects) find the same mark and say nothing more. A lost

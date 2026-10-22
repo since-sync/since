@@ -8,6 +8,7 @@ package postgres
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -1159,7 +1160,8 @@ func (c *Catalog) Warnings() []config.Warning {
 func (c *Catalog) ScanWarnings() []config.Warning {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	return append(c.rebuildWarnings(ctx), c.crossScopeWarnings(ctx)...)
+	out := append(c.rebuildWarnings(ctx), c.hashWarnings(ctx)...)
+	return append(out, c.crossScopeWarnings(ctx)...)
 }
 
 // rebuildWarnings reports the rebuild mark of since_changes, with its
@@ -1176,6 +1178,38 @@ func (c *Catalog) rebuildWarnings(ctx context.Context) []config.Warning {
 		msg += " (from " + from.String + ")"
 	}
 	return []config.Warning{{Section: "changes", Message: msg + ". It runs at the next start of serve and devices keep their cursors; nothing needs doing, or run `since rebuild` to do it now"}}
+}
+
+// hashWarnings reports a synced-column or scope configuration that differs
+// from the one since_changes was last written under: the next serve start
+// rebuilds it. The row count is the planner's estimate (reltuples, as
+// ANALYZE and autovacuum keep it), so it is cheap on any table size; the
+// message carries no configuration values, only the count. Nothing is said
+// when no hash is stored yet (the feed never ran) or the stored hash
+// matches.
+func (c *Catalog) hashWarnings(ctx context.Context) []config.Warning {
+	if c.cfg == nil {
+		return nil
+	}
+	var data []byte
+	err := c.db.QueryRowContext(ctx, `SELECT data FROM `+qualifiedTable+` WHERE `+bk("$1"), changes.DocConfigHash).Scan(&data)
+	if err != nil {
+		return nil
+	}
+	var stored struct {
+		Hash string `json:"hash"`
+	}
+	if json.Unmarshal(data, &stored) != nil || stored.Hash == "" || stored.Hash == c.cfg.Hash(c.tables) {
+		return nil
+	}
+	var rows int64
+	for _, name := range c.configuredNames() {
+		var n sql.NullFloat64
+		if c.db.QueryRowContext(ctx, `SELECT reltuples FROM pg_class WHERE oid = to_regclass($1)`, c.qualified(name)).Scan(&n) == nil && n.Valid && n.Float64 > 0 {
+			rows += int64(n.Float64)
+		}
+	}
+	return []config.Warning{{Section: "changes", Message: fmt.Sprintf("the synced-column or scope configuration changed since since_changes was written: the next serve start rebuilds since_changes; about %d rows will be compared (the planner's estimate). Devices keep their cursors and see only rows that changed; run `since rebuild` to do it now", rows)}}
 }
 
 // configuredNames lists the introspected tables, sorted.

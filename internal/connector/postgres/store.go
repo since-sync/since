@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -450,6 +451,21 @@ func (r *readTx) Children(ctx context.Context, childTable string, parentKeys []s
 	return out, nil
 }
 
+// LiveKeys implements changes.Reader.
+func (r *readTx) LiveKeys(ctx context.Context, table string, after *string, limit int) ([]string, error) {
+	if r.done {
+		return nil, errTxDone
+	}
+	if err := liveKeysAllowed(table, limit); err != nil {
+		return nil, err
+	}
+	out, err := liveKeys(ctx, r.tx, table, after, limit)
+	if err != nil {
+		return nil, r.fail(err)
+	}
+	return out, nil
+}
+
 // Rollback implements changes.ReadTx.
 func (r *readTx) Rollback(context.Context) error {
 	if r.done {
@@ -670,6 +686,20 @@ func (w *writeTx) Set(ctx context.Context, docID string, data json.RawMessage) e
 		return fmt.Errorf("changes: bookkeeping row %s: data must be a JSON object", docID)
 	}
 	return w.upsert(ctx, docID, data)
+}
+
+// Remove implements changes.WriteTx.
+func (w *writeTx) Remove(ctx context.Context, docID string) error {
+	if managed(docID) || slices.Contains(changes.SeedDocs, docID) {
+		return fmt.Errorf("changes: bookkeeping row %s is kept by the store and cannot be removed", docID)
+	}
+	if w.done {
+		return errTxDone
+	}
+	if _, err := w.tx.ExecContext(ctx, `DELETE FROM `+qualifiedTable+` WHERE `+bk("$1"), docID); err != nil {
+		return w.fail(ctx, err)
+	}
+	return nil
 }
 
 func (w *writeTx) upsert(ctx context.Context, docID string, data []byte) error {
@@ -979,6 +1009,58 @@ func (w *writeTx) Children(ctx context.Context, childTable string, parentKeys []
 		return nil, w.fail(ctx, err)
 	}
 	return out, nil
+}
+
+// LiveKeys implements changes.Reader.
+func (w *writeTx) LiveKeys(ctx context.Context, table string, after *string, limit int) ([]string, error) {
+	if w.done {
+		return nil, errTxDone
+	}
+	if err := liveKeysAllowed(table, limit); err != nil {
+		return nil, err
+	}
+	out, err := liveKeys(ctx, w.tx, table, after, limit)
+	if err != nil {
+		return nil, w.fail(ctx, err)
+	}
+	return out, nil
+}
+
+func liveKeysAllowed(table string, limit int) error {
+	if table == changes.Bookkeeping {
+		return errors.New("changes: LiveKeys reads entries, not bookkeeping rows")
+	}
+	if limit < 1 {
+		return fmt.Errorf("changes: LiveKeys limit %d", limit)
+	}
+	return nil
+}
+
+// liveKeys pages the live entries of a table by doc id, on the partial
+// unique index of live rows. The order is the doc_id column's, which only
+// has to be stable from one page to the next.
+func liveKeys(ctx context.Context, q txQuerier, table string, after *string, limit int) ([]string, error) {
+	query := `SELECT doc_id FROM ` + qualifiedTable + ` WHERE source_table = $1 AND NOT deleted`
+	args := []any{table}
+	if after != nil {
+		query += ` AND doc_id > $2`
+		args = append(args, *after)
+	}
+	query += fmt.Sprintf(` ORDER BY doc_id LIMIT %d`, limit)
+	rows, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]string, 0, limit)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
 }
 
 // ScopedChildren implements changes.WriteTx.
