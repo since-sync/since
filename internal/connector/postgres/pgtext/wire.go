@@ -105,14 +105,14 @@ func FromWire(v any, col config.Column) (any, error) {
 		if !ok {
 			return bad(acceptNumeric)
 		}
-		if typ == "real" {
-			// The column keeps the float32 nearest the value and prints
-			// its shortest text, which Decode reads at 64 bits.
-			f32 := float32(f)
-			if math.IsInf(float64(f32), 0) && !math.IsInf(f, 0) {
-				return bad(acceptNumeric)
-			}
-			f, _ = strconv.ParseFloat(strconv.FormatFloat(float64(f32), 'g', -1, 32), 64)
+		// A real is taken exactly as Decode takes the stored text: at 64
+		// bits, never rounded to float32 here. The number pull delivered
+		// is that float64, so it compares equal and writes nothing; one
+		// with more precision than real holds differs, is written, and
+		// the database rounds it (push hands the stored value back).
+		// Only a value no real can hold is refused, as the database would.
+		if typ == "real" && !math.IsInf(f, 0) && math.Abs(f) > math.MaxFloat32 {
+			return bad(acceptNumeric)
 		}
 		return f, nil
 	case "money":

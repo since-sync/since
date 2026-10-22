@@ -95,45 +95,30 @@ func (s *observedStore) Begin(ctx context.Context, owner string) (changes.WriteT
 	return &observedTx{WriteTx: tx, s: s}, nil
 }
 
-// observedTx notes the newest source commit time a write transaction
-// carries and, when it moves applied_through and commits, reports both.
+// observedTx reports applied_through when a write transaction that moves
+// it commits. How far behind the feed is comes from the feed itself
+// (observe.FeedProgress), not from commit times written here.
 type observedTx struct {
 	changes.WriteTx
 	s       *observedStore
 	through int64
-	at      time.Time
-}
-
-func (t *observedTx) note(at time.Time) {
-	if at.After(t.at) {
-		t.at = at
-	}
 }
 
 func (t *observedTx) Upsert(ctx context.Context, entries []changes.Entry) error {
-	err := t.WriteTx.Upsert(ctx, entries)
-	if err == nil {
-		for _, e := range entries {
-			t.note(e.ChangedAt)
-		}
-	}
-	return t.fenced(err)
+	return t.fenced(t.WriteTx.Upsert(ctx, entries))
 }
 
 func (t *observedTx) MarkDeleted(ctx context.Context, table, docID, scope string, position, txn int64, at time.Time) error {
-	err := t.WriteTx.MarkDeleted(ctx, table, docID, scope, position, txn, at)
-	if err == nil {
-		t.note(at)
-	}
-	return t.fenced(err)
+	return t.fenced(t.WriteTx.MarkDeleted(ctx, table, docID, scope, position, txn, at))
 }
 
 func (t *observedTx) MarkTableDeleted(ctx context.Context, table string, txn int64, at time.Time, limit int) (int, int64, int64, error) {
 	n, first, last, err := t.WriteTx.MarkTableDeleted(ctx, table, txn, at, limit)
-	if err == nil && n > 0 {
-		t.note(at)
-	}
 	return n, first, last, t.fenced(err)
+}
+
+func (t *observedTx) CheckPlan(ctx context.Context, position, applied int64) error {
+	return t.fenced(t.WriteTx.CheckPlan(ctx, position, applied))
 }
 
 func (t *observedTx) SetAppliedThrough(ctx context.Context, pos int64) error {
@@ -147,7 +132,7 @@ func (t *observedTx) SetAppliedThrough(ctx context.Context, pos int64) error {
 func (t *observedTx) Commit(ctx context.Context) error {
 	err := t.WriteTx.Commit(ctx)
 	if err == nil && t.through > 0 {
-		t.s.obs.ChangesApplied(t.through, t.at)
+		t.s.obs.ChangesApplied(t.through)
 	}
 	return t.fenced(err)
 }
@@ -161,9 +146,10 @@ func (t *observedTx) fenced(err error) error {
 }
 
 // wireChanges makes the feed write since_changes when the connector keeps
-// it, and starts the gauges. The old journal feed keeps running beside it
-// (the bridge until pull reads since_changes). It returns the owner id, or
-// "" when the connector has no change store.
+// it, and starts the gauges, fed by the store wrapper and by the feed's
+// own progress. The old journal feed keeps running beside it (the bridge
+// until pull reads since_changes). It returns the owner id, or "" when the
+// connector has no change store.
 func wireChanges(conn any, feed any, leaseTTL time.Duration, obs *observe.Observer, log *slog.Logger) (owner string, store changes.Store) {
 	cs, ok := conn.(changeStorer)
 	if !ok {
@@ -177,6 +163,9 @@ func wireChanges(conn any, feed any, leaseTTL time.Duration, obs *observe.Observ
 	obs.TrackChanges()
 	store = &observedStore{Store: cs.ChangeStore(leaseTTL), obs: obs, log: log}
 	cf.WriteChanges(store, owner)
+	if p, ok := feed.(observe.FeedProgress); ok {
+		obs.ChangesFeed(p)
+	}
 	return owner, store
 }
 
@@ -186,7 +175,7 @@ func wireChanges(conn any, feed any, leaseTTL time.Duration, obs *observe.Observ
 func trackAppliedThrough(ctx context.Context, store changes.Store, obs *observe.Observer, every time.Duration) {
 	read := func() {
 		if n, err := store.AppliedThrough(ctx); err == nil {
-			obs.ChangesApplied(n, time.Time{})
+			obs.ChangesApplied(n)
 		}
 	}
 	read()

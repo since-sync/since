@@ -57,10 +57,17 @@ const (
 //     "id": 16 hex digits}. The id is random and is what cursors carry; the
 //     number only orders the generations, and a restore can make it repeat.
 //
-// Purging (housekeeping, design section 11) must never touch Bookkeeping
-// rows: Vouch reads a generation's range from the start of every later
-// generation, so a missing generation row would widen the range before it
-// and vouch for cursors it should refuse.
+// Purging (housekeeping, design section 11) never touches the other
+// Bookkeeping rows. It may purge generation rows older than retention,
+// but only the oldest ones, as a prefix: a generation whose whole range
+// (up to the next generation's start minus one) lies below the purge
+// horizon. The newest generation is always kept. Vouch reads a
+// generation's range from the start of every later generation, so a gap
+// in the middle would widen the range before it and vouch for cursors it
+// should refuse; a purged prefix only turns those cursors' answer from
+// purged into restored, which costs the device the same full download.
+// With the lease held once per process (not per reconnect), a generation
+// row means a change of writer, so the rows grow slowly anyway.
 const (
 	DocLease          = "lease"
 	DocPosition       = "position"
@@ -127,6 +134,12 @@ var (
 	// returns it has already rolled back. It is the second line of
 	// defence; the generation id in every cursor is the first.
 	ErrRestored = errors.New("changes: the position counter went back; the database was restored, acquire the lease again")
+	// ErrStalePlan is returned by WriteTx.CheckPlan when the position
+	// counter or applied_through no longer equal what a plan read: another
+	// writer moved them, or an earlier attempt committed part of the same
+	// source transaction after the plan's snapshot. The caller plans
+	// again. A WriteTx that returns it has already rolled back.
+	ErrStalePlan = errors.New("changes: since_changes moved after the plan read it; plan again")
 )
 
 // Lease is the writer lease as the holder sees it after acquiring it.
@@ -191,6 +204,14 @@ type Store interface {
 	// error, when owner does not hold the lease.
 	Release(ctx context.Context, owner string) error
 
+	// BeginRead starts a read transaction: one REPEATABLE READ, read-only
+	// snapshot on the primary, with no fence and no lease check. The
+	// applier plans a source transaction in it, so planning never holds
+	// the lease row's lock and never pauses the renewal; the fenced write
+	// transactions that follow check, with WriteTx.CheckPlan, that what
+	// the plan read still stands.
+	BeginRead(ctx context.Context) (ReadTx, error)
+
 	// Begin starts a write transaction for owner. The lease is checked
 	// (and extended) as the transaction's first statement: if owner does
 	// not hold a live lease, Begin returns ErrLeaseLost and no
@@ -241,6 +262,40 @@ type Store interface {
 	Vouch(ctx context.Context, identity, genID string, pos int64) (reason string, err error)
 }
 
+// Reader is what a plan reads: bookkeeping rows and entries. Both
+// ReadTx and WriteTx provide it; the applier plans on a ReadTx.
+type Reader interface {
+	// Get returns the data of a bookkeeping row. ok is false when the row
+	// does not exist.
+	Get(ctx context.Context, docID string) (data json.RawMessage, ok bool, err error)
+
+	// Lookup returns the live entries (deleted = false) of the given
+	// documents of table, keyed by doc id. A document without a live
+	// entry is absent from the map.
+	Lookup(ctx context.Context, table string, docIDs []string) (map[string]Entry, error)
+
+	// Children returns the live entries of childTable whose Parent is one
+	// of parentKeys: the scopeFk children of a batch of parent rows, in
+	// one query. The store knows nothing of the configuration, so the
+	// caller names the child table (one whose scopeFk targets the
+	// parents' table) and groups the result by Parent.
+	//
+	// It also returns, with Deleted set, each such child that has no live
+	// entry and whose newest entry is deleted at a position above
+	// applied_through: a move that an interrupted attempt at the current
+	// source transaction left half done (its old-scope row committed, its
+	// new live row did not). The applier gives it its live row back.
+	Children(ctx context.Context, childTable string, parentKeys []string) ([]Entry, error)
+}
+
+// ReadTx is one read transaction (Store.BeginRead): a single snapshot,
+// so everything a plan reads agrees with itself. It is not safe for
+// concurrent use. Rollback ends it and is harmless when repeated.
+type ReadTx interface {
+	Reader
+	Rollback(ctx context.Context) error
+}
+
 // WriteTx is one fenced write transaction on the change table. It is not
 // safe for concurrent use. Exactly one of Commit and Rollback ends it;
 // Rollback after Commit (or after a failed method) is harmless, so
@@ -274,9 +329,13 @@ type WriteTx interface {
 	// in the same transaction as the changes it covers.
 	SetFeedPosition(ctx context.Context, position string) error
 
-	// Get returns the data of a bookkeeping row. ok is false when the row
-	// does not exist.
-	Get(ctx context.Context, docID string) (data json.RawMessage, ok bool, err error)
+	// CheckPlan compares the position counter and applied_through with
+	// what a plan read (compare-and-set on the bookkeeping rows, before
+	// anything is written). On a mismatch it rolls back and returns
+	// ErrStalePlan. The applier calls it as the first statement of every
+	// write transaction after the fence, with the counter as its own
+	// earlier commits left it.
+	CheckPlan(ctx context.Context, position, appliedThrough int64) error
 
 	// Set creates or replaces the data of a bookkeeping row. data must be
 	// a JSON object.
@@ -290,27 +349,12 @@ type WriteTx interface {
 	// Rollback abandons the transaction.
 	Rollback(ctx context.Context) error
 
+	// The reads of a plan, inside this transaction: they see its own
+	// uncommitted writes. The applier plans on a ReadTx instead.
+	Reader
+
 	// The change operations below read and write entries (rows of a synced
-	// table, never Bookkeeping rows). They live on the write transaction,
-	// not on Store, because the applier must see its own uncommitted
-	// writes and must read under the same fence it writes under.
-
-	// Lookup returns the live entries (deleted = false) of the given
-	// documents of table, keyed by doc id. A document without a live
-	// entry is absent from the map.
-	Lookup(ctx context.Context, table string, docIDs []string) (map[string]Entry, error)
-
-	// Children returns the live entries of the given child tables whose
-	// Parent is parentKey: the scopeFk children of one parent row. The
-	// store knows nothing of the configuration, so the caller names the
-	// child tables (those whose scopeFk targets the parent's table).
-	//
-	// It also returns, with Deleted set, each such child that has no live
-	// entry and whose newest entry is deleted at a position above
-	// applied_through: a move that an interrupted attempt at the current
-	// source transaction left half done (its old-scope row committed, its
-	// new live row did not). The applier gives it its live row back.
-	Children(ctx context.Context, childTables []string, parentKey string) ([]Entry, error)
+	// table, never Bookkeeping rows).
 
 	// ScopedChildren returns at most limit live entries of childTable that
 	// have a Parent and a scope other than "". After a TRUNCATE of the
@@ -439,9 +483,10 @@ const (
 //
 // The seeded bookkeeping rows (source_table Bookkeeping) are state that
 // cannot be rebuilt: the position counter, the applied-through mark, the
-// purge horizon and the generation rows. Purging (retention) must never
-// touch rows of source_table Bookkeeping: the restore check in Vouch needs
-// every generation row to bound each generation's range.
+// purge horizon and the generation rows. Purging (retention) never touches
+// rows of source_table Bookkeeping, except the oldest generation rows as
+// the rule above DocLease describes: the restore check in Vouch needs
+// every generation row it keeps to bound each generation's range.
 //
 // schema is the schema of the synced tables, role the login Since
 // connects as (empty skips the grants), tables the synced table names

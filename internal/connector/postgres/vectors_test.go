@@ -5,9 +5,11 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"math/rand"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -110,6 +112,7 @@ var chaosCases = []vectorCase{
 	{"real NaN", "c_real", "'NaN'"},
 	{"real Infinity", "c_real", "'Infinity'"},
 	{"real -Infinity", "c_real", "'-Infinity'"},
+	{"real -2.30691e+08 (integral, printed with more digits)", "c_real", "'-2.30691e+08'"},
 	{"money negative", "c_money", "-0.5"},
 	{"date BC", "c_date", "'0044-03-15 BC'"},
 	{"date year 10000", "c_date", "'10000-01-01'"},
@@ -128,6 +131,41 @@ var chaosCases = []vectorCase{
 
 // allCases is the vectors, then the chaos cases.
 func allCases() []vectorCase { return append(append([]vectorCase(nil), vectorCases...), chaosCases...) }
+
+// randomReals are n random real values, integral and fractional, for the
+// round trip: the beta found an integral real that a push rewrote. The
+// seed is logged so a failure can be repeated.
+func randomReals(t *testing.T, n int) []vectorCase {
+	seed := rand.Int63()
+	t.Logf("random reals: seed %d", seed)
+	rng := rand.New(rand.NewSource(seed))
+	out := make([]vectorCase, n)
+	for i := range out {
+		var f float64
+		switch i % 4 {
+		case 0, 1:
+			// Integers between 2^24 and 2^28 round to a float32, and
+			// about one in eight lands where Postgres prints more digits
+			// than the shortest text Go would choose (the beta's
+			// -2.30691e+08 prints as -2.3069101e+08).
+			f = float64(1<<24 + rng.Int63n(1<<28-1<<24))
+			if i%2 == 1 {
+				f = -f
+			}
+		case 2:
+			f = rng.NormFloat64() * math.Pow(10, float64(rng.Intn(16)-8))
+		default:
+			if i%8 == 3 {
+				f = float64(rng.Int63n(1<<24) - 1<<23)
+			} else {
+				f = rng.NormFloat64() * math.Pow(10, float64(rng.Intn(70)-35))
+			}
+		}
+		text := strconv.FormatFloat(f, 'g', -1, 64)
+		out[i] = vectorCase{"random real " + text, "c_real", "'" + text + "'::real"}
+	}
+	return out
+}
 
 const vectorsCfg = `{
   "mode": "pull-push",
@@ -179,7 +217,7 @@ func TestVectorsAgreeOnEveryPath(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cases := allCases()
+	cases := append(allCases(), randomReals(t, 200)...)
 	first := readVectors(t, &d, owner, cases, 0)
 	pushBackUnchanged(t, &d, owner, cases, 0)
 

@@ -19,6 +19,7 @@ import (
 	"github.com/since-sync/since/internal/changes"
 	"github.com/since-sync/since/internal/config"
 	"github.com/since-sync/since/internal/journal"
+	"github.com/since-sync/since/internal/observe"
 )
 
 // Unit tests of the since_changes side, without a database.
@@ -129,14 +130,14 @@ func quietLog() *slog.Logger {
 // queue behind its lock on the lease row); it resumes once it ends.
 func TestLeaseRenewalSkippedWhileWriteTransactionOpen(t *testing.T) {
 	st := &leaseStore{renewOK: true}
-	side := &changeSide{store: st, owner: "me", lease: time.Hour, renew: 5 * time.Millisecond, txLimit: time.Hour, log: quietLog()}
+	side := &changeSide{store: st, owner: "me", lease: time.Hour, renew: 5 * time.Millisecond, txLimit: time.Hour, log: quietLog(), held: true}
 	ctx, stop := context.WithCancelCause(context.Background())
 	defer stop(nil)
 	tx, err := side.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	go side.keep(ctx, stop)
+	go side.keep(ctx)
 	time.Sleep(60 * time.Millisecond)
 	if r, _ := st.count(); r != 0 {
 		t.Fatalf("%d renewals while a write transaction was open", r)
@@ -157,12 +158,17 @@ func TestLeaseRenewalSkippedWhileWriteTransactionOpen(t *testing.T) {
 	}
 }
 
-// A renewal that finds the lease gone ends the session with ErrLeaseLost.
+// A renewal that finds the lease gone ends the session with ErrLeaseLost
+// and marks the lease as not held, so the next session acquires it again;
+// the renewal itself lives on with the process.
 func TestLeaseLostEndsSession(t *testing.T) {
 	st := &leaseStore{renewOK: false}
-	side := &changeSide{store: st, owner: "me", lease: time.Hour, renew: 5 * time.Millisecond, txLimit: time.Hour, log: quietLog()}
-	ctx, stop := context.WithCancelCause(context.Background())
-	go side.keep(ctx, stop)
+	side := &changeSide{store: st, owner: "me", lease: time.Hour, renew: 5 * time.Millisecond, txLimit: time.Hour, log: quietLog(), held: true}
+	process, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx, stop := context.WithCancelCause(process)
+	side.attach(stop)
+	go side.keep(process)
 	select {
 	case <-ctx.Done():
 	case <-time.After(5 * time.Second):
@@ -170,6 +176,132 @@ func TestLeaseLostEndsSession(t *testing.T) {
 	}
 	if !errors.Is(context.Cause(ctx), changes.ErrLeaseLost) {
 		t.Errorf("cause = %v", context.Cause(ctx))
+	}
+	if side.holding() {
+		t.Error("the lease is still marked held")
+	}
+	// Not held: no more renewals until it is acquired again.
+	time.Sleep(20 * time.Millisecond)
+	r, _ := st.count()
+	time.Sleep(50 * time.Millisecond)
+	if r2, _ := st.count(); r2 != r {
+		t.Errorf("%d renewals of a lease not held", r2-r)
+	}
+}
+
+// nodeStore is a store over a lease row that a failover can move to
+// another node: Begin checks owner and expiry against the row the current
+// node holds, as the Postgres fence does.
+type nodeStore struct {
+	changes.Store
+	mu       sync.Mutex
+	node     *leaseRow
+	acquires int
+}
+
+type leaseRow struct {
+	owner      string
+	expires    time.Time
+	generation int64
+}
+
+func (s *nodeStore) Acquire(_ context.Context, owner string, ttl time.Duration) (changes.Lease, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	row := s.node
+	if row.owner != owner && row.expires.After(time.Now()) {
+		return changes.Lease{}, false, nil
+	}
+	s.acquires++
+	row.owner, row.expires = owner, time.Now().Add(ttl)
+	row.generation++
+	return changes.Lease{Owner: owner, Generation: row.generation, Expires: row.expires}, true, nil
+}
+
+func (s *nodeStore) Renew(_ context.Context, owner string, ttl time.Duration) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.node.owner != owner || !s.node.expires.After(time.Now()) {
+		return false, nil
+	}
+	s.node.expires = time.Now().Add(ttl)
+	return true, nil
+}
+
+func (s *nodeStore) Release(context.Context, string) error { return nil }
+
+func (s *nodeStore) Begin(_ context.Context, owner string) (changes.WriteTx, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.node.owner != owner || !s.node.expires.After(time.Now()) {
+		return nil, changes.ErrLeaseLost
+	}
+	return &countingTx{s: &leaseStore{}}, nil
+}
+
+// failover moves the store to another node holding a copy of the lease
+// row, as replication left it.
+func (s *nodeStore) failover() *leaseRow {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	copied := *s.node
+	s.node = &copied
+	return s.node
+}
+
+// The lease is acquired once per process: a session that reconnects, to
+// the same node or to another node after a failover (owner unchanged,
+// expiry valid), keeps it, and the fence still holds there. Only a lease
+// found lost is acquired again, as a new generation.
+func TestLeaseHeldAcrossReconnects(t *testing.T) {
+	st := &nodeStore{node: &leaseRow{}}
+	side := &changeSide{store: st, owner: "me", lease: time.Minute, renew: time.Hour, txLimit: time.Hour, log: quietLog()}
+	ctx := context.Background()
+	begin := func() error {
+		tx, err := side.Begin(ctx)
+		if err == nil {
+			tx.Rollback(ctx)
+		}
+		return err
+	}
+	if err := side.hold(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := begin(); err != nil {
+		t.Fatalf("first session: %v", err)
+	}
+	// Three reconnects, the last after a failover to another node.
+	for i := range 3 {
+		if i == 2 {
+			st.failover()
+		}
+		if err := side.hold(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := begin(); err != nil {
+			t.Fatalf("reconnect %d: %v", i+1, err)
+		}
+	}
+	if st.acquires != 1 || st.node.generation != 1 {
+		t.Fatalf("%d acquisitions, generation %d, after reconnects; want 1 and 1", st.acquires, st.node.generation)
+	}
+	// Another instance takes the lease on the new node: the fence refuses
+	// this one, which acquires again once the lease is free.
+	st.mu.Lock()
+	st.node.owner, st.node.expires = "other", time.Now().Add(-time.Second)
+	st.mu.Unlock()
+	if err := begin(); !errors.Is(err, changes.ErrLeaseLost) {
+		t.Fatalf("Begin under another owner = %v, want ErrLeaseLost", err)
+	}
+	side.lost()
+	if err := side.hold(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := begin(); err != nil {
+		t.Fatalf("after acquiring again: %v", err)
+	}
+	if st.acquires != 2 || st.node.generation != 2 {
+		t.Fatalf("%d acquisitions, generation %d; want 2 and 2", st.acquires, st.node.generation)
 	}
 }
 
@@ -211,6 +343,30 @@ func TestAcquireWaitsForTheLease(t *testing.T) {
 	}
 	if st.acquired < 2 {
 		t.Errorf("acquired on attempt %d; it should have waited", st.acquired)
+	}
+}
+
+// The rebuild-needed event is reported once per start, however many
+// sessions find the mark, and says what happens and what to do.
+func TestRebuildNeededOncePerStart(t *testing.T) {
+	obs := observe.New(quietLog(), nil)
+	f := &Feed{cfg: &config.Config{}, log: quietLog(), Observe: obs}
+	f.rebuildNeeded("the slot was lost", "0/1", true)
+	f.rebuildNeeded("the slot was lost", "0/1", true)
+	if n := obs.Metrics().Value("since_critical_events_total", "kind", string(observe.RebuildNeeded)); n != 1 {
+		t.Errorf("%v rebuild-needed events, want 1", n)
+	}
+	// A first-ever start is expected: logged, never a critical event.
+	obs = observe.New(quietLog(), nil)
+	f = &Feed{cfg: &config.Config{}, log: quietLog(), Observe: obs}
+	f.rebuildNeeded(neverFedReason, "0/1", false)
+	if n := obs.Metrics().Value("since_critical_events_total", "kind", string(observe.RebuildNeeded)); n != 0 {
+		t.Errorf("%v critical events for a first start, want 0", n)
+	}
+	for _, want := range []string{"next start", "keep their cursors", "since rebuild"} {
+		if !strings.Contains(RebuildNeededMessage, want) {
+			t.Errorf("the message lacks %q", want)
+		}
 	}
 }
 
@@ -285,6 +441,23 @@ type faultStore struct {
 	// batches counts commits per source transaction that moved
 	// applied_through: entry commits since the last applied_through.
 	sinceFinal, lastBatches int
+	// plans lists when each plan's read transaction began, finals when
+	// each commit that moved applied_through ended.
+	plans, finals []time.Time
+}
+
+func (s *faultStore) BeginRead(ctx context.Context) (changes.ReadTx, error) {
+	s.mu.Lock()
+	s.plans = append(s.plans, time.Now())
+	s.mu.Unlock()
+	return s.Store.BeginRead(ctx)
+}
+
+// timings returns the plan starts and final commits recorded so far.
+func (s *faultStore) timings() (plans, finals []time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]time.Time(nil), s.plans...), append([]time.Time(nil), s.finals...)
 }
 
 var errInjected = errors.New("injected commit failure")
@@ -360,6 +533,7 @@ func (t *faultTx) Commit(ctx context.Context) error {
 	}
 	if t.applied > 0 {
 		s.applied = append(s.applied, t.applied)
+		s.finals = append(s.finals, time.Now())
 		s.lastBatches, s.sinceFinal = s.sinceFinal, 0
 	}
 	return nil
@@ -383,9 +557,16 @@ type changesRun struct {
 
 func newChangesRun(t *testing.T, batchRows int) *changesRun {
 	t.Helper()
+	return newChangesRunWith(t, fmt.Sprintf(`"batchRows": %d`, batchRows))
+}
+
+// newChangesRunWith is newChangesRun with the given members of the
+// changes section.
+func newChangesRunWith(t *testing.T, changesSection string) *changesRun {
+	t.Helper()
 	d, su := changesDatabase(t)
 	slot := fmt.Sprintf("since_test_%d", rand.Int63())
-	src := strings.Replace(pushCfg, `"mode": "pull-push",`, fmt.Sprintf(`"mode": "pull-push", "feed": { "slot": %q }, "changes": { "batchRows": %d },`, slot, batchRows), 1)
+	src := strings.Replace(pushCfg, `"mode": "pull-push",`, fmt.Sprintf(`"mode": "pull-push", "feed": { "slot": %q }, "changes": { %s },`, slot, changesSection), 1)
 	cfg := testConfig(t, src)
 	cat, err := Open(context.Background(), d, cfg)
 	if err != nil {
@@ -677,6 +858,56 @@ func TestFeedChangesRules(t *testing.T) {
 
 	r.settle()
 	r.checkInvariants()
+
+	// Idle again: a keepalive finds nothing in flight, and the feed is
+	// caught up with nothing unapplied.
+	r.waitFor("caught up", r.feed.CaughtUp)
+	if at, ok := r.feed.OldestUnapplied(); ok {
+		t.Errorf("caught up with a transaction unapplied since %v", at)
+	}
+	if commit, applied := r.feed.LastApplied(); commit.IsZero() || applied.Before(commit) {
+		t.Errorf("last applied commit %v at %v", commit, applied)
+	}
+}
+
+// The feed's progress: behind from a BEGIN until its transaction is
+// applied, caught up at a keepalive that finds nothing in flight, and no
+// longer known to be caught up once the session ends.
+func TestFeedProgress(t *testing.T) {
+	f := &Feed{progress: newProgress()}
+	if f.CaughtUp() || f.LastKeepalive().IsZero() {
+		t.Fatal("a new feed is not caught up, and its keepalive clock starts at once")
+	}
+	f.progress.keepalive(true)
+	if !f.CaughtUp() {
+		t.Fatal("an idle keepalive did not make the feed caught up")
+	}
+	at := time.Now().Add(-time.Minute)
+	f.progress.began(at)
+	if got, ok := f.OldestUnapplied(); f.CaughtUp() || !ok || !got.Equal(at) {
+		t.Fatalf("after BEGIN: caught up %v, oldest %v %v", f.CaughtUp(), got, ok)
+	}
+	// A keepalive inside the transaction changes nothing.
+	f.progress.keepalive(false)
+	if f.CaughtUp() {
+		t.Fatal("caught up inside a transaction")
+	}
+	f.progress.applied()
+	if _, ok := f.OldestUnapplied(); ok || f.CaughtUp() {
+		t.Fatal("applied: nothing unapplied, caught up only at the next keepalive")
+	}
+	if commit, _ := f.LastApplied(); !commit.Equal(at) {
+		t.Fatalf("last applied commit %v", commit)
+	}
+	f.progress.keepalive(true)
+	f.progress.down()
+	if f.CaughtUp() {
+		t.Fatal("still caught up after the session ended")
+	}
+	f.progress.rebuildFrom = at
+	if got, ok := f.OldestUnapplied(); !ok || !got.Equal(at) {
+		t.Fatalf("a running rebuild is the oldest unapplied: %v %v", got, ok)
+	}
 }
 
 // A source transaction larger than a batch: applied in several commits,
@@ -840,4 +1071,176 @@ func TestFeedChangesVisibilityWait(t *testing.T) {
 	if !side.waitLogged {
 		t.Error("the give-up was not logged")
 	}
+}
+
+// bulkRow is one entry of the large-transaction test, positions relative
+// to the counter before the transaction.
+type bulkRow struct {
+	deleted         bool
+	position, txn   int64
+	version, parent string
+}
+
+// bulkRows reads the entries of the bulk employees and their training
+// records written after base, by table, document and whether deleted (a
+// move writes one of each), so a move and the move back compare.
+func (r *changesRun) bulkRows(base int64) map[string]bulkRow {
+	r.t.Helper()
+	rows, err := r.su.Query(`SELECT source_table, doc_id, scope, deleted, position - $1, txn - $1, coalesce(version, ''), coalesce(parent, '')
+		FROM since.since_changes WHERE source_table IN ('employees', 'training_records') AND position > $1`, base)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	defer rows.Close()
+	out := map[string]bulkRow{}
+	for rows.Next() {
+		var table, doc, scope string
+		var b bulkRow
+		if err := rows.Scan(&table, &doc, &scope, &b.deleted, &b.position, &b.txn, &b.version, &b.parent); err != nil {
+			r.t.Fatal(err)
+		}
+		out[fmt.Sprintf("%s/%s/deleted:%v", table, doc, b.deleted)] = b
+	}
+	if err := rows.Err(); err != nil {
+		r.t.Fatal(err)
+	}
+	return out
+}
+
+// A source transaction of 100,000 rows under a 3 s lease and batches of
+// 5,000: its plan runs outside the fence, so it applies however long
+// planning takes. 5,000 of the rows are parents that move scope, each
+// with a scopeFk child that follows; the rest change in place. A crash
+// after half the batches is followed by a replay that leaves the rows and
+// positions a clean run leaves, and the replay, which reads the children
+// of every changed parent (in batches), takes no longer than the clean
+// run.
+//
+// Only 5,000 parents move because the old journal's feed, which runs
+// beside since_changes until step 8, reads each moving parent's children
+// with a query of its own.
+func TestFeedChangesLargeTransactionShortLease(t *testing.T) {
+	if testing.Short() {
+		t.Skip("writes over 300,000 entries")
+	}
+	const rows, parents = 100000, 5000
+	r := newChangesRunWith(t, `"batchRows": 5000, "leaseSeconds": 3`)
+	r.start()
+	wait := func(label string, target int64) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Minute)
+		for {
+			if _, applied := r.counters(); applied >= target {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: not applied in time", label)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+
+	// The rows and the children arrive in one transaction: the first
+	// 5,000 employees ('bulkp') have a training record each.
+	base, _ := r.counters()
+	tx, err := r.su.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		fmt.Sprintf(`INSERT INTO employees (id, tenant_id, site_id, first_name) SELECT u(500000 + g), 42, 7, CASE WHEN g <= %d THEN 'bulkp' ELSE 'bulk' END FROM generate_series(1, %d) g`, parents, rows),
+		fmt.Sprintf(`INSERT INTO training_records (id, employee_id, course) SELECT u(500000 + g), u(500000 + g), 'bulk' FROM generate_series(1, %d) g`, parents),
+	} {
+		if _, err := tx.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	wait("the insert", base+rows+parents)
+	seeded := r.bulkRows(base)
+
+	// change sets every bulk employee's title and moves the parents to
+	// site, one row at a time in key order, so two changes touch the rows
+	// in the same order and plan the same writes. The children follow
+	// their parents.
+	change := func(title string, site int) int64 {
+		t.Helper()
+		before, _ := r.counters()
+		r.exec(fmt.Sprintf(`DO $$
+			DECLARE k uuid;
+			BEGIN
+				FOR k IN SELECT id FROM employees WHERE first_name IN ('bulk', 'bulkp') ORDER BY id LOOP
+					UPDATE employees SET title = %s, site_id = CASE WHEN first_name = 'bulkp' THEN %d ELSE site_id END WHERE id = k;
+				END LOOP;
+			END $$`, title, site))
+		return before
+	}
+	// Each change: a moving parent's old row marked and its new row
+	// written, the same for its child, and one row for the others.
+	const writes = 4*parents + (rows - parents)
+	duration := func(plansBefore int) time.Duration {
+		t.Helper()
+		plans, finals := r.store.timings()
+		if len(plans) <= plansBefore || len(finals) == 0 {
+			t.Fatalf("no plan or final commit recorded")
+		}
+		return finals[len(finals)-1].Sub(plans[len(plans)-1])
+	}
+
+	// A clean run.
+	plans, _ := r.store.timings()
+	b1 := change("'moved'", 8)
+	wait("the clean change", b1+writes)
+	clean := duration(len(plans))
+	first := r.bulkRows(b1)
+
+	// The mirror change back to the seeded rows, with the commit after
+	// half the batches failing.
+	plans, _ = r.store.timings()
+	r.store.arm(writes/5000/2+1, false)
+	b2 := change("NULL", 7)
+	wait("the replayed change", b2+writes)
+	replay := duration(len(plans))
+	r.store.mu.Lock()
+	failed := r.store.failed
+	r.store.mu.Unlock()
+	if failed != 1 {
+		t.Fatalf("%d injected failures, want 1", failed)
+	}
+	second := r.bulkRows(b2)
+	if p, a := r.counters(); p != b2+writes || a != p {
+		t.Errorf("counter %d, applied_through %d; want both %d", p, a, b2+writes)
+	}
+
+	// The replay leaves what the clean run left: every row at the same
+	// relative position, deleted or live alike, in the same transaction;
+	// the live rows have their seeded versions back.
+	if len(first) != rows+3*parents {
+		t.Fatalf("the clean run left %d rows, want %d", len(first), rows+3*parents)
+	}
+	diff := 0
+	for k, want := range first {
+		got, ok := second[k]
+		if ok && !got.deleted {
+			if s := seeded[k]; got.version != s.version {
+				t.Errorf("%s: version %q after the change back, seeded %q", k, got.version, s.version)
+			}
+		}
+		got.version, want.version = "", ""
+		if !ok || got != want {
+			if diff++; diff <= 5 {
+				t.Errorf("%s: replayed %+v (present %v), clean run %+v", k, got, ok, want)
+			}
+		}
+	}
+	if diff > 0 || len(second) != len(first) {
+		t.Fatalf("%d rows differ; %d rows after the replay, %d after the clean run", diff, len(second), len(first))
+	}
+	t.Logf("clean run %v, replay %v", clean.Round(time.Millisecond), replay.Round(time.Millisecond))
+	if replay > clean {
+		t.Errorf("the replay took %v, longer than the clean run's %v", replay, clean)
+	}
+	r.checkInvariants()
 }

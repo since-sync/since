@@ -252,7 +252,9 @@ func TestServeLifecycle(t *testing.T) {
 				time.Sleep(100 * time.Millisecond)
 				body = get(t, "http://"+addr+"/metrics")
 			}
-			for _, want := range []string{"# TYPE since_changes_applied_through gauge", "# TYPE since_changes_feed_lag_seconds gauge", "# TYPE since_changes_lease_held gauge"} {
+			for _, want := range []string{"# TYPE since_changes_applied_through gauge", "# TYPE since_changes_feed_lag_seconds gauge", "# TYPE since_changes_lease_held gauge",
+				"# TYPE since_changes_caught_up gauge", "# TYPE since_changes_last_keepalive_age_seconds gauge",
+				"# TYPE since_changes_oldest_unapplied_commit_seconds gauge", "# TYPE since_changes_failed_sessions_total counter"} {
 				if !strings.Contains(body, want) {
 					t.Errorf("missing %q in:\n%s", want, body)
 				}
@@ -305,6 +307,48 @@ func TestServeLifecycle(t *testing.T) {
 	var line map[string]any
 	if json.Unmarshal([]byte(first), &line) != nil || line["msg"] == nil {
 		t.Errorf("first log line is not JSON: %s", first)
+	}
+	// It names the process, and the last line says why it ended.
+	pid := float64(cmd.Process.Pid)
+	if line["msg"] != "since starting" || line["pid"] != pid {
+		t.Errorf("first log line = %v, want since starting with pid %v", line, pid)
+	}
+	exiting := lastLine(t, logs.String(), "since exiting")
+	if exiting["reason"] != "signal SIGTERM" || exiting["status"] != float64(0) || exiting["pid"] != pid {
+		t.Errorf("exiting line = %v", exiting)
+	}
+}
+
+// lastLine returns the last JSON log line with msg, failing the test when
+// there is none.
+func lastLine(t *testing.T, logs, msg string) map[string]any {
+	t.Helper()
+	var found map[string]any
+	for _, l := range strings.Split(logs, "\n") {
+		var line map[string]any
+		if json.Unmarshal([]byte(l), &line) == nil && line["msg"] == msg {
+			found = line
+		}
+	}
+	if found == nil {
+		t.Fatalf("no %q line in:\n%s", msg, logs)
+	}
+	return found
+}
+
+// serve that cannot start says so in its exiting line, with status 1.
+func TestServeLogsWhyItExits(t *testing.T) {
+	cfg := writeConfig(t, `{ "mode": "pull-only" }`)
+	_, errOut, code := since(t, nil, "serve", "--config", cfg)
+	if code != 1 {
+		t.Fatalf("exit %d, want 1\n%s", code, errOut)
+	}
+	line := lastLine(t, errOut, "since exiting")
+	if line["reason"] != "the configuration is not valid" || line["status"] != float64(1) || line["pid"] == nil {
+		t.Errorf("exiting line = %v", line)
+	}
+	if start := lastLine(t, errOut, "since starting"); start["pid"] != line["pid"] {
+		t.Errorf("starting line = %v", start)
 	}
 }
 
@@ -656,13 +700,12 @@ func TestObservedStoreReportsGauges(t *testing.T) {
 	}
 
 	// A transaction that writes entries and moves applied_through reports
-	// both when it commits, and the lag counts from the entries' commit time.
+	// it when it commits.
 	w, err := st.Begin(ctx, "me")
 	if err != nil {
 		t.Fatal(err)
 	}
-	at := time.Now().Add(-30 * time.Second)
-	w.Upsert(ctx, []changes.Entry{{ChangedAt: at.Add(-time.Minute)}, {ChangedAt: at}})
+	w.Upsert(ctx, []changes.Entry{{ChangedAt: time.Now()}})
 	w.SetAppliedThrough(ctx, 17)
 	if m.Value(observe.GaugeChangesAppliedThrough) != 0 {
 		t.Error("applied_through moved before the commit")
@@ -673,16 +716,13 @@ func TestObservedStoreReportsGauges(t *testing.T) {
 	if got := m.Value(observe.GaugeChangesAppliedThrough); got != 17 {
 		t.Errorf("applied_through = %v, want 17", got)
 	}
-	if lag := m.Value(observe.GaugeChangesFeedLag); lag < 30 || lag > 40 {
-		t.Errorf("lag = %v seconds, want about 30", lag)
-	}
 
 	// A batch that does not move applied_through reports nothing; one that
 	// fails to commit reports nothing either.
 	w, _ = st.Begin(ctx, "me")
 	w.MarkDeleted(ctx, "t", "d", "s", 1, 1, time.Now())
 	w.Commit(ctx)
-	if m.Value(observe.GaugeChangesAppliedThrough) != 17 || m.Value(observe.GaugeChangesFeedLag) < 30 {
+	if m.Value(observe.GaugeChangesAppliedThrough) != 17 {
 		t.Error("a batch without a final write changed the gauges")
 	}
 	tx.commitErr = errors.New("boom")

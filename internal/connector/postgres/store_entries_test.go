@@ -187,15 +187,22 @@ func TestStoreChildren(t *testing.T) {
 		return tx.SetAppliedThrough(ctx, 5)
 	})
 	inTx(t, s, func(tx changes.WriteTx) error {
-		list, err := tx.Children(ctx, []string{"employees", "visits"}, "s1")
+		list, err := tx.Children(ctx, "employees", []string{"s1"})
 		if err != nil {
 			return err
 		}
-		if got := docs(list); got != "[employees/e1 employees/e4 visits/v1]" {
+		if got := docs(list); got != "[employees/e1 employees/e4]" {
 			return fmt.Errorf("children %s", got)
 		}
-		if list, err = tx.Children(ctx, []string{"employees"}, "s2"); err != nil || docs(list) != "[employees/e3]" {
+		if list, err = tx.Children(ctx, "visits", []string{"s1"}); err != nil || docs(list) != "[visits/v1]" {
+			return fmt.Errorf("visits of s1 %s %v", docs(list), err)
+		}
+		if list, err = tx.Children(ctx, "employees", []string{"s2"}); err != nil || docs(list) != "[employees/e3]" {
 			return fmt.Errorf("children of s2 %s %v", docs(list), err)
+		}
+		// Many parents in one query.
+		if list, err = tx.Children(ctx, "employees", []string{"s1", "s2", "none"}); err != nil || docs(list) != "[employees/e1 employees/e3 employees/e4]" {
+			return fmt.Errorf("children of s1 and s2 %s %v", docs(list), err)
 		}
 		scoped, err := tx.ScopedChildren(ctx, "employees", 10)
 		if err != nil {
@@ -219,7 +226,7 @@ func TestStoreChildren(t *testing.T) {
 		return tx.MarkDeleted(ctx, "employees", "e1", "a", p, p, at)
 	})
 	inTx(t, s, func(tx changes.WriteTx) error {
-		list, err := tx.Children(ctx, []string{"employees"}, "s1")
+		list, err := tx.Children(ctx, "employees", []string{"s1"})
 		if err != nil {
 			return err
 		}
@@ -228,6 +235,60 @@ func TestStoreChildren(t *testing.T) {
 		}
 		return nil
 	})
+	// A read transaction answers the same, outside the fence, from one
+	// snapshot: what commits after it began is not in it.
+	rtx, err := s.BeginRead(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rtx.Rollback(ctx)
+	list, err := rtx.Children(ctx, "employees", []string{"s1", "s2"})
+	if err != nil || docs(list) != "[employees/e1 employees/e3 employees/e4]" || !list[0].Deleted {
+		t.Fatalf("read transaction children %s %v", docs(list), err)
+	}
+	inTx(t, s, func(tx changes.WriteTx) error {
+		p, _, err := tx.NextPositions(ctx, 1)
+		if err != nil {
+			return err
+		}
+		return tx.Upsert(ctx, []changes.Entry{e("employees", "e5", "a", "s1", p, false)})
+	})
+	if got, err := rtx.Lookup(ctx, "employees", []string{"e3", "e5"}); err != nil || len(got) != 1 {
+		t.Fatalf("the snapshot sees %v %v; want e3 only", got, err)
+	}
+	if data, ok, err := rtx.Get(ctx, changes.DocPosition); err != nil || !ok || string(data) != `{"n": 7}` {
+		t.Fatalf("the snapshot's counter %s %v %v; want 7", data, ok, err)
+	}
+	if _, err := rtx.Lookup(ctx, changes.Bookkeeping, []string{"lease"}); err == nil {
+		t.Fatal("a read transaction looked up bookkeeping rows as entries")
+	}
+}
+
+// CheckPlan passes when the counter and applied_through are what the plan
+// read, and otherwise refuses with ErrStalePlan and rolls back.
+func TestStoreCheckPlan(t *testing.T) {
+	s := entryStore(t)
+	ctx := context.Background()
+	inTx(t, s, func(tx changes.WriteTx) error {
+		if _, _, err := tx.NextPositions(ctx, 3); err != nil {
+			return err
+		}
+		return tx.SetAppliedThrough(ctx, 2)
+	})
+	inTx(t, s, func(tx changes.WriteTx) error { return tx.CheckPlan(ctx, 3, 2) })
+	for _, c := range [][2]int64{{2, 2}, {3, 3}, {4, 2}} {
+		tx, err := s.Begin(ctx, "w")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.CheckPlan(ctx, c[0], c[1]); !errors.Is(err, changes.ErrStalePlan) {
+			t.Fatalf("CheckPlan(%d, %d) = %v, want ErrStalePlan", c[0], c[1], err)
+		}
+		if _, _, err := tx.NextPositions(ctx, 1); err == nil {
+			t.Fatal("the transaction is still open after a stale plan")
+		}
+		tx.Rollback(ctx)
+	}
 }
 
 func docs(list []changes.Entry) string {
@@ -297,6 +358,16 @@ func TestStoreMarkTableDeleted(t *testing.T) {
 	})
 }
 
+// ownerSource is the applier's Source over a store, as owner.
+type ownerSource struct {
+	*Store
+	owner string
+}
+
+func (o ownerSource) Begin(ctx context.Context) (changes.WriteTx, error) {
+	return o.Store.Begin(ctx, o.owner)
+}
+
 // TestStoreWithApplier runs the applier against Postgres: a parent move
 // with its children in one batch (the partial unique index path through
 // the applier), then the same in batches of two.
@@ -310,7 +381,7 @@ func TestStoreWithApplier(t *testing.T) {
 				"employees": {ScopeFk: map[string]string{"site_id": "sites"}},
 			}}
 			a := apply.New(cfg, nil, apply.Options{BatchRows: batch})
-			begin := func(ctx context.Context) (changes.WriteTx, error) { return s.Begin(ctx, "w") }
+			begin := ownerSource{s, "w"}
 			site := func(tenant int64) apply.Change {
 				return apply.Change{Table: "sites", Op: apply.Update, Key: "s1", Values: map[string]any{"id": "s1", "tenant_id": tenant}}
 			}

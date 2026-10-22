@@ -17,12 +17,13 @@ import (
 )
 
 // planner works out, per document, the entry before and after the
-// transaction. It reads since_changes and never writes.
+// transaction. It reads since_changes, in one read transaction, and never
+// writes.
 type planner struct {
-	a      *Applier
-	at     time.Time
-	reader *reader
-	docs   map[ref]*doc
+	a    *Applier
+	at   time.Time
+	read changes.Reader
+	docs map[ref]*doc
 	// order lists docs in the order they were added, for determinism.
 	order []*doc
 	// replay is true when an earlier attempt left positions beyond
@@ -142,15 +143,10 @@ func (p *planner) plan(ctx context.Context) error {
 // parent that already looks settled, so every changed parent's children
 // are read, not only those of parents that move.
 func (p *planner) detectReplay(ctx context.Context) error {
-	tx, err := p.reader.get(ctx, 1)
-	if err != nil {
-		return err
-	}
 	var n [2]int64
 	for i, doc := range []string{changes.DocPosition, changes.DocAppliedThrough} {
-		data, ok, err := tx.Get(ctx, doc)
+		data, ok, err := p.read.Get(ctx, doc)
 		if err != nil {
-			p.reader.drop()
 			return err
 		}
 		var v struct {
@@ -193,18 +189,13 @@ func (p *planner) loadOrig(ctx context.Context, docs []*doc) error {
 	return nil
 }
 
-// lookup reads live entries in chunks of the batch size.
+// lookup reads live entries, one query per chunk of the batch size.
 func (p *planner) lookup(ctx context.Context, table string, ids []string) (map[string]changes.Entry, error) {
 	out := map[string]changes.Entry{}
 	for len(ids) > 0 {
 		n := min(len(ids), p.a.opts.BatchRows)
-		tx, err := p.reader.get(ctx, n)
+		found, err := p.read.Lookup(ctx, table, ids[:n])
 		if err != nil {
-			return nil, err
-		}
-		found, err := tx.Lookup(ctx, table, ids[:n])
-		if err != nil {
-			p.reader.drop()
 			return nil, err
 		}
 		maps.Copy(out, found)
@@ -299,23 +290,43 @@ func moved(d *doc) bool {
 
 // rescopeChildren adds, for every parent that moved, its live children
 // the transaction does not change itself: they take the parent's final
-// scope, or none when it is gone.
+// scope, or none when it is gone. The children are read in batches, one
+// query per child table for a chunk of parents, on a first run and a
+// replay alike: a replay reads the children of every changed parent, and
+// one query per parent made a large replay slower than the run it
+// replays.
 func (p *planner) rescopeChildren(ctx context.Context) error {
-	parents := slices.Clone(p.order)
-	for _, d := range parents {
-		kids := p.a.children[d.table]
-		if len(kids) == 0 || (!moved(d) && !p.replay) {
+	var parents []*doc
+	byTable := map[string][]string{}
+	for _, d := range p.order {
+		if len(p.a.children[d.table]) == 0 || (!moved(d) && !p.replay) {
 			continue
 		}
-		tx, err := p.reader.get(ctx, 1)
-		if err != nil {
-			return err
+		parents = append(parents, d)
+		byTable[d.table] = append(byTable[d.table], d.doc)
+	}
+	found := map[ref][]changes.Entry{}
+	for _, table := range sortedKeys(byTable) {
+		keys := byTable[table]
+		for _, kid := range p.a.children[table] {
+			for rest := keys; len(rest) > 0; {
+				n := min(len(rest), p.a.opts.BatchRows)
+				list, err := p.read.Children(ctx, kid, rest[:n])
+				if err != nil {
+					return err
+				}
+				for _, e := range list {
+					if e.Parent != nil {
+						r := ref{table, *e.Parent}
+						found[r] = append(found[r], e)
+					}
+				}
+				rest = rest[n:]
+			}
 		}
-		list, err := tx.Children(ctx, kids, d.doc)
-		if err != nil {
-			p.reader.drop()
-			return err
-		}
+	}
+	for _, d := range parents {
+		list := found[d.ref]
 		to := changes.ScopeNone
 		if d.final.live {
 			to = d.final.scope

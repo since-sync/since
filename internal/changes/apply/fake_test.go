@@ -37,11 +37,24 @@ type fakeDB struct {
 	writes  []int
 	extends int
 	begins  int
+	// reads counts read transactions; queries counts the reads made in
+	// them (Get, Lookup, Children).
+	reads, queries int
+	// beforeWrite, when set, runs at the start of every write
+	// transaction, before its plan check: a test moves the table there
+	// as another writer would.
+	beforeWrite func(db *fakeDB)
+	// stale counts write transactions refused for a stale plan.
+	stale int
 }
 
 func newFakeDB() *fakeDB { return &fakeDB{rows: map[pk]changes.Entry{}} }
 
-func (db *fakeDB) begin(context.Context) (changes.WriteTx, error) {
+// Begin opens a write transaction on a copy of the committed state.
+func (db *fakeDB) Begin(context.Context) (changes.WriteTx, error) {
+	if db.beforeWrite != nil {
+		db.beforeWrite(db)
+	}
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	db.begins++
@@ -51,6 +64,53 @@ func (db *fakeDB) begin(context.Context) (changes.WriteTx, error) {
 	}
 	return &fakeTx{db: db, rows: rows, counter: db.counter, applied: db.applied, feed: db.feed}, nil
 }
+
+// BeginRead opens a read transaction: a snapshot of the committed state.
+// Its writes fail.
+func (db *fakeDB) BeginRead(ctx context.Context) (changes.ReadTx, error) {
+	db.mu.Lock()
+	db.reads++
+	db.mu.Unlock()
+	tx, _ := db.snapshot()
+	return &fakeRead{tx}, nil
+}
+
+// snapshot copies the committed state into a transaction.
+func (db *fakeDB) snapshot() (*fakeTx, error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	rows := make(map[pk]changes.Entry, len(db.rows))
+	for k, v := range db.rows {
+		rows[k] = v
+	}
+	return &fakeTx{db: db, rows: rows, counter: db.counter, applied: db.applied, feed: db.feed}, nil
+}
+
+// fakeRead is a read transaction: the reads of a fakeTx and nothing else.
+type fakeRead struct{ tx *fakeTx }
+
+func (r *fakeRead) count() {
+	r.tx.db.mu.Lock()
+	r.tx.db.queries++
+	r.tx.db.mu.Unlock()
+}
+
+func (r *fakeRead) Get(ctx context.Context, doc string) (json.RawMessage, bool, error) {
+	r.count()
+	return r.tx.Get(ctx, doc)
+}
+
+func (r *fakeRead) Lookup(ctx context.Context, table string, ids []string) (map[string]changes.Entry, error) {
+	r.count()
+	return r.tx.Lookup(ctx, table, ids)
+}
+
+func (r *fakeRead) Children(ctx context.Context, table string, parents []string) ([]changes.Entry, error) {
+	r.count()
+	return r.tx.Children(ctx, table, parents)
+}
+
+func (r *fakeRead) Rollback(ctx context.Context) error { return r.tx.Rollback(ctx) }
 
 // live returns the live entry of a document, if any.
 func (db *fakeDB) live(table, doc string) (changes.Entry, bool) {
@@ -141,6 +201,20 @@ func (tx *fakeTx) Get(_ context.Context, doc string) (json.RawMessage, bool, err
 
 func (tx *fakeTx) Set(context.Context, string, json.RawMessage) error { return tx.check() }
 
+func (tx *fakeTx) CheckPlan(_ context.Context, position, applied int64) error {
+	if err := tx.check(); err != nil {
+		return err
+	}
+	if tx.counter != position || tx.applied != applied {
+		tx.done = true
+		tx.db.mu.Lock()
+		tx.db.stale++
+		tx.db.mu.Unlock()
+		return fmt.Errorf("%w: plan %d/%d, table %d/%d", changes.ErrStalePlan, position, applied, tx.counter, tx.applied)
+	}
+	return nil
+}
+
 func (tx *fakeTx) Commit(context.Context) error {
 	if err := tx.check(); err != nil {
 		return err
@@ -186,7 +260,7 @@ func (tx *fakeTx) Lookup(_ context.Context, table string, ids []string) (map[str
 	return out, nil
 }
 
-func (tx *fakeTx) Children(_ context.Context, tables []string, parent string) ([]changes.Entry, error) {
+func (tx *fakeTx) Children(_ context.Context, table string, parents []string) ([]changes.Entry, error) {
 	if err := tx.check(); err != nil {
 		return nil, err
 	}
@@ -194,7 +268,7 @@ func (tx *fakeTx) Children(_ context.Context, tables []string, parent string) ([
 	// lies above applied_through (a move cut short).
 	newest := map[[2]string]changes.Entry{}
 	for k, e := range tx.rows {
-		if !slices.Contains(tables, k.table) || e.Parent == nil || *e.Parent != parent {
+		if k.table != table || e.Parent == nil || !slices.Contains(parents, *e.Parent) {
 			continue
 		}
 		id := [2]string{k.table, k.doc}

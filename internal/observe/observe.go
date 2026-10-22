@@ -39,6 +39,10 @@ const (
 	// DiskLow: the disk holding the journal is nearly full; a full disk
 	// stops the feed.
 	DiskLow Kind = "disk-low"
+	// RebuildNeeded: since_changes no longer matches the source (the
+	// replication slot was lost, or the table was never fed) and is marked
+	// for a rebuild. Reported once per start while the mark exists.
+	RebuildNeeded Kind = "rebuild-needed"
 	// SourceUnavailable: requests fail because the source database refused
 	// or did not answer a read or write (unreachable, a revoked grant, a
 	// read-only server). Devices get 503 and retry.

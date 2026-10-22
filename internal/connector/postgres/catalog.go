@@ -68,6 +68,9 @@ type Catalog struct {
 	// roChecked is set once WriteProblems has checked for a read-only
 	// database, so it is reported once rather than for every table.
 	roChecked bool
+	// extra are pools opened for others (the change store's lease
+	// connection), closed with the catalog.
+	extra []*sql.DB
 }
 
 // DSN builds a lib/pq connection string from the environment connection.
@@ -202,6 +205,9 @@ func (c *Catalog) Close() error {
 		default:
 		}
 		break
+	}
+	for _, db := range c.extra {
+		db.Close()
 	}
 	return c.db.Close()
 }
@@ -1147,11 +1153,29 @@ func (c *Catalog) Warnings() []config.Warning {
 
 // ScanWarnings implements config.Scanner: rows that reference rows in
 // another scope. Counting them joins whole tables (up to crossScopeTimeout
-// each), so only check-config asks for it, never serve.
+// each), so only check-config asks for it, never serve. It also reports a
+// pending since_changes rebuild, which serve reports itself, as a
+// rebuild-needed event when the feed starts.
 func (c *Catalog) ScanWarnings() []config.Warning {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	return c.crossScopeWarnings(ctx)
+	return append(c.rebuildWarnings(ctx), c.crossScopeWarnings(ctx)...)
+}
+
+// rebuildWarnings reports the rebuild mark of since_changes, with its
+// reason, when it is set. A table that cannot be read says nothing here:
+// SinceTable reports what is wrong with it.
+func (c *Catalog) rebuildWarnings(ctx context.Context) []config.Warning {
+	var reason, from sql.NullString
+	err := c.db.QueryRowContext(ctx, `SELECT data->>'reason', data->>'from' FROM `+qualifiedTable+` WHERE `+bk("$1"), changes.DocRebuild).Scan(&reason, &from)
+	if err != nil {
+		return nil
+	}
+	msg := "a rebuild is pending: " + reason.String
+	if from.String != "" {
+		msg += " (from " + from.String + ")"
+	}
+	return []config.Warning{{Section: "changes", Message: msg + ". It runs at the next start of serve and devices keep their cursors; nothing needs doing, or run `since rebuild` to do it now"}}
 }
 
 // configuredNames lists the introspected tables, sorted.

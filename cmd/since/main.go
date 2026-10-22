@@ -80,33 +80,130 @@ Database connection is read from the environment:
 `)
 }
 
+// serve logs its pid when it starts and, whichever way it stops, one
+// "since exiting" line with the reason and the exit status, so a process
+// that disappears can be told from one that was stopped. Only SIGKILL
+// (and a SIGPIPE on a closed stderr, which leaves nowhere to write) end it
+// without that line.
 func serve(args []string) {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	configPath := fs.String("config", "since.json", "path to the JSON config file")
 	listen := fs.String("listen", ":8080", "address to listen on")
 	_ = fs.Parse(args)
 
+	log := newLogger()
+	log.Info("since starting", "pid", os.Getpid(), "version", version)
+	why := &exitReason{}
+	defer func() {
+		if p := recover(); p != nil {
+			exiting(log, "panic: "+fmt.Sprint(p), 2)
+			panic(p)
+		}
+	}()
+
 	cfg, db, ok := load(*configPath)
 	if !ok {
-		os.Exit(1)
+		exit(log, "the configuration is not valid", 1)
 	}
 	warnings, ok := validateCatalog(cfg, db, true)
 	if !ok {
-		os.Exit(1)
+		exit(log, "the database catalog check failed", 1)
 	}
 	warnUnscoped(os.Stderr, cfg)
-	if err := run(cfg, db, *listen, warnings); err != nil {
+	if err := run(log, why, cfg, db, *listen, warnings); err != nil {
 		fmt.Fprintf(os.Stderr, "since: %v\n", err)
-		os.Exit(1)
+		why.set(err.Error())
+		exit(log, why.get(), 1)
+	}
+	exit(log, why.get(), 0)
+}
+
+// exitReason is why serve stops: the first reason recorded wins (a signal,
+// then the shutdown it causes, say the signal).
+type exitReason struct {
+	mu  sync.Mutex
+	why string
+}
+
+func (e *exitReason) set(why string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.why == "" {
+		e.why = why
+	}
+}
+
+func (e *exitReason) get() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.why == "" {
+		return "context cancelled"
+	}
+	return e.why
+}
+
+// exiting logs the line every stop of serve ends with.
+func exiting(log *slog.Logger, reason string, status int) {
+	level := slog.LevelInfo
+	if status != 0 {
+		level = slog.LevelError
+	}
+	log.Log(context.Background(), level, "since exiting", "pid", os.Getpid(), "reason", reason, "status", status)
+}
+
+// exit logs the exiting line and ends the process with status.
+func exit(log *slog.Logger, reason string, status int) {
+	exiting(log, reason, status)
+	os.Exit(status)
+}
+
+// signalName is a signal as an operator writes it (SIGTERM), not as Go
+// prints it (terminated).
+func signalName(s os.Signal) string {
+	switch s {
+	case os.Interrupt:
+		return "SIGINT"
+	case syscall.SIGTERM:
+		return "SIGTERM"
+	case syscall.SIGHUP:
+		return "SIGHUP"
+	}
+	return s.String()
+}
+
+// recovered is deferred at the top of every goroutine serve starts: a
+// panic there would end the process with a stack trace and nothing else,
+// so it logs the exiting line first and then panics on.
+func recovered(log *slog.Logger, where string) {
+	if p := recover(); p != nil {
+		exiting(log, "panic in "+where+": "+fmt.Sprint(p), 2)
+		panic(p)
 	}
 }
 
 // run serves check, pull and push while the feed fills the journal. A feed
-// error that cannot be retried stops the server.
-func run(cfg *config.Config, db *config.Database, listen string, warnings []config.Warning) error {
-	log := newLogger()
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+// error that cannot be retried stops the server. why records what stopped
+// it.
+func run(log *slog.Logger, why *exitReason, cfg *config.Config, db *config.Database, listen string, warnings []config.Warning) error {
+	ctx, stop := context.WithCancel(context.Background())
 	defer stop()
+	// The first SIGINT, SIGTERM or SIGHUP shuts down cleanly, and names
+	// itself in the exiting line; notifications stop then, so a second
+	// one ends the process at once.
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(sigs)
+	go func() {
+		defer recovered(log, "the signal handler")
+		select {
+		case s := <-sigs:
+			signal.Stop(sigs)
+			why.set("signal " + signalName(s))
+			log.Info("since stopping", "signal", signalName(s))
+			stop()
+		case <-ctx.Done():
+		}
+	}()
 
 	// One observer feeds logs, /metrics and email from the same events.
 	obs := observe.New(log, newMailer(cfg, db))
@@ -209,6 +306,7 @@ func run(cfg *config.Config, db *config.Database, listen string, warnings []conf
 
 	// Retention.
 	go func() {
+		defer recovered(log, "journal retention")
 		t := time.NewTicker(10 * time.Minute)
 		defer t.Stop()
 		for {
@@ -231,7 +329,10 @@ func run(cfg *config.Config, db *config.Database, listen string, warnings []conf
 	}()
 
 	feedErr := make(chan error, 1)
-	go func() { feedErr <- feed.Run(ctx) }()
+	go func() {
+		defer recovered(log, "the feed")
+		feedErr <- feed.Run(ctx)
+	}()
 
 	// feedFatal records a non-nil feed error so run can return it after
 	// ListenAndServe returns. feedErr itself cannot be read twice: the
@@ -241,6 +342,7 @@ func run(cfg *config.Config, db *config.Database, listen string, warnings []conf
 	var feedMu sync.Mutex
 	var feedFatal error
 	go func() {
+		defer recovered(log, "the shutdown watcher")
 		select {
 		case <-ctx.Done():
 		case err := <-feedErr:
@@ -248,7 +350,10 @@ func run(cfg *config.Config, db *config.Database, listen string, warnings []conf
 				feedMu.Lock()
 				feedFatal = err
 				feedMu.Unlock()
+				why.set("the feed stopped: " + err.Error())
 				obs.Critical(observe.FeedStopped, "the change feed stopped with an error it cannot retry; the server is exiting", "err", err.Error())
+			} else {
+				why.set("the feed stopped")
 			}
 			stop()
 		}
@@ -270,6 +375,7 @@ func run(cfg *config.Config, db *config.Database, listen string, warnings []conf
 	log.Info("since listening", "addr", ln.Addr().String(), "mode", cfg.Mode, "tables", len(cfg.Tables), "journal", cfg.Journal.Path, "db", describeDB(cfg, db),
 		"slot", cfg.Feed.Slot, "publication", cfg.Feed.Publication)
 	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		why.set("http server: " + err.Error())
 		return err
 	}
 	feedMu.Lock()

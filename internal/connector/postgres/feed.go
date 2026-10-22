@@ -55,13 +55,22 @@ type Feed struct {
 	// journal, and acknowledges a position only once both hold it.
 	side    *changeSide
 	applier *apply.Applier
+	// progress is how far behind the source the feed is, for the gauges.
+	progress *progress
+	// ownEnd is the server's WAL insert position read right after the feed
+	// last recorded its position on a keepalive: WAL up to it past that
+	// position is the feed's own write (or precedes it) and carries
+	// nothing the feed must apply, so it does not call for another write.
+	ownEnd pglogrepl.LSN
+	// rebuildLogged keeps the rebuild-needed event to one per start.
+	rebuildLogged bool
 }
 
 // WriteChanges makes the feed write since_changes as well as the journal:
-// each session first takes the writer lease as owner (this instance's
-// id), every source transaction goes through the applier, and a position
-// is acknowledged to Postgres only after both since_changes and the
-// journal have committed it.
+// Run takes the writer lease as owner (this instance's id) once and holds
+// it across reconnects, every source transaction goes through the
+// applier, and a position is acknowledged to Postgres only after both
+// since_changes and the journal have committed it.
 func (f *Feed) WriteChanges(store changes.Store, owner string) {
 	c := f.cfg.Changes
 	f.side = &changeSide{store: store, owner: owner, lease: c.Lease(), renew: c.LeaseRenew(), txLimit: c.Transaction(), log: f.log}
@@ -89,7 +98,7 @@ func NewFeed(cat *Catalog, cfg *config.Config, db *config.Database, reader *Read
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Feed{cat: cat, cfg: cfg, db: db, reader: reader, store: store, log: log,
+	return &Feed{cat: cat, cfg: cfg, db: db, reader: reader, store: store, log: log, progress: newProgress(),
 		MinBackoff: time.Second, MaxBackoff: 30 * time.Second, StatusInterval: 10 * time.Second, DownAlert: 2 * time.Minute}
 }
 
@@ -120,18 +129,48 @@ func (e *setupError) Unwrap() error { return e.err }
 // Run streams until ctx ends. It returns nil on cancellation, and an error
 // only for conditions that cannot be retried. Connection loss reconnects
 // with backoff; the HTTP server keeps serving from the journal meanwhile.
+//
+// When the feed writes since_changes, Run holds the writer lease for the
+// life of the process: it acquires it before the first session (a
+// standby waits there), renews it on its own connection throughout, keeps
+// it across reconnects, and releases it on exit. Only a lost lease (or a
+// counter that went back) makes the next session acquire it again, which
+// starts a new generation.
 func (f *Feed) Run(ctx context.Context) error {
 	first := true
 	backoff := f.MinBackoff
 	var downSince time.Time
 	alerted := false
 	go f.watchSlot(ctx, 30*time.Second)
+	if f.side != nil {
+		if err := checkPrimary(ctx, f.cat.db); err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return &fatalError{err}
+		}
+		go f.side.keep(ctx)
+		defer f.side.release()
+	}
 	for {
 		began := time.Now()
-		_, err := f.session(ctx)
+		var err error
+		if f.side != nil {
+			err = f.side.hold(ctx)
+		}
+		if err == nil {
+			_, err = f.session(ctx)
+		}
 		f.Observe.FeedState(false)
+		f.progress.down()
 		if ctx.Err() != nil {
 			return nil
+		}
+		if f.side != nil {
+			f.Observe.ChangesSessionFailed()
+			if errors.Is(err, changes.ErrLeaseLost) || errors.Is(err, changes.ErrRestored) {
+				f.side.lost()
+			}
 		}
 		// Only a session that moved the feed forward (journaled a
 		// transaction or advanced its position) ends an outage. One that
@@ -190,15 +229,14 @@ func nextBackoff(streamed bool, current, min, max time.Duration) time.Duration {
 // reconnect backoff.
 func (f *Feed) session(ctx context.Context) (streamed bool, err error) {
 	if f.side != nil {
-		// The lease comes first: a standby waits here, before it opens a
-		// replication connection, and never decodes what it may not write.
-		if _, err := f.side.acquire(ctx); err != nil {
-			return false, err
-		}
-		defer f.side.release()
+		// Run holds the lease before a session starts: a standby waits
+		// there, before it opens a replication connection, and never
+		// decodes what it may not write. A renewal that finds the lease
+		// lost ends this session.
 		sctx, stop := context.WithCancelCause(ctx)
 		defer stop(nil)
-		go f.side.keep(sctx, stop)
+		f.side.attach(stop)
+		defer f.side.attach(nil)
 		defer func() {
 			if cause := context.Cause(sctx); errors.Is(cause, changes.ErrLeaseLost) {
 				err = cause
@@ -308,12 +346,19 @@ func (f *Feed) session(ctx context.Context) (streamed bool, err error) {
 				if err != nil {
 					return streamed, err
 				}
-				if pos, act := m.keepalive(pk.ServerWALEnd); act == actAdvance && pos > acked {
-					if f.side != nil && pos > fPos && time.Since(keptAt) >= f.StatusInterval {
+				pos, act := m.keepalive(pk.ServerWALEnd)
+				if act == actAdvance && pos > acked {
+					// Nothing is in flight: everything up to the WAL end is
+					// applied, so since_changes records the WAL end (unless
+					// all that lies past its position is its own last
+					// write) and the slot is confirmed there at once, so it
+					// retains no WAL for nothing.
+					if f.side != nil && pos > fPos && pos > f.ownEnd && time.Since(keptAt) >= f.StatusInterval {
 						if err := f.side.setFeedPosition(ctx, pos, ""); err != nil {
 							return streamed, sideErr(err)
 						}
 						fPos, keptAt = pos, time.Now()
+						f.ownEnd = walInsertPosition(ctx, f.cat.db)
 					}
 					if f.side == nil {
 						fPos = pos
@@ -324,8 +369,13 @@ func (f *Feed) session(ctx context.Context) (streamed bool, err error) {
 						}
 						jPos = pos
 					}
-					advanced()
+					if advanced() && !pk.ReplyRequested {
+						if err := ack(false); err != nil {
+							return streamed, err
+						}
+					}
 				}
+				f.progress.keepalive(act == actAdvance)
 				if pk.ReplyRequested {
 					if err := ack(false); err != nil {
 						return streamed, err
@@ -340,6 +390,9 @@ func (f *Feed) session(ctx context.Context) (streamed bool, err error) {
 				if err != nil {
 					return streamed, fmt.Errorf("pgoutput: %w", err)
 				}
+				if b, ok := lm.(*pglogrepl.BeginMessage); ok {
+					f.progress.began(b.CommitTime)
+				}
 				entries, pos, act, err := m.handle(ctx, lm)
 				if err != nil {
 					return streamed, err
@@ -350,6 +403,7 @@ func (f *Feed) session(ctx context.Context) (streamed bool, err error) {
 				if err := f.commit(ctx, m, entries, pos, &jPos, &fPos); err != nil {
 					return streamed, err
 				}
+				f.progress.applied()
 				advanced()
 				if err := ack(false); err != nil {
 					return streamed, err
@@ -369,8 +423,16 @@ func (f *Feed) commit(ctx context.Context, m *mapper, entries []journal.Entry, p
 		*fPos = max(*fPos, pos)
 	} else if pos > *fPos {
 		txn.FeedPosition = pos.String()
-		first, _, err := f.applier.Apply(ctx, f.side.Begin, txn)
+		began := time.Now()
+		first, _, err := f.applier.Apply(ctx, f.side, txn)
 		if err != nil {
+			if took := time.Since(began); took >= f.side.lease && ctx.Err() == nil {
+				// The replay plans and writes the same transaction again
+				// and takes as long: say which one, so an operator can
+				// tell a feed stuck on it from a passing failure.
+				f.log.Error("a source transaction failed to apply after running longer than the writer lease; if it fails the same way again the feed is stuck on it",
+					"lsn", pos.String(), "rows", len(txn.Changes), "elapsed", took.Round(time.Millisecond), "lease", f.side.lease, "err", redact(err))
+			}
 			return sideErr(fmt.Errorf("since_changes: %w", err))
 		}
 		if first == 0 {
@@ -437,20 +499,72 @@ func (f *Feed) changesStart(ctx context.Context, slot pglogrepl.LSN) (pglogrepl.
 	switch {
 	case ok && lsn >= slot:
 		if mark != nil {
-			f.log.Warn("since_changes needs a rebuild", "why", mark.Reason, "since", mark.From)
+			f.rebuildNeeded(mark.Reason, mark.From, mark.Reason != neverFedReason)
 		}
 		return lsn, nil
 	case !ok:
-		why = "since_changes has never been fed; rows already in the synced tables are not in it"
-		f.log.Warn("since_changes needs a rebuild", "why", why, "from", slot.String())
+		why = neverFedReason
 	default:
 		why = "the replication slot is past since_changes' feed position " + lsn.String() + "; the changes in between are lost"
-		critical(f.Observe, f.log, observe.SlotAtRisk, "since_changes needs a rebuild", "why", why, "slot", f.cfg.Feed.Slot, "from", slot.String())
 	}
 	if err := f.side.setFeedPosition(ctx, slot, why); err != nil {
 		return 0, err
 	}
+	f.rebuildNeeded(why, slot.String(), ok)
 	return slot, nil
+}
+
+// RebuildNeededMessage is what the rebuild-needed event says: what will
+// happen and what the operator does about it.
+const RebuildNeededMessage = "since_changes needs a rebuild: it will be rebuilt at the next start and devices keep their cursors. " +
+	"Nothing needs doing, or run `since rebuild` to do it now"
+
+// neverFedReason is the rebuild mark of a first-ever start.
+const neverFedReason = "since_changes has never been fed; rows already in the synced tables are not in it"
+
+// rebuildNeeded reports, once per start, that the rebuild mark is set.
+// Sessions (reconnects) find the same mark and say nothing more. A lost
+// position is critical (devices are missing changes until the rebuild);
+// a first-ever start is expected and only logged.
+func (f *Feed) rebuildNeeded(why, from string, lost bool) {
+	if f.rebuildLogged {
+		return
+	}
+	f.rebuildLogged = true
+	attrs := []any{"event", string(observe.RebuildNeeded), "why", why, "from", from, "slot", f.cfg.Feed.Slot}
+	if !lost {
+		f.log.Warn(RebuildNeededMessage, attrs...)
+		return
+	}
+	critical(f.Observe, f.log, observe.RebuildNeeded, RebuildNeededMessage, attrs[2:]...)
+}
+
+// checkPrimary refuses a database in recovery: the plan's reads, the
+// visibility wait and the writes all run on the catalog's pool, and they
+// must see what the writer committed, on the primary.
+func checkPrimary(ctx context.Context, db *sql.DB) error {
+	var standby bool
+	if err := db.QueryRowContext(ctx, `SELECT pg_is_in_recovery()`).Scan(&standby); err != nil {
+		return fmt.Errorf("check that the database is the primary: %w", redact(err))
+	}
+	if standby {
+		return errors.New("the database is a standby (pg_is_in_recovery() is true); since_changes is planned and written on the primary, so point the connection at the primary")
+	}
+	return nil
+}
+
+// walInsertPosition is the server's current WAL insert position, or 0
+// when it cannot be read (then the next keepalive simply writes again).
+func walInsertPosition(ctx context.Context, db *sql.DB) pglogrepl.LSN {
+	var text string
+	if err := db.QueryRowContext(ctx, `SELECT pg_current_wal_insert_lsn()::text`).Scan(&text); err != nil {
+		return 0
+	}
+	lsn, err := pglogrepl.ParseLSN(text)
+	if err != nil {
+		return 0
+	}
+	return lsn
 }
 
 // startPosition decides where the journal starts from its persisted

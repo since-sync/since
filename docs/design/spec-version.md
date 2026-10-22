@@ -87,6 +87,8 @@ Notes on how the settings reach the server:
 
 Both paths canonicalize from Postgres's text output: the feed receives text from `pgoutput`, and pull, push and rebuild read rows in text format. The encoder never sees driver-specific Go types, so there is one conversion per type, not two that must agree.
 
+A value a device pushes takes the same rule as the stored text it is compared with: a `real` is parsed at 64 bits and never rounded to `float32` on the way in, so the number pull delivered compares equal and writes nothing, while one with more precision than `real` holds is written and the database rounds it.
+
 A value the feed reports as an unchanged TOAST value cannot be hashed from the feed alone. The entry's version is then stored as unknown; pull always sends the live version, so devices are unaffected.
 
 ## Test vectors

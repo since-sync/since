@@ -7,62 +7,26 @@ import (
 	"github.com/since-sync/since/internal/changes"
 )
 
-// reader hands out short read transactions for the plan, opening a new one
-// after max documents or after every, so no read transaction outlives
-// the limits a write transaction has.
-type reader struct {
-	begin  WriteTxFactory
-	max    int
-	every  time.Duration
-	tx     changes.WriteTx
-	opened time.Time
-	used   int
-}
-
-// get returns a transaction for reading n more documents.
-func (r *reader) get(ctx context.Context, n int) (changes.WriteTx, error) {
-	if r.tx != nil && (r.used+n > r.max || (r.every > 0 && time.Since(r.opened) >= r.every)) {
-		r.close(ctx)
-	}
-	if r.tx == nil {
-		tx, err := r.begin(ctx)
-		if err != nil {
-			return nil, err
-		}
-		r.tx, r.opened, r.used = tx, time.Now(), 0
-	}
-	r.used += n
-	return r.tx, nil
-}
-
-// drop forgets a transaction a failed read has ended.
-func (r *reader) drop() { r.close(context.Background()) }
-
-// close ends the read transaction. It wrote nothing, so it rolls back.
-func (r *reader) close(ctx context.Context) {
-	if r.tx != nil {
-		r.tx.Rollback(context.WithoutCancel(ctx))
-		r.tx = nil
-	}
-}
-
 // writer writes the planned operations in batches, assigning positions in
 // order.
 type writer struct {
-	a     *Applier
-	begin WriteTxFactory
-	at    time.Time
+	a   *Applier
+	src Source
+	at  time.Time
 
 	tx       changes.WriteTx
 	extended time.Time
 	pending  []op
 
-	// txn is the first position of the source transaction; first and
-	// last bound what Apply assigned.
+	// txn is the first position of the source transaction (set before
+	// the first write); first and last bound what this attempt assigned.
 	txn, first, last int64
 	// through is the least applied_through moves to at the end (the
 	// counter when the plan began); served is applied_through then.
 	through, served int64
+	// counter is the position counter as the plan read it, moved by this
+	// writer's own commits: what every write transaction expects to find.
+	counter int64
 }
 
 // run writes ops, then moves applied_through and records the feed
@@ -108,13 +72,20 @@ func (w *writer) run(ctx context.Context, ops []op, feedPosition string) error {
 	return w.end(ctx)
 }
 
-// open starts a write transaction unless one is open.
+// open starts a write transaction unless one is open. Its first
+// statement after the fence checks that the plan still stands: nothing
+// but this writer moved the counter or applied_through since the plan
+// read them.
 func (w *writer) open(ctx context.Context) error {
 	if w.tx != nil {
 		return nil
 	}
-	tx, err := w.begin(ctx)
+	tx, err := w.src.Begin(ctx)
 	if err != nil {
+		return err
+	}
+	if err := tx.CheckPlan(ctx, w.counter, w.served); err != nil {
+		tx.Rollback(context.WithoutCancel(ctx))
 		return err
 	}
 	w.tx, w.extended = tx, time.Now()
@@ -135,11 +106,16 @@ func (w *writer) extend(ctx context.Context) error {
 	return nil
 }
 
-// end commits the open transaction.
+// end commits the open transaction. The counter it leaves is what the
+// next transaction expects.
 func (w *writer) end(ctx context.Context) error {
 	tx := w.tx
 	w.tx = nil
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	w.counter = max(w.counter, w.last)
+	return nil
 }
 
 // rollback abandons an open transaction after a failure.

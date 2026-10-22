@@ -8,16 +8,35 @@ import (
 
 func TestChangesGaugesAbsentUntilTracked(t *testing.T) {
 	o := New(quiet(), nil)
-	o.ChangesApplied(5, time.Now())
+	o.ChangesApplied(5)
 	o.ChangesLease(true)
+	o.ChangesSessionFailed()
+	o.ChangesFeed(&fakeProgress{})
 	if strings.Contains(o.Metrics().Render(), "since_changes_") {
 		t.Errorf("an untracked observer rendered the since_changes series:\n%s", o.Metrics().Render())
 	}
 	var nilObs *Observer
 	nilObs.TrackChanges()
-	nilObs.ChangesApplied(1, time.Now())
+	nilObs.ChangesApplied(1)
 	nilObs.ChangesLease(true)
+	nilObs.ChangesSessionFailed()
+	nilObs.ChangesFeed(nil)
 }
+
+// fakeProgress is a feed's progress set by hand.
+type fakeProgress struct {
+	caughtUp             bool
+	oldest               time.Time
+	keepalive            time.Time
+	appliedCommit, appAt time.Time
+}
+
+func (f *fakeProgress) CaughtUp() bool { return f.caughtUp }
+func (f *fakeProgress) OldestUnapplied() (time.Time, bool) {
+	return f.oldest, !f.oldest.IsZero()
+}
+func (f *fakeProgress) LastKeepalive() time.Time            { return f.keepalive }
+func (f *fakeProgress) LastApplied() (time.Time, time.Time) { return f.appliedCommit, f.appAt }
 
 func TestChangesGauges(t *testing.T) {
 	o := New(quiet(), nil)
@@ -26,41 +45,57 @@ func TestChangesGauges(t *testing.T) {
 	o.changes.now = func() time.Time { return now }
 	m := o.Metrics()
 
-	// Nothing applied yet: zero everywhere, and the series exist.
+	// No feed yet: zero everywhere, and the series exist.
 	out := m.Render()
 	for _, want := range []string{
 		"# TYPE since_changes_applied_through gauge\nsince_changes_applied_through 0\n",
+		"# TYPE since_changes_caught_up gauge\nsince_changes_caught_up 0\n",
 		"# TYPE since_changes_feed_lag_seconds gauge\nsince_changes_feed_lag_seconds 0\n",
+		"# TYPE since_changes_last_keepalive_age_seconds gauge\nsince_changes_last_keepalive_age_seconds 0\n",
+		"# TYPE since_changes_oldest_unapplied_commit_seconds gauge\nsince_changes_oldest_unapplied_commit_seconds 0\n",
 		"# TYPE since_changes_lease_held gauge\nsince_changes_lease_held 0\n",
+		"# TYPE since_changes_failed_sessions_total counter\nsince_changes_failed_sessions_total 0\n",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in:\n%s", want, out)
 		}
 	}
 
+	p := &fakeProgress{caughtUp: true, keepalive: now.Add(-2 * time.Second)}
+	o.ChangesFeed(p)
 	o.ChangesLease(true)
-	o.ChangesApplied(42, now.Add(-7*time.Second))
-	if m.Value(GaugeChangesLeaseHeld) != 1 || m.Value(GaugeChangesAppliedThrough) != 42 || m.Value(GaugeChangesFeedLag) != 7 {
-		t.Errorf("after a transaction: lease %v applied %v lag %v", m.Value(GaugeChangesLeaseHeld), m.Value(GaugeChangesAppliedThrough), m.Value(GaugeChangesFeedLag))
-	}
-	if !strings.Contains(m.Render(), "since_changes_feed_lag_seconds 7\n") {
-		t.Errorf("render lacks the computed lag:\n%s", m.Render())
+	o.ChangesApplied(42)
+	// Caught up: no lag, however old the last commit is (an idle
+	// database does not make the feed look behind).
+	p.appliedCommit, p.appAt = now.Add(-time.Hour), now.Add(-time.Hour)
+	if m.Value(GaugeChangesCaughtUp) != 1 || m.Value(GaugeChangesFeedLag) != 0 || m.Value(GaugeChangesLastKeepaliveAge) != 2 ||
+		m.Value(GaugeChangesAppliedThrough) != 42 || m.Value(GaugeChangesLeaseHeld) != 1 {
+		t.Errorf("caught up: %s", m.Render())
 	}
 
-	// The lag grows with the clock, and a move without an entry keeps the
-	// last known commit time instead of resetting it.
+	// A transaction decoded and not applied: the lag is its age, and its
+	// commit time is shown.
+	p.caughtUp, p.oldest = false, now.Add(-7*time.Second)
+	if m.Value(GaugeChangesCaughtUp) != 0 || m.Value(GaugeChangesFeedLag) != 7 || m.Value(GaugeChangesOldestUnapplied) != float64(now.Add(-7*time.Second).Unix()) {
+		t.Errorf("behind: %s", m.Render())
+	}
 	now = now.Add(3 * time.Second)
-	o.ChangesApplied(43, time.Time{})
-	if m.Value(GaugeChangesAppliedThrough) != 43 || m.Value(GaugeChangesFeedLag) != 10 {
-		t.Errorf("after an empty move: applied %v lag %v", m.Value(GaugeChangesAppliedThrough), m.Value(GaugeChangesFeedLag))
+	if m.Value(GaugeChangesFeedLag) != 10 || m.Value(GaugeChangesLastKeepaliveAge) != 5 {
+		t.Errorf("the lag and the keepalive age grow with the clock: %s", m.Render())
 	}
 
-	// An older commit time never moves the lag back.
-	o.ChangesApplied(44, now.Add(-time.Hour))
-	if m.Value(GaugeChangesFeedLag) != 10 {
-		t.Errorf("an older commit time changed the lag to %v", m.Value(GaugeChangesFeedLag))
+	// Applied, no keepalive yet: the lag the last transaction had.
+	p.oldest = time.Time{}
+	p.appliedCommit, p.appAt = now.Add(-4*time.Second), now.Add(-time.Second)
+	if m.Value(GaugeChangesFeedLag) != 3 || m.Value(GaugeChangesOldestUnapplied) != 0 {
+		t.Errorf("between transactions: %s", m.Render())
 	}
 
+	o.ChangesSessionFailed()
+	o.ChangesSessionFailed()
+	if m.Value(CounterChangesFailedSessions) != 2 {
+		t.Errorf("failed sessions = %v", m.Value(CounterChangesFailedSessions))
+	}
 	o.ChangesLease(false)
 	if m.Value(GaugeChangesLeaseHeld) != 0 {
 		t.Error("lease_held did not drop")

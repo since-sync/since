@@ -4,7 +4,8 @@
 // Applier. See docs/design/since-changes.md, section 5.
 //
 // Apply works in two passes. The plan pass reads the entries the
-// transaction touches (and the scopeFk children of parents that move) and
+// transaction touches (and the scopeFk children of parents that move) in
+// one read transaction, a single snapshot outside the lease fence, and
 // works out, per document, the entry as it stood before the transaction and
 // the entry it must have after it. The write pass turns each difference
 // into at most two writes (the old-scope row marked deleted, the live row
@@ -16,12 +17,16 @@
 //
 // Because every write is planned against what since_changes holds, a
 // transaction that failed half way is simply applied again: the batches
-// that committed compare equal and write nothing.
+// that committed compare equal and write nothing. Every write transaction
+// first checks that the position counter and applied_through are what the
+// plan read (as moved by this attempt's own commits); if not, the plan is
+// stale and the transaction is planned again.
 package apply
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -89,15 +94,18 @@ type Txn struct {
 	FeedPosition string
 }
 
-// WriteTxFactory opens a fenced write transaction (the store's Begin with
-// the feeder's owner). The applier opens several per source transaction:
-// short read transactions for the plan, then one per batch.
-type WriteTxFactory func(ctx context.Context) (changes.WriteTx, error)
+// Source opens the transactions Apply runs in: one read transaction per
+// plan (the store's BeginRead), then a fenced write transaction per batch
+// (the store's Begin with the feeder's owner).
+type Source interface {
+	BeginRead(ctx context.Context) (changes.ReadTx, error)
+	Begin(ctx context.Context) (changes.WriteTx, error)
+}
 
 // Options tunes an Applier. The zero value works.
 type Options struct {
 	// BatchRows is the number of entry writes per write transaction, and
-	// of documents read per read transaction. Default DefaultBatchRows.
+	// of documents (or parents) read per query. Default DefaultBatchRows.
 	BatchRows int
 	// ExtendEvery is how long a transaction may run before the applier
 	// calls Extend on it; leaseSeconds/2 in production. Zero never calls
@@ -120,6 +128,12 @@ type Options struct {
 
 // DefaultBatchRows is the default number of entry writes per transaction.
 const DefaultBatchRows = 5000
+
+// maxPlans bounds how often one Apply plans a source transaction whose
+// plan went stale. A stale plan needs since_changes to move under the
+// single writer, which only an earlier attempt's late commit or a lease
+// handover does; a third in a row is an error for the feed to retry.
+const maxPlans = 3
 
 // Applier applies source transactions to since_changes. It holds no state
 // between transactions and is safe for concurrent use, though one feeder
@@ -197,19 +211,43 @@ func keyText(v any) string {
 //
 // On an error nothing after the failed batch is written and
 // applied_through has not moved; applying the same transaction again
-// finishes the job without duplicating what committed.
-func (a *Applier) Apply(ctx context.Context, begin WriteTxFactory, t Txn) (first, last int64, err error) {
-	p := &planner{a: a, at: t.CommitAt, docs: map[ref]*doc{}, truncated: map[string]int{}}
-	p.reader = &reader{begin: begin, max: a.opts.BatchRows, every: a.opts.ExtendEvery}
-	defer p.reader.close(ctx)
+// finishes the job without duplicating what committed. A plan found stale
+// by a write transaction's check is made again, up to maxPlans times.
+func (a *Applier) Apply(ctx context.Context, src Source, t Txn) (first, last int64, err error) {
+	for attempt := 1; ; attempt++ {
+		f, l, err := a.applyOnce(ctx, src, t)
+		if first == 0 {
+			first = f
+		}
+		last = max(last, l)
+		if err == nil {
+			return first, last, nil
+		}
+		if !errors.Is(err, changes.ErrStalePlan) || attempt >= maxPlans {
+			return 0, 0, err
+		}
+		a.opts.Log.Warn("since_changes moved after a plan read it; planning the source transaction again", "attempt", attempt, "err", err)
+	}
+}
 
+// applyOnce plans the transaction in one read transaction and writes the
+// plan. It returns the positions it assigned, also on a stale plan, whose
+// committed batches the next plan finds.
+func (a *Applier) applyOnce(ctx context.Context, src Source, t Txn) (first, last int64, err error) {
+	p := &planner{a: a, at: t.CommitAt, docs: map[ref]*doc{}, truncated: map[string]int{}}
 	if err := p.collapse(t.Changes); err != nil {
 		return 0, 0, err
 	}
-	if err := p.plan(ctx); err != nil {
+	rtx, err := src.BeginRead(ctx)
+	if err != nil {
 		return 0, 0, err
 	}
-	p.reader.close(ctx)
+	p.read = rtx
+	err = p.plan(ctx)
+	rtx.Rollback(context.WithoutCancel(ctx))
+	if err != nil {
+		return 0, 0, err
+	}
 	ops := p.ops()
 
 	if len(ops) > 0 && a.opts.WaitVisible != nil {
@@ -221,12 +259,14 @@ func (a *Applier) Apply(ctx context.Context, begin WriteTxFactory, t Txn) (first
 	// part of it: the single writer reserves nothing else past
 	// applied_through. Finishing the transaction serves them too, even
 	// when this attempt has nothing left to write.
-	w := &writer{a: a, begin: begin, at: t.CommitAt, through: p.position, served: p.applied}
+	// The source transaction's first position is the one after
+	// applied_through, also on a replay: what an interrupted attempt
+	// handed out beyond it belongs to this transaction, so every entry of
+	// it carries the same txn however many attempts wrote it.
+	w := &writer{a: a, src: src, at: t.CommitAt, through: p.position, served: p.applied, counter: p.position, txn: p.applied + 1}
 	defer w.rollback(ctx)
-	if err := w.run(ctx, ops, t.FeedPosition); err != nil {
-		return 0, 0, err
-	}
-	return w.first, w.last, nil
+	err = w.run(ctx, ops, t.FeedPosition)
+	return w.first, w.last, err
 }
 
 // ref names one document.

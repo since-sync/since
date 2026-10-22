@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"math/rand"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -109,7 +111,8 @@ func TestFromWireCanonicalizes(t *testing.T) {
 		{col("double precision"), "infinity", "Infinity"},
 		{col("double precision"), "12.5", "12.5"},
 		{col("real"), json.Number("0.1"), "0.1"},
-		{col("real"), json.Number("0.333333333333"), "0.33333334"},
+		{col("real"), json.Number("-230691010"), "-2.3069101e+08"},
+		{col("real"), json.Number("-230691000"), "-2.30691e+08"},
 		{col("numeric"), json.Number("1e15"), "1000000000000000"},
 		{col("numeric"), json.Number("1.5E2"), "150"},
 		{col("numeric"), json.Number("-12e-3"), "-0.012"},
@@ -192,5 +195,58 @@ func TestFloatText(t *testing.T) {
 	}
 	if FloatText(math.NaN()) != "NaN" {
 		t.Error("NaN")
+	}
+}
+
+// A real is taken at 64 bits, exactly as Decode takes the stored text:
+// every value pull delivers for a real, integral or fractional, comes back
+// equal, so pushing it unchanged writes nothing.
+func TestFromWireRealRoundTrips(t *testing.T) {
+	col := config.Column{Type: "real"}
+	seed := rand.Int63()
+	rng := rand.New(rand.NewSource(seed))
+	for i := range 200 {
+		var f float32
+		switch i % 4 {
+		case 0: // integral, up to the float32 range where integers are exact
+			f = float32(rng.Int63n(1<<24) - 1<<23)
+		case 1: // integral and rounded to a float32
+			f = float32(1<<24 + rng.Int63n(1<<28-1<<24))
+		case 2: // fractional
+			f = float32(rng.NormFloat64() * math.Pow(10, float64(rng.Intn(16)-8)))
+		default: // any finite bit pattern
+			for f = math.Float32frombits(rng.Uint32()); math.IsNaN(float64(f)) || math.IsInf(float64(f), 0); {
+				f = math.Float32frombits(rng.Uint32())
+			}
+		}
+		// What Postgres prints for the stored real under
+		// extra_float_digits = 3: the shortest text that reads back as it.
+		text := strconv.FormatFloat(float64(f), 'g', -1, 32)
+		stored := Decode([]byte(text), false, col)
+		sent := toWire(t, stored)
+		got, err := FromWire(sent, col)
+		if err != nil {
+			t.Fatalf("seed %d: %s sent as %v: %v", seed, text, sent, err)
+		}
+		if version.Of(version.Row{"v": got}) != version.Of(version.Row{"v": stored}) {
+			t.Fatalf("seed %d: real %s pulled as %v pushed back as %#v; want %#v", seed, text, sent, got, stored)
+		}
+	}
+}
+
+// More precision than real holds is not rounded on the way in: the value
+// differs from the stored one, push writes it, and the database keeps the
+// float32 nearest it (push returns the stored text).
+func TestFromWireRealKeepsPrecision(t *testing.T) {
+	col := config.Column{Type: "real"}
+	got, err := FromWire(json.Number("0.333333333333"), col)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != 0.333333333333 {
+		t.Errorf("got %#v, want the value sent", got)
+	}
+	if version.Of(version.Row{"v": got}) == version.Of(version.Row{"v": Decode([]byte("0.33333334"), false, col)}) {
+		t.Error("a value with more precision than real compared equal to the stored one; push would not write it")
 	}
 }

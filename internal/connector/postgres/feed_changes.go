@@ -1,10 +1,11 @@
 package postgres
 
-// This file is the since_changes side of a feed session: the writer lease
-// and its renewal, the write transactions the applier runs in, the wait
-// for a source transaction to become visible, and where the feed resumes
-// from as since_changes records it (docs/design/since-changes.md, sections
-// 5 and 7). Nothing here reads the old journal: the feeder never consults
+// This file is the since_changes side of the feed: the writer lease, held
+// once per process and renewed for its life, the read and write
+// transactions the applier runs in, the wait for a source transaction to
+// become visible, where the feed resumes from as since_changes records it,
+// and how far behind the source the feed is (docs/design/since-changes.md,
+// sections 5 and 7). Nothing here reads the old journal: the feeder never consults
 // a local journal while applying (section 8a).
 
 import (
@@ -15,6 +16,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -41,6 +43,58 @@ type changeSide struct {
 	// waitLogged and slowLogged keep the visibility and duration warnings
 	// to one each per session.
 	waitLogged, slowLogged bool
+
+	// mu guards held and session. held is true from an acquisition until
+	// the lease is found lost; session ends the feed session in progress.
+	mu      sync.Mutex
+	held    bool
+	session context.CancelCauseFunc
+}
+
+// hold makes sure this process holds the lease, acquiring it only when it
+// does not: a session that reconnects (to the same database, or to
+// another node of it after a failover) keeps the lease it held, so the
+// generations mean what design section 7 says, a change of writer. The
+// fence needs nothing more: every write transaction checks owner and
+// expiry against the lease row the database holds.
+func (c *changeSide) hold(ctx context.Context) error {
+	c.mu.Lock()
+	held := c.held
+	c.mu.Unlock()
+	if held {
+		return nil
+	}
+	if _, err := c.acquire(ctx); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.held = true
+	c.mu.Unlock()
+	return nil
+}
+
+// lost records that the lease is no longer held (a renewal or a fenced
+// write found it gone, or the counter went back): the next session
+// acquires it again, which starts a new generation.
+func (c *changeSide) lost() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.held = false
+}
+
+// holding reports whether the lease is held.
+func (c *changeSide) holding() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.held
+}
+
+// attach names the session the renewal ends when it finds the lease lost;
+// nil detaches it.
+func (c *changeSide) attach(stop context.CancelCauseFunc) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.session = stop
 }
 
 // acquire waits until owner holds the lease. Another live holder is not
@@ -72,12 +126,16 @@ func (c *changeSide) acquire(ctx context.Context) (changes.Lease, error) {
 	}
 }
 
-// keep renews the lease every renewal period until ctx ends, skipping
-// while a write transaction is open. A renewal that finds the lease gone
-// ends the session through stop, with changes.ErrLeaseLost as the cause.
-// A renewal that fails for another reason is only logged: if the failure
-// lasts, the lease runs out and the next write is fenced.
-func (c *changeSide) keep(ctx context.Context, stop context.CancelCauseFunc) {
+// keep renews the lease every renewal period until ctx ends (the life of
+// the process), while it is held and no write transaction is open; reads,
+// the plan's included, never pause it. Each renewal runs on the store's
+// own lease connection with a timeout of one renewal period, so a slow
+// one never overlaps the next. A renewal that finds the lease gone ends
+// the session in progress with changes.ErrLeaseLost as the cause, and
+// the next session acquires again. A renewal that fails for another
+// reason is only logged: if the failure lasts, the lease runs out and the
+// next write is fenced.
+func (c *changeSide) keep(ctx context.Context) {
 	t := time.NewTicker(c.renew)
 	defer t.Stop()
 	for {
@@ -86,10 +144,12 @@ func (c *changeSide) keep(ctx context.Context, stop context.CancelCauseFunc) {
 			return
 		case <-t.C:
 		}
-		if c.open.Load() > 0 {
+		if c.open.Load() > 0 || !c.holding() {
 			continue
 		}
-		ok, err := c.store.Renew(ctx, c.owner, c.lease)
+		rctx, cancel := context.WithTimeout(ctx, c.renew)
+		ok, err := c.store.Renew(rctx, c.owner, c.lease)
+		cancel()
 		if err != nil {
 			if ctx.Err() == nil {
 				c.log.Warn("writer lease renewal failed", "err", redact(err))
@@ -97,16 +157,21 @@ func (c *changeSide) keep(ctx context.Context, stop context.CancelCauseFunc) {
 			continue
 		}
 		if !ok {
-			c.log.Error("the writer lease was lost; the feed stops writing", "owner", c.owner)
-			stop(changes.ErrLeaseLost)
-			return
+			c.log.Error("the writer lease was lost; the feed stops writing and acquires it again", "owner", c.owner)
+			c.mu.Lock()
+			c.held = false
+			stop := c.session
+			c.mu.Unlock()
+			if stop != nil {
+				stop(changes.ErrLeaseLost)
+			}
 		}
 	}
 }
 
-// release gives the lease up when a session ends, so another instance
-// can take over without waiting for it to expire. Best effort: a lease
-// not released expires by itself.
+// release gives the lease up when the process stops feeding, so another
+// instance can take over without waiting for it to expire. Best effort: a
+// lease not released expires by itself.
 func (c *changeSide) release() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -115,9 +180,15 @@ func (c *changeSide) release() {
 	}
 }
 
+// BeginRead opens the applier's plan transaction: a read on the pool,
+// outside the fence, which the renewal does not wait for.
+func (c *changeSide) BeginRead(ctx context.Context) (changes.ReadTx, error) {
+	return c.store.BeginRead(ctx)
+}
+
 // Begin opens a fenced write transaction, wrapped so the renewal knows it
 // is open and so it extends the lease by itself once it has run for half
-// the lease. It is the applier's transaction factory.
+// the lease. With BeginRead it is the applier's Source.
 func (c *changeSide) Begin(ctx context.Context) (changes.WriteTx, error) {
 	c.open.Add(1)
 	tx, err := c.store.Begin(ctx, c.owner)
@@ -210,11 +281,18 @@ func (t *sideTx) Lookup(ctx context.Context, table string, docIDs []string) (map
 	return t.WriteTx.Lookup(ctx, table, docIDs)
 }
 
-func (t *sideTx) Children(ctx context.Context, childTables []string, parentKey string) ([]changes.Entry, error) {
+func (t *sideTx) Children(ctx context.Context, childTable string, parentKeys []string) ([]changes.Entry, error) {
 	if err := t.touch(ctx); err != nil {
 		return nil, err
 	}
-	return t.WriteTx.Children(ctx, childTables, parentKey)
+	return t.WriteTx.Children(ctx, childTable, parentKeys)
+}
+
+func (t *sideTx) CheckPlan(ctx context.Context, position, applied int64) error {
+	if err := t.touch(ctx); err != nil {
+		return err
+	}
+	return t.WriteTx.CheckPlan(ctx, position, applied)
 }
 
 func (t *sideTx) ScopedChildren(ctx context.Context, childTable string, limit int) ([]changes.Entry, error) {
@@ -453,4 +531,103 @@ func (c *changeSide) catchUpApplied(ctx context.Context) error {
 	}
 	c.log.Info("applied_through caught up with positions a replayed transaction committed earlier", "from", applied, "to", pos)
 	return tx.Commit(ctx)
+}
+
+// progress is how far the feed is behind the source, for the gauges. The
+// feed loop writes it and scrapes read it, so it is locked. Everything is
+// measured against the primary's WAL end as its keepalives report it.
+type progress struct {
+	mu sync.Mutex
+	// caughtUp: at the last keepalive no transaction was in flight and
+	// every one decoded before it was applied.
+	caughtUp bool
+	// keepaliveAt is when the last keepalive arrived; the start of the
+	// feed until one has.
+	keepaliveAt time.Time
+	// pending is the commit time of the transaction decoded and not yet
+	// applied, zero when there is none. pgoutput sends a transaction at
+	// its commit, so there is at most one, and its BEGIN carries the
+	// commit time.
+	pending time.Time
+	// appliedCommit and appliedAt are the commit time of the last applied
+	// transaction and when it was applied.
+	appliedCommit, appliedAt time.Time
+	// rebuildFrom is when the running rebuild started, zero when none
+	// runs. The rebuild (step 4) sets it; until then nothing does.
+	rebuildFrom time.Time
+}
+
+func newProgress() *progress { return &progress{keepaliveAt: time.Now()} }
+
+// began records a decoded BEGIN: the feed is behind until it is applied.
+func (p *progress) began(commitAt time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.caughtUp = false
+	p.pending = commitAt
+}
+
+// applied records that the pending transaction is applied.
+func (p *progress) applied() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.pending.IsZero() {
+		p.appliedCommit, p.appliedAt = p.pending, time.Now()
+	}
+	p.pending = time.Time{}
+}
+
+// keepalive records a keepalive; idle is true when nothing was in flight.
+func (p *progress) keepalive(idle bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.keepaliveAt = time.Now()
+	p.caughtUp = idle && p.pending.IsZero()
+}
+
+// down records that the feed stopped streaming: it is no longer known to
+// be caught up, and what was pending stays pending.
+func (p *progress) down() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.caughtUp = false
+}
+
+// CaughtUp reports whether the feed was caught up at the last keepalive
+// from the primary: nothing in flight, everything decoded applied, and
+// the slot confirmed up to the keepalive's WAL end, short only of WAL that
+// carries nothing for the feed (Since's own feed-position write, other
+// databases' traffic), which is confirmed within one status interval.
+func (f *Feed) CaughtUp() bool {
+	f.progress.mu.Lock()
+	defer f.progress.mu.Unlock()
+	return f.progress.caughtUp
+}
+
+// OldestUnapplied is the commit time of the oldest source transaction the
+// feed has decoded and not yet applied, or the start of the rebuild while
+// one runs. ok is false when there is none.
+func (f *Feed) OldestUnapplied() (at time.Time, ok bool) {
+	f.progress.mu.Lock()
+	defer f.progress.mu.Unlock()
+	if !f.progress.rebuildFrom.IsZero() {
+		return f.progress.rebuildFrom, true
+	}
+	return f.progress.pending, !f.progress.pending.IsZero()
+}
+
+// LastKeepalive is when the last keepalive from the primary arrived (the
+// start of the feed until one has).
+func (f *Feed) LastKeepalive() time.Time {
+	f.progress.mu.Lock()
+	defer f.progress.mu.Unlock()
+	return f.progress.keepaliveAt
+}
+
+// LastApplied is the commit time of the last applied source transaction
+// and when it was applied (both zero before one is).
+func (f *Feed) LastApplied() (commitAt, appliedAt time.Time) {
+	f.progress.mu.Lock()
+	defer f.progress.mu.Unlock()
+	return f.progress.appliedCommit, f.progress.appliedAt
 }

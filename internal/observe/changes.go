@@ -5,28 +5,62 @@ import (
 	"time"
 )
 
-// Gauges of the since_changes feed, in the order an operator reads them:
-// how far pulls may serve, how stale that is, and whether this instance is
-// the one writing.
+// Series of the since_changes feed, in the order an operator reads them:
+// how far pulls may serve, whether the feed has caught up with the source
+// and how stale it is if not, when the source last spoke, and whether this
+// instance is the one writing. Lag is measured against the primary's WAL
+// end, as its keepalives report it.
 const (
 	GaugeChangesAppliedThrough = "since_changes_applied_through"
-	GaugeChangesFeedLag        = "since_changes_feed_lag_seconds"
-	GaugeChangesLeaseHeld      = "since_changes_lease_held"
+	// GaugeChangesCaughtUp is 1 when, at the last keepalive, nothing was
+	// in flight and every decoded transaction was applied.
+	GaugeChangesCaughtUp = "since_changes_caught_up"
+	// GaugeChangesFeedLag is 0 when caught up, else now minus the commit
+	// time of the oldest transaction decoded and not yet applied (or the
+	// start of a running rebuild).
+	GaugeChangesFeedLag = "since_changes_feed_lag_seconds"
+	// GaugeChangesLastKeepaliveAge is how long ago the primary last sent
+	// a keepalive. It grows while the feed is down, when the other two
+	// cannot tell.
+	GaugeChangesLastKeepaliveAge = "since_changes_last_keepalive_age_seconds"
+	// GaugeChangesOldestUnapplied is that oldest commit time in unix
+	// seconds, 0 when there is none: a lag with an old commit time is a
+	// slow feeder, a lag with a recent one a large transaction arriving.
+	GaugeChangesOldestUnapplied = "since_changes_oldest_unapplied_commit_seconds"
+	GaugeChangesLeaseHeld       = "since_changes_lease_held"
+	// CounterChangesFailedSessions counts feed sessions that ended in an
+	// error while writing since_changes: reconnects, lost leases, and a
+	// transaction that cannot be applied, which repeats.
+	CounterChangesFailedSessions = "since_changes_failed_sessions_total"
 )
 
-// changesState is what the feed lag is computed from at each scrape.
-type changesState struct {
-	mu sync.Mutex
-	// lastCommit is the source commit time of the newest transaction
-	// applied; zero until one has been.
-	lastCommit time.Time
-	now        func() time.Time
+// FeedProgress is what the feed tells the since_changes gauges. The
+// Postgres feed implements it.
+type FeedProgress interface {
+	// CaughtUp reports whether, at the last keepalive, nothing was in
+	// flight and everything decoded was applied.
+	CaughtUp() bool
+	// OldestUnapplied is the commit time of the oldest transaction decoded
+	// and not yet applied, or the start of a running rebuild.
+	OldestUnapplied() (time.Time, bool)
+	// LastKeepalive is when the primary last sent a keepalive.
+	LastKeepalive() time.Time
+	// LastApplied is the commit time of the last applied transaction and
+	// when it was applied.
+	LastApplied() (commitAt, appliedAt time.Time)
 }
 
-// TrackChanges starts the since_changes gauges at zero. The feeder's
-// store reports into them through ChangesApplied and ChangesLease. It is
-// called once, when the server writes since_changes at all, so a server
-// that does not never shows the series.
+// changesState is what the computed gauges read at each scrape.
+type changesState struct {
+	mu   sync.Mutex
+	feed FeedProgress
+	now  func() time.Time
+}
+
+// TrackChanges starts the since_changes series at zero. The feeder's
+// store reports into them through ChangesApplied and ChangesLease, and
+// the feed through ChangesFeed. It is called once, when the server writes
+// since_changes at all, so a server that does not never shows the series.
 func (o *Observer) TrackChanges() {
 	if o == nil {
 		return
@@ -35,37 +69,80 @@ func (o *Observer) TrackChanges() {
 	o.changes = st
 	o.metrics.Set(GaugeChangesAppliedThrough, 0)
 	o.metrics.Set(GaugeChangesLeaseHeld, 0)
+	o.metrics.Add(CounterChangesFailedSessions, 0)
+	o.metrics.SetFunc(GaugeChangesCaughtUp, st.caughtUp)
 	o.metrics.SetFunc(GaugeChangesFeedLag, st.lag)
+	o.metrics.SetFunc(GaugeChangesLastKeepaliveAge, st.keepaliveAge)
+	o.metrics.SetFunc(GaugeChangesOldestUnapplied, st.oldest)
 }
 
-// lag is the age of the newest applied source transaction, 0 before there
-// is one.
-func (s *changesState) lag() float64 {
+// ChangesFeed connects the feed whose progress the gauges show.
+func (o *Observer) ChangesFeed(p FeedProgress) {
+	if o == nil || o.changes == nil {
+		return
+	}
+	o.changes.mu.Lock()
+	o.changes.feed = p
+	o.changes.mu.Unlock()
+}
+
+func (s *changesState) progress() FeedProgress {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.lastCommit.IsZero() {
+	return s.feed
+}
+
+func (s *changesState) caughtUp() float64 {
+	if p := s.progress(); p != nil && p.CaughtUp() {
+		return 1
+	}
+	return 0
+}
+
+// lag is 0 when caught up; else the age of the oldest unapplied commit;
+// else, between transactions and before the next keepalive, how far
+// behind the last applied transaction was when it was applied. Before the
+// feed reports anything it is 0, and the keepalive age tells why.
+func (s *changesState) lag() float64 {
+	p := s.progress()
+	if p == nil || p.CaughtUp() {
 		return 0
 	}
-	return max(0, s.now().Sub(s.lastCommit).Seconds())
+	if at, ok := p.OldestUnapplied(); ok {
+		return max(0, s.now().Sub(at).Seconds())
+	}
+	if commit, applied := p.LastApplied(); !applied.IsZero() {
+		return max(0, applied.Sub(commit).Seconds())
+	}
+	return 0
+}
+
+func (s *changesState) keepaliveAge() float64 {
+	p := s.progress()
+	if p == nil {
+		return 0
+	}
+	return max(0, s.now().Sub(p.LastKeepalive()).Seconds())
+}
+
+func (s *changesState) oldest() float64 {
+	p := s.progress()
+	if p == nil {
+		return 0
+	}
+	if at, ok := p.OldestUnapplied(); ok {
+		return float64(at.UnixNano()) / 1e9
+	}
+	return 0
 }
 
 // ChangesApplied records that pulls may now serve through position
-// through. commitAt is the source commit time of the newest transaction
-// that moved it, or the zero time when the move carried no entry (the lag
-// then keeps counting from the last known commit).
-func (o *Observer) ChangesApplied(through int64, commitAt time.Time) {
+// through.
+func (o *Observer) ChangesApplied(through int64) {
 	if o == nil || o.changes == nil {
 		return
 	}
 	o.metrics.Set(GaugeChangesAppliedThrough, float64(through))
-	if commitAt.IsZero() {
-		return
-	}
-	o.changes.mu.Lock()
-	if commitAt.After(o.changes.lastCommit) {
-		o.changes.lastCommit = commitAt
-	}
-	o.changes.mu.Unlock()
 }
 
 // ChangesLease records whether this instance holds the writer lease.
@@ -78,4 +155,12 @@ func (o *Observer) ChangesLease(held bool) {
 		v = 1
 	}
 	o.metrics.Set(GaugeChangesLeaseHeld, v)
+}
+
+// ChangesSessionFailed counts a feed session that ended in an error.
+func (o *Observer) ChangesSessionFailed() {
+	if o == nil || o.changes == nil {
+		return
+	}
+	o.metrics.Inc(CounterChangesFailedSessions)
 }

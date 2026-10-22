@@ -1120,3 +1120,35 @@ func TestCrossScopeScanOnlyInCheckConfig(t *testing.T) {
 		t.Error("ValidateCatalogScan (check-config) must run the cross-scope scan")
 	}
 }
+
+// check-config reports a pending since_changes rebuild with its reason,
+// what will happen and what to do; nothing when there is none.
+func TestRebuildWarning(t *testing.T) {
+	d, _ := storeDatabase(t, true)
+	s := openChangeStore(t, d, time.Minute)
+	c := &Catalog{db: s.db}
+	ctx := context.Background()
+	if w := c.rebuildWarnings(ctx); len(w) != 0 {
+		t.Fatalf("no mark, warnings %v", w)
+	}
+	mustAcquire(t, s, "w", time.Minute)
+	tx, err := s.Begin(ctx, "w")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Set(ctx, changes.DocRebuild, []byte(`{"reason": "the slot was lost", "from": "0/1A"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	w := c.rebuildWarnings(ctx)
+	if len(w) != 1 || w[0].Section != "changes" {
+		t.Fatalf("warnings %v", w)
+	}
+	for _, want := range []string{"the slot was lost", "0/1A", "next start", "keep their cursors", "since rebuild"} {
+		if !strings.Contains(w[0].Message, want) {
+			t.Errorf("warning %q lacks %q", w[0].Message, want)
+		}
+	}
+}

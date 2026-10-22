@@ -36,7 +36,13 @@ var _ changes.Store = (*Store)(nil)
 
 // Store is the Postgres changes.Store.
 type Store struct {
+	// db is the catalog's pool, on the primary: the write and read
+	// transactions run on it, and so do the pulls.
 	db *sql.DB
+	// lease runs Acquire, Renew and Release. The catalog gives it a
+	// connection of its own, so a renewal never queues behind a pool
+	// that pulls and plans have filled; otherwise it is db.
+	lease *sql.DB
 	// ttl is how far Begin, Extend and Commit extend the lease. Acquire
 	// and Renew take their own ttl from the caller.
 	ttl time.Duration
@@ -76,12 +82,21 @@ func (s *Store) reset(pos int64) {
 // transaction's lease check extends the lease for; it is normally the
 // configured lease length, the same value given to Acquire and Renew.
 func NewStore(db *sql.DB, leaseTTL time.Duration) *Store {
-	return &Store{db: db, ttl: leaseTTL}
+	return &Store{db: db, lease: db, ttl: leaseTTL}
 }
 
-// ChangeStore returns a store on the catalog's connection pool.
+// ChangeStore returns a store on the catalog's connection pool, with a
+// connection of its own for the lease operations. It is closed with the
+// catalog.
 func (c *Catalog) ChangeStore(leaseTTL time.Duration) *Store {
-	return NewStore(c.db, leaseTTL)
+	s := NewStore(c.db, leaseTTL)
+	if db, err := sql.Open("postgres", c.dsn); err == nil {
+		db.SetMaxOpenConns(1)
+		db.SetMaxIdleConns(1)
+		s.lease = db
+		c.extra = append(c.extra, db)
+	}
+	return s
 }
 
 // acquireLockWait bounds how long Acquire waits for the lease row's lock.
@@ -198,7 +213,7 @@ func (s *Store) Acquire(ctx context.Context, owner string, ttl time.Duration) (c
 	if err != nil {
 		return changes.Lease{}, false, err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.lease.BeginTx(ctx, nil)
 	if err != nil {
 		return changes.Lease{}, false, storeErr(err)
 	}
@@ -281,14 +296,14 @@ func (s *Store) Acquire(ctx context.Context, owner string, ttl time.Duration) (c
 // lease itself (Extend, Commit). The feeder therefore skips Renew while it
 // holds a write transaction.
 func (s *Store) Renew(ctx context.Context, owner string, ttl time.Duration) (bool, error) {
-	res, err := s.db.ExecContext(ctx, extendLease, owner, micros(ttl))
+	res, err := s.lease.ExecContext(ctx, extendLease, owner, micros(ttl))
 	if err != nil {
 		return false, storeErr(err)
 	}
 	if n, _ := res.RowsAffected(); n == 1 {
 		return true, nil
 	}
-	if ok, err := exists(ctx, s.db, changes.DocLease); err != nil || !ok {
+	if ok, err := exists(ctx, s.lease, changes.DocLease); err != nil || !ok {
 		return false, notSetUpUnless(ok, err)
 	}
 	return false, nil
@@ -297,7 +312,7 @@ func (s *Store) Renew(ctx context.Context, owner string, ttl time.Duration) (boo
 // Release implements changes.Store. The row keeps the last owner and the
 // generation, for whoever looks at it; an expiry of now frees it.
 func (s *Store) Release(ctx context.Context, owner string) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE `+qualifiedTable+` SET data = jsonb_set(data, '{expires}', to_jsonb(`+rfc3339("clock_timestamp()")+`))
+	res, err := s.lease.ExecContext(ctx, `UPDATE `+qualifiedTable+` SET data = jsonb_set(data, '{expires}', to_jsonb(`+rfc3339("clock_timestamp()")+`))
 		WHERE `+bk(pq.QuoteLiteral(changes.DocLease))+` AND `+leaseLive, owner)
 	if err != nil {
 		return storeErr(err)
@@ -305,7 +320,7 @@ func (s *Store) Release(ctx context.Context, owner string) error {
 	if n, _ := res.RowsAffected(); n == 1 {
 		return nil
 	}
-	ok, err := exists(ctx, s.db, changes.DocLease)
+	ok, err := exists(ctx, s.lease, changes.DocLease)
 	return notSetUpUnless(ok, err)
 }
 
@@ -366,6 +381,85 @@ func (s *Store) Begin(ctx context.Context, owner string) (changes.WriteTx, error
 		return nil, changes.ErrRestored
 	}
 	return &writeTx{s: s, tx: tx, owner: owner}, nil
+}
+
+// BeginRead implements changes.Store. The snapshot is taken on the pool,
+// which is on the primary (the feeder checks pg_is_in_recovery() on it at
+// start): a plan read on a standby could miss what the writer committed.
+// It takes no lock on the lease row, so the renewal runs meanwhile.
+func (s *Store) BeginRead(ctx context.Context) (changes.ReadTx, error) {
+	tx, err := s.db.BeginTx(context.WithoutCancel(ctx), &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return nil, storeErr(err)
+	}
+	return &readTx{tx: tx}, nil
+}
+
+// readTx is the Postgres changes.ReadTx.
+type readTx struct {
+	tx   *sql.Tx
+	done bool
+}
+
+// fail ends the read transaction after a failed statement.
+func (r *readTx) fail(err error) error {
+	r.tx.Rollback()
+	r.done = true
+	return storeErr(err)
+}
+
+// Get implements changes.Reader.
+func (r *readTx) Get(ctx context.Context, docID string) (json.RawMessage, bool, error) {
+	if r.done {
+		return nil, false, errTxDone
+	}
+	data, ok, err := getRow(ctx, r.tx, docID)
+	if err != nil {
+		return nil, false, r.fail(err)
+	}
+	return data, ok, nil
+}
+
+// Lookup implements changes.Reader.
+func (r *readTx) Lookup(ctx context.Context, table string, docIDs []string) (map[string]changes.Entry, error) {
+	if r.done {
+		return nil, errTxDone
+	}
+	if err := lookupAllowed(table); err != nil {
+		return nil, err
+	}
+	out, err := lookupEntries(ctx, r.tx, table, docIDs)
+	if err != nil {
+		return nil, r.fail(err)
+	}
+	return out, nil
+}
+
+// Children implements changes.Reader.
+func (r *readTx) Children(ctx context.Context, childTable string, parentKeys []string) ([]changes.Entry, error) {
+	if r.done {
+		return nil, errTxDone
+	}
+	if err := childrenAllowed(childTable); err != nil {
+		return nil, err
+	}
+	out, err := childEntries(ctx, r.tx, childTable, parentKeys)
+	if err != nil {
+		return nil, r.fail(err)
+	}
+	return out, nil
+}
+
+// Rollback implements changes.ReadTx.
+func (r *readTx) Rollback(context.Context) error {
+	if r.done {
+		return nil
+	}
+	r.done = true
+	if err := r.tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+		return redact(err)
+	}
+	return nil
 }
 
 // writeTx is the Postgres changes.WriteTx.
@@ -454,6 +548,31 @@ func (w *writeTx) Extend(ctx context.Context) error {
 	return nil
 }
 
+// CheckPlan implements changes.WriteTx. Both rows are read in one
+// statement. Only a holder of the lease moves either, and this
+// transaction holds the lease row's lock, so they cannot move between
+// this check and the commit.
+func (w *writeTx) CheckPlan(ctx context.Context, position, appliedThrough int64) error {
+	if w.done {
+		return errTxDone
+	}
+	row := func(param string) string {
+		return `(SELECT (data->>'n')::bigint FROM ` + qualifiedTable + ` WHERE ` + bk(param) + `)`
+	}
+	var pos, applied sql.NullInt64
+	if err := w.tx.QueryRowContext(ctx, `SELECT `+row("$1")+`, `+row("$2"), changes.DocPosition, changes.DocAppliedThrough).Scan(&pos, &applied); err != nil {
+		return w.fail(ctx, err)
+	}
+	if !pos.Valid || !applied.Valid {
+		return w.abort(changes.ErrNotSetUp)
+	}
+	if pos.Int64 != position || applied.Int64 != appliedThrough {
+		return w.abort(fmt.Errorf("%w: the plan read position %d and applied_through %d, the table now holds %d and %d",
+			changes.ErrStalePlan, position, appliedThrough, pos.Int64, applied.Int64))
+	}
+	return nil
+}
+
 // SetAppliedThrough implements changes.WriteTx.
 func (w *writeTx) SetAppliedThrough(ctx context.Context, pos int64) error {
 	if w.done {
@@ -496,20 +615,35 @@ func (w *writeTx) SetFeedPosition(ctx context.Context, position string) error {
 	return w.upsert(ctx, changes.DocFeedPosition, data)
 }
 
-// Get implements changes.WriteTx.
+// Get implements changes.Reader.
 func (w *writeTx) Get(ctx context.Context, docID string) (json.RawMessage, bool, error) {
 	if w.done {
 		return nil, false, errTxDone
 	}
+	data, ok, err := getRow(ctx, w.tx, docID)
+	if err != nil {
+		return nil, false, w.fail(ctx, err)
+	}
+	return data, ok, nil
+}
+
+// getRow reads a bookkeeping row's data.
+func getRow(ctx context.Context, q txQuerier, docID string) (json.RawMessage, bool, error) {
 	var data []byte
-	err := w.tx.QueryRowContext(ctx, `SELECT data FROM `+qualifiedTable+` WHERE `+bk("$1"), docID).Scan(&data)
+	err := q.QueryRowContext(ctx, `SELECT data FROM `+qualifiedTable+` WHERE `+bk("$1"), docID).Scan(&data)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
 	}
 	if err != nil {
-		return nil, false, w.fail(ctx, err)
+		return nil, false, err
 	}
 	return json.RawMessage(data), true, nil
+}
+
+// txQuerier is what the shared reads need of a transaction.
+type txQuerier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
 // managed reports whether the store keeps a bookkeeping row itself.
@@ -748,33 +882,49 @@ func scanEntries(rows *sql.Rows) ([]changes.Entry, error) {
 	return out, rows.Err()
 }
 
+// queryEntries runs a select of entryColumns.
+func queryEntries(ctx context.Context, q txQuerier, query string, args ...any) ([]changes.Entry, error) {
+	rows, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	return scanEntries(rows)
+}
+
 // queryEntries runs a select of entryColumns in the transaction.
 func (w *writeTx) queryEntries(ctx context.Context, query string, args ...any) ([]changes.Entry, error) {
 	if w.done {
 		return nil, errTxDone
 	}
-	rows, err := w.tx.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, w.fail(ctx, err)
-	}
-	out, err := scanEntries(rows)
+	out, err := queryEntries(ctx, w.tx, query, args...)
 	if err != nil {
 		return nil, w.fail(ctx, err)
 	}
 	return out, nil
 }
 
-// Lookup implements changes.WriteTx. The partial unique index on live rows
-// answers it.
-func (w *writeTx) Lookup(ctx context.Context, table string, docIDs []string) (map[string]changes.Entry, error) {
+func lookupAllowed(table string) error {
+	if table == changes.Bookkeeping {
+		return errors.New("changes: Lookup reads entries, not bookkeeping rows")
+	}
+	return nil
+}
+
+func childrenAllowed(table string) error {
+	if table == changes.Bookkeeping {
+		return errors.New("changes: Children reads entries, not bookkeeping rows")
+	}
+	return nil
+}
+
+// lookupEntries reads live entries by doc id. The partial unique index on
+// live rows answers it.
+func lookupEntries(ctx context.Context, q txQuerier, table string, docIDs []string) (map[string]changes.Entry, error) {
 	out := make(map[string]changes.Entry, len(docIDs))
 	if len(docIDs) == 0 {
 		return out, nil
 	}
-	if table == changes.Bookkeeping {
-		return nil, errors.New("changes: Lookup reads entries, not bookkeeping rows")
-	}
-	list, err := w.queryEntries(ctx, `SELECT `+entryColumns+` FROM `+qualifiedTable+`
+	list, err := queryEntries(ctx, q, `SELECT `+entryColumns+` FROM `+qualifiedTable+`
 		WHERE source_table = $1 AND doc_id = ANY($2::text[]) AND NOT deleted`, table, pq.Array(docIDs))
 	if err != nil {
 		return nil, err
@@ -785,19 +935,50 @@ func (w *writeTx) Lookup(ctx context.Context, table string, docIDs []string) (ma
 	return out, nil
 }
 
-// Children implements changes.WriteTx, on the (source_table, parent) index.
-// Per document it returns the live row, else the newest deleted row when
-// that lies above applied_through and the document has no live row at all
-// (a move an interrupted attempt left half done).
-func (w *writeTx) Children(ctx context.Context, childTables []string, parentKey string) ([]changes.Entry, error) {
-	if len(childTables) == 0 {
+// childEntries reads the children of many parents in one query, on the
+// (source_table, parent) index. Per document it returns the live row, else
+// the newest deleted row when that lies above applied_through and the
+// document has no live row at all (a move an interrupted attempt left half
+// done).
+func childEntries(ctx context.Context, q txQuerier, childTable string, parentKeys []string) ([]changes.Entry, error) {
+	if len(parentKeys) == 0 {
 		return nil, nil
 	}
-	return w.queryEntries(ctx, `SELECT DISTINCT ON (source_table, doc_id) `+entryColumns+` FROM `+qualifiedTable+` AS c
-		WHERE source_table = ANY($1::text[]) AND parent = $2 AND `+notBookkeeping+`
+	return queryEntries(ctx, q, `SELECT DISTINCT ON (source_table, doc_id) `+entryColumns+` FROM `+qualifiedTable+` AS c
+		WHERE source_table = $1 AND parent = ANY($2::text[])
 		  AND (NOT deleted OR (position > (SELECT (data->>'n')::bigint FROM `+qualifiedTable+` WHERE `+bk("$3")+`)
 		       AND NOT EXISTS (SELECT 1 FROM `+qualifiedTable+` AS l WHERE l.source_table = c.source_table AND l.doc_id = c.doc_id AND NOT l.deleted)))
-		ORDER BY source_table, doc_id, deleted, position DESC`, pq.Array(childTables), parentKey, changes.DocAppliedThrough)
+		ORDER BY source_table, doc_id, deleted, position DESC`, childTable, pq.Array(parentKeys), changes.DocAppliedThrough)
+}
+
+// Lookup implements changes.Reader.
+func (w *writeTx) Lookup(ctx context.Context, table string, docIDs []string) (map[string]changes.Entry, error) {
+	if w.done {
+		return nil, errTxDone
+	}
+	if err := lookupAllowed(table); err != nil {
+		return nil, err
+	}
+	out, err := lookupEntries(ctx, w.tx, table, docIDs)
+	if err != nil {
+		return nil, w.fail(ctx, err)
+	}
+	return out, nil
+}
+
+// Children implements changes.Reader.
+func (w *writeTx) Children(ctx context.Context, childTable string, parentKeys []string) ([]changes.Entry, error) {
+	if w.done {
+		return nil, errTxDone
+	}
+	if err := childrenAllowed(childTable); err != nil {
+		return nil, err
+	}
+	out, err := childEntries(ctx, w.tx, childTable, parentKeys)
+	if err != nil {
+		return nil, w.fail(ctx, err)
+	}
+	return out, nil
 }
 
 // ScopedChildren implements changes.WriteTx.
