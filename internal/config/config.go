@@ -118,6 +118,9 @@ type Changes struct {
 	// LocalJournal is the path of the local copy of since_changes, or
 	// false to turn it off. Default "since.db".
 	LocalJournal LocalJournal `json:"localJournal"`
+	// LocalPollMillis is how often the local journal looks for a move of
+	// applied_through to copy. Default 250.
+	LocalPollMillis int `json:"localPollMillis,omitempty"`
 }
 
 // Defaults and bounds for the changes section.
@@ -129,6 +132,7 @@ const (
 	DefaultLeaseRenewSeconds  = 5
 	DefaultRetryAfterSeconds  = 2
 	DefaultProbeRows          = 1000
+	DefaultLocalPollMillis    = 250
 
 	RemovedTablesDelete  = "delete"
 	RemovedTablesKeep    = "keep"
@@ -140,6 +144,7 @@ const (
 	MaxLeaseSeconds       = 300
 	MaxRetryAfterSeconds  = 60
 	MaxProbeRows          = 100000
+	MaxLocalPollMillis    = 60000
 )
 
 // LocalJournal is the "localJournal" setting: a file path, or false for
@@ -176,6 +181,11 @@ func (l LocalJournal) MarshalJSON() ([]byte, error) {
 
 // Enabled reports whether a local journal is kept.
 func (l LocalJournal) Enabled() bool { return !l.Off }
+
+// LocalPoll returns how often the local journal looks for new entries.
+func (c Changes) LocalPoll() time.Duration {
+	return time.Duration(c.LocalPollMillis) * time.Millisecond
+}
 
 // Lease returns how long the writer lease lasts without a renewal.
 func (c Changes) Lease() time.Duration { return time.Duration(c.LeaseSeconds) * time.Second }
@@ -638,7 +648,7 @@ func (c *Changes) applyDefaults() {
 		{&c.RetentionDays, DefaultRetentionDays}, {&c.BatchRows, DefaultBatchRows},
 		{&c.TransactionSeconds, DefaultTransactionSeconds}, {&c.LeaseSeconds, DefaultLeaseSeconds},
 		{&c.LeaseRenewSeconds, DefaultLeaseRenewSeconds}, {&c.RetryAfterSeconds, DefaultRetryAfterSeconds},
-		{&c.ProbeRows, DefaultProbeRows},
+		{&c.ProbeRows, DefaultProbeRows}, {&c.LocalPollMillis, DefaultLocalPollMillis},
 	} {
 		if *f.n == 0 {
 			*f.n = f.def

@@ -393,12 +393,15 @@ func (s *Store) BeginRead(ctx context.Context) (changes.ReadTx, error) {
 	if err != nil {
 		return nil, storeErr(err)
 	}
-	return &readTx{tx: tx}, nil
+	return &readTx{tx: tx, db: s.db}, nil
 }
 
 // readTx is the Postgres changes.ReadTx.
 type readTx struct {
-	tx   *sql.Tx
+	tx *sql.Tx
+	// db is the pool the transaction came from: a Reader on the same pool
+	// reads its rows in this snapshot (snapshotTx).
+	db   *sql.DB
 	done bool
 }
 
@@ -1268,4 +1271,198 @@ func (w *writeTx) MarkTableDeleted(ctx context.Context, table string, txn int64,
 		return 0, 0, 0, w.fail(ctx, err)
 	}
 	return len(docs), first, last, nil
+}
+
+// The read side of pull: Page and HasChanges (changes.PageSource), on the
+// pool for the Store and inside the snapshot for a readTx.
+
+var (
+	_ changes.PageSource = (*Store)(nil)
+	_ changes.PageSource = (*readTx)(nil)
+)
+
+// Page implements changes.PageSource on the pool.
+func (s *Store) Page(ctx context.Context, scopes []string, after changes.Position, upTo int64, limit int, skipDeleted bool) ([]changes.Entry, error) {
+	out, err := pageEntries(ctx, s.db, scopes, after, upTo, limit, skipDeleted)
+	return out, storeErr(err)
+}
+
+// HasChanges implements changes.PageSource on the pool.
+func (s *Store) HasChanges(ctx context.Context, scopes []string, after changes.Position, upTo int64) (bool, error) {
+	ok, err := hasChanges(ctx, s.db, scopes, after, upTo)
+	return ok, storeErr(err)
+}
+
+// Page implements changes.PageSource in the read transaction's snapshot.
+func (r *readTx) Page(ctx context.Context, scopes []string, after changes.Position, upTo int64, limit int, skipDeleted bool) ([]changes.Entry, error) {
+	if r.done {
+		return nil, errTxDone
+	}
+	out, err := pageEntries(ctx, r.tx, scopes, after, upTo, limit, skipDeleted)
+	if err != nil {
+		return nil, r.fail(err)
+	}
+	return out, nil
+}
+
+// HasChanges implements changes.PageSource in the read transaction's
+// snapshot.
+func (r *readTx) HasChanges(ctx context.Context, scopes []string, after changes.Position, upTo int64) (bool, error) {
+	if r.done {
+		return false, errTxDone
+	}
+	ok, err := hasChanges(ctx, r.tx, scopes, after, upTo)
+	if err != nil {
+		return false, r.fail(err)
+	}
+	return ok, nil
+}
+
+// pageKeys drops ScopeNone (no device holds it, and it is the scope of the
+// bookkeeping rows) and repeats, and sorts what is left.
+func pageKeys(scopes []string) []string {
+	keys := make([]string, 0, len(scopes))
+	for _, k := range scopes {
+		if k != changes.ScopeNone {
+			keys = append(keys, k)
+		}
+	}
+	slices.Sort(keys)
+	return slices.Compact(keys)
+}
+
+// afterCondition is the condition "after `after`" for the entries of one
+// scope key, in terms of the parameters named. The scope key is the same
+// for every row of the branch, so its comparison with after.Scope is made
+// here; what is left keeps position as the leading condition, which the
+// (scope, position) index answers. Doc ids compare byte by byte, as
+// changes.ComparePositions does, whatever the database's collation.
+//
+// doc names the parameter holding after.DocID; it is called only for the
+// branch whose key equals after.Scope, so the parameter is bound only when
+// a branch uses it (Postgres refuses a parameter it cannot type).
+func afterCondition(key string, after changes.Position, pos string, doc func() string) string {
+	switch c := strings.Compare(key, after.Scope); {
+	case c > 0:
+		return `position >= ` + pos
+	case c < 0:
+		return `position > ` + pos
+	}
+	return `position >= ` + pos + ` AND (position > ` + pos + ` OR doc_id COLLATE "C" > ` + doc() + `)`
+}
+
+// docParam returns a function binding after.DocID as the next parameter
+// of args, once.
+func docParam(args *[]any, doc string) func() string {
+	name := ""
+	return func() string {
+		if name == "" {
+			*args = append(*args, doc)
+			name = fmt.Sprintf("$%d", len(*args))
+		}
+		return name
+	}
+}
+
+// pageColumns are the raw columns each branch of the page query selects.
+const pageColumns = `source_table, doc_id, scope, version, edits, position, txn, changed_at, parent, deleted`
+
+// pageEntries is one query: a branch per scope key, each reading its key's
+// next entries in position order on the (scope, position) index and
+// stopping at limit, merged and cut to limit by (position, scope, doc_id).
+// A single condition over all the keys would let the planner walk the
+// position index across every scope in the table; a branch per key never
+// reads another key's entries.
+func pageEntries(ctx context.Context, q txQuerier, scopes []string, after changes.Position, upTo int64, limit int, skipDeleted bool) ([]changes.Entry, error) {
+	keys := pageKeys(scopes)
+	if len(keys) == 0 || limit < 1 || upTo <= after.Pos && after.Scope == changes.ScopeAfterAll {
+		return nil, nil
+	}
+	args := []any{after.Pos, upTo, limit}
+	doc := docParam(&args, after.DocID)
+	live := ""
+	if skipDeleted {
+		live = ` AND NOT deleted`
+	}
+	branches := make([]string, len(keys))
+	for i, k := range keys {
+		args = append(args, k)
+		key := fmt.Sprintf("$%d", len(args))
+		branches[i] = fmt.Sprintf(`(SELECT %s FROM %s WHERE scope = %s AND %s AND position <= $2%s ORDER BY position, doc_id COLLATE "C" LIMIT $3)`,
+			pageColumns, qualifiedTable, key, afterCondition(k, after, "$1", doc), live)
+	}
+	query := `SELECT ` + entryColumns + ` FROM (` + strings.Join(branches, ` UNION ALL `) + `) AS x
+		ORDER BY position, scope COLLATE "C", doc_id COLLATE "C" LIMIT $3`
+	return queryEntries(ctx, q, query, args...)
+}
+
+// hasChanges asks, per scope key, whether one entry lies after `after` and
+// up to upTo: an index probe each, in one statement.
+func hasChanges(ctx context.Context, q txQuerier, scopes []string, after changes.Position, upTo int64) (bool, error) {
+	keys := pageKeys(scopes)
+	if len(keys) == 0 || upTo < after.Pos {
+		return false, nil
+	}
+	args := []any{after.Pos, upTo}
+	doc := docParam(&args, after.DocID)
+	probes := make([]string, len(keys))
+	for i, k := range keys {
+		args = append(args, k)
+		key := fmt.Sprintf("$%d", len(args))
+		probes[i] = fmt.Sprintf(`EXISTS (SELECT 1 FROM %s WHERE scope = %s AND %s AND position <= $2)`,
+			qualifiedTable, key, afterCondition(k, after, "$1", doc))
+	}
+	var ok bool
+	err := q.QueryRowContext(ctx, `SELECT `+strings.Join(probes, ` OR `), args...).Scan(&ok)
+	return ok, err
+}
+
+// snapshotTx returns the transaction of the read transaction in ctx when
+// it runs on db: the pull's rows are then read in the snapshot its entries
+// were read in. nil otherwise.
+func snapshotTx(ctx context.Context, db *sql.DB) *readTx {
+	rt, ok := changes.ReadTxFrom(ctx).(*readTx)
+	if !ok || rt.done || rt.db != db {
+		return nil
+	}
+	return rt
+}
+
+// guarded runs a query in the snapshot under a savepoint and hands its
+// rows to read. A failed statement aborts a Postgres transaction; the
+// savepoint confines the failure to this statement, so a key that cannot
+// match its column's type (which the caller retries key by key) does not
+// end the pull's transaction.
+func (r *readTx) guarded(ctx context.Context, q string, args []any, read func(*sql.Rows) error) error {
+	if _, err := r.tx.ExecContext(ctx, `SAVEPOINT since_read`); err != nil {
+		return r.fail(err)
+	}
+	rows, err := r.tx.QueryContext(ctx, q, args...)
+	if err == nil {
+		err = read(rows)
+		rows.Close()
+	}
+	if err != nil {
+		if _, rerr := r.tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT since_read`); rerr != nil {
+			r.fail(rerr)
+		}
+		return err
+	}
+	if _, err := r.tx.ExecContext(ctx, `RELEASE SAVEPOINT since_read`); err != nil {
+		return r.fail(err)
+	}
+	return nil
+}
+
+// EntriesAfter returns at most limit entries with a position in (after,
+// upTo], in position order, of every scope and deleted ones too: the
+// stream a local copy of since_changes tails. It reads the position index.
+func (s *Store) EntriesAfter(ctx context.Context, after, upTo int64, limit int) ([]changes.Entry, error) {
+	if limit < 1 || upTo <= after {
+		return nil, nil
+	}
+	out, err := queryEntries(ctx, s.db, `SELECT `+entryColumns+` FROM `+qualifiedTable+`
+		WHERE position > $1 AND position <= $2 AND `+notBookkeeping+`
+		ORDER BY position, scope COLLATE "C", doc_id COLLATE "C" LIMIT $3`, after, upTo, limit)
+	return out, storeErr(err)
 }

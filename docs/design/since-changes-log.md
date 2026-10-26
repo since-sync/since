@@ -161,3 +161,27 @@ One tester (startup developer, 129k to 500k rows) tested 427e0a7; the DBA and ch
 - A table dropped from the config marks a rebuild at the next start so a delete-mode cleanup runs; under keep it logs once and its hash is dropped from the stored hashes.
 - A partial rebuild stores new hashes only for the tables it rebuilt; a mark is widened if the configuration changes again before it runs.
 - Purge (step 7) must delete only already-deleted rows, so that under keep the live entries of removed tables stay.
+
+## Step 5: pull and check served from since_changes, and the local journal
+
+**Built**
+- Pull and check read `since_changes` through one database-neutral `PageSource` (entries after a position within a set of scope keys, ordered by position, scope, doc_id as bytes), implemented by the Postgres store and by the local journal. Each scope key is its own index branch on `(scope, position)`, merged; no sequential scan. Live rows are fetched by key in the pull's own REPEATABLE READ snapshot and sent as they stand with their live version; a document whose live scope is outside the device's keys, or whose row is gone, goes out as a delete; one operation per document per page.
+- Cursor v2: identity, generation, position, scope key and doc_id of the last entry sent, scope fingerprint. 409 with `reason` (`purged`, `restored` from `Vouch`; `scope`; `malformed`, which includes every v1 cursor) and `detail`. A waiting page (`changes: []`, same cursor, `more: true`, `Retry-After`) when the first row depends on a change in flight. `bootstrap` until the cursor passes `setup_end`.
+- The local journal (`internal/changes/local`): a SQLite copy of `since_changes` entries tailed from `applied_through` every `changes.localPollMillis` (default 250) in batches, answering page selection and check from the copy when it is at or past the request's `applied_through`, else from the database. Rebuilt from position 0 on a missing, deleted or corrupt file, a changed identity, differing generation rows or a restore; deleted entries below the purge horizon trimmed. Vouching is always against the database, so the copy never causes a 409. `changes.localJournal` path or `false`.
+- The old SQLite journal is still written by the feeder (removed in step 8); nothing reads it for pull or check any more.
+
+**Tests that gate it**
+- Engine: a move between two held scopes at page size 1 keeps the row; one operation per document; a first page sends no deletes; waiting page and early end; closure; a reference into another site's scope keeps the cursor advancing; `bootstrap`; every 409 reason on pull and check.
+- Postgres: a SQLite device with deferred foreign keys pulls at page sizes 1, 7 and default while the source churns, every page applies and every device ends equal to the source; SET NULL, re-point to a brand-new parent, moved child then deleted parent, reference into another site, each at page size 1; HTTP 409 per reason; the waiting page; byte ordering under an ICU collation; the query plan asserted.
+- Local journal: identical pages and checks with the copy on and off (one helper runs both); file deleted mid-load; copy held behind; two instances identical; zero database calls for page selection when current; rebuild on damage, identity change, restore and generation change.
+
+**Measured**
+- Incremental page of 2,000 rows with 3 scope keys: median 45.9 ms (39.7 to 67.8) against 33.0 ms through the old journal on the same fixture: about 39 percent slower, the cost being the live-entry lookup and per-table savepoints. The plan's p95 target (200 ms at 50M rows) is measured in the step 10 load run.
+
+**Decisions during the build**
+- A referenced row blocks a page only when its live entry is missing or its scope disagrees; a version difference alone does not, so a parent edited every second cannot hold its children back.
+- A blocked row that itself changed after its entry was written is skipped; its own later entry brings it. Without this the churn test stalled behind ordinary feed lag.
+- On a page that is not full the cursor moves up to `applied_through`, so a quiet scope's cursor cannot fall below the purge horizon.
+- Entries of tables no longer configured are not sent.
+- A check still costs the database the `applied_through` read and the vouch; only page selection is local. Making check fully local is a later refinement (an `engine.CheckSource` hook exists).
+- `docs/reference/api/pull.md` still describes the v1 cursor; rewritten in step 9.

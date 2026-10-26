@@ -20,6 +20,7 @@ import (
 	mathrand "math/rand"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -28,6 +29,8 @@ import (
 
 	"github.com/since-sync/since/internal/api"
 	"github.com/since-sync/since/internal/auth"
+	"github.com/since-sync/since/internal/changes"
+	"github.com/since-sync/since/internal/config"
 	"github.com/since-sync/since/internal/engine"
 	"github.com/since-sync/since/internal/journal"
 	"github.com/since-sync/since/internal/observe"
@@ -44,6 +47,13 @@ type e2e struct {
 	logs   *syncBuffer
 	obs    *observe.Observer
 	reader *Reader
+	// su is a superuser connection to the test's database, pg its change
+	// store.
+	su  *sql.DB
+	pg  *Store
+	cfg *config.Config
+	cat *Catalog
+	dbc *config.Database
 }
 
 func newE2E(t *testing.T) *e2e {
@@ -54,7 +64,16 @@ func newE2E(t *testing.T) *e2e {
 // feed slot injected.
 func newE2EWith(t *testing.T, src string) *e2e {
 	t.Helper()
-	dbc := testDB(t)
+	// A database of its own: the feed writes since_changes under the
+	// writer lease, which a shared database would hand to one test only.
+	dbc, su := changesDatabase(t)
+	return newE2EOn(t, dbc, su, src)
+}
+
+// newE2EOn is newE2EWith on a database from changesDatabase that the test
+// has prepared further.
+func newE2EOn(t *testing.T, dbc *config.Database, su *sql.DB, src string) *e2e {
+	t.Helper()
 	slot := fmt.Sprintf("since_e2e_%d", mathrand.Int63())
 	// Each run gets its own slot. A config that already has a feed object
 	// (another publication) gets the slot inside it: a second "feed" key
@@ -80,8 +99,10 @@ func newE2EWith(t *testing.T, src string) *e2e {
 
 	r := NewReader(cat, cfg)
 	feedCtx, stopFeed := context.WithCancel(context.Background())
-	feed := NewFeed(cat, cfg, dbc, r, store, nil)
+	feed := NewFeed(cat, cfg, dbc, r, store, quietLog())
 	feed.StatusInterval = time.Second
+	pg := cat.ChangeStore(cfg.Changes.Lease())
+	feed.WriteChanges(pg, "e2e")
 	done := make(chan error, 1)
 	go func() { done <- feed.Run(feedCtx) }()
 	t.Cleanup(func() {
@@ -105,6 +126,21 @@ func newE2EWith(t *testing.T, src string) *e2e {
 	if !live {
 		t.Fatal("feed did not persist a start position in time")
 	}
+	// Pull reads since_changes: wait for the first setup to fill it.
+	fed := false
+	for i := 0; i < 600 && !fed; i++ {
+		var n int
+		su.QueryRow(`SELECT count(*) FROM since.since_changes WHERE source_table = '~since' AND doc_id IN ('setup_end', 'rebuild')`).Scan(&n)
+		var end int
+		su.QueryRow(`SELECT count(*) FROM since.since_changes WHERE source_table = '~since' AND doc_id = 'setup_end'`).Scan(&end)
+		fed = end == 1 && n == 1
+		if !fed {
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	if !fed {
+		t.Fatal("the first setup did not fill since_changes in time")
+	}
 
 	key, _ := rsa.GenerateKey(rand.Reader, 2048)
 	enc := func(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
@@ -114,14 +150,14 @@ func newE2EWith(t *testing.T, src string) *e2e {
 	verifier, _ := auth.New("https://auth.example.com", "scope", keys, nil)
 	verifier.DeviceClaim = "did"
 
-	puller := engine.NewPuller(cfg, cat.tables, r, store)
+	puller := engine.NewPuller(cfg, cat.tables, r, pg, nil)
 	pusher := engine.NewPusher(cfg, cat.tables, r, r, store)
 	s := api.New(cfg, verifier, puller, pusher, nil)
 	logs := &syncBuffer{}
 	s.Observe = observe.New(slog.New(slog.NewJSONHandler(logs, nil)), nil)
 	srv := httptest.NewServer(s.Handler())
 	t.Cleanup(srv.Close)
-	return &e2e{t: t, srv: srv, key: key, store: store, reader: r, logs: logs, obs: s.Observe}
+	return &e2e{t: t, srv: srv, key: key, store: store, reader: r, logs: logs, obs: s.Observe, su: su, pg: pg, cfg: cfg, cat: cat, dbc: dbc}
 }
 
 func (e *e2e) token(scopes ...string) string { return e.tokenWith(nil, scopes...) }
@@ -264,8 +300,8 @@ func TestE2EBootstrapThenIncremental(t *testing.T) {
 	if tables["employees"] != 2 || tables["training_records"] != 2 || tables["shift_types"] != 2 {
 		t.Errorf("tables = %v", tables)
 	}
-	if !strings.HasPrefix(cursor, "c:") || !strings.HasSuffix(cursor, ":0") {
-		t.Errorf("steady cursor after bootstrap on an empty journal = %q", cursor)
+	if !strings.HasPrefix(cursor, "v2.") {
+		t.Errorf("cursor after the first sync = %q", cursor)
 	}
 
 	// Nothing has changed: check says no, pull is empty.
@@ -309,22 +345,22 @@ func TestE2EBootstrapThenIncremental(t *testing.T) {
 	if len(changes) != 2 {
 		t.Fatalf("site 7 should see 2 changes, got %v", changes)
 	}
-	// Deletes come before upserts within a page.
-	del := changes[0].(map[string]any)
-	up := changes[1].(map[string]any)
+	// Changes go out in position order.
+	up := changes[0].(map[string]any)
+	del := changes[1].(map[string]any)
 	if up["op"] != "upsert" || up["key"].(map[string]any)["id"] != uid(1) || up["row"].(map[string]any)["first_name"] != "Ana" {
 		t.Errorf("upsert = %v", up)
 	}
 	if del["op"] != "delete" || del["key"].(map[string]any)["id"] != uid(61) {
 		t.Errorf("delete = %v", del)
 	}
-	if c, _ := body["cursor"].(string); !strings.HasSuffix(c, ":4") || body["more"] != false {
+	if c, _ := body["cursor"].(string); !strings.HasPrefix(c, "v2.") || c == cursor || body["more"] != false {
 		t.Errorf("cursor/more = %v %v", body["cursor"], body["more"])
 	}
 
-	// A bad cursor is 400; a cursor from another server too.
-	if code, _ := e.do("GET", "/sync/pull?cursor=zzz", tok, nil); code != 400 {
-		t.Errorf("bad cursor: %d", code)
+	// A cursor that cannot be read is 409 malformed.
+	if code, body := e.do("GET", "/sync/pull?cursor=zzz", tok, nil); code != 409 || body["error"] != "cursor-too-old" || body["reason"] != "malformed" {
+		t.Errorf("bad cursor: %d %v", code, body)
 	}
 }
 
@@ -370,7 +406,7 @@ func TestE2EPushRoundTrip(t *testing.T) {
 // A change round-trips both ways through the real feed. A push lands in
 // the database, re-enters through logical replication, and the pushing
 // client sees its own version on pull. A server-side write then races the
-// client, and the journal reports what the client missed.
+// client, whose push is decided by the strategy alone.
 func TestE2EPushEchoAndMissed(t *testing.T) {
 	e := newE2E(t)
 	tok := e.token("tenant_id:42", "site_id:7")
@@ -456,8 +492,9 @@ func TestE2EPushEchoAndMissed(t *testing.T) {
 	if r["status"] != "applied" {
 		t.Fatalf("push after a server write = %v", r)
 	}
-	if missed, _ := r["missed"].([]any); len(missed) != 1 || missed[0].(json.Number) != "2" {
-		t.Errorf("missed = %v, want [2]", r["missed"])
+	// The cursor is accepted and ignored: there is no missed list.
+	if r["missed"] != nil {
+		t.Errorf("missed = %v, want none", r["missed"])
 	}
 	rows, _ := e.reader.Fetch(ctx, "employees", []string{uid(1)})
 	got := rows[0].Values
@@ -625,28 +662,90 @@ func TestE2EDeviceAttribution(t *testing.T) {
 	}
 }
 
-func TestE2ECursorFromAnotherEpochIs409(t *testing.T) {
+// Every cursor Since cannot vouch for answers 409 with its reason, on
+// pull and on check; push accepts and ignores it.
+func TestE2ECursorRefusals(t *testing.T) {
 	e := newE2E(t)
 	tok := e.token("tenant_id:42", "site_id:7")
-	_, body := e.do("GET", "/sync/pull?limit=100", tok, nil)
-	cursor := body["cursor"].(string)
-	if _, err := e.store.RotateEpoch(context.Background()); err != nil {
+	good := e.steady(tok)
+	c, err := changes.DecodeCursor(good)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if code, body := e.do("GET", "/sync/check?cursor="+cursor, tok, nil); code != 409 || body["error"] != "cursor-too-old" {
-		t.Errorf("check with old epoch: %d %v", code, body)
+	unknown := c
+	unknown.Generation = "00000000000000ff"
+	ahead := c
+	ahead.Pos += 1000
+	refused := func(what, cursor, token, reason string) {
+		t.Helper()
+		for _, path := range []string{"/sync/pull?cursor=", "/sync/check?cursor="} {
+			code, body := e.do("GET", path+url.QueryEscape(cursor), token, nil)
+			if code != 409 || body["error"] != "cursor-too-old" || body["reason"] != reason || body["detail"] == "" {
+				t.Errorf("%s on %s: %d %v, want 409 %s", what, path, code, body, reason)
+			}
+		}
 	}
-	if code, _ := e.do("GET", "/sync/pull?cursor="+cursor, tok, nil); code != 409 {
-		t.Errorf("pull with old epoch: %d", code)
+	refused("a cursor of the protocol before v2", "c:3f2a.12345678:5", tok, changes.ReasonMalformed)
+	refused("a first-sync cursor of the protocol before v2", "b:3f2a:0:1:", tok, changes.ReasonMalformed)
+	refused("garbage", "v2.%%%", tok, changes.ReasonMalformed)
+	refused("another token's scope", good, e.token("tenant_id:42", "site_id:8"), changes.ReasonScope)
+	refused("an unknown generation", changes.EncodeCursor(unknown), tok, changes.ReasonRestored)
+	refused("a position past the counter", changes.EncodeCursor(ahead), tok, changes.ReasonRestored)
+	if _, err := e.su.Exec(`UPDATE since.since_changes SET data = '{"n": 1000000}' WHERE source_table = '~since' AND doc_id = 'purge_horizon'`); err != nil {
+		t.Fatal(err)
 	}
-	// Push decides on each change's base, so an old cursor does not stop
-	// it; the device's next pull bootstraps.
-	code, body := e.do("POST", "/sync/push", tok, map[string]any{"cursor": cursor, "changes": []any{}})
-	if code != 200 {
-		t.Errorf("push with old epoch: %d %v", code, body)
+	refused("a cursor below the purge horizon", good, tok, changes.ReasonPurged)
+
+	// Push ignores the cursor; the device's next pull starts over.
+	if code, body := e.do("POST", "/sync/push", tok, map[string]any{"cursor": good, "changes": []any{}}); code != 200 {
+		t.Errorf("push with a refused cursor: %d %v", code, body)
 	}
 	if code, _ := e.do("GET", "/sync/pull?cursor=", tok, nil); code != 200 {
-		t.Errorf("bootstrap after rotation: %d", code)
+		t.Errorf("first sync after a refusal: %d", code)
+	}
+}
+
+// A row whose parent is in flight (in the device's scope, with no live
+// entry yet) waits: an empty page, the same cursor, more, and Retry-After.
+func TestE2EWaitingPage(t *testing.T) {
+	e := newE2E(t)
+	tok := e.token("tenant_id:42", "site_id:7")
+	cursor := e.steady(tok)
+	h0, _ := e.store.Head(context.Background())
+	if _, err := e.reader.db.Exec(`UPDATE training_records SET comment = 'later' WHERE id = u(1)`); err != nil {
+		t.Fatal(err)
+	}
+	e.waitHead(h0, 1)
+	// The parent's entry as if the feed had not written it yet.
+	if _, err := e.su.Exec(`DELETE FROM since.since_changes WHERE source_table = 'employees' AND doc_id = $1`, uid(1)); err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequest("GET", e.srv.URL+"/sync/pull?cursor="+cursor, nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var page engine.PullResult
+	json.NewDecoder(resp.Body).Decode(&page)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || resp.Header.Get("Retry-After") != "2" || len(page.Changes) != 0 || page.Cursor != cursor || !page.More {
+		t.Fatalf("waiting page: %d Retry-After %q %+v", resp.StatusCode, resp.Header.Get("Retry-After"), page)
+	}
+	// The parent's entry arrives: both rows go out, in position order.
+	h1, _ := e.store.Head(context.Background())
+	if _, err := e.reader.db.Exec(`UPDATE employees SET notes = 'back' WHERE id = u(1)`); err != nil {
+		t.Fatal(err)
+	}
+	e.waitHead(h1, 1)
+	_, body := e.do("GET", "/sync/pull?cursor="+cursor, tok, nil)
+	var got []string
+	for _, c := range body["changes"].([]any) {
+		ch := c.(map[string]any)
+		got = append(got, ch["table"].(string)+":"+ch["op"].(string))
+	}
+	if strings.Join(got, " ") != "training_records:upsert employees:upsert" || body["more"] != false {
+		t.Errorf("after the parent's entry: %v more %v", got, body["more"])
 	}
 }
 
@@ -758,7 +857,7 @@ func TestE2EAccessRevocationOnMove(t *testing.T) {
 func TestE2EAccessRevocationOnCascadeDelete(t *testing.T) {
 	e := newE2E(t)
 	db := e.reader.db
-	su := superDB(t, testDB(t))
+	su := e.su
 	for _, q := range []string{
 		`ALTER TABLE training_records DROP CONSTRAINT training_records_employee_id_fkey`,
 		`ALTER TABLE training_records ADD CONSTRAINT training_records_employee_id_fkey FOREIGN KEY (employee_id) REFERENCES employees (id) ON DELETE CASCADE`,
@@ -830,7 +929,7 @@ func TestE2EPullCompressed(t *testing.T) {
 // the bootstrap, and within a page deletes of children before parents and
 // upserts of parents before children.
 func TestE2EPullAppliesUnderForeignKeys(t *testing.T) {
-	su := superDB(t, testDB(t))
+	dbc, su := changesDatabase(t)
 	for _, q := range []string{
 		`CREATE TABLE IF NOT EXISTS public.zz_orders (id uuid PRIMARY KEY, tenant_id int NOT NULL, site_id int NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS public.aa_lines (id uuid PRIMARY KEY, order_id uuid NOT NULL REFERENCES public.zz_orders (id) ON DELETE CASCADE, note text)`,
@@ -849,7 +948,7 @@ func TestE2EPullAppliesUnderForeignKeys(t *testing.T) {
 	}
 	t.Cleanup(func() { su.Exec(`DROP TABLE public.aa_lines, public.zz_orders`) })
 
-	e := newE2EWith(t, `{
+	e := newE2EOn(t, dbc, su, `{
   "mode": "pull-push",
   "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
   "defaults": { "conflictResolution": "client", "scopes": { "tenant_id": true, "site_id": true } },
@@ -905,7 +1004,7 @@ func TestE2EPullAppliesUnderForeignKeys(t *testing.T) {
 // Audit: a trigger can record who made each change, from settings the push
 // sets for its own transaction only.
 func TestE2EPushActorReachesTriggers(t *testing.T) {
-	su := superDB(t, testDB(t))
+	dbc, su := changesDatabase(t)
 	for _, q := range []string{
 		`CREATE TABLE IF NOT EXISTS public.aud_items (id uuid PRIMARY KEY, tenant_id int NOT NULL, site_id int NOT NULL,
 		   note text, changed_by text, changed_device text, device_source text)`,
@@ -931,7 +1030,7 @@ func TestE2EPushActorReachesTriggers(t *testing.T) {
 		su.Exec(`DROP TABLE public.aud_items`)
 		su.Exec(`DROP FUNCTION public.aud_stamp()`)
 	})
-	e := newE2EWith(t, `{
+	e := newE2EOn(t, dbc, su, `{
   "mode": "pull-push",
   "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
   "defaults": { "conflictResolution": "client", "scopes": { "tenant_id": true, "site_id": true } },
@@ -987,7 +1086,7 @@ func (r *Reader) pushWithoutActor(t *testing.T, ctx context.Context, id string) 
 // accepts the role, and a push that changes a protected column is
 // rejected as read-only while the rest of the push still applies.
 func TestE2EColumnGrantsProtectColumns(t *testing.T) {
-	su := superDB(t, testDB(t))
+	dbc, su := changesDatabase(t)
 	for _, q := range []string{
 		`CREATE TABLE IF NOT EXISTS public.prot_items (id uuid PRIMARY KEY, tenant_id int NOT NULL, site_id int NOT NULL,
 		   note text, deleted_at timestamptz)`,
@@ -1012,7 +1111,7 @@ func TestE2EColumnGrantsProtectColumns(t *testing.T) {
 }`
 	// check-config accepts a role with column-level UPDATE.
 	cfg := testConfig(t, src)
-	cat, err := Open(context.Background(), testDB(t), cfg)
+	cat, err := Open(context.Background(), dbc, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1021,7 +1120,7 @@ func TestE2EColumnGrantsProtectColumns(t *testing.T) {
 	}
 	cat.Close()
 
-	e := newE2EWith(t, src)
+	e := newE2EOn(t, dbc, su, src)
 	tok := e.token("tenant_id:42", "site_id:7")
 	cursor := e.steady(tok)
 	code, body := e.do("POST", "/sync/push", tok, map[string]any{"cursor": cursor, "changes": []any{
@@ -1193,7 +1292,7 @@ func TestE2EPullNeverSendsRowsOutOfScope(t *testing.T) {
 // still lands, the device is told why, and the logs never carry the
 // values involved.
 func TestE2ETriggerRefusalsAreRejectedPerChange(t *testing.T) {
-	su := superDB(t, testDB(t))
+	dbc, su := changesDatabase(t)
 	for _, q := range []string{
 		`DO $$ BEGIN CREATE TYPE trig_state AS ENUM ('open', 'done'); EXCEPTION WHEN duplicate_object THEN NULL; END $$`,
 		`CREATE TABLE IF NOT EXISTS public.trig_items (id uuid PRIMARY KEY, tenant_id int NOT NULL, site_id int NOT NULL,
@@ -1215,7 +1314,7 @@ func TestE2ETriggerRefusalsAreRejectedPerChange(t *testing.T) {
 		}
 	}
 	t.Cleanup(func() { su.Exec(`DROP TABLE public.trig_items`) })
-	e := newE2EWith(t, `{
+	e := newE2EOn(t, dbc, su, `{
   "mode": "pull-push",
   "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
   "defaults": { "conflictResolution": "client", "scopes": { "tenant_id": true, "site_id": true } },
@@ -1318,7 +1417,7 @@ func TestE2EPushRefusesUnknownFields(t *testing.T) {
 // keep its serial key. It bootstraps page by page, its changes arrive,
 // and a push to it is refused as read-only.
 func TestE2EReadOnlyTableWithIntegerKey(t *testing.T) {
-	su := superDB(t, testDB(t))
+	dbc, su := changesDatabase(t)
 	for _, q := range []string{
 		`CREATE TABLE IF NOT EXISTS public.int_lookup (id bigserial PRIMARY KEY, tenant_id int NOT NULL, name text)`,
 		`ALTER TABLE public.int_lookup REPLICA IDENTITY FULL`,
@@ -1331,7 +1430,7 @@ func TestE2EReadOnlyTableWithIntegerKey(t *testing.T) {
 		}
 	}
 	t.Cleanup(func() { su.Exec(`DROP TABLE public.int_lookup`) })
-	e := newE2EWith(t, `{
+	e := newE2EOn(t, dbc, su, `{
   "mode": "pull-push",
   "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
   "defaults": { "conflictResolution": "client" },

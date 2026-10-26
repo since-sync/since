@@ -10,12 +10,12 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/since-sync/since/internal/auth"
 	"github.com/since-sync/since/internal/config"
 	"github.com/since-sync/since/internal/connector"
 	"github.com/since-sync/since/internal/engine"
-	"github.com/since-sync/since/internal/journal"
 	"github.com/since-sync/since/internal/observe"
 )
 
@@ -140,6 +140,11 @@ func (s *Server) pull(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 		s.engineError(w, err)
 		return
 	}
+	if res.RetryAfter > 0 {
+		// A waiting page: the device pulls again with the same cursor
+		// after this long.
+		w.Header().Set("Retry-After", strconv.Itoa(int((res.RetryAfter+time.Second-1)/time.Second)))
+	}
 	okEncoded(w, r, res)
 }
 
@@ -203,19 +208,10 @@ func (s *Server) push(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 		fail(w, http.StatusRequestEntityTooLarge, "too-many", fmt.Sprintf("%d changes; a push carries at most %d, send the rest in another request", len(req.Changes), max))
 		return
 	}
-	// The cursor only tells the device which rows it missed. Decisions
-	// rest on the database row and the strategy, so a cursor from before retention or
-	// from another epoch does not stop a push: the device's edits land
-	// now, with no missed list, and its next pull answers 409 and
-	// bootstraps.
-	seq, err := s.puller.CheckCursor(r.Context(), req.Cursor)
-	switch {
-	case errors.Is(err, journal.ErrCursorTooOld):
-		seq = engine.NoCursor
-	case err != nil:
-		s.engineError(w, err)
-		return
-	}
+	// The cursor is accepted and ignored (spec-wire.md): decisions rest
+	// on the database row and the strategy, and a v2 cursor says nothing
+	// about the old journal, so no missed list is made.
+	seq := engine.NoCursor
 	// The device is the signed claim when the token carries one, else
 	// what the app reported. Either way it only labels; it never decides
 	// access. The database sees it too, for audit triggers.
@@ -251,13 +247,10 @@ func (s *Server) push(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 }
 
 func (s *Server) engineError(w http.ResponseWriter, err error) {
+	var ce *engine.CursorError
 	switch {
-	case errors.Is(err, journal.ErrCursorTooOld):
-		fail(w, http.StatusConflict, "cursor-too-old", err.Error()+"; pull with no cursor to bootstrap")
-	case errors.Is(err, engine.ErrScopeChanged):
-		fail(w, http.StatusConflict, "cursor-too-old", err.Error())
-	case errors.Is(err, engine.ErrBadCursor):
-		fail(w, http.StatusBadRequest, "bad-cursor", "cursor is not one this server issued")
+	case errors.As(err, &ce):
+		cursorTooOld(w, ce)
 	default:
 		if s.Observe != nil {
 			s.Observe.Critical(observe.SourceUnavailable, "requests fail: the source database refused or did not answer", "err", err.Error())
@@ -266,6 +259,19 @@ func (s *Server) engineError(w http.ResponseWriter, err error) {
 		}
 		fail(w, http.StatusServiceUnavailable, "unavailable", "the source database is unavailable; retry")
 	}
+}
+
+// cursorTooOld is the 409 answer to a cursor Since cannot vouch for. The
+// device reacts the same way to every reason; the reason is for logs and
+// support.
+func cursorTooOld(w http.ResponseWriter, ce *engine.CursorError) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusConflict)
+	json.NewEncoder(w).Encode(struct {
+		Error  string `json:"error"`
+		Reason string `json:"reason"`
+		Detail string `json:"detail"`
+	}{"cursor-too-old", ce.Reason, ce.Detail})
 }
 
 type errorBody struct {

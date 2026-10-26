@@ -21,7 +21,12 @@ func newDevice(t *testing.T) *device {
 }
 
 func (d *device) apply(page map[string]any) {
-	for _, c := range page["changes"].([]any) {
+	d.t.Helper()
+	list, ok := page["changes"].([]any)
+	if !ok {
+		d.t.Fatalf("not a page: %v", page)
+	}
+	for _, c := range list {
 		ch := c.(map[string]any)
 		id := ch["key"].(map[string]any)["id"].(string)
 		var rows map[string]map[string]any

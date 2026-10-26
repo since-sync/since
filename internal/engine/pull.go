@@ -1,42 +1,26 @@
 package engine
 
+// Pull and check, served from since_changes (docs/design/since-changes.md,
+// sections 7 and 8; docs/design/spec-wire.md). A page source picks which
+// entries come next for the device's scope keys; the rows go out as they
+// stand in the source, read in the same snapshot as the live entries.
+
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/base64"
-	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/since-sync/since/internal/changes"
 	"github.com/since-sync/since/internal/config"
 	"github.com/since-sync/since/internal/connector"
-	"github.com/since-sync/since/internal/journal"
 	"github.com/since-sync/since/internal/scope"
 )
-
-// Cursor encoding. Opaque to clients; documented in docs/reference/api/pull.md.
-//
-//	c:<epoch>:<seq>                      steady state: the journal epoch and
-//	                                      the journal position reached
-//	b:<epoch>:<J>:<table index>:<lastKey> first sync in progress: caught
-//	                                      up to journal position J of that
-//	                                      epoch, the snapshot resuming table
-//	                                      i after lastKey (base64url; empty
-//	                                      for the start, "~" for an empty
-//	                                      key)
-const (
-	cursorSteady    = "c:"
-	cursorBootstrap = "b:"
-)
-
-// ErrBadCursor is returned for a cursor the server did not issue.
-var ErrBadCursor = errors.New("cursor is not one this server issued")
 
 // Change is one row delivered by pull.
 type Change struct {
@@ -53,442 +37,809 @@ type PullResult struct {
 	More      bool     `json:"more"`
 	Bootstrap bool     `json:"bootstrap"`
 	Changes   []Change `json:"changes"`
+	// RetryAfter is set on a waiting page: the next rows depend on a
+	// change still in flight, and the device pulls again with the same
+	// cursor after this long. It travels as the Retry-After header.
+	RetryAfter time.Duration `json:"-"`
+}
+
+// CursorError is a cursor Since cannot vouch for: the 409 answer. Reason
+// is one of changes.ReasonPurged, ReasonRestored, ReasonScope and
+// ReasonMalformed; Detail says what it means and names nothing secret.
+type CursorError struct {
+	Reason string
+	Detail string
+}
+
+func (e *CursorError) Error() string { return "cursor " + e.Reason + ": " + e.Detail }
+
+// cursorDetails are the details of the 409 answers, by reason.
+var cursorDetails = map[string]string{
+	changes.ReasonPurged:    "the cursor is older than the retention period; pull with no cursor",
+	changes.ReasonRestored:  "the database was restored to an earlier point, or the cursor comes from another database; pull with no cursor",
+	changes.ReasonScope:     "the token's scope differs from the one this cursor was issued for; pull with no cursor",
+	changes.ReasonMalformed: "the cursor cannot be read (cursors issued before this protocol are not accepted); pull with no cursor",
+}
+
+func cursorError(reason string) *CursorError {
+	return &CursorError{Reason: reason, Detail: cursorDetails[reason]}
+}
+
+// ErrNotFed is a since_changes that no instance has fed yet: it has no
+// generation, so no cursor could be vouched for.
+var ErrNotFed = errors.New("since_changes has no generation yet: no instance has fed it")
+
+// CheckSource is what a page source may answer besides pages, so check
+// needs no query on the database: applied_through and the vouching of a
+// cursor. A source that implements it must refuse a cursor only when the
+// database would; Pull always vouches against the store.
+type CheckSource interface {
+	AppliedThrough(ctx context.Context) (int64, error)
+	Vouch(ctx context.Context, identity, genID string, pos int64) (reason string, err error)
 }
 
 // Puller serves check and pull.
 type Puller struct {
-	cfg     *config.Config
-	tables  map[string]config.TableInfo
-	reader  connector.Reader
-	journal journal.Store
+	cfg    *config.Config
+	tables map[string]config.TableInfo
+	reader connector.Reader
+	store  changes.Store
+	// pages selects entries; nil means since_changes itself, read in the
+	// pull's own snapshot.
+	pages changes.PageSource
 	// MaxRows caps one page: the configuration's pull.maxRows, default 2000.
 	MaxRows int
-	// rank orders tables parents first along their foreign keys.
-	rank map[string]int
+	// RetryAfter is the wait a waiting page asks for:
+	// changes.retryAfterSeconds.
+	RetryAfter time.Duration
+	// refs lists, per table, the references its rows make to configured
+	// tables (scopeFk and declared foreign keys).
+	refs map[string][]refSpec
 }
 
-// NewPuller builds a Puller.
-func NewPuller(cfg *config.Config, tables map[string]config.TableInfo, r connector.Reader, j journal.Store) *Puller {
-	return &Puller{cfg: cfg, tables: tables, reader: r, journal: j, MaxRows: cfg.Pull.MaxRowsOr(), rank: cfg.FKRanks(tables)}
+// refSpec is one reference a table's rows make: the target table and the
+// referring columns, in the order of the target's primary key.
+type refSpec struct {
+	target string
+	cols   []string
 }
 
-// Check reports whether the journal holds anything after the cursor for
-// the scope set. An empty or bootstrap-in-progress cursor always has
-// changes; a cursor from another epoch is too old.
-func (p *Puller) Check(ctx context.Context, set scope.Set, cursor string) (bool, string, error) {
-	if cursor == "" {
-		return true, cursor, nil
+// NewPuller builds a Puller. store is the change table: pull reads its
+// snapshot and vouches for cursors against it. pages selects the entries
+// (the local journal, or the store's own page source); nil reads them
+// from since_changes in the pull's snapshot.
+func NewPuller(cfg *config.Config, tables map[string]config.TableInfo, r connector.Reader, store changes.Store, pages changes.PageSource) *Puller {
+	retry := cfg.Changes.RetryAfter()
+	if retry <= 0 {
+		retry = time.Duration(config.DefaultRetryAfterSeconds) * time.Second
 	}
-	if err := p.checkEpoch(ctx, cursor); err != nil {
-		return false, "", err
-	}
-	if err := checkScope(cursor, set); err != nil {
-		return false, "", err
-	}
-	if strings.HasPrefix(cursor, cursorBootstrap) {
-		return true, cursor, nil
-	}
-	epoch, seq, err := parseSteady(cursor)
-	if err != nil {
-		return false, "", err
-	}
-	head, err := p.journal.Head(ctx)
-	if err != nil {
-		return false, "", err
-	}
-	if seq > head {
-		return false, "", errAhead
-	}
-	if head <= seq {
-		return false, encodeSteady(epoch, head), nil
-	}
-	// A row delivered later at a newer entry leaves this window empty but
-	// more set.
-	changes, _, more, err := p.journal.After(ctx, seq, journal.ScopeKeysFor(p.cfg, set), 1)
-	if err != nil {
-		return false, "", err
-	}
-	return len(changes) > 0 || more, encodeSteady(epoch, head), nil
+	return &Puller{cfg: cfg, tables: tables, reader: r, store: store, pages: pages,
+		MaxRows: cfg.Pull.MaxRowsOr(), RetryAfter: retry, refs: referenceSpecs(cfg, tables)}
 }
 
-// Pull returns the next page for the cursor. An empty cursor starts a
-// first sync: every scoped table is snapshotted in pages, each page also
-// carrying what changed since the last among rows already sent, and the
-// final page hands back a steady cursor for the incremental pulls that
-// follow.
-func (p *Puller) Pull(ctx context.Context, set scope.Set, cursor string, limit int) (*PullResult, error) {
-	if limit <= 0 || limit > p.MaxRows {
-		limit = p.MaxRows
-	}
-	switch {
-	case cursor == "":
-		epoch, err := p.journal.Epoch(ctx)
-		if err != nil {
-			return nil, err
+// referenceSpecs lists the references of every configured table to
+// configured tables. A declared foreign key counts only when it targets
+// the target's primary key (rows are fetched by key); scopeFk targets it
+// by definition.
+func referenceSpecs(cfg *config.Config, tables map[string]config.TableInfo) map[string][]refSpec {
+	out := map[string][]refSpec{}
+	for name, t := range cfg.Tables {
+		seen := map[string]bool{}
+		add := func(s refSpec) {
+			k := s.target + "\x00" + strings.Join(s.cols, "\x00")
+			if !seen[k] {
+				seen[k] = true
+				out[name] = append(out[name], s)
+			}
 		}
-		head, err := p.journal.Head(ctx)
-		if err != nil {
-			return nil, err
+		if col, parent, ok := t.Fk(); ok {
+			add(refSpec{target: parent, cols: []string{col}})
 		}
-		return p.bootstrap(ctx, set, cursorEpoch(epoch, set), head, 0, nil, limit)
-	case strings.HasPrefix(cursor, cursorBootstrap):
-		if err := p.checkEpoch(ctx, cursor); err != nil {
-			return nil, err
-		}
-		if err := checkScope(cursor, set); err != nil {
-			return nil, err
-		}
-		epoch, j, idx, lastKey, err := parseBootstrap(cursor)
-		if err != nil {
-			return nil, err
-		}
-		if err := p.notAhead(ctx, j); err != nil {
-			return nil, err
-		}
-		return p.bootstrap(ctx, set, epoch, j, idx, lastKey, limit)
-	default:
-		if err := p.checkEpoch(ctx, cursor); err != nil {
-			return nil, err
-		}
-		if err := checkScope(cursor, set); err != nil {
-			return nil, err
-		}
-		epoch, seq, err := parseSteady(cursor)
-		if err != nil {
-			return nil, err
-		}
-		if err := p.notAhead(ctx, seq); err != nil {
-			return nil, err
-		}
-		return p.incremental(ctx, set, epoch, seq, limit)
-	}
-}
-
-// scopedTables lists the tables this set can receive anything from, in
-// name order, with the scope filter each one's snapshot needs.
-func (p *Puller) scopedTables(set scope.Set) []snapshotPlan {
-	// Parents before children, so a device enforcing foreign keys can
-	// apply every page as it arrives.
-	names := p.cfg.TableNames()
-	sort.SliceStable(names, func(a, b int) bool { return p.rank[names[a]] < p.rank[names[b]] })
-	var plans []snapshotPlan
-	for _, name := range names {
-		t := p.cfg.Tables[name]
-		filterOn := t
-		if _, parent, isFk := t.Fk(); isFk {
-			filterOn = p.cfg.Tables[parent]
-		}
-		cols, vals, ok := scope.Filter(filterOn, set)
-		if !ok {
-			continue
-		}
-		plans = append(plans, snapshotPlan{table: name, cols: cols, vals: vals})
-	}
-	return plans
-}
-
-type snapshotPlan struct {
-	table      string
-	cols, vals []string
-}
-
-// bootstrap serves one first-sync page. The cursor carries the snapshot's
-// position (table idx, after lastKey) and J, the journal position the
-// pages have caught up to; J starts at the journal head when the first
-// sync starts.
-//
-// Each page reads the next snapshot rows, then the journal from J to its
-// head (catch-up). A journal entry matters only for a row the snapshot has
-// already passed, in an earlier page or in this one: a row the snapshot
-// has not reached yet will be read as it stands then, so its entry is
-// dropped. Catch-up and snapshot rows go out together, parents first, and
-// a row in both keeps its catch-up copy, read later. When the journal
-// holds more than a page since J, the page carries catch-up alone, cut by
-// journal position, and the snapshot waits: snapshot rows must never pass
-// rows whose changes the device has not seen. The first sync ends when the
-// snapshot does, with a steady cursor at J.
-func (p *Puller) bootstrap(ctx context.Context, set scope.Set, epoch string, j uint64, idx int, lastKey *string, limit int) (*PullResult, error) {
-	plans := p.scopedTables(set)
-	planIdx := make(map[string]int, len(plans))
-	for i, plan := range plans {
-		planIdx[plan.table] = i
-	}
-	scopeKeys := journal.ScopeKeysFor(p.cfg, set)
-
-	// More than a page of changes since J: this page is catch-up only,
-	// against the position the previous page left, and the snapshot waits.
-	catchUpOnly := func(entries []journal.Change, next uint64) (*PullResult, error) {
-		kept := passedEntries(entries, planIdx, idx, lastKey != nil, len(plans))
-		changes, err := p.resolve(ctx, set, kept)
-		if err != nil {
-			return nil, err
-		}
-		p.order(changes)
-		return &PullResult{Bootstrap: true, Changes: changes, Cursor: encodeBootstrap(epoch, next, idx, lastKey), More: true}, nil
-	}
-	if entries, next, more, err := p.journal.After(ctx, j, scopeKeys, limit); err != nil {
-		return nil, err
-	} else if more {
-		return catchUpOnly(entries, next)
-	}
-
-	// The stream position before the snapshot read, for the feed wait.
-	clock, _ := p.reader.(connector.FeedClock)
-	var streamPos string
-	if clock != nil {
-		if pos, err := clock.StreamPosition(ctx); err == nil {
-			streamPos = pos
-		}
-	}
-
-	// The snapshot's next rows.
-	var snap []connector.Row
-	sIdx, sKey := idx, lastKey
-	partial := lastKey != nil
-	for sIdx < len(plans) && len(snap) < limit {
-		plan := plans[sIdx]
-		rows, last, more, err := p.reader.Snapshot(ctx, plan.table, plan.cols, plan.vals, sKey, limit-len(snap))
-		if err != nil {
-			return nil, err
-		}
-		snap = append(snap, rows...)
-		if more {
-			sKey, partial = &last, true
-			break
-		}
-		sIdx++
-		sKey, partial = nil, false
-	}
-
-	if streamPos != "" {
-		p.waitFeed(ctx, clock, streamPos)
-	}
-
-	// Catch-up from J, read after the snapshot so it covers every change
-	// the snapshot may have missed.
-	entries, next, more, err := p.journal.After(ctx, j, scopeKeys, limit)
-	if err != nil {
-		return nil, err
-	}
-	if more {
-		return catchUpOnly(entries, next)
-	}
-
-	kept := passedEntries(entries, planIdx, sIdx, partial, len(plans))
-	if room := limit - len(kept); len(snap) > room {
-		// Catch-up takes its share first; the snapshot resumes after the
-		// last row it sends, and catch-up is filtered again to that
-		// position.
-		if room < 0 {
-			room = 0
-		}
-		snap = snap[:room]
-		if len(snap) > 0 {
-			last := snap[len(snap)-1]
-			sIdx, sKey, partial = planIdx[last.Table], &last.Key, true
-		} else {
-			sIdx, sKey, partial = idx, lastKey, lastKey != nil
-		}
-		kept = passedEntries(entries, planIdx, sIdx, partial, len(plans))
-	}
-	changes, err := p.resolve(ctx, set, kept)
-	if err != nil {
-		return nil, err
-	}
-	caught := make(map[string]bool, len(kept))
-	for _, e := range kept {
-		caught[e.Table+"\x00"+e.Key] = true
-	}
-	for _, r := range snap {
-		if !caught[r.Table+"\x00"+r.Key] {
-			changes = append(changes, p.change(r))
-		}
-	}
-	p.order(changes)
-
-	res := &PullResult{Bootstrap: true, Changes: changes}
-	if sIdx >= len(plans) {
-		// Snapshot complete: the device holds every row as of J or later,
-		// and incremental pulls from J deliver whatever moved since.
-		res.Cursor = encodeSteady(epoch, next)
-		return res, nil
-	}
-	res.Cursor = encodeBootstrap(epoch, next, sIdx, sKey)
-	res.More = true
-	return res, nil
-}
-
-// passedEntries keeps the journal entries for rows the snapshot has
-// passed: tables before idx, and table idx itself when the snapshot is
-// partway through it (its passed and unread rows are not told apart, so
-// an unread row may arrive twice, never zero times). A table outside the
-// plan is kept, and so is every delete: a device can hold a row the
-// snapshot has not reached, one it pushed during its first sync, and a
-// delete of a row it does not hold is harmless.
-func passedEntries(entries []journal.Change, planIdx map[string]int, idx int, partial bool, n int) []journal.Change {
-	var out []journal.Change
-	for _, e := range entries {
-		i, ok := planIdx[e.Table]
-		if !ok || idx >= n || i < idx || (partial && i == idx) || e.Op == journal.Delete {
-			out = append(out, e)
+		for _, fk := range tables[name].ForeignKeys {
+			if _, ok := cfg.Tables[fk.TargetTable]; !ok || len(fk.Columns) != len(fk.TargetColumns) {
+				continue
+			}
+			pk := tables[fk.TargetTable].PrimaryKey
+			if len(pk) == 0 || len(pk) != len(fk.TargetColumns) {
+				continue
+			}
+			cols := make([]string, len(pk))
+			ok := true
+			for i, pkc := range pk {
+				j := indexOf(fk.TargetColumns, pkc)
+				if j < 0 {
+					ok = false
+					break
+				}
+				cols[i] = fk.Columns[j]
+			}
+			if ok {
+				add(refSpec{target: fk.TargetTable, cols: cols})
+			}
 		}
 	}
 	return out
 }
 
-// waitFeed waits, briefly, for the change feed to journal what the
-// database had committed at pos. It gives up after feedWait, or sooner
-// when the feed's position stops moving: a stream position ahead of the
-// feed's with nothing arriving is WAL the feed has no use for.
-func (p *Puller) waitFeed(ctx context.Context, clock connector.FeedClock, pos string) {
-	deadline := time.Now().Add(feedWait)
-	last, still := "", time.Now()
-	for {
-		reached, stored, err := clock.FeedReached(ctx, p.journal, pos)
-		if err != nil || reached {
-			return
-		}
-		if stored != last {
-			last, still = stored, time.Now()
-		}
-		if time.Now().After(deadline) || time.Since(still) > feedIdle {
-			return
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(feedPoll):
+func indexOf(s []string, v string) int {
+	for i, x := range s {
+		if x == v {
+			return i
 		}
 	}
+	return -1
 }
 
-// Feed wait bounds.
-var (
-	feedWait = 2 * time.Second
-	feedIdle = 250 * time.Millisecond
-	feedPoll = 20 * time.Millisecond
-)
-
-func (p *Puller) incremental(ctx context.Context, set scope.Set, epoch string, seq uint64, limit int) (*PullResult, error) {
-	entries, next, more, err := p.journal.After(ctx, seq, journal.ScopeKeysFor(p.cfg, set), limit)
-	if err != nil {
-		return nil, err
-	}
-	changes, err := p.resolve(ctx, set, entries)
-	if err != nil {
-		return nil, err
-	}
-	p.order(changes)
-	return &PullResult{Cursor: encodeSteady(epoch, next), More: more, Changes: changes}, nil
-}
-
-// resolve turns journal entries into changes: each live row as it stands
-// now, and a delete for a row that is gone or out of the token's scope.
-func (p *Puller) resolve(ctx context.Context, set scope.Set, entries []journal.Change) ([]Change, error) {
-	out := []Change{}
-	// Group live rows to fetch by table; deletes need no fetch.
-	byTable := map[string][]string{}
-	order := []string{}
-	for _, c := range entries {
-		if c.Op == journal.Delete {
+// ScopeKeys returns the scope keys a token's scope can read, sorted: for
+// every table, the key its rows (or its scopeFk parent's rows) carry when
+// they are in that scope, and "*" when a table is unscoped.
+func (p *Puller) ScopeKeys(set scope.Set) []string {
+	seen := map[string]bool{}
+	for _, name := range p.cfg.TableNames() {
+		t := p.cfg.Tables[name]
+		if _, parent, ok := t.Fk(); ok {
+			t = p.cfg.Tables[parent]
+		}
+		if t.Unscoped {
+			seen[changes.ScopeEveryone] = true
 			continue
 		}
-		if _, seen := byTable[c.Table]; !seen {
-			order = append(order, c.Table)
+		cols, vals, ok := scope.Filter(t, set)
+		if !ok {
+			continue
 		}
-		byTable[c.Table] = append(byTable[c.Table], c.Key)
+		entries := make([]string, len(cols))
+		for i := range cols {
+			entries[i] = cols[i] + ":" + vals[i]
+		}
+		seen[changes.ScopeKey(entries)] = true
 	}
-	fetched := map[string]map[string]connector.Row{}
-	for _, table := range order {
-		rows, err := p.reader.Fetch(ctx, table, byTable[table])
+	keys := make([]string, 0, len(seen))
+	for k := range seen {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// readCursor decodes a cursor and vouches for it: malformed, then scope,
+// then what the voucher says (purged or restored).
+func readCursor(ctx context.Context, v CheckSource, cursor, fingerprint string) (changes.Cursor, error) {
+	c, err := changes.DecodeCursor(cursor)
+	if err != nil {
+		return changes.Cursor{}, cursorError(changes.ReasonMalformed)
+	}
+	if c.Fingerprint != fingerprint {
+		return changes.Cursor{}, cursorError(changes.ReasonScope)
+	}
+	reason, err := v.Vouch(ctx, c.Identity, c.Generation, c.Pos)
+	if err != nil {
+		return changes.Cursor{}, err
+	}
+	if reason != "" {
+		return changes.Cursor{}, cursorError(reason)
+	}
+	return c, nil
+}
+
+// Check reports whether anything lies after the cursor for the token's
+// scope. An empty cursor always has changes: the device has nothing yet.
+// The cursor comes back unchanged.
+func (p *Puller) Check(ctx context.Context, set scope.Set, cursor string) (bool, string, error) {
+	if cursor == "" {
+		return true, cursor, nil
+	}
+	keys := p.ScopeKeys(set)
+	var v CheckSource = p.store
+	if cs, ok := p.pages.(CheckSource); ok {
+		v = cs
+	}
+	c, err := readCursor(ctx, v, cursor, changes.ScopeFingerprint(keys))
+	if err != nil {
+		return false, "", err
+	}
+	upTo, err := v.AppliedThrough(ctx)
+	if err != nil {
+		return false, "", err
+	}
+	src := p.pages
+	if src == nil {
+		if ps, ok := p.store.(changes.PageSource); ok {
+			src = ps
+		} else {
+			tx, err := p.store.BeginRead(ctx)
+			if err != nil {
+				return false, "", err
+			}
+			defer tx.Rollback(context.WithoutCancel(ctx))
+			if src, ok = tx.(changes.PageSource); !ok {
+				return false, "", errors.New("the change store has no page source")
+			}
+		}
+	}
+	has, err := src.HasChanges(ctx, keys, c.Place(), upTo)
+	if err != nil {
+		return false, "", err
+	}
+	return has, cursor, nil
+}
+
+// Pull returns the next page after the cursor for the token's scope. An
+// empty cursor starts a first sync.
+func (p *Puller) Pull(ctx context.Context, set scope.Set, cursor string, limit int) (*PullResult, error) {
+	return p.pull(ctx, p.ScopeKeys(set), cursor, limit)
+}
+
+func (p *Puller) pull(ctx context.Context, keys []string, cursor string, limit int) (*PullResult, error) {
+	if limit <= 0 || limit > p.MaxRows {
+		limit = p.MaxRows
+	}
+	fingerprint := changes.ScopeFingerprint(keys)
+	first := cursor == ""
+	var cur changes.Cursor
+	if !first {
+		c, err := readCursor(ctx, p.store, cursor, fingerprint)
 		if err != nil {
 			return nil, err
 		}
-		m := make(map[string]connector.Row, len(rows))
-		for _, r := range rows {
-			m[r.Key] = r
-		}
-		fetched[table] = m
+		cur = c
 	}
-	visible, err := p.visible(ctx, set, fetched)
+
+	// One snapshot for everything below: applied_through, the entries,
+	// the live entries and the rows.
+	tx, err := p.store.BeginRead(ctx)
 	if err != nil {
 		return nil, err
 	}
-	for _, c := range entries {
-		if c.Op == journal.Delete {
-			out = append(out, Change{Table: c.Table, Key: p.keyMap(c.Table, c.Key), Op: "delete"})
+	defer tx.Rollback(context.WithoutCancel(ctx))
+	ctx = changes.WithReadTx(ctx, tx)
+	upTo, ok, err := counterRow(ctx, tx, changes.DocAppliedThrough)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, changes.ErrNotSetUp
+	}
+	setupEnd, setupDone, err := counterRow(ctx, tx, changes.DocSetupEnd)
+	if err != nil {
+		return nil, err
+	}
+	after := cur.Place()
+	src := p.pages
+	if src == nil {
+		var ok bool
+		if src, ok = tx.(changes.PageSource); !ok {
+			return nil, errors.New("the change store has no page source")
+		}
+	}
+	// A device with nothing yet needs no deletes.
+	firstPage := after.Pos == 0
+	entries, err := src.Page(ctx, keys, after, upTo, limit, firstPage)
+	if err != nil {
+		return nil, err
+	}
+
+	b := newBuilder(p, tx, keys, after, firstPage)
+	page, err := b.build(ctx, entries)
+	if err != nil {
+		return nil, err
+	}
+	res := &PullResult{Changes: page.changes, Bootstrap: !setupDone || after.Pos < setupEnd}
+	if page.waiting {
+		res.Cursor, res.More, res.RetryAfter = cursor, true, p.RetryAfter
+		return res, nil
+	}
+	full := len(entries) >= limit
+	place := changes.Through(upTo)
+	switch {
+	case page.early:
+		place = page.end
+	case full:
+		place = entries[len(entries)-1].At()
+	}
+	if changes.ComparePositions(place, after) < 0 {
+		place = after
+	}
+	res.More = page.early || full
+
+	next := changes.Cursor{Identity: cur.Identity, Generation: cur.Generation, Fingerprint: fingerprint,
+		Pos: place.Pos, Scope: place.Scope, DocID: place.DocID}
+	if first {
+		if next.Identity, err = p.store.Identity(ctx); err != nil {
+			return nil, err
+		}
+	}
+	if first || place.Pos != cur.Pos {
+		if next.Generation, err = p.generationOf(ctx, place.Pos); err != nil {
+			return nil, err
+		}
+	}
+	res.Cursor = changes.EncodeCursor(next)
+	return res, nil
+}
+
+// counterRow reads the {"n": int} value of a bookkeeping row in the
+// snapshot; ok is false when the row does not exist.
+func counterRow(ctx context.Context, tx changes.Reader, doc string) (int64, bool, error) {
+	data, ok, err := tx.Get(ctx, doc)
+	if err != nil || !ok {
+		return 0, false, err
+	}
+	var v struct {
+		N *int64 `json:"n"`
+	}
+	if err := json.Unmarshal(data, &v); err != nil || v.N == nil {
+		return 0, false, fmt.Errorf("since_changes bookkeeping row %s has no n", doc)
+	}
+	return *v.N, true, nil
+}
+
+// generationOf returns the id of the generation position pos belongs to:
+// the newest one starting at or before it, or the oldest kept one for a
+// position before every start (0, or a purged prefix). The list is read
+// after applied_through, so a generation it misses starts after every
+// position this pull can hand out.
+func (p *Puller) generationOf(ctx context.Context, pos int64) (string, error) {
+	gens, err := p.store.Generations(ctx)
+	if err != nil {
+		return "", err
+	}
+	if len(gens) == 0 {
+		return "", ErrNotFed
+	}
+	sort.Slice(gens, func(a, b int) bool { return gens[a].Number < gens[b].Number })
+	id := gens[0].ID
+	for _, g := range gens {
+		if g.Start <= pos {
+			id = g.ID
+		}
+	}
+	return id, nil
+}
+
+// docKey names one document: a table and its key.
+type docKey struct{ table, key string }
+
+// pageDoc is a document with entries in the page.
+type pageDoc struct {
+	dk docKey
+	// idx are the indexes of its entries in the page, in order.
+	idx []int
+	// upsert: its row exists and is in one of the device's scopes now.
+	upsert bool
+	// skip: it goes without an operation (ownChangeOnItsWay).
+	skip bool
+}
+
+// builder turns one page of entries into changes (design section 8,
+// steps 3 to 6). Everything it reads goes through the pull's snapshot.
+type builder struct {
+	p         *Puller
+	tx        changes.ReadTx
+	keys      map[string]bool
+	after     changes.Position
+	firstPage bool
+
+	// rows holds every row read, nil for a key read and not found.
+	rows map[docKey]*connector.Row
+	// live holds every live entry looked up, nil when there is none.
+	live map[docKey]*changes.Entry
+	// scopes is the live scope of each row read: its own scope key, or
+	// its scopeFk parent's.
+	scopes map[docKey]string
+
+	blockedMemo map[docKey]bool
+	visiting    map[docKey]bool
+}
+
+func newBuilder(p *Puller, tx changes.ReadTx, keys []string, after changes.Position, firstPage bool) *builder {
+	b := &builder{p: p, tx: tx, keys: map[string]bool{}, after: after, firstPage: firstPage,
+		rows: map[docKey]*connector.Row{}, live: map[docKey]*changes.Entry{}, scopes: map[docKey]string{},
+		blockedMemo: map[docKey]bool{}, visiting: map[docKey]bool{}}
+	for _, k := range keys {
+		if k != changes.ScopeNone {
+			b.keys[k] = true
+		}
+	}
+	return b
+}
+
+// built is a page's outcome.
+type built struct {
+	changes []Change
+	// waiting: the first row depends on a change in flight; nothing can
+	// be sent and the cursor stays.
+	waiting bool
+	// early: the page ends before its last entry, at end.
+	early bool
+	end   changes.Position
+}
+
+func (b *builder) build(ctx context.Context, entries []changes.Entry) (built, error) {
+	var docs []*pageDoc
+	byKey := map[docKey]*pageDoc{}
+	for i, e := range entries {
+		if _, ok := b.p.cfg.Tables[e.SourceTable]; !ok {
+			// A table no longer configured: the device has no use for it.
 			continue
 		}
-		row, ok := fetched[c.Table][c.Key]
-		if ok && !visible[c.Table+"\x00"+c.Key] {
-			// The journal entry was in scope, but the row has since moved
-			// out of it (its own scope, or its parent's), and the entry
-			// saying so may be on a later page or not journaled yet. Never
-			// send a row the token cannot see now; the device drops it.
-			ok = false
+		dk := docKey{e.SourceTable, e.DocID}
+		d := byKey[dk]
+		if d == nil {
+			d = &pageDoc{dk: dk}
+			byKey[dk] = d
+			docs = append(docs, d)
 		}
-		if !ok {
-			// Changed, then deleted or moved away before we fetched it.
-			out = append(out, Change{Table: c.Table, Key: p.keyMap(c.Table, c.Key), Op: "delete"})
+		d.idx = append(d.idx, i)
+	}
+	want := make([]docKey, len(docs))
+	for i, d := range docs {
+		want[i] = d.dk
+	}
+	if err := b.load(ctx, want); err != nil {
+		return built{}, err
+	}
+	var queue []docKey
+	for _, d := range docs {
+		d.upsert = b.visible(d.dk)
+		if d.upsert {
+			queue = append(queue, d.dk)
+		}
+	}
+	if err := b.loadReferences(ctx, queue); err != nil {
+		return built{}, err
+	}
+
+	// The page ends before the first row that depends on a change in
+	// flight. A row whose own change is on its way too (its live entry
+	// disagrees with it) is skipped instead: that change brings it to a
+	// later page, together with what it depends on, and until then the
+	// device keeps the version it has, which depends on nothing new.
+	cut := len(entries)
+	for _, d := range docs {
+		if !d.upsert || !b.blocked(d.dk) {
 			continue
 		}
-		out = append(out, p.change(row))
+		if b.ownChangeOnItsWay(d.dk) {
+			d.upsert, d.skip = false, true
+			continue
+		}
+		cut = d.idx[0]
+		break
+	}
+	if cut == 0 && len(entries) > 0 {
+		return built{waiting: true, changes: []Change{}}, nil
+	}
+	out := built{changes: []Change{}, early: cut < len(entries), end: b.after}
+	if cut > 0 {
+		out.end = entries[cut-1].At()
+	}
+
+	sent := map[docKey]bool{}
+	for _, d := range docs {
+		if d.idx[0] >= cut {
+			break
+		}
+		if d.upsert {
+			sent[d.dk] = true
+		}
+	}
+	emitted := map[docKey]bool{}
+	var emit func(dk docKey)
+	emit = func(dk docKey) {
+		// Referenced rows the device lacks go out ahead of their first
+		// dependent, parents first.
+		for _, ref := range b.references(dk) {
+			if emitted[ref] || sent[ref] || b.status(ref) != refSent {
+				continue
+			}
+			emitted[ref] = true
+			emit(ref)
+			out.changes = append(out.changes, b.p.change(*b.rows[ref]))
+		}
+	}
+	for _, d := range docs {
+		if d.idx[0] >= cut {
+			break
+		}
+		if d.upsert {
+			if emitted[d.dk] {
+				continue
+			}
+			emitted[d.dk] = true
+			emit(d.dk)
+			out.changes = append(out.changes, b.p.change(*b.rows[d.dk]))
+			continue
+		}
+		if d.skip || b.dropDelete(d, entries, cut) {
+			continue
+		}
+		out.changes = append(out.changes, Change{Table: d.dk.table, Key: b.p.keyMap(d.dk.table, d.dk.key), Op: "delete"})
 	}
 	return out, nil
 }
 
-// order sorts a page so it applies under foreign keys: deletes before
-// upserts, children deleted before parents and parents written before
-// children. The sort is stable, so within a table catch-up rows stay
-// ahead of snapshot rows.
-func (p *Puller) order(changes []Change) {
-	sort.SliceStable(changes, func(a, b int) bool {
-		ca, cb := changes[a], changes[b]
-		return config.ApplyBefore(ca.Op == "delete", p.rank[ca.Table], cb.Op == "delete", p.rank[cb.Table])
-	})
+// dropDelete says whether a document whose row is gone or out of the
+// device's scopes goes without an operation in this page. A first page
+// sends no deletes. Otherwise, when every entry of it here is a deleted
+// one and its live entry is in another of the device's scopes, the device
+// keeps the document: that live entry, on this page or a later one, or
+// the change still in flight after it, decides.
+func (b *builder) dropDelete(d *pageDoc, entries []changes.Entry, cut int) bool {
+	if b.firstPage {
+		return true
+	}
+	for _, i := range d.idx {
+		if i < cut && !entries[i].Deleted {
+			return false
+		}
+	}
+	l := b.live[d.dk]
+	return l != nil && b.keys[l.Scope]
 }
 
-// visible checks each fetched row against the token's scope as the row
-// stands now, through its parent for a scopeFk table. Parents are read in
-// one query per parent table.
-func (p *Puller) visible(ctx context.Context, set scope.Set, fetched map[string]map[string]connector.Row) (map[string]bool, error) {
-	out := map[string]bool{}
-	parentKeys := map[string][]string{}
-	for table, rows := range fetched {
-		t := p.cfg.Tables[table]
-		fkCol, parent, isFk := t.Fk()
-		for key, r := range rows {
-			if !isFk {
-				out[table+"\x00"+key] = scope.Matches(t, set, scope.RowFrom(t, map[string]any(r.Values)))
-				continue
-			}
-			if v, ok := scope.Value(map[string]any(r.Values), fkCol); ok {
-				parentKeys[parent] = append(parentKeys[parent], v)
-			}
+// ownChangeOnItsWay reports whether a row has changed since its live
+// entry was written: no live entry, or one whose scope or version differs
+// from the row as it stands. The feed has yet to write that change, and
+// it writes it at a position after every one this pull can serve.
+func (b *builder) ownChangeOnItsWay(dk docKey) bool {
+	l, r := b.live[dk], b.rows[dk]
+	if l == nil {
+		return true
+	}
+	return l.Scope != b.scopes[dk] || l.Version != nil && *l.Version != r.Version
+}
+
+// visible: the row exists and its live scope is one of the device's.
+func (b *builder) visible(dk docKey) bool {
+	return b.rows[dk] != nil && b.keys[b.scopes[dk]]
+}
+
+// Reference states.
+const (
+	// refIgnored: not a row the device could hold (not configured, gone,
+	// or outside the device's scopes), so it never stops the page.
+	refIgnored = iota
+	// refBlocked: in the device's scopes but in flight: no live entry yet,
+	// or one whose scope disagrees with the row.
+	refBlocked
+	// refHeld: the device already holds it (its live entry is at or
+	// before the cursor).
+	refHeld
+	// refSent: it goes out in this page.
+	refSent
+)
+
+func (b *builder) status(dk docKey) int {
+	if _, ok := b.p.cfg.Tables[dk.table]; !ok || !b.visible(dk) {
+		return refIgnored
+	}
+	l := b.live[dk]
+	if l == nil || l.Scope != b.scopes[dk] {
+		return refBlocked
+	}
+	if changes.ComparePositions(l.At(), b.after) <= 0 {
+		return refHeld
+	}
+	return refSent
+}
+
+// blocked reports whether a row that goes out depends, directly or
+// through rows that go out with it, on a row in flight.
+func (b *builder) blocked(dk docKey) bool {
+	if v, ok := b.blockedMemo[dk]; ok {
+		return v
+	}
+	if b.visiting[dk] {
+		return false
+	}
+	b.visiting[dk] = true
+	defer delete(b.visiting, dk)
+	res := false
+	for _, ref := range b.references(dk) {
+		switch b.status(ref) {
+		case refBlocked:
+			res = true
+		case refSent:
+			res = b.blocked(ref)
+		}
+		if res {
+			break
 		}
 	}
-	parentOK := map[string]bool{}
-	for parent, keys := range parentKeys {
-		rows, err := p.reader.Fetch(ctx, parent, keys)
+	b.blockedMemo[dk] = res
+	return res
+}
+
+// references are the configured rows a row refers to, as it stands.
+func (b *builder) references(dk docKey) []docKey {
+	r := b.rows[dk]
+	if r == nil {
+		return nil
+	}
+	var out []docKey
+	for _, spec := range b.p.refs[dk.table] {
+		parts := make([]string, len(spec.cols))
+		ok := true
+		for i, c := range spec.cols {
+			if parts[i], ok = scope.Value(map[string]any(r.Values), c); !ok {
+				break
+			}
+		}
+		if ok {
+			out = append(out, docKey{spec.target, connector.JoinKey(parts)})
+		}
+	}
+	return out
+}
+
+// loadReferences reads, level by level, the rows the queued rows refer
+// to, and the rows those refer to when they go out too.
+func (b *builder) loadReferences(ctx context.Context, queue []docKey) error {
+	expanded := map[docKey]bool{}
+	for len(queue) > 0 {
+		var want []docKey
+		for _, dk := range queue {
+			expanded[dk] = true
+			want = append(want, b.references(dk)...)
+		}
+		if err := b.load(ctx, want); err != nil {
+			return err
+		}
+		var next []docKey
+		for _, dk := range queue {
+			for _, ref := range b.references(dk) {
+				if !expanded[ref] && b.status(ref) == refSent {
+					expanded[ref] = true
+					next = append(next, ref)
+				}
+			}
+		}
+		queue = next
+	}
+	return nil
+}
+
+// load reads the rows and live entries of the documents not read yet, and
+// works out each new row's live scope.
+func (b *builder) load(ctx context.Context, want []docKey) error {
+	rowKeys := map[string][]string{}
+	liveKeys := map[string][]string{}
+	seen := map[docKey]bool{}
+	for _, dk := range want {
+		if seen[dk] {
+			continue
+		}
+		seen[dk] = true
+		if _, ok := b.p.cfg.Tables[dk.table]; !ok {
+			continue
+		}
+		if _, ok := b.rows[dk]; !ok {
+			rowKeys[dk.table] = append(rowKeys[dk.table], dk.key)
+		}
+		if _, ok := b.live[dk]; !ok {
+			liveKeys[dk.table] = append(liveKeys[dk.table], dk.key)
+		}
+	}
+	for _, table := range tableNames(liveKeys) {
+		found, err := b.tx.Lookup(ctx, table, liveKeys[table])
 		if err != nil {
-			return nil, err
+			return err
 		}
-		pt := p.cfg.Tables[parent]
-		for _, r := range rows {
-			parentOK[parent+"\x00"+r.Key] = scope.Matches(pt, set, scope.RowFrom(pt, map[string]any(r.Values)))
+		for _, k := range liveKeys[table] {
+			if e, ok := found[k]; ok {
+				b.live[docKey{table, k}] = &e
+			} else {
+				b.live[docKey{table, k}] = nil
+			}
 		}
 	}
-	for table, rows := range fetched {
-		fkCol, parent, isFk := p.cfg.Tables[table].Fk()
+	fresh, err := b.fetch(ctx, rowKeys)
+	if err != nil {
+		return err
+	}
+	// A scopeFk child's scope is its parent's, as the parent stands.
+	parents := map[string][]string{}
+	for _, dk := range fresh {
+		fkCol, parent, isFk := b.p.cfg.Tables[dk.table].Fk()
 		if !isFk {
 			continue
 		}
-		for key, r := range rows {
-			v, ok := scope.Value(map[string]any(r.Values), fkCol)
-			out[table+"\x00"+key] = ok && parentOK[parent+"\x00"+v]
+		if v, ok := scope.Value(map[string]any(b.rows[dk].Values), fkCol); ok {
+			if _, read := b.rows[docKey{parent, v}]; !read {
+				parents[parent] = append(parents[parent], v)
+			}
 		}
 	}
-	return out, nil
+	if _, err := b.fetch(ctx, parents); err != nil {
+		return err
+	}
+	// Every row read gets its scope, parents read for a child's sake too.
+	for dk, r := range b.rows {
+		if _, done := b.scopes[dk]; r != nil && !done {
+			b.scopes[dk] = b.liveScope(dk)
+		}
+	}
+	return nil
+}
+
+// fetch reads rows by key, records them (nil for a key not found) and
+// returns the keys found.
+func (b *builder) fetch(ctx context.Context, keys map[string][]string) ([]docKey, error) {
+	var found []docKey
+	for _, table := range tableNames(keys) {
+		ks := dedupe(keys[table])
+		rows, err := b.p.reader.Fetch(ctx, table, ks)
+		if err != nil {
+			return nil, err
+		}
+		for _, k := range ks {
+			dk := docKey{table, k}
+			if _, read := b.rows[dk]; !read {
+				b.rows[dk] = nil
+			}
+		}
+		for i := range rows {
+			dk := docKey{table, rows[i].Key}
+			b.rows[dk] = &rows[i]
+			found = append(found, dk)
+		}
+	}
+	return found, nil
+}
+
+// liveScope is the scope key a row has as it stands: "*" for an unscoped
+// table, its own scope columns' key, or its scopeFk parent's; "" when it
+// is in no scope (a NULL scope column, no parent).
+func (b *builder) liveScope(dk docKey) string {
+	t := b.p.cfg.Tables[dk.table]
+	values := map[string]any(b.rows[dk].Values)
+	if fkCol, parent, isFk := t.Fk(); isFk {
+		v, ok := scope.Value(values, fkCol)
+		if !ok {
+			return changes.ScopeNone
+		}
+		pr := b.rows[docKey{parent, v}]
+		if pr == nil {
+			return changes.ScopeNone
+		}
+		return ownScope(b.p.cfg.Tables[parent], map[string]any(pr.Values))
+	}
+	return ownScope(t, values)
+}
+
+// ownScope is the scope key of a row of a table with its own scope, the
+// way the feed writes it.
+func ownScope(t config.Table, values map[string]any) string {
+	if t.Unscoped {
+		return changes.ScopeEveryone
+	}
+	stamped, ok := scope.Stamp(t, scope.RowFrom(t, values))
+	if !ok {
+		return changes.ScopeNone
+	}
+	return changes.ScopeKey(stamped)
+}
+
+func tableNames(m map[string][]string) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func dedupe(s []string) []string {
+	seen := make(map[string]bool, len(s))
+	out := s[:0:0]
+	for _, v := range s {
+		if !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 func (p *Puller) change(r connector.Row) Change {
@@ -505,189 +856,6 @@ func (p *Puller) keyMap(table, key string) map[string]any {
 		}
 	}
 	return m
-}
-
-// ---- cursor codec ----
-
-func encodeSteady(epoch string, seq uint64) string {
-	return cursorSteady + epoch + ":" + strconv.FormatUint(seq, 10)
-}
-
-func parseSteady(c string) (epoch string, seq uint64, err error) {
-	if !strings.HasPrefix(c, cursorSteady) {
-		return "", 0, ErrBadCursor
-	}
-	epoch, n, ok := strings.Cut(c[len(cursorSteady):], ":")
-	if !ok || epoch == "" {
-		return "", 0, ErrBadCursor
-	}
-	seq, err = strconv.ParseUint(n, 10, 64)
-	if err != nil {
-		return "", 0, ErrBadCursor
-	}
-	return epoch, seq, nil
-}
-
-// encodeBootstrap writes the snapshot's position: nothing at the start of
-// a table, "~" after a row whose key is empty, the key in base64url
-// otherwise.
-func encodeBootstrap(epoch string, j uint64, idx int, lastKey *string) string {
-	k := ""
-	switch {
-	case lastKey == nil:
-	case *lastKey == "":
-		k = "~"
-	default:
-		k = base64.RawURLEncoding.EncodeToString([]byte(*lastKey))
-	}
-	return fmt.Sprintf("%s%s:%d:%d:%s", cursorBootstrap, epoch, j, idx, k)
-}
-
-func parseBootstrap(c string) (epoch string, j uint64, idx int, lastKey *string, err error) {
-	parts := strings.SplitN(c[len(cursorBootstrap):], ":", 4)
-	if len(parts) != 4 || parts[0] == "" {
-		return "", 0, 0, nil, ErrBadCursor
-	}
-	epoch = parts[0]
-	if j, err = strconv.ParseUint(parts[1], 10, 64); err != nil {
-		return "", 0, 0, nil, ErrBadCursor
-	}
-	if idx, err = strconv.Atoi(parts[2]); err != nil || idx < 0 {
-		return "", 0, 0, nil, ErrBadCursor
-	}
-	switch parts[3] {
-	case "":
-		return epoch, j, idx, nil, nil
-	case "~":
-		empty := ""
-		return epoch, j, idx, &empty, nil
-	}
-	b, err := base64.RawURLEncoding.DecodeString(parts[3])
-	if err != nil {
-		return "", 0, 0, nil, ErrBadCursor
-	}
-	k := string(b)
-	return epoch, j, idx, &k, nil
-}
-
-// epochOf extracts the epoch from either cursor shape.
-func epochOf(c string) (string, error) {
-	switch {
-	case strings.HasPrefix(c, cursorSteady):
-		e, _, err := parseSteady(c)
-		return e, err
-	case strings.HasPrefix(c, cursorBootstrap):
-		e, _, _, _, err := parseBootstrap(c)
-		return e, err
-	}
-	return "", ErrBadCursor
-}
-
-// checkEpoch rejects a cursor issued under another epoch: the journal was
-// replaced or the feed could not resume exactly, and the client must
-// bootstrap.
-func (p *Puller) checkEpoch(ctx context.Context, cursor string) error {
-	got, err := epochOf(cursor)
-	if err != nil {
-		return err
-	}
-	got, _, _ = strings.Cut(got, ".")
-	want, err := p.journal.Epoch(ctx)
-	if err != nil {
-		return err
-	}
-	if got != want {
-		return errOtherJournal
-	}
-	return nil
-}
-
-// ErrScopeChanged is a cursor issued for another scope than the token now
-// carries: a user moved to another site with a new token, and the device
-// kept its cursor. Pulling on would deliver only the new scope's changes
-// from here on and never its existing rows, so the device bootstraps.
-var ErrScopeChanged = errors.New("the token's scope differs from the one this cursor was issued for; pull with no cursor to bootstrap")
-
-// scopeTag fingerprints a token's scope. Cursors carry it after the epoch
-// ("<epoch>.<tag>"), so a cursor follows the scope it was issued for.
-func scopeTag(set scope.Set) string {
-	dims := make([]string, 0, len(set))
-	for d := range set {
-		dims = append(dims, d)
-	}
-	sort.Strings(dims)
-	h := sha256.New()
-	for _, d := range dims {
-		h.Write([]byte(d + "\x00" + set[d] + "\x00"))
-	}
-	return hex.EncodeToString(h.Sum(nil))[:8]
-}
-
-// checkScope refuses a cursor issued for another scope. A cursor without a
-// tag predates tags and is accepted.
-func checkScope(cursor string, set scope.Set) error {
-	e, err := epochOf(cursor)
-	if err != nil {
-		return err
-	}
-	if _, tag, ok := strings.Cut(e, "."); ok && tag != scopeTag(set) {
-		return ErrScopeChanged
-	}
-	return nil
-}
-
-// cursorEpoch is the epoch segment of new cursors for this scope.
-func cursorEpoch(epoch string, set scope.Set) string {
-	return epoch + "." + scopeTag(set)
-}
-
-// notAhead refuses a cursor past the journal's head. The server never
-// issued it for this journal (a journal restored from an older copy keeps
-// its epoch), and honoring it would skip every change up to it, so the
-// device bootstraps.
-func (p *Puller) notAhead(ctx context.Context, seq uint64) error {
-	head, err := p.journal.Head(ctx)
-	if err != nil {
-		return err
-	}
-	if seq > head {
-		return errAhead
-	}
-	return nil
-}
-
-// Cursors no journal of this server can resume.
-var (
-	errAhead        = journal.TooOld("cursor is ahead of this server's journal, which was replaced or restored from an older copy")
-	errOtherJournal = journal.TooOld("cursor belongs to another journal: it was replaced, or the change feed could not resume where it left off")
-)
-
-// CheckCursor validates a cursor for push: it returns the journal position
-// the client has reached, 0 for an empty or bootstrap cursor. A malformed
-// cursor is ErrBadCursor; one from another epoch or below retention is
-// journal.ErrCursorTooOld.
-func (p *Puller) CheckCursor(ctx context.Context, cursor string) (uint64, error) {
-	if cursor == "" {
-		return 0, nil
-	}
-	if err := p.checkEpoch(ctx, cursor); err != nil {
-		return 0, err
-	}
-	if strings.HasPrefix(cursor, cursorBootstrap) {
-		return 0, nil
-	}
-	_, seq, err := parseSteady(cursor)
-	if err != nil {
-		return 0, err
-	}
-	oldest, err := p.journal.Oldest(ctx)
-	if err != nil {
-		return 0, err
-	}
-	if oldest > 0 && seq+1 < oldest {
-		return 0, journal.ErrCursorTooOld
-	}
-	return seq, nil
 }
 
 // CheckScope checks a token's scope against the configured tables before

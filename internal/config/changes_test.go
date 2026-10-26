@@ -42,6 +42,17 @@ func TestChangesOverrides(t *testing.T) {
 	}
 }
 
+func TestChangesLocalPollMillis(t *testing.T) {
+	if got := mustParse(t, minimal).Changes; got.LocalPollMillis != 250 || got.LocalPoll() != 250*time.Millisecond {
+		t.Errorf("default poll = %d (%v)", got.LocalPollMillis, got.LocalPoll())
+	}
+	cfg := mustParse(t, changesSrc(`, "changes": { "localPollMillis": 40 }`))
+	if cfg.Changes.LocalPoll() != 40*time.Millisecond {
+		t.Errorf("poll = %v", cfg.Changes.LocalPoll())
+	}
+	wantError(t, changesSrc(`, "changes": { "localPollMillis": 60001 }`), Resolver{}, "changes.localPollMillis: must be from 1 to 60000 milliseconds")
+}
+
 func TestChangesLocalJournalOff(t *testing.T) {
 	cfg := mustParse(t, changesSrc(`, "changes": { "localJournal": false }`))
 	if cfg.Changes.LocalJournal.Enabled() {
@@ -115,6 +126,8 @@ func TestChangesPresentZeroIsRejected(t *testing.T) {
 		{`"leaseRenewSeconds": 0`, "changes.leaseRenewSeconds: 0 is not allowed; omit it for the default"},
 		{`"retryAfterSeconds": 0`, "changes.retryAfterSeconds: 0 is not allowed; omit it for the default (2)"},
 		{`"probeRows": 0`, "changes.probeRows: 0 is not allowed; omit it for the default (1000)"},
+		{`"localPollMillis": 0`, "changes.localPollMillis: 0 is not allowed; omit it for the default (250)"},
+		{`"localPollMillis": -1`, "changes.localPollMillis: -1 is not allowed; omit it for the default (250)"},
 		{`"probeRows": -5`, "changes.probeRows: -5 is not allowed; omit it for the default (1000)"},
 		{`"retentionDays": -3`, "changes.retentionDays: -3 is not allowed; omit it for the default (90)"},
 		{`"localJournal": ""`, `changes.localJournal: "" is not allowed; omit it for the default ("since.db")`},

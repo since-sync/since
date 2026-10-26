@@ -267,6 +267,13 @@
           "default": "keep",
           "description": "What a rebuild does with the entries of a table that is no longer configured: delete marks its live entries deleted so devices drop the rows; keep leaves them alone."
         },
+        "localPollMillis": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60000,
+          "default": 250,
+          "description": "How often, in milliseconds, the local journal looks for new entries to copy from since_changes."
+        },
         "localJournal": {
           "description": "This instance's local copy of since_changes, for checks and page selection. A file path, or false to turn it off. It is derived data and never the source of truth.",
           "oneOf": [

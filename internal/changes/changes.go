@@ -322,6 +322,29 @@ type Reader interface {
 	LiveTables(ctx context.Context, except []string) ([]LiveTable, error)
 }
 
+// Position is a place in the change stream: the position and the
+// tiebreak (scope key, doc_id of the last entry sent at it). Scope and
+// DocID compare byte by byte (ComparePositions); Through(p) is the place
+// after every entry at p.
+type Position struct {
+	Pos   int64
+	Scope string
+	DocID string
+}
+
+// PageSource answers "which entries, in which order" for a set of scope
+// keys. upTo is applied_through at the time of the call; entries past it
+// are never returned.
+type PageSource interface {
+	// Entries after `after`, within scopes, up to upTo, ordered by
+	// (position, scope, doc_id), at most limit. Deleted entries are
+	// included unless skipDeleted.
+	Page(ctx context.Context, scopes []string, after Position, upTo int64, limit int, skipDeleted bool) ([]Entry, error)
+	// HasChanges reports whether any entry within scopes lies after
+	// `after` and up to upTo.
+	HasChanges(ctx context.Context, scopes []string, after Position, upTo int64) (bool, error)
+}
+
 // LiveTable is the live entries of one table that is no longer
 // configured.
 type LiveTable struct {
@@ -365,6 +388,22 @@ func EncodeConfigHash(hashes map[string]string) (json.RawMessage, error) {
 type ReadTx interface {
 	Reader
 	Rollback(ctx context.Context) error
+}
+
+type readTxKey struct{}
+
+// WithReadTx returns ctx carrying tx. A connector that reads source rows
+// on the same database as the store reads them in tx's snapshot under
+// such a context, so a pull sees its entries and its rows as of one
+// moment. A connector on another database ignores it.
+func WithReadTx(ctx context.Context, tx ReadTx) context.Context {
+	return context.WithValue(ctx, readTxKey{}, tx)
+}
+
+// ReadTxFrom returns the read transaction WithReadTx put in ctx, or nil.
+func ReadTxFrom(ctx context.Context) ReadTx {
+	tx, _ := ctx.Value(readTxKey{}).(ReadTx)
+	return tx
 }
 
 // WriteTx is one fenced write transaction on the change table. It is not

@@ -289,11 +289,24 @@ func run(log *slog.Logger, why *exitReason, cfg *config.Config, db *config.Datab
 	}
 	// The feed also writes since_changes, as the instance named owner. The
 	// journal feed above keeps running until pull reads since_changes.
-	if owner, changeStore := wireChanges(conn, feed, cfg.Changes.Lease(), obs, log); changeStore != nil {
+	owner, changeStore := wireChanges(conn, feed, cfg.Changes.Lease(), obs, log)
+	if changeStore != nil {
 		log.Info("the feed writes since_changes", "owner", owner, "lease seconds", cfg.Changes.LeaseSeconds)
 		go trackAppliedThrough(ctx, changeStore, obs, 10*time.Second)
 	}
-	puller := engine.NewPuller(cfg, conn.Tables(), conn, store)
+	if changeStore == nil {
+		return fmt.Errorf("the %s connector keeps no since_changes, which pull and check read", db.Type)
+	}
+	// Pull and check select pages from the local copy of since_changes
+	// when there is one. Without it the engine reads since_changes in each
+	// pull's own snapshot (a nil page source), which is the database
+	// source wirePageSource would return.
+	pages, localJournal := wirePageSource(ctx, changeStore, cfg.Changes, cfg.Journal.Path, log)
+	if localJournal == nil {
+		pages = nil
+	}
+	log.Debug("page source chosen", "local journal", localJournal != nil)
+	puller := engine.NewPuller(cfg, conn.Tables(), conn, changeStore, pages)
 	var pusher *engine.Pusher
 	if cfg.PushEnabled() {
 		pusher = engine.NewPusher(cfg, conn.Tables(), conn, conn, store)

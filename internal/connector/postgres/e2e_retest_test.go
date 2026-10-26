@@ -53,7 +53,7 @@ func TestMapChildOfParentInSameTransaction(t *testing.T) {
 // foreign key.
 func retestSchema(t *testing.T) *e2e {
 	t.Helper()
-	su := superDB(t, testDB(t))
+	dbc, su := changesDatabase(t)
 	for _, q := range []string{
 		`DROP TABLE IF EXISTS public.rt_comments, public.rt_tasks, public.rt_projects, public.rt_statuses CASCADE`,
 		`CREATE TABLE public.rt_statuses (id serial PRIMARY KEY, name text NOT NULL)`,
@@ -88,7 +88,7 @@ func retestSchema(t *testing.T) *e2e {
 		su.Exec(`DROP TABLE IF EXISTS public.rt_comments, public.rt_tasks, public.rt_projects, public.rt_statuses CASCADE`)
 		su.Exec(`DROP FUNCTION IF EXISTS public.rt_guard()`)
 	})
-	return newE2EWith(t, `{
+	return newE2EOn(t, dbc, su, `{
   "mode": "pull-push",
   "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
   "defaults": { "conflictResolution": "client" },
@@ -186,7 +186,7 @@ func TestE2ERetestFindings(t *testing.T) {
 	})
 
 	t.Run("a whole row that would change a protected column is refused", func(t *testing.T) {
-		su := superDB(t, testDB(t))
+		su := e.su
 		h0, _ := e.store.Head(context.Background())
 		su.Exec(`UPDATE public.rt_projects SET approved_by = 'boss' WHERE id = u(700)`)
 		e.waitHead(h0, 1)

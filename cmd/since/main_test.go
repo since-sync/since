@@ -25,6 +25,7 @@ import (
 	_ "github.com/lib/pq"
 
 	"github.com/since-sync/since/internal/changes"
+	"github.com/since-sync/since/internal/config"
 	"github.com/since-sync/since/internal/connector/postgres"
 	"github.com/since-sync/since/internal/observe"
 )
@@ -870,5 +871,89 @@ func TestReportRebuildFinalReport(t *testing.T) {
 	<-done
 	if m.Value(observe.GaugeChangesRebuildRunning) != 0 || m.Value(observe.CounterChangesRebuildRowsWritten) != 9 {
 		t.Errorf("after the last report: %s", m.Render())
+	}
+}
+
+// originStore is a change store that is also a page source for the local
+// journal, with one entry to copy.
+type originStore struct {
+	changes.Store
+	mu      sync.Mutex
+	applied int64
+}
+
+func (o *originStore) Page(context.Context, []string, changes.Position, int64, int, bool) ([]changes.Entry, error) {
+	return nil, errors.New("the database was asked")
+}
+func (o *originStore) HasChanges(context.Context, []string, changes.Position, int64) (bool, error) {
+	return false, errors.New("the database was asked")
+}
+func (o *originStore) Identity(context.Context) (string, error) { return "id", nil }
+func (o *originStore) AppliedThrough(context.Context) (int64, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.applied, nil
+}
+func (o *originStore) PurgeHorizon(context.Context) (int64, error) { return 0, nil }
+func (o *originStore) Generations(context.Context) ([]changes.Generation, error) {
+	return []changes.Generation{{Number: 1, ID: "0123456789abcdef", Start: 1}}, nil
+}
+func (o *originStore) EntriesAfter(_ context.Context, after, upTo int64, _ int) ([]changes.Entry, error) {
+	if after >= 1 || upTo < 1 {
+		return nil, nil
+	}
+	return []changes.Entry{{SourceTable: "t", DocID: "1", Scope: "*", Edits: 1, Position: 1, Txn: 1}}, nil
+}
+
+func TestWirePageSource(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	dir := t.TempDir()
+	ch := func(local config.LocalJournal) config.Changes {
+		return config.Changes{LocalJournal: local, LocalPollMillis: 10, BatchRows: 10}
+	}
+	oldJournal := filepath.Join(dir, "since.db")
+
+	// No change store: nothing to select pages from.
+	if src, j := wirePageSource(context.Background(), nil, ch(config.LocalJournal{Path: filepath.Join(dir, "a.db")}), oldJournal, log); src != nil || j != nil {
+		t.Errorf("no store: %v %v", src, j)
+	}
+
+	// Off: the database source itself, found through the wrapper.
+	origin := &originStore{applied: 1}
+	wrapped := &observedStore{Store: origin}
+	if src, j := wirePageSource(context.Background(), wrapped, ch(config.LocalJournal{Off: true}), oldJournal, log); src != changes.PageSource(origin) || j != nil {
+		t.Errorf("off: %T %v", src, j)
+	}
+
+	// On: the local journal, which copies and then answers without the
+	// database (the origin's Page fails if it is asked).
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	src, j := wirePageSource(ctx, wrapped, ch(config.LocalJournal{Path: filepath.Join(dir, "local.db")}), oldJournal, log)
+	if j == nil || src != changes.PageSource(j) {
+		t.Fatalf("on: %T %v", src, j)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for j.CopiedThrough() != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("the local journal did not copy")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	page, err := src.Page(ctx, []string{"*"}, changes.Position{}, 1, 10, false)
+	if err != nil || len(page) != 1 || page[0].DocID != "1" {
+		t.Fatalf("page = %v %v", page, err)
+	}
+
+	// A file that cannot be created: the database source, not a failed start.
+	bad := filepath.Join(dir, "missing", "x.db")
+	if src, j := wirePageSource(ctx, wrapped, ch(config.LocalJournal{Path: bad}), oldJournal, log); src != changes.PageSource(origin) || j != nil {
+		t.Errorf("unopenable: %T %v", src, j)
+	}
+}
+
+func TestSamePath(t *testing.T) {
+	if !samePath("since.db", "./since.db") || samePath("since.db", "other.db") {
+		t.Error("samePath compares spelled paths wrongly")
 	}
 }

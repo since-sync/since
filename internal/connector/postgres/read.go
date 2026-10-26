@@ -176,7 +176,9 @@ func (r *Reader) page(ctx context.Context, table string, scoped bool, scopeCols,
 	return out, last, more, nil
 }
 
-// Fetch implements connector.Reader.
+// Fetch implements connector.Reader. Under a context carrying a read
+// transaction of a change store on the same pool (changes.WithReadTx), the
+// rows are read in that transaction's snapshot.
 func (r *Reader) Fetch(ctx context.Context, table string, keys []string) ([]connector.Row, error) {
 	if len(keys) == 0 {
 		return nil, nil
@@ -190,13 +192,28 @@ func (r *Reader) Fetch(ctx context.Context, table string, keys []string) ([]conn
 
 	var out []connector.Row
 	const batch = 500
+	snap := snapshotTx(ctx, r.db)
 	for start := 0; start < len(keys); start += batch {
 		end := min(start+batch, len(keys))
 		chunk := keys[start:end]
 
 		where, args := keysWhere(info, chunk)
 		q := "SELECT " + r.textList(table, cols, "") + " FROM " + r.qualified(table) + " WHERE " + where
-		rows, err := r.db.QueryContext(ctx, q, args...)
+		var got []connector.Row
+		read := func(rows *sql.Rows) (err error) {
+			got, err = r.scanRows(rows, table, cols, info, len(chunk))
+			return err
+		}
+		var err error
+		if snap != nil {
+			err = snap.guarded(ctx, q, args, read)
+		} else {
+			var rows *sql.Rows
+			if rows, err = r.db.QueryContext(ctx, q, args...); err == nil {
+				err = read(rows)
+				rows.Close()
+			}
+		}
 		if keyCannotMatch(err) && len(chunk) == 1 {
 			continue
 		}
@@ -214,11 +231,6 @@ func (r *Reader) Fetch(ctx context.Context, table string, keys []string) ([]conn
 		}
 		if err != nil {
 			return nil, redact(err)
-		}
-		got, err := r.scanRows(rows, table, cols, info, len(chunk))
-		rows.Close()
-		if err != nil {
-			return nil, err
 		}
 		out = append(out, got...)
 	}

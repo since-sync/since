@@ -123,6 +123,7 @@ func (c *Config) validateChanges(v *ValidationError) {
 		{"transactionSeconds", ch.TransactionSeconds, MaxTransactionSeconds, "seconds"},
 		{"retryAfterSeconds", ch.RetryAfterSeconds, MaxRetryAfterSeconds, "seconds"},
 		{"probeRows", ch.ProbeRows, MaxProbeRows, "keys"},
+		{"localPollMillis", ch.LocalPollMillis, MaxLocalPollMillis, "milliseconds"},
 	} {
 		switch {
 		case f.n < 1:

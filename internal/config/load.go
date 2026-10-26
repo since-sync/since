@@ -187,7 +187,7 @@ func typeError(err error) error {
 var (
 	rootKeys     = []string{"mode", "schema", "auth", "defaults", "tables", "journal", "feed", "alerts", "connections", "pull", "changes"}
 	pullKeys     = []string{"maxRows"}
-	changesKeys  = []string{"retentionDays", "batchRows", "transactionSeconds", "leaseSeconds", "leaseRenewSeconds", "retryAfterSeconds", "probeRows", "removedTables", "localJournal"}
+	changesKeys  = []string{"retentionDays", "batchRows", "transactionSeconds", "leaseSeconds", "leaseRenewSeconds", "retryAfterSeconds", "probeRows", "removedTables", "localJournal", "localPollMillis"}
 	connKeys     = []string{"read", "write"}
 	alertsKeys   = []string{"email"}
 	emailKeys    = []string{"smtp", "from", "to", "digestMinutes"}
@@ -294,6 +294,7 @@ var changesDefaults = []struct{ key, def string }{
 	{"leaseRenewSeconds", fmt.Sprintf("half of leaseSeconds, %d with the default lease", DefaultLeaseRenewSeconds)},
 	{"retryAfterSeconds", fmt.Sprint(DefaultRetryAfterSeconds)},
 	{"probeRows", fmt.Sprint(DefaultProbeRows)},
+	{"localPollMillis", fmt.Sprint(DefaultLocalPollMillis)},
 }
 
 func (v *ValidationError) unknownFields(path string, obj map[string]any, known []string) {

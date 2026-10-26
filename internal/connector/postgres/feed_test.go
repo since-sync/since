@@ -13,9 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/since-sync/since/internal/config"
-	"github.com/since-sync/since/internal/engine"
 	"github.com/since-sync/since/internal/journal"
-	"github.com/since-sync/since/internal/scope"
 )
 
 // feedRun owns one feed goroutine against a unique slot that is dropped
@@ -266,59 +264,6 @@ func TestNextBackoff(t *testing.T) {
 				t.Errorf("nextBackoff(%v, %v, %v, %v) = %v, want %v", c.streamed, c.current, c.min, c.max, got, c.want)
 			}
 		})
-	}
-}
-
-// A device that bootstraps while the feed's slot is still being created
-// (it waits for a transaction open elsewhere) reads rows whose changes
-// the slot may never report: its cursor must answer 409 once the slot
-// exists, so it bootstraps again.
-func TestFeedCursorIssuedWhileSlotIsCreatedIsRefused(t *testing.T) {
-	f := newFeedRun(t)
-	store := openStore(t)
-	ctx := context.Background()
-	long, err := f.cat.db.BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer long.Rollback()
-	if _, err := long.Exec(`SELECT pg_current_xact_id()`); err != nil {
-		t.Fatal(err)
-	}
-
-	runCtx, cancel := context.WithCancel(ctx)
-	f.cancel = cancel
-	f.done = make(chan error, 1)
-	feed := NewFeed(f.cat, f.cfg, f.dbc, f.reader, store, nil)
-	feed.StatusInterval = time.Second
-	go func() { f.done <- feed.Run(runCtx) }()
-	t.Cleanup(func() { f.stop() })
-	// The slot's creation is waiting on the open transaction.
-	f.waitFor(func() bool {
-		var n int
-		f.cat.db.QueryRow(`SELECT count(*) FROM pg_replication_slots WHERE slot_name = $1`, f.slot).Scan(&n)
-		return n == 1
-	})
-
-	puller := engine.NewPuller(f.cfg, f.cat.tables, f.reader, store)
-	set, _ := scope.Parse([]string{"tenant_id:42", "site_id:7"})
-	page, err := puller.Pull(ctx, set, "", 2000)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cursor := page.Cursor
-	for page.More {
-		if page, err = puller.Pull(ctx, set, cursor, 2000); err != nil {
-			t.Fatal(err)
-		}
-		cursor = page.Cursor
-	}
-	if err := long.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	f.waitFor(func() bool { _, ok, _ := store.Position(ctx, connectorName); return ok })
-	if _, err := puller.Pull(ctx, set, cursor, 2000); !errors.Is(err, journal.ErrCursorTooOld) {
-		t.Errorf("cursor issued before the slot existed: %v, want cursor-too-old", err)
 	}
 }
 
