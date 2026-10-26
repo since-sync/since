@@ -32,6 +32,18 @@ type Reader struct {
 	parentCache map[string]parentEntry
 	// ParentTTL bounds how long a parent's scope is cached. Default 5m.
 	ParentTTL time.Duration
+
+	// probes counts the existence queries the rebuild's delete phase has
+	// made (Exists), so a test can compare batch sizes.
+	probeMu sync.Mutex
+	probed  map[string]int
+}
+
+// probes is the number of existence queries made for table.
+func (r *Reader) probes(table string) int {
+	r.probeMu.Lock()
+	defer r.probeMu.Unlock()
+	return r.probed[table]
 }
 
 type parentEntry struct {
@@ -222,18 +234,22 @@ func keysWhere(info config.TableInfo, keys []string) (string, []any) {
 		// the comparison uses the primary key index.
 		return fmt.Sprintf("%s = ANY($1::text[]::%s[])", pq.QuoteIdentifier(pk[0]), colType(info, pk[0])), []any{pq.Array(keys)}
 	}
-	var args []any
-	tuples := make([]string, len(keys))
-	for i, k := range keys {
-		parts := connector.SplitKey(k)
-		ph := make([]string, len(parts))
-		for j, p := range parts {
-			args = append(args, p)
-			ph[j] = fmt.Sprintf("$%d::%s", len(args), colType(info, pk[min(j, len(pk)-1)]))
+	// One text array per key part, cast to the column's type and zipped by
+	// unnest: a single statement however many keys, and no parameter per
+	// key part.
+	parts := make([][]string, len(pk))
+	for _, k := range keys {
+		for j, p := range connector.SplitKey(k) {
+			parts[min(j, len(pk)-1)] = append(parts[min(j, len(pk)-1)], p)
 		}
-		tuples[i] = "(" + strings.Join(ph, ", ") + ")"
 	}
-	return "(" + strings.Join(quoteAll(pk, ""), ", ") + ") IN (" + strings.Join(tuples, ", ") + ")", args
+	args := make([]any, len(pk))
+	arrays := make([]string, len(pk))
+	for j := range pk {
+		args[j] = pq.Array(parts[j])
+		arrays[j] = fmt.Sprintf("$%d::text[]::%s[]", j+1, colType(info, pk[j]))
+	}
+	return "(" + strings.Join(quoteAll(pk, ""), ", ") + ") IN (SELECT * FROM unnest(" + strings.Join(arrays, ", ") + "))", args
 }
 
 // childPage bounds how many child rows revocation holds in memory at once.

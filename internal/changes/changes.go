@@ -47,9 +47,12 @@ const (
 //   - DocPurgeHorizon: {"n": int}, deleted entries at or below it may have
 //     been purged. A cursor below it cannot be vouched for.
 //   - DocFeedPosition: {"lsn": string}, the feed position last confirmed.
-//   - DocConfigHash: {"hash": string}, the synced-column and scope configuration.
+//   - DocConfigHash: {"tables": {table: hash}}, the synced-column and scope
+//     configuration, per table (config.Hash). The old form, {"hash": string},
+//     reads as every table changed.
 //   - DocSetupEnd: {"n": int}, the end position of the first setup scan.
-//   - DocRebuild: {"reason": string, "from": string, "progress": object},
+//   - DocRebuild: {"reason": string, "from": string, "tables": [string],
+//     "progress": object}, tables being the tables to rebuild (empty: all),
 //     present while since_changes no longer matches the source (the slot
 //     was lost, the table was never fed, the configuration changed, or an
 //     operator asked for a rebuild); the rebuild removes it when it ends.
@@ -311,6 +314,49 @@ type Reader interface {
 	// the source's key order. The rebuild uses it to find entries whose
 	// row no longer exists.
 	LiveKeys(ctx context.Context, table string, after *string, limit int) ([]string, error)
+
+	// LiveTables counts the live entries of every table except those named
+	// in except (the configured ones), sorted by table name; tables
+	// without live entries are absent. The rebuild uses it to find tables
+	// that left the configuration while their entries stayed.
+	LiveTables(ctx context.Context, except []string) ([]LiveTable, error)
+}
+
+// LiveTable is the live entries of one table that is no longer
+// configured.
+type LiveTable struct {
+	Table string
+	// Live is the number of live entries.
+	Live int64
+	// Parented is how many of them have a Parent (they were scopeFk
+	// children), which tells a child table from a parent one when the
+	// configuration that said so is gone.
+	Parented int64
+}
+
+// ConfigHashes is the data of DocConfigHash: the hash of each configured
+// table (config.Hash).
+type ConfigHashes struct {
+	Tables map[string]string `json:"tables"`
+}
+
+// DecodeConfigHash reads the data of DocConfigHash. The old single-hash
+// form decodes to no table hashes, which makes every table count as
+// changed.
+func DecodeConfigHash(data []byte) (map[string]string, error) {
+	var stored struct {
+		ConfigHashes
+		Hash string `json:"hash"`
+	}
+	if err := json.Unmarshal(data, &stored); err != nil {
+		return nil, fmt.Errorf("since_changes config hash %s: %w", data, err)
+	}
+	return stored.Tables, nil
+}
+
+// EncodeConfigHash is the data of DocConfigHash for hashes.
+func EncodeConfigHash(hashes map[string]string) (json.RawMessage, error) {
+	return json.Marshal(ConfigHashes{Tables: hashes})
 }
 
 // ReadTx is one read transaction (Store.BeginRead): a single snapshot,

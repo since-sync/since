@@ -338,6 +338,8 @@ func (t *sideTx) Rollback(ctx context.Context) error {
 type rebuildMark struct {
 	Reason string `json:"reason"`
 	From   string `json:"from"`
+	// Tables are the tables to rebuild; empty means all.
+	Tables []string `json:"tables,omitempty"`
 }
 
 // feedPosition reads DocFeedPosition and any rebuild mark. ok is false
@@ -470,31 +472,28 @@ func pollVisible(ctx context.Context, visible func(context.Context) (bool, error
 	}
 }
 
-// configHash reads the configuration hash stored in DocConfigHash, ""
-// when none is.
-func (c *changeSide) configHash(ctx context.Context) (string, error) {
+// configHash reads the per-table configuration hashes stored in
+// DocConfigHash. found is false when none is stored; the old single-hash
+// form is found with no table hashes, which makes every table count as
+// changed.
+func (c *changeSide) configHash(ctx context.Context) (hashes map[string]string, found bool, err error) {
 	tx, err := c.Begin(ctx)
 	if err != nil {
-		return "", err
+		return nil, false, err
 	}
 	defer tx.Rollback(ctx)
 	data, found, err := tx.Get(ctx, changes.DocConfigHash)
 	if err != nil || !found {
-		return "", err
+		return nil, false, err
 	}
-	var stored struct {
-		Hash string `json:"hash"`
-	}
-	if err := json.Unmarshal(data, &stored); err != nil {
-		return "", fmt.Errorf("since_changes config hash %s: %w", data, err)
-	}
-	return stored.Hash, nil
+	hashes, err = changes.DecodeConfigHash(data)
+	return hashes, err == nil, err
 }
 
 // markRebuild sets the rebuild mark with reason, from the feed position
-// from, replacing any mark and its progress.
-func (c *changeSide) markRebuild(ctx context.Context, reason, from string) error {
-	data, err := json.Marshal(rebuildMark{Reason: reason, From: from})
+// from, for tables (empty: all), replacing any mark and its progress.
+func (c *changeSide) markRebuild(ctx context.Context, reason, from string, tables []string) error {
+	data, err := json.Marshal(rebuildMark{Reason: reason, From: from, Tables: tables})
 	if err != nil {
 		return err
 	}
@@ -509,40 +508,24 @@ func (c *changeSide) markRebuild(ctx context.Context, reason, from string) error
 	return tx.Commit(ctx)
 }
 
-// storeConfigHash records the configuration's hash in DocConfigHash and
-// returns the one it replaced ("" when there was none). The feed stores
-// it at the start of a session only when none is stored; otherwise the
-// rebuild stores it when it ends, so a stored hash always describes the
-// entries.
-func (c *changeSide) storeConfigHash(ctx context.Context, hash string) (old string, err error) {
+// storeConfigHash records the configuration's per-table hashes in
+// DocConfigHash. The feed stores them at the start of a session only when
+// none are stored; otherwise the rebuild stores them when it ends, so
+// stored hashes always describe the entries.
+func (c *changeSide) storeConfigHash(ctx context.Context, hashes map[string]string) error {
 	tx, err := c.Begin(ctx)
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer tx.Rollback(ctx)
-	data, found, err := tx.Get(ctx, changes.DocConfigHash)
+	data, err := changes.EncodeConfigHash(hashes)
 	if err != nil {
-		return "", err
+		return err
 	}
-	var stored struct {
-		Hash string `json:"hash"`
+	if err := tx.Set(ctx, changes.DocConfigHash, data); err != nil {
+		return err
 	}
-	if found {
-		if err := json.Unmarshal(data, &stored); err != nil {
-			return "", fmt.Errorf("since_changes config hash %s: %w", data, err)
-		}
-		if stored.Hash == hash {
-			return hash, nil
-		}
-	}
-	next, err := json.Marshal(map[string]string{"hash": hash})
-	if err != nil {
-		return "", err
-	}
-	if err := tx.Set(ctx, changes.DocConfigHash, next); err != nil {
-		return "", err
-	}
-	return stored.Hash, tx.Commit(ctx)
+	return tx.Commit(ctx)
 }
 
 // catchUpApplied moves applied_through to the position counter when it

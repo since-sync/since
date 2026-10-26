@@ -6,8 +6,10 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -40,8 +42,10 @@ func testCatalog() map[string]config.TableInfo {
 const (
 	scope7 = "site_id:7,tenant_id:42"
 	scope8 = "site_id:8,tenant_id:42"
-	hash1  = "hash-one"
 )
+
+// hash1 are the configuration hashes the rebuilds run under.
+var hash1 = map[string]string{"sites": "hash-sites", "employees": "hash-employees", "statuses": "hash-statuses"}
 
 var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
 
@@ -55,6 +59,8 @@ type source struct {
 	scans []scanCall
 	// failScan fails the ScanTable call with this number (from 1), once.
 	failScan, calls int
+	// probes records the number of keys of every Exists call.
+	probes []int
 	// onScan, when set, runs at every ScanTable call.
 	onScan func()
 }
@@ -146,6 +152,7 @@ func (s *source) ScanTable(_ context.Context, table string, after *string, limit
 func (s *source) Exists(_ context.Context, table string, keys []string) (map[string]bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.probes = append(s.probes, len(keys))
 	out := map[string]bool{}
 	for _, k := range keys {
 		if _, ok := s.tables[table][k]; ok {
@@ -324,7 +331,8 @@ func TestFirstSetupFills(t *testing.T) {
 	if d, _ := h.doc(changes.DocSetupEnd); string(d) != `{"n":9}` {
 		t.Errorf("setup end = %s, want the counter 9", d)
 	}
-	if d, _ := h.doc(changes.DocConfigHash); string(d) != `{"hash":"`+hash1+`"}` {
+	wantHash, _ := changes.EncodeConfigHash(hash1)
+	if d, _ := h.doc(changes.DocConfigHash); string(d) != string(wantHash) {
 		t.Errorf("config hash = %s", d)
 	}
 
@@ -617,7 +625,7 @@ func TestProgressOfAnotherReasonOrHashRestarts(t *testing.T) {
 		name         string
 		reason, hash string
 	}{
-		{"reason", "the slot was lost again", hash1},
+		{"reason", "the slot was lost again", ""},
 		{"hash", changes.RebuildNeverFed, "another-hash"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -625,7 +633,7 @@ func TestProgressOfAnotherReasonOrHashRestarts(t *testing.T) {
 			big(h.src)
 			k := "e2"
 			data, _ := json.Marshal(Mark{Reason: c.reason, From: "0/2",
-				Progress: &Progress{Reason: changes.RebuildNeverFed, Hash: hash1, Phase: phaseScan, Table: "employees", Key: &k}})
+				Progress: &Progress{Reason: changes.RebuildNeverFed, Hash: digest(h.r.Order(), hash1), Phase: phaseScan, Table: "employees", Key: &k}})
 			if c.name == "hash" {
 				data, _ = json.Marshal(Mark{Reason: c.reason, From: "0/2",
 					Progress: &Progress{Reason: c.reason, Hash: c.hash, Phase: phaseScan, Table: "employees", Key: &k}})
@@ -652,7 +660,7 @@ func TestResumeInDeletes(t *testing.T) {
 	h.src.drop("employees", "e1")
 	k := "e5"
 	data, _ := json.Marshal(Mark{Reason: changes.RebuildOnDemand,
-		Progress: &Progress{Reason: changes.RebuildOnDemand, Hash: hash1, Phase: phaseDeletes, Table: "employees", Key: &k}})
+		Progress: &Progress{Reason: changes.RebuildOnDemand, Hash: digest(h.r.Order(), hash1), Phase: phaseDeletes, Table: "employees", Key: &k}})
 	h.db.Docs[changes.DocRebuild] = data
 	h.src.scans = nil
 	res := h.run("")
@@ -734,5 +742,200 @@ func TestBatchesAreTransactions(t *testing.T) {
 		if !e.ChangedAt.Equal(start) {
 			t.Errorf("%s changed at %v, want the scan time", e.DocID, e.ChangedAt)
 		}
+	}
+}
+
+// reconfigure replaces the rebuilder and applier of h with ones for cfg,
+// as a restart with an edited configuration does; the source and
+// since_changes stay.
+func (h *harness) reconfigure(cfg *config.Config, tables map[string]config.TableInfo, opts Options) {
+	opts.Log = quiet
+	if opts.BatchRows == 0 {
+		opts.BatchRows = 2
+	}
+	h.a = apply.New(cfg, tables, apply.Options{BatchRows: opts.BatchRows, Log: quiet})
+	h.r = New(cfg, tables, h.a, h.src, opts)
+}
+
+// withoutTables is the test configuration minus the named tables.
+func withoutTables(names ...string) (*config.Config, map[string]config.TableInfo) {
+	cfg, cat := testConfig(), testCatalog()
+	for _, n := range names {
+		delete(cfg.Tables, n)
+		delete(cat, n)
+	}
+	return cfg, cat
+}
+
+func (h *harness) stillLive(table string) int {
+	n := 0
+	for _, e := range h.db.All() {
+		if e.SourceTable == table && !e.Deleted {
+			n++
+		}
+	}
+	return n
+}
+
+// Tables that left the configuration while their entries stayed: with
+// removedTables "delete" their live entries are marked deleted, children
+// before parents, and the configured tables are untouched.
+func TestRemovedTablesAreMarkedDeleted(t *testing.T) {
+	h := newHarness(t, 2, 100)
+	seed(h.src)
+	h.run("")
+	live := h.stillLive("sites")
+	cfg, cat := withoutTables("employees", "statuses")
+	h.reconfigure(cfg, cat, Options{RemovedTables: config.RemovedTablesDelete})
+	before := h.positions()
+	res, err := h.r.Run(context.Background(), h.db, "", map[string]string{"sites": hash1["sites"]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Deleted != 7 || res.Written != 7 {
+		t.Errorf("result %+v, want the 3 employees and 4 statuses marked deleted", res)
+	}
+	if h.stillLive("employees") != 0 || h.stillLive("statuses") != 0 {
+		t.Errorf("entries of the removed tables are still live")
+	}
+	if h.stillLive("sites") != live {
+		t.Errorf("a configured table lost entries")
+	}
+	// Children first: employees carry a parent key, statuses do not.
+	var lastEmp, firstStatus int64
+	firstStatus = 1 << 62
+	for _, e := range h.db.All() {
+		if !e.Deleted {
+			continue
+		}
+		switch e.SourceTable {
+		case "employees":
+			lastEmp = max(lastEmp, e.Position)
+		case "statuses":
+			firstStatus = min(firstStatus, e.Position)
+		}
+	}
+	if lastEmp == 0 || lastEmp > firstStatus {
+		t.Errorf("employees deleted up to %d, statuses from %d: children must go first", lastEmp, firstStatus)
+	}
+	for k, p := range h.positions() {
+		if k.Table == "sites" && before[k] != p {
+			t.Errorf("%v moved from %d to %d", k, before[k], p)
+		}
+	}
+	if len(h.src.scans) == 0 {
+		t.Fatal("nothing scanned")
+	}
+	h.db.Mu.Lock()
+	defer h.db.Mu.Unlock()
+	if h.db.Applied != h.db.Counter {
+		t.Errorf("applied_through %d, counter %d", h.db.Applied, h.db.Counter)
+	}
+	hashes, _ := h.db.Docs[changes.DocConfigHash]
+	if got, _ := changes.DecodeConfigHash(hashes); got["statuses"] != "" || got["sites"] == "" {
+		t.Errorf("stored hashes %v: the removed table must go, the others stay", got)
+	}
+}
+
+// With removedTables "keep" (the default) the entries stay and the rebuild
+// only says so.
+func TestRemovedTablesAreKept(t *testing.T) {
+	for _, setting := range []string{"", config.RemovedTablesKeep} {
+		h := newHarness(t, 2, 100)
+		seed(h.src)
+		h.run("")
+		var logged strings.Builder
+		cfg, cat := withoutTables("employees", "statuses")
+		h.reconfigure(cfg, cat, Options{RemovedTables: setting})
+		h.r.opts.Log = slog.New(slog.NewTextHandler(&logged, nil))
+		before := h.positions()
+		res := h.run("")
+		if res.Deleted != 0 || res.Written != 0 {
+			t.Errorf("setting %q: result %+v, want nothing written", setting, res)
+		}
+		if h.stillLive("employees") != 3 || h.stillLive("statuses") != 4 {
+			t.Errorf("setting %q: entries of the removed tables were touched", setting)
+		}
+		if !maps.Equal(before, h.positions()) {
+			t.Errorf("setting %q: positions changed", setting)
+		}
+		out := logged.String()
+		for _, want := range []string{"table=employees", `"live entries"=3`, "table=statuses", `"live entries"=4`, "keep"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("setting %q: log lacks %q:\n%s", setting, want, out)
+			}
+		}
+		if strings.Count(out, "table=statuses") != 1 {
+			t.Errorf("setting %q: the table is named more than once:\n%s", setting, out)
+		}
+	}
+}
+
+// A mark that names tables rebuilds those tables alone; the stored hashes
+// of the others stay as they were.
+func TestMarkNamesTheTablesToRebuild(t *testing.T) {
+	h := newHarness(t, 2, 100)
+	seed(h.src)
+	h.run("")
+	h.src.scans = nil
+	h.src.probes = nil
+	h.src.drop("employees", "e2")
+	data, _ := json.Marshal(Mark{Reason: changes.RebuildConfigChanged, From: "0/1", Tables: []string{"employees"}})
+	h.db.Docs[changes.DocRebuild] = data
+	newHashes := maps.Clone(hash1)
+	newHashes["employees"] = "hash-employees-2"
+	newHashes["sites"] = "hash-sites-2" // changed meanwhile, not marked: stays as stored
+	res, err := h.r.Run(context.Background(), h.db, "", newHashes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range h.src.scans {
+		if c.table != "employees" {
+			t.Errorf("scanned %s, only employees was marked", c.table)
+		}
+	}
+	if !slices.Equal(res.Tables, []string{"employees"}) || res.Scanned != 2 || res.Deleted != 1 {
+		t.Errorf("result %+v", res)
+	}
+	raw, _ := h.doc(changes.DocConfigHash)
+	got, _ := changes.DecodeConfigHash(raw)
+	if got["employees"] != "hash-employees-2" || got["sites"] != hash1["sites"] || got["statuses"] != hash1["statuses"] {
+		t.Errorf("stored hashes %v", got)
+	}
+}
+
+// A mark that names only a removed table scans nothing.
+func TestMarkOfRemovedTablesOnlyScansNothing(t *testing.T) {
+	h := newHarness(t, 2, 100)
+	seed(h.src)
+	h.run("")
+	cfg, cat := withoutTables("statuses")
+	h.reconfigure(cfg, cat, Options{RemovedTables: config.RemovedTablesDelete})
+	h.src.scans = nil
+	data, _ := json.Marshal(Mark{Reason: changes.RebuildConfigChanged, Tables: []string{"statuses"}})
+	h.db.Docs[changes.DocRebuild] = data
+	res := h.run("")
+	if len(h.src.scans) != 0 || res.Deleted != 4 {
+		t.Errorf("scans %v, result %+v", h.src.scans, res)
+	}
+}
+
+// The delete phase asks the source about probeRows keys at a time.
+func TestDeletePhaseProbesInBatches(t *testing.T) {
+	h := newHarness(t, 100, 100)
+	for i := 0; i < 25; i++ {
+		k := strconv.Itoa(i)
+		h.src.put("statuses", k, map[string]any{"id": k})
+	}
+	h.reconfigure(testConfig(), testCatalog(), Options{BatchRows: 100, ProbeRows: 10})
+	h.run("")
+	h.src.drop("statuses", "3")
+	h.src.probes = nil
+	res := h.run("")
+	if res.Deleted != 1 {
+		t.Errorf("deleted %d, want 1", res.Deleted)
+	}
+	if !slices.Equal(h.src.probes, []int{10, 10, 5}) {
+		t.Errorf("probe sizes %v, want 10, 10 and 5", h.src.probes)
 	}
 }

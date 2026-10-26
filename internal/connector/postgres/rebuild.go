@@ -37,10 +37,11 @@ func (r *Reader) ScanTable(ctx context.Context, table string, after *string, lim
 	return out, last, more, nil
 }
 
-// Exists implements rebuild.Scanner. It reads only the key columns, in
-// chunks of existsChunk keys per statement. A key that cannot belong to
-// the table (another number of parts, or a value the key column's type
-// refuses) does not exist.
+// Exists implements rebuild.Scanner. It reads only the key columns, in one
+// statement for all of keys (the caller sizes the batch with
+// changes.probeRows). A key that cannot belong to the table (another
+// number of parts, or a value the key column's type refuses) does not
+// exist.
 func (r *Reader) Exists(ctx context.Context, table string, keys []string) (map[string]bool, error) {
 	info, ok := r.tables[table]
 	if !ok || len(info.PrimaryKey) == 0 {
@@ -53,24 +54,27 @@ func (r *Reader) Exists(ctx context.Context, table string, keys []string) (map[s
 			fit = append(fit, k)
 		}
 	}
-	for start := 0; start < len(fit); start += existsChunk {
-		if err := r.exists(ctx, table, fit[start:min(start+existsChunk, len(fit))], out); err != nil {
-			return nil, err
-		}
+	if len(fit) == 0 {
+		return out, nil
+	}
+	if err := r.exists(ctx, table, fit, out); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
 
-// existsChunk bounds the keys of one Exists statement; a composite key
-// takes a parameter per part.
-const existsChunk = 1000
-
-// exists looks up one chunk of keys and adds those found to out. A chunk
+// exists looks up a batch of keys and adds those found to out. A chunk
 // with a key the column's type refuses is looked up a key at a time, so
 // the others are still found.
 func (r *Reader) exists(ctx context.Context, table string, keys []string, out map[string]bool) error {
 	info := r.tables[table]
 	where, args := keysWhere(info, keys)
+	r.probeMu.Lock()
+	if r.probed == nil {
+		r.probed = map[string]int{}
+	}
+	r.probed[table]++
+	r.probeMu.Unlock()
 	rows, err := r.db.QueryContext(ctx, "SELECT "+r.textList(table, info.PrimaryKey, "")+" FROM "+r.qualified(table)+" WHERE "+where, args...)
 	if keyCannotMatch(err) {
 		if len(keys) == 1 {
@@ -113,9 +117,11 @@ func (r *Reader) exists(ctx context.Context, table string, keys []string, out ma
 // its writes to the feed's progress.
 func (f *Feed) rebuilder() *rebuild.Rebuilder {
 	return rebuild.New(f.cfg, f.cat.tables, f.applier, f.reader, rebuild.Options{
-		BatchRows: f.cfg.Changes.BatchRows,
-		Log:       f.log,
-		Written:   f.progress.rebuildWrote,
+		BatchRows:     f.cfg.Changes.BatchRows,
+		ProbeRows:     f.cfg.Changes.ProbeRows,
+		RemovedTables: f.cfg.Changes.RemovedTables,
+		Log:           f.log,
+		Written:       f.progress.rebuildWrote,
 	})
 }
 
@@ -162,6 +168,9 @@ func (f *Feed) RebuildNow(ctx context.Context) (rebuild.Result, error) {
 	ctx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
 	if err := f.side.hold(ctx); err != nil {
+		if ctx.Err() != nil {
+			return rebuild.Result{}, rebuild.ErrInterruptedWaitingForLease
+		}
 		return rebuild.Result{}, err
 	}
 	defer f.side.release()
@@ -188,14 +197,11 @@ func (c *Connector) RebuildChanges(ctx context.Context, store changes.Store, own
 }
 
 // rebuildReason is the rebuild a session must run before it streams: the
-// mark's reason, or config-changed when the configuration hash differs
-// from the stored one and nothing is marked. Empty when none.
-func rebuildReason(mark *rebuildMark, stored, hash string) string {
-	switch {
-	case mark != nil:
+// mark's reason, empty when none is marked. A configuration change has
+// marked its own rebuild by the time this is asked (changesStart).
+func rebuildReason(mark *rebuildMark) string {
+	if mark != nil {
 		return mark.Reason
-	case stored != "" && stored != hash:
-		return changes.RebuildConfigChanged
 	}
 	return ""
 }

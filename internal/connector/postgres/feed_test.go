@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"github.com/since-sync/since/internal/config"
 	"github.com/since-sync/since/internal/engine"
 	"github.com/since-sync/since/internal/journal"
@@ -242,6 +244,7 @@ func TestNextBackoff(t *testing.T) {
 	cases := []struct {
 		name     string
 		streamed bool
+		starting bool
 		current  time.Duration
 		min, max time.Duration
 		want     time.Duration
@@ -253,11 +256,13 @@ func TestNextBackoff(t *testing.T) {
 		{name: "not streamed clamps at max", streamed: false, current: 20 * time.Second, min: min, max: max, want: max},
 		{name: "not streamed already at max stays at max", streamed: false, current: max, min: min, max: max, want: max},
 		{name: "min equals max stays, not streamed", streamed: false, current: 5 * time.Second, min: 5 * time.Second, max: 5 * time.Second, want: 5 * time.Second},
+		{name: "starting up stays at min", starting: true, current: min, min: min, max: max, want: min},
+		{name: "starting up does not grow a delay already grown", starting: true, current: 8 * time.Second, min: min, max: max, want: min},
 		{name: "min equals max stays, streamed", streamed: true, current: 5 * time.Second, min: 5 * time.Second, max: 5 * time.Second, want: 5 * time.Second},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := nextBackoff(c.streamed, c.current, c.min, c.max); got != c.want {
+			if got := nextBackoff(c.streamed, c.starting, c.current, c.min, c.max); got != c.want {
 				t.Errorf("nextBackoff(%v, %v, %v, %v) = %v, want %v", c.streamed, c.current, c.min, c.max, got, c.want)
 			}
 		})
@@ -314,5 +319,94 @@ func TestFeedCursorIssuedWhileSlotIsCreatedIsRefused(t *testing.T) {
 	f.waitFor(func() bool { _, ok, _ := store.Position(ctx, connectorName); return ok })
 	if _, err := puller.Pull(ctx, set, cursor, 2000); !errors.Is(err, journal.ErrCursorTooOld) {
 		t.Errorf("cursor issued before the slot existed: %v, want cursor-too-old", err)
+	}
+}
+
+// fakeDialRun runs Feed.Run against a dial that fails with the errors
+// given, one per attempt, and returns the backoffs the feed waited. After
+// the errors are used up the context is cancelled.
+func fakeDialRun(t *testing.T, errs []error) []time.Duration {
+	t.Helper()
+	cfg := &config.Config{Feed: config.Feed{Slot: "s", Publication: "p", MaxBackoffSeconds: 30}}
+	f := NewFeed(nil, cfg, &config.Database{}, nil, nil, quietLog())
+	f.DownAlert = time.Hour
+	f.StatusInterval = time.Hour
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	attempt := 0
+	f.dial = func(context.Context, string) (*pgconn.PgConn, error) {
+		if attempt >= len(errs) {
+			cancel()
+			return nil, errors.New("done")
+		}
+		err := errs[attempt]
+		attempt++
+		return nil, err
+	}
+	var waits []time.Duration
+	f.after = func(d time.Duration) <-chan time.Time {
+		waits = append(waits, d)
+		c := make(chan time.Time, 1)
+		c <- time.Now()
+		return c
+	}
+	done := make(chan error, 1)
+	go func() { done <- f.Run(ctx) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not stop")
+	}
+	return waits
+}
+
+func TestRunBackoffWhileTheServerStartsUp(t *testing.T) {
+	starting := &pgconn.PgError{Code: "57P03", Message: "the database system is starting up"}
+	refused := &pgconn.PgError{Code: "28P01", Message: "password authentication failed"}
+	denied := &pgconn.PgError{Code: "42501", Message: "permission denied"}
+	const min = time.Second
+	// Startup and recovery: every retry at MinBackoff.
+	got := fakeDialRun(t, []error{starting, starting, starting, starting})
+	for i, w := range got {
+		if w != min {
+			t.Errorf("startup wait %d = %v, want %v (all: %v)", i, w, min, got)
+		}
+	}
+	if len(got) < 4 {
+		t.Errorf("only %d waits: %v", len(got), got)
+	}
+	// Authentication and permission errors keep growing, up to the cap.
+	got = fakeDialRun(t, []error{refused, denied, refused, denied, refused, denied, refused})
+	want := []time.Duration{2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second, 30 * time.Second, 30 * time.Second, 30 * time.Second}
+	if len(got) < len(want) {
+		t.Fatalf("waits %v, want %v", got, want)
+	}
+	for i, w := range want {
+		if got[i] != w {
+			t.Errorf("wait %d = %v, want %v (all: %v)", i, got[i], w, got)
+		}
+	}
+	// Starting up in the middle of a run of refusals does not grow the
+	// delay, and does not forget how far it had grown either.
+	got = fakeDialRun(t, []error{refused, refused, starting, refused})
+	want = []time.Duration{2 * time.Second, 4 * time.Second, min, 2 * time.Second}
+	for i, w := range want {
+		if i >= len(got) || got[i] != w {
+			t.Errorf("mixed: waits %v, want prefix %v", got, want)
+			break
+		}
+	}
+}
+
+func TestMaxBackoffFollowsConfig(t *testing.T) {
+	cfg := &config.Config{Feed: config.Feed{MaxBackoffSeconds: 7}}
+	if got := maxBackoff(cfg); got != 7*time.Second {
+		t.Errorf("maxBackoff = %v", got)
+	}
+	if got := maxBackoff(&config.Config{}); got != 30*time.Second {
+		t.Errorf("default maxBackoff = %v", got)
 	}
 }

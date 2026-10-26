@@ -3,8 +3,11 @@ package postgres
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"maps"
 	"math/rand"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,6 +16,7 @@ import (
 
 	"github.com/since-sync/since/internal/changes"
 	"github.com/since-sync/since/internal/changes/rebuild"
+	"github.com/since-sync/since/internal/config"
 )
 
 // The rebuild against a database of its own, built from the fixture
@@ -254,17 +258,23 @@ func TestRebuildConfigChanged(t *testing.T) {
 	r.start()
 	r.settle()
 	states, before := r.liveEntries()
-	oldHash := r.cfg.Hash(r.cat.tables)
+	oldHashes := r.cfg.Hash(r.cat.tables)
 
 	r.restartWith(strings.Replace(src, `"exclude": ["password_hash"]`, `"exclude": ["password_hash", "notes"]`, 1))
 	res := r.feed.lastRebuild()
 	if res.Reason != changes.RebuildConfigChanged || res.FirstSetup {
 		t.Fatalf("rebuild %+v, want config-changed", res)
 	}
-	var hash string
-	r.su.QueryRow(`SELECT data->>'hash' FROM since.since_changes WHERE source_table = '~since' AND doc_id = 'config_hash'`).Scan(&hash)
-	if hash != r.cfg.Hash(r.cat.tables) || hash == oldHash {
-		t.Errorf("stored hash %q, want the new configuration's", hash)
+	hashes := r.storedHashes()
+	now := r.cfg.Hash(r.cat.tables)
+	if !maps.Equal(hashes, now) || hashes["employees"] == oldHashes["employees"] {
+		t.Errorf("stored hashes %v, want the new configuration's %v", hashes, now)
+	}
+	if changed, _ := config.ChangedTables(oldHashes, now); !slices.Equal(changed, []string{"employees"}) {
+		t.Errorf("excluding a column of employees changed the tables %v, want employees alone", changed)
+	}
+	if len(res.Tables) != 1 || res.Tables[0] != "employees" {
+		t.Errorf("the rebuild covered %v, want employees alone", res.Tables)
 	}
 	if _, why, _ := r.feedState(); why != "" {
 		t.Errorf("the rebuild mark is still set: %q", why)
@@ -438,12 +448,14 @@ func TestRebuildLargeTable(t *testing.T) {
 	// written, no live entry is marked deleted.
 	r.stop()
 	before, _ := r.counters()
-	f := NewFeed(cat, cfg, d, NewReader(cat, cfg), nil, quietLog())
+	reader := NewReader(cat, cfg)
+	f := NewFeed(cat, cfg, d, reader, nil, quietLog())
 	f.WriteChanges(pg, "rebuild-test")
 	again, err := f.RebuildNow(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
+	smallProbes := reader.probes("counters")
 	if again.Reason != changes.RebuildOnDemand || again.Written != 0 || again.Deleted != 0 || again.Checked < rows {
 		t.Errorf("on-demand rebuild %+v", again)
 	}
@@ -457,6 +469,25 @@ func TestRebuildLargeTable(t *testing.T) {
 	su.QueryRow(`SELECT data::text FROM since.since_changes WHERE source_table = '~since' AND doc_id = $1`, changes.DocRebuild).Scan(&mark)
 	if mark.Valid {
 		t.Errorf("the rebuild mark is still set: %s", mark.String)
+	}
+
+	// The delete phase asks about probeRows keys per query. At the default
+	// of 1000 it makes the queries the old fixed chunk of 1000 made; with
+	// probeRows equal to the batch it makes at least 5 times fewer.
+	if want := rows / config.DefaultProbeRows; smallProbes != want {
+		t.Errorf("%d existence queries on counters at probeRows %d, want %d", smallProbes, config.DefaultProbeRows, want)
+	}
+	cfg.Changes.ProbeRows = batch
+	reader = NewReader(cat, cfg)
+	f = NewFeed(cat, cfg, d, reader, nil, quietLog())
+	f.WriteChanges(pg, "rebuild-test")
+	if again, err = f.RebuildNow(context.Background()); err != nil || again.Written != 0 || again.Deleted != 0 {
+		t.Fatalf("rebuild at probeRows %d: %+v %v", batch, again, err)
+	}
+	bigProbes := reader.probes("counters")
+	t.Logf("delete phase existence queries: %d at probeRows %d, %d at probeRows %d", smallProbes, config.DefaultProbeRows, bigProbes, batch)
+	if bigProbes == 0 || smallProbes < 5*bigProbes {
+		t.Errorf("%d queries at probeRows %d against %d at %d: want at least 5 times fewer", smallProbes, config.DefaultProbeRows, bigProbes, batch)
 	}
 }
 
@@ -541,18 +572,136 @@ func TestFeedRebuildProgress(t *testing.T) {
 
 func TestRebuildReason(t *testing.T) {
 	for _, c := range []struct {
-		mark         *rebuildMark
-		stored, hash string
-		want         string
+		mark *rebuildMark
+		want string
 	}{
-		{nil, "", "h", ""},
-		{nil, "h", "h", ""},
-		{nil, "old", "h", changes.RebuildConfigChanged},
-		{&rebuildMark{Reason: "lost"}, "old", "h", "lost"},
-		{&rebuildMark{Reason: changes.RebuildNeverFed}, "", "h", changes.RebuildNeverFed},
+		{nil, ""},
+		{&rebuildMark{Reason: "lost"}, "lost"},
+		{&rebuildMark{Reason: changes.RebuildNeverFed}, changes.RebuildNeverFed},
+		{&rebuildMark{Reason: changes.RebuildConfigChanged, Tables: []string{"employees"}}, changes.RebuildConfigChanged},
 	} {
-		if got := rebuildReason(c.mark, c.stored, c.hash); got != c.want {
-			t.Errorf("rebuildReason(%v, %q, %q) = %q, want %q", c.mark, c.stored, c.hash, got, c.want)
+		if got := rebuildReason(c.mark); got != c.want {
+			t.Errorf("rebuildReason(%v) = %q, want %q", c.mark, got, c.want)
 		}
+	}
+}
+
+// since rebuild stopped while it still waits for the lease writes nothing
+// and says so.
+func TestRebuildNowInterruptedWaitingForTheLease(t *testing.T) {
+	r := newChangesRun(t, 5000)
+	bg := context.Background()
+	if _, ok, err := r.pg.Acquire(bg, "serve", time.Minute); !ok || err != nil {
+		t.Fatalf("acquire as serve: %v %v", ok, err)
+	}
+	f := NewFeed(r.cat, r.cfg, r.d, NewReader(r.cat, r.cfg), nil, quietLog())
+	f.WriteChanges(r.pg, "rebuild-test")
+	ctx, cancel := context.WithCancel(bg)
+	done := make(chan error, 1)
+	go func() { _, err := f.RebuildNow(ctx); done <- err }()
+	time.Sleep(500 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, rebuild.ErrInterruptedWaitingForLease) || err.Error() != "interrupted while waiting for the lease; nothing was written" {
+			t.Fatalf("RebuildNow = %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the rebuild did not stop")
+	}
+	var n int
+	r.su.QueryRow(`SELECT count(*) FROM since.since_changes WHERE source_table <> '~since'`).Scan(&n)
+	if n != 0 {
+		t.Errorf("%d entries written by a rebuild that never held the lease", n)
+	}
+}
+
+// A table that left the configuration keeps its entries ("keep", the
+// default) or has them marked deleted, children first ("delete").
+func TestRebuildRemovedTable(t *testing.T) {
+	for _, mode := range []string{"keep", "delete", ""} {
+		t.Run("removedTables "+mode, func(t *testing.T) {
+			section := `"batchRows": 5000`
+			if mode != "" {
+				section += `, "removedTables": "` + mode + `"`
+			}
+			r := newChangesRunWith(t, section)
+			base := strings.Replace(pushCfg, `"mode": "pull-push",`, fmt.Sprintf(`"mode": "pull-push", "feed": { "slot": %q }, "changes": { %s },`, r.slot, section), 1)
+			r.start()
+			r.settle()
+			var live int
+			r.su.QueryRow(`SELECT count(*) FROM since.since_changes WHERE source_table = 'training_records' AND NOT deleted`).Scan(&live)
+			if live == 0 {
+				t.Fatal("the fixture has no training_records entries")
+			}
+			_, before := r.liveEntries()
+			without := strings.Replace(base, `"training_records": { "scopeFk": { "employee_id": "employees" },
+                          "conflictResolution": { "strategy": "latest", "timestamp": "taken_at" } },
+`, "", 1)
+			if without == base {
+				t.Fatal("the table was not removed from the configuration")
+			}
+			r.restartWith(without)
+			res := r.feed.lastRebuild()
+			if res.Reason != changes.RebuildConfigChanged || len(res.Tables) != 0 {
+				t.Fatalf("rebuild %+v, want a config-changed rebuild of the removed table alone", res)
+			}
+			var left, gone int
+			r.su.QueryRow(`SELECT count(*) FROM since.since_changes WHERE source_table = 'training_records' AND NOT deleted`).Scan(&left)
+			r.su.QueryRow(`SELECT count(*) FROM since.since_changes WHERE source_table = 'training_records' AND deleted`).Scan(&gone)
+			_, after := r.liveEntries()
+			for k, p := range before {
+				if !strings.HasPrefix(k, "training_records/") && after[k] != p {
+					t.Errorf("%s moved from %d to %d", k, p, after[k])
+				}
+			}
+			if mode == "delete" {
+				if left != 0 || gone != live || res.Deleted != int64(live) {
+					t.Errorf("delete: %d live, %d deleted, rebuild %+v, want all %d marked deleted", left, gone, res, live)
+				}
+			} else if left != live || res.Deleted != 0 || res.Written != 0 {
+				t.Errorf("keep: %d live of %d, rebuild %+v, want them left alone", left, live, res)
+			}
+			if _, why, _ := r.feedState(); why != "" {
+				t.Errorf("the rebuild mark is still set: %q", why)
+			}
+			if h := r.storedHashes(); h["training_records"] != "" || len(h) != 3 {
+				t.Errorf("stored hashes %v: the removed table must be gone", h)
+			}
+			// Nothing is left to do at the next start.
+			r.restartWith(without)
+			if again := r.feed.lastRebuild(); again.Reason != "" {
+				t.Errorf("a rebuild ran again: %+v", again)
+			}
+			r.checkInvariants()
+		})
+	}
+}
+
+// Changing a parent's scope settings rebuilds its scopeFk children too
+// (training_records takes its scope from employees), and no other table.
+func TestRebuildParentScopeChangeCoversChildren(t *testing.T) {
+	r := newChangesRun(t, 5000)
+	src := strings.Replace(pushCfg, `"mode": "pull-push",`, fmt.Sprintf(`"mode": "pull-push", "feed": { "slot": %q }, "changes": { "batchRows": 5000 },`, r.slot), 1)
+	r.start()
+	r.settle()
+	changed := strings.Replace(src, `"scopes": { "tenant_id": true, "site_id": true }, "exclude": ["password_hash"]`, `"scopes": { "tenant_id": true }, "exclude": ["password_hash"]`, 1)
+	if changed == src {
+		t.Fatal("the scope settings were not changed")
+	}
+	r.restartWith(changed)
+	res := r.feed.lastRebuild()
+	if res.Reason != changes.RebuildConfigChanged || !slices.Equal(res.Tables, []string{"employees", "training_records"}) {
+		t.Errorf("rebuild %+v, want employees and its scopeFk child training_records", res)
+	}
+	r.checkEqualsSource()
+}
+
+func TestMergeTables(t *testing.T) {
+	if got := mergeTables([]string{"b"}, []string{"a", "b"}, false); !slices.Equal(got, []string{"a", "b"}) {
+		t.Errorf("union = %v", got)
+	}
+	if got := mergeTables([]string{"b"}, nil, true); got != nil {
+		t.Errorf("all = %v, want nil", got)
 	}
 }

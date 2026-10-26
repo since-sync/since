@@ -1026,6 +1026,51 @@ func (w *writeTx) LiveKeys(ctx context.Context, table string, after *string, lim
 	return out, nil
 }
 
+// LiveTables implements changes.Reader.
+func (w *writeTx) LiveTables(ctx context.Context, except []string) ([]changes.LiveTable, error) {
+	if w.done {
+		return nil, errTxDone
+	}
+	out, err := liveTables(ctx, w.tx, except)
+	if err != nil {
+		return nil, w.fail(ctx, err)
+	}
+	return out, nil
+}
+
+// LiveTables implements changes.Reader.
+func (r *readTx) LiveTables(ctx context.Context, except []string) ([]changes.LiveTable, error) {
+	if r.done {
+		return nil, errTxDone
+	}
+	out, err := liveTables(ctx, r.tx, except)
+	if err != nil {
+		return nil, r.fail(err)
+	}
+	return out, nil
+}
+
+// liveTables counts the live entries of the tables outside except, never
+// those of the bookkeeping rows.
+func liveTables(ctx context.Context, q txQuerier, except []string) ([]changes.LiveTable, error) {
+	skip := append(slices.Clone(except), changes.Bookkeeping)
+	rows, err := q.QueryContext(ctx, `SELECT source_table, count(*), count(parent) FROM `+qualifiedTable+
+		` WHERE NOT deleted AND source_table <> ALL($1::text[]) GROUP BY source_table ORDER BY source_table`, pq.Array(skip))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []changes.LiveTable
+	for rows.Next() {
+		var lt changes.LiveTable
+		if err := rows.Scan(&lt.Table, &lt.Live, &lt.Parented); err != nil {
+			return nil, err
+		}
+		out = append(out, lt)
+	}
+	return out, rows.Err()
+}
+
 func liveKeysAllowed(table string, limit int) error {
 	if table == changes.Bookkeeping {
 		return errors.New("changes: LiveKeys reads entries, not bookkeeping rows")

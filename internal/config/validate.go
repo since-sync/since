@@ -95,6 +95,10 @@ func (c *Config) validate(skipSecrets bool) error {
 		}
 	}
 
+	if n := c.Feed.MaxBackoffSeconds; n < 1 || n > MaxMaxBackoffSeconds {
+		v.addf("feed.maxBackoffSeconds: must be from 1 to %d seconds, got %d", MaxMaxBackoffSeconds, n)
+	}
+
 	if len(c.Tables) == 0 {
 		v.add("tables: at least one table is required")
 	}
@@ -118,6 +122,7 @@ func (c *Config) validateChanges(v *ValidationError) {
 		{"batchRows", ch.BatchRows, MaxBatchRows, "rows"},
 		{"transactionSeconds", ch.TransactionSeconds, MaxTransactionSeconds, "seconds"},
 		{"retryAfterSeconds", ch.RetryAfterSeconds, MaxRetryAfterSeconds, "seconds"},
+		{"probeRows", ch.ProbeRows, MaxProbeRows, "keys"},
 	} {
 		switch {
 		case f.n < 1:
@@ -125,6 +130,9 @@ func (c *Config) validateChanges(v *ValidationError) {
 		case f.max > 0 && f.n > f.max:
 			v.addf("changes.%s: must be from 1 to %d %s, got %d", f.name, f.max, f.unit, f.n)
 		}
+	}
+	if ch.RemovedTables != RemovedTablesDelete && ch.RemovedTables != RemovedTablesKeep {
+		v.addf("changes.removedTables: %q is not one of %q or %q", ch.RemovedTables, RemovedTablesDelete, RemovedTablesKeep)
 	}
 	lease, renew := ch.LeaseSeconds, ch.LeaseRenewSeconds
 	if lease < MinLeaseSeconds || lease > MaxLeaseSeconds {

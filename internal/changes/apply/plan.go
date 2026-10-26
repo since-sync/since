@@ -35,6 +35,9 @@ type planner struct {
 	// truncated maps each table truncated in the transaction to the
 	// index of its (last) TRUNCATE.
 	truncated map[string]int
+	// removed lets the deletes of tables outside the configuration
+	// through (ApplyRemoved).
+	removed bool
 }
 
 func (p *planner) add(d *doc) {
@@ -48,7 +51,7 @@ func (p *planner) add(d *doc) {
 func (p *planner) collapse(list []Change) error {
 	for i := range list {
 		c := &list[i]
-		if _, ok := p.a.cfg.Tables[c.Table]; !ok {
+		if _, ok := p.a.cfg.Tables[c.Table]; !ok && !(p.removed && c.Op == Delete) {
 			continue
 		}
 		switch c.Op {

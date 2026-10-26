@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"time"
 
@@ -35,8 +36,13 @@ type Feed struct {
 	reader *Reader
 	store  journal.Store
 	log    *slog.Logger
-	// MinBackoff and MaxBackoff bound the reconnect delay. Defaults 1s, 30s.
+	// MinBackoff and MaxBackoff bound the reconnect delay. Defaults 1s and
+	// feed.maxBackoffSeconds (30s).
 	MinBackoff, MaxBackoff time.Duration
+	// dial opens the replication connection (pgconn.Connect), and after
+	// waits out a backoff (time.After); tests replace them.
+	dial  func(ctx context.Context, dsn string) (*pgconn.PgConn, error)
+	after func(d time.Duration) <-chan time.Time
 	// StatusInterval is how often a standby status is sent unprompted.
 	// Default 10s.
 	StatusInterval time.Duration
@@ -104,7 +110,15 @@ func NewFeed(cat *Catalog, cfg *config.Config, db *config.Database, reader *Read
 		log = slog.Default()
 	}
 	return &Feed{cat: cat, cfg: cfg, db: db, reader: reader, store: store, log: log, progress: newProgress(),
-		MinBackoff: time.Second, MaxBackoff: 30 * time.Second, StatusInterval: 10 * time.Second, DownAlert: 2 * time.Minute}
+		MinBackoff: time.Second, MaxBackoff: maxBackoff(cfg), StatusInterval: 10 * time.Second, DownAlert: 2 * time.Minute}
+}
+
+// maxBackoff is the longest reconnect delay feed.maxBackoffSeconds allows.
+func maxBackoff(cfg *config.Config) time.Duration {
+	if cfg != nil && cfg.Feed.MaxBackoffSeconds > 0 {
+		return time.Duration(cfg.Feed.MaxBackoffSeconds) * time.Second
+	}
+	return time.Duration(config.DefaultMaxBackoffSeconds) * time.Second
 }
 
 // critical reports an event that affects every device through the
@@ -163,8 +177,9 @@ func (f *Feed) Run(ctx context.Context) error {
 		if f.side != nil {
 			err = f.side.hold(ctx)
 		}
+		streamed := false
 		if err == nil {
-			_, err = f.session(ctx)
+			streamed, err = f.session(ctx)
 		}
 		f.Observe.FeedState(false)
 		f.progress.down()
@@ -196,29 +211,52 @@ func (f *Feed) Run(ctx context.Context) error {
 		if errors.As(err, &fatal) || (first && errors.As(err, &setup)) {
 			return err
 		}
-		// A session that made progress ran long enough to matter, so the
-		// outage it is reconnecting from is a fresh one: start the next
+		// A session that started replication ran far enough to matter, so
+		// the outage it is reconnecting from is a fresh one: start the next
 		// reconnect at MinBackoff instead of carrying forward a delay grown
-		// during an earlier, unrelated run of failures. A session that made
-		// none (it failed while connecting, or on its first transaction)
-		// does not reset the delay, however long it took to fail.
-		backoff = nextBackoff(progressed, backoff, f.MinBackoff, f.MaxBackoff)
+		// during an earlier, unrelated run of failures. A session that did
+		// not (it failed while connecting or setting up) does not reset the
+		// delay, however long it took to fail. A server that is starting up
+		// or in recovery is retried at MinBackoff without growing: it will
+		// accept connections as soon as it is ready.
+		backoff = nextBackoff(streamed, serverStarting(err), backoff, f.MinBackoff, f.MaxBackoff)
 		f.log.Error("feed disconnected; reconnecting", "err", redact(err), "in", backoff)
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-time.After(backoff):
+		case <-f.wait(backoff):
 		}
 		first = false
 	}
 }
 
+// wait is the timer of a backoff.
+func (f *Feed) wait(d time.Duration) <-chan time.Time {
+	if f.after != nil {
+		return f.after(d)
+	}
+	return time.After(d)
+}
+
+// serverStarting reports whether err says the server is starting up or in
+// recovery (SQLSTATE 57P03, cannot_connect_now): a state that ends by
+// itself, unlike a refused password or a missing permission.
+func serverStarting(err error) bool {
+	var db *dbError
+	if errors.As(err, &db) {
+		return db.code == "57P03"
+	}
+	var pge *pgconn.PgError
+	return errors.As(err, &pge) && pge.Code == "57P03"
+}
+
 // nextBackoff is the reconnect backoff policy: reset to min after a
-// session that streamed, otherwise double the current delay, capped at
-// max. It takes no state beyond its arguments, so it is tested without a
-// database.
-func nextBackoff(streamed bool, current, min, max time.Duration) time.Duration {
-	if streamed {
+// session that streamed, stay at min while the server is starting up,
+// otherwise double the current delay, capped at max (authentication and
+// permission errors included). It takes no state beyond its arguments, so
+// it is tested without a database.
+func nextBackoff(streamed, starting bool, current, min, max time.Duration) time.Duration {
+	if streamed || starting {
 		return min
 	}
 	d := current * 2
@@ -250,7 +288,11 @@ func (f *Feed) session(ctx context.Context) (streamed bool, err error) {
 		ctx = sctx
 	}
 
-	conn, err := pgconn.Connect(ctx, DSN(f.db)+"&replication=database")
+	dial := f.dial
+	if dial == nil {
+		dial = pgconn.Connect
+	}
+	conn, err := dial(ctx, DSN(f.db)+"&replication=database")
 	if err != nil {
 		return false, redact(err)
 	}
@@ -503,8 +545,8 @@ func sideErr(err error) error {
 // made under the old one does not count. reason is the rebuild to run,
 // "" for none.
 func (f *Feed) changesStart(ctx context.Context, slot pglogrepl.LSN) (start pglogrepl.LSN, reason string, err error) {
-	hash := f.cfg.Hash(f.cat.tables)
-	stored, err := f.side.configHash(ctx)
+	hashes := f.cfg.Hash(f.cat.tables)
+	stored, haveStored, err := f.side.configHash(ctx)
 	if err != nil {
 		return 0, "", err
 	}
@@ -531,24 +573,70 @@ func (f *Feed) changesStart(ctx context.Context, slot pglogrepl.LSN) (start pglo
 		f.rebuildNeeded(why, slot.String(), ok)
 		mark, start = &rebuildMark{Reason: why, From: slot.String()}, slot
 	}
-	switch {
-	case stored == "":
+	if !haveStored {
 		// Nothing stored yet: the first start, or entries written before
-		// the hash was kept. Nothing to compare with.
-		if _, err := f.side.storeConfigHash(ctx, hash); err != nil {
+		// the hashes were kept. Nothing to compare with.
+		if err := f.side.storeConfigHash(ctx, hashes); err != nil {
 			return 0, "", err
 		}
-	case stored != hash && mark == nil:
-		f.log.Warn("the synced-column or scope configuration changed since since_changes was last written; rebuilding it before the feed resumes",
-			"was", stored, "now", hash)
-		if err := f.side.markRebuild(ctx, changes.RebuildConfigChanged, start.String()); err != nil {
-			return 0, "", err
-		}
-		mark = &rebuildMark{Reason: changes.RebuildConfigChanged, From: start.String()}
-	case stored != hash:
-		f.log.Info("the synced-column or scope configuration changed too; the pending rebuild covers it", "was", stored, "now", hash)
+		return start, rebuildReason(mark), nil
 	}
-	return start, rebuildReason(mark, stored, hash), nil
+	// A stored old-form hash has no table hashes: every table changed.
+	changed, removed := config.ChangedTables(stored, hashes)
+	if len(changed) == 0 && len(removed) == 0 {
+		return start, rebuildReason(mark), nil
+	}
+	var tables []string
+	if stored != nil {
+		tables = append(slices.Clone(changed), removed...)
+	}
+	switch {
+	case mark == nil:
+		f.log.Warn("the synced-column or scope configuration changed since since_changes was last written; rebuilding the tables it touched before the feed resumes",
+			"tables", tablesText(tables), "removed tables", removed)
+		if err := f.side.markRebuild(ctx, changes.RebuildConfigChanged, start.String(), tables); err != nil {
+			return 0, "", err
+		}
+		mark = &rebuildMark{Reason: changes.RebuildConfigChanged, From: start.String(), Tables: tables}
+	case len(mark.Tables) == 0:
+		f.log.Info("the synced-column or scope configuration changed too; the pending rebuild covers it", "tables", tablesText(tables))
+	default:
+		// The pending rebuild is partial: it grows to cover these tables
+		// too, and progress made before does not count.
+		union := mergeTables(mark.Tables, tables, stored == nil)
+		if !slices.Equal(union, mark.Tables) {
+			f.log.Info("the configuration changed again; the pending rebuild now covers more tables", "tables", tablesText(union))
+			if err := f.side.markRebuild(ctx, mark.Reason, mark.From, union); err != nil {
+				return 0, "", err
+			}
+			mark = &rebuildMark{Reason: mark.Reason, From: mark.From, Tables: union}
+		}
+	}
+	return start, rebuildReason(mark), nil
+}
+
+// tablesText names tables for a log line; no tables means all of them.
+func tablesText(tables []string) any {
+	if len(tables) == 0 {
+		return "all"
+	}
+	return tables
+}
+
+// mergeTables is the sorted union of two table lists; all (or an empty
+// add that means all) gives nil, which stands for every table.
+func mergeTables(have, add []string, all bool) []string {
+	if all {
+		return nil
+	}
+	out := slices.Clone(have)
+	for _, t := range add {
+		if !slices.Contains(out, t) {
+			out = append(out, t)
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 // RebuildNeededMessage is what the rebuild-needed event says: what will
@@ -725,6 +813,9 @@ func slotState(ctx context.Context, conn *pgconn.PgConn, slot string) (lsn pglog
 // Postgres keep WAL for it; left alone that fills the database's disk or,
 // with max_slot_wal_keep_size set, gets the slot invalidated.
 func (f *Feed) watchSlot(ctx context.Context, every time.Duration) {
+	if f.cat == nil {
+		return
+	}
 	t := time.NewTicker(every)
 	defer t.Stop()
 	warned := ""

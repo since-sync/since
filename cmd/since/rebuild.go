@@ -115,6 +115,10 @@ func runRebuild(log *slog.Logger, why *exitReason, cfg *config.Config, db *confi
 	log.Info("taking the writer lease; while a running serve holds it, the rebuild waits for that serve to stop", "owner", owner)
 	res, err := rb.RebuildChanges(ctx, cs.ChangeStore(cfg.Changes.Lease()), owner, log)
 	if err != nil {
+		if errors.Is(err, rebuild.ErrInterruptedWaitingForLease) {
+			log.Info(err.Error())
+			return err
+		}
 		if ctx.Err() != nil {
 			return errors.New("the rebuild was interrupted; what it wrote stands, and the next rebuild resumes")
 		}

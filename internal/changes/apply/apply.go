@@ -216,8 +216,21 @@ func keyText(v any) string {
 // finishes the job without duplicating what committed. A plan found stale
 // by a write transaction's check is made again, up to maxPlans times.
 func (a *Applier) Apply(ctx context.Context, src Source, t Txn) (first, last int64, err error) {
+	return a.apply(ctx, src, t, false)
+}
+
+// ApplyRemoved is Apply for the deletes of a table that left the
+// configuration: its entries are still in since_changes, but the table is
+// no longer known to the applier, which would skip its changes. Only the
+// Delete changes of such tables are applied (by OldKey), in the order the
+// caller gives them. Changes of configured tables are applied as usual.
+func (a *Applier) ApplyRemoved(ctx context.Context, src Source, t Txn) (first, last int64, err error) {
+	return a.apply(ctx, src, t, true)
+}
+
+func (a *Applier) apply(ctx context.Context, src Source, t Txn, removed bool) (first, last int64, err error) {
 	for attempt := 1; ; attempt++ {
-		f, l, err := a.applyOnce(ctx, src, t)
+		f, l, err := a.applyOnce(ctx, src, t, removed)
 		if first == 0 {
 			first = f
 		}
@@ -235,8 +248,8 @@ func (a *Applier) Apply(ctx context.Context, src Source, t Txn) (first, last int
 // applyOnce plans the transaction in one read transaction and writes the
 // plan. It returns the positions it assigned, also on a stale plan, whose
 // committed batches the next plan finds.
-func (a *Applier) applyOnce(ctx context.Context, src Source, t Txn) (first, last int64, err error) {
-	p := &planner{a: a, at: t.CommitAt, docs: map[ref]*doc{}, truncated: map[string]int{}}
+func (a *Applier) applyOnce(ctx context.Context, src Source, t Txn, removed bool) (first, last int64, err error) {
+	p := &planner{a: a, at: t.CommitAt, docs: map[ref]*doc{}, truncated: map[string]int{}, removed: removed}
 	if err := p.collapse(t.Changes); err != nil {
 		return 0, 0, err
 	}

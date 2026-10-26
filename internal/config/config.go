@@ -107,6 +107,14 @@ type Changes struct {
 	// RetryAfterSeconds is the Retry-After a pull sends with an empty
 	// page. Default 2.
 	RetryAfterSeconds int `json:"retryAfterSeconds,omitempty"`
+	// ProbeRows is the number of keys one existence probe of a rebuild's
+	// delete phase asks the source about, in a single query. Default 1000.
+	ProbeRows int `json:"probeRows,omitempty"`
+	// RemovedTables is what a rebuild does with the entries of a table
+	// that is no longer configured: "delete" marks its live entries
+	// deleted (devices drop the rows), "keep" leaves them alone. Default
+	// "keep".
+	RemovedTables string `json:"removedTables,omitempty"`
 	// LocalJournal is the path of the local copy of since_changes, or
 	// false to turn it off. Default "since.db".
 	LocalJournal LocalJournal `json:"localJournal"`
@@ -120,12 +128,18 @@ const (
 	DefaultLeaseSeconds       = 15
 	DefaultLeaseRenewSeconds  = 5
 	DefaultRetryAfterSeconds  = 2
+	DefaultProbeRows          = 1000
+
+	RemovedTablesDelete  = "delete"
+	RemovedTablesKeep    = "keep"
+	DefaultRemovedTables = RemovedTablesKeep
 
 	MaxBatchRows          = 1000000
 	MaxTransactionSeconds = 3600
 	MinLeaseSeconds       = 2
 	MaxLeaseSeconds       = 300
 	MaxRetryAfterSeconds  = 60
+	MaxProbeRows          = 100000
 )
 
 // LocalJournal is the "localJournal" setting: a file path, or false for
@@ -382,12 +396,18 @@ type Feed struct {
 	// Slot is the logical replication slot Since owns. Default "since".
 	// Since creates it on first start and resumes from it afterwards.
 	Slot string `json:"slot,omitempty"`
+	// MaxBackoffSeconds is the longest the feed waits between attempts to
+	// reconnect after the connection is lost. Default 30.
+	MaxBackoffSeconds int `json:"maxBackoffSeconds,omitempty"`
 }
 
 // Defaults for the feed section.
 const (
 	DefaultPublication = "since_pub"
 	DefaultSlot        = "since"
+
+	DefaultMaxBackoffSeconds = 30
+	MaxMaxBackoffSeconds     = 3600
 )
 
 //go:embed schema.json
@@ -541,6 +561,9 @@ func (c *Config) applyDefaults() {
 	if c.Feed.Slot == "" {
 		c.Feed.Slot = DefaultSlot
 	}
+	if c.Feed.MaxBackoffSeconds == 0 {
+		c.Feed.MaxBackoffSeconds = DefaultMaxBackoffSeconds
+	}
 	c.Changes.applyDefaults()
 	if e := c.Alerts.Email; e != nil && e.DigestMinutes == 0 {
 		e.DigestMinutes = DefaultDigestMinutes
@@ -615,10 +638,14 @@ func (c *Changes) applyDefaults() {
 		{&c.RetentionDays, DefaultRetentionDays}, {&c.BatchRows, DefaultBatchRows},
 		{&c.TransactionSeconds, DefaultTransactionSeconds}, {&c.LeaseSeconds, DefaultLeaseSeconds},
 		{&c.LeaseRenewSeconds, DefaultLeaseRenewSeconds}, {&c.RetryAfterSeconds, DefaultRetryAfterSeconds},
+		{&c.ProbeRows, DefaultProbeRows},
 	} {
 		if *f.n == 0 {
 			*f.n = f.def
 		}
+	}
+	if c.RemovedTables == "" {
+		c.RemovedTables = DefaultRemovedTables
 	}
 	if !c.LocalJournal.Off && c.LocalJournal.Path == "" {
 		c.LocalJournal.Path = DefaultJournalPath

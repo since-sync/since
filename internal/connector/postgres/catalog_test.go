@@ -1176,14 +1176,18 @@ func TestHashWarning(t *testing.T) {
 	if w := c.hashWarnings(ctx); len(w) != 0 {
 		t.Fatalf("no stored hash, warnings %v", w)
 	}
-	store := func(hash string) {
+	store := func(hashes map[string]string) {
 		t.Helper()
 		mustAcquire(t, s, "w", time.Minute)
 		tx, err := s.Begin(ctx, "w")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := tx.Set(ctx, changes.DocConfigHash, []byte(`{"hash": "`+hash+`"}`)); err != nil {
+		data, err := changes.EncodeConfigHash(hashes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Set(ctx, changes.DocConfigHash, data); err != nil {
 			t.Fatal(err)
 		}
 		if err := tx.Commit(ctx); err != nil {
@@ -1194,22 +1198,96 @@ func TestHashWarning(t *testing.T) {
 	if w := c.hashWarnings(ctx); len(w) != 0 {
 		t.Fatalf("same hash, warnings %v", w)
 	}
-	store("00000000000000000000000000000000")
+	store(map[string]string{"items": "00000000000000000000000000000000"})
 	w := c.hashWarnings(ctx)
 	if len(w) != 1 || w[0].Section != "changes" {
 		t.Fatalf("warnings %v", w)
 	}
-	for _, want := range []string{"the next serve start rebuilds since_changes", "500 rows will be compared", "estimate", "keep their cursors"} {
+	for _, want := range []string{"the next serve start rebuilds those tables", "table(s) items", "500 rows will be compared", "estimate", "keep their cursors"} {
 		if !strings.Contains(w[0].Message, want) {
 			t.Errorf("warning %q lacks %q", w[0].Message, want)
 		}
 	}
-	for _, secret := range []string{"000000000000", "secret_note", "items"} {
+	for _, secret := range []string{"000000000000", "secret_note"} {
 		if strings.Contains(w[0].Message, secret) {
 			t.Errorf("warning %q leaks %q", w[0].Message, secret)
 		}
 	}
 	if got := (&Catalog{db: s.db, schema: "public", tables: tables}).hashWarnings(ctx); len(got) != 0 {
 		t.Errorf("a catalog without a config reported %v", got)
+	}
+}
+
+// check-config says what the first serve start does while since_changes
+// is empty, and lists tables that are no longer configured with the
+// behaviour changes.removedTables gives them.
+func TestFirstSetupAndRemovedTableWarnings(t *testing.T) {
+	d, su := storeDatabase(t, true)
+	s := openChangeStore(t, d, time.Minute)
+	if _, err := su.Exec(`CREATE TABLE public.items (id int PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := su.Exec(`INSERT INTO public.items SELECT g FROM generate_series(1, 500) g`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := su.Exec(`ANALYZE public.items`); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{Tables: map[string]config.Table{"items": {}}}
+	cfg.Changes.RemovedTables = config.RemovedTablesKeep
+	tables := map[string]config.TableInfo{"items": {}}
+	c := &Catalog{db: s.db, schema: "public", cfg: cfg, tables: tables}
+	ctx := context.Background()
+
+	w := c.firstSetupWarnings(ctx)
+	want := "the first serve start fills since_changes from the synced tables (about 500 rows, a statistics estimate); devices receive no changes until that fill finishes"
+	if len(w) != 1 || w[0].Message != want {
+		t.Fatalf("first setup warnings %v, want %q", w, want)
+	}
+	if got := c.removedWarnings(ctx); len(got) != 0 {
+		t.Fatalf("removed table warnings on an empty table: %v", got)
+	}
+
+	mustAcquire(t, s, "w", time.Minute)
+	tx, err := s.Begin(ctx, "w")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, _, err := tx.NextPositions(ctx, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entries []changes.Entry
+	for i := range 3 {
+		entries = append(entries, changes.Entry{SourceTable: "gone", DocID: fmt.Sprint(i), Scope: "*", Edits: 1, Position: first + int64(i), Txn: first, ChangedAt: time.Now()})
+	}
+	if err := tx.Upsert(ctx, entries); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.firstSetupWarnings(ctx); len(got) != 0 {
+		t.Errorf("first setup warning with entries present: %v", got)
+	}
+
+	w = c.removedWarnings(ctx)
+	if len(w) != 1 || w[0].Section != "changes" {
+		t.Fatalf("keep: warnings %v", w)
+	}
+	for _, want := range []string{"table gone is no longer configured", "its 3 entries stay in since_changes", `changes.removedTables is "keep"`} {
+		if !strings.Contains(w[0].Message, want) {
+			t.Errorf("keep: %q lacks %q", w[0].Message, want)
+		}
+	}
+	cfg.Changes.RemovedTables = config.RemovedTablesDelete
+	w = c.removedWarnings(ctx)
+	if len(w) != 1 {
+		t.Fatalf("delete: warnings %v", w)
+	}
+	for _, want := range []string{"table gone is no longer configured; its 3 entries will be marked deleted at the next rebuild", `changes.removedTables is "delete"`} {
+		if !strings.Contains(w[0].Message, want) {
+			t.Errorf("delete: %q lacks %q", w[0].Message, want)
+		}
 	}
 }

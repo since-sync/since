@@ -1160,16 +1160,19 @@ func (c *Catalog) Warnings() []config.Warning {
 func (c *Catalog) ScanWarnings() []config.Warning {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	out := append(c.rebuildWarnings(ctx), c.hashWarnings(ctx)...)
+	out := append(c.firstSetupWarnings(ctx), c.rebuildWarnings(ctx)...)
+	out = append(out, c.hashWarnings(ctx)...)
+	out = append(out, c.removedWarnings(ctx)...)
 	return append(out, c.crossScopeWarnings(ctx)...)
 }
 
 // rebuildWarnings reports the rebuild mark of since_changes, with its
-// reason, when it is set. A table that cannot be read says nothing here:
-// SinceTable reports what is wrong with it.
+// reason and tables, when it is set. A table that cannot be read says
+// nothing here: SinceTable reports what is wrong with it.
 func (c *Catalog) rebuildWarnings(ctx context.Context) []config.Warning {
 	var reason, from sql.NullString
-	err := c.db.QueryRowContext(ctx, `SELECT data->>'reason', data->>'from' FROM `+qualifiedTable+` WHERE `+bk("$1"), changes.DocRebuild).Scan(&reason, &from)
+	var tables []byte
+	err := c.db.QueryRowContext(ctx, `SELECT data->>'reason', data->>'from', (data->'tables')::text FROM `+qualifiedTable+` WHERE `+bk("$1"), changes.DocRebuild).Scan(&reason, &from, &tables)
 	if err != nil {
 		return nil
 	}
@@ -1177,16 +1180,33 @@ func (c *Catalog) rebuildWarnings(ctx context.Context) []config.Warning {
 	if from.String != "" {
 		msg += " (from " + from.String + ")"
 	}
+	var names []string
+	if json.Unmarshal(tables, &names) == nil && len(names) > 0 {
+		msg += "; tables " + strings.Join(names, ", ")
+	}
 	return []config.Warning{{Section: "changes", Message: msg + ". It runs at the next start of serve and devices keep their cursors; nothing needs doing, or run `since rebuild` to do it now"}}
+}
+
+// estimatedRows is the planner's estimate (reltuples, as ANALYZE and
+// autovacuum keep it) of the rows of the named tables, so it is cheap on
+// any table size.
+func (c *Catalog) estimatedRows(ctx context.Context, names []string) int64 {
+	var rows int64
+	for _, name := range names {
+		var n sql.NullFloat64
+		if c.db.QueryRowContext(ctx, `SELECT reltuples FROM pg_class WHERE oid = to_regclass($1)`, c.qualified(name)).Scan(&n) == nil && n.Valid && n.Float64 > 0 {
+			rows += int64(n.Float64)
+		}
+	}
+	return rows
 }
 
 // hashWarnings reports a synced-column or scope configuration that differs
 // from the one since_changes was last written under: the next serve start
-// rebuilds it. The row count is the planner's estimate (reltuples, as
-// ANALYZE and autovacuum keep it), so it is cheap on any table size; the
-// message carries no configuration values, only the count. Nothing is said
-// when no hash is stored yet (the feed never ran) or the stored hash
-// matches.
+// rebuilds the tables it touched. The row count is the planner's estimate
+// for those tables alone; the message carries no configuration values,
+// only table names and the count. Nothing is said when no hash is stored
+// yet (the feed never ran) or the stored hashes match.
 func (c *Catalog) hashWarnings(ctx context.Context) []config.Warning {
 	if c.cfg == nil {
 		return nil
@@ -1196,20 +1216,62 @@ func (c *Catalog) hashWarnings(ctx context.Context) []config.Warning {
 	if err != nil {
 		return nil
 	}
-	var stored struct {
-		Hash string `json:"hash"`
-	}
-	if json.Unmarshal(data, &stored) != nil || stored.Hash == "" || stored.Hash == c.cfg.Hash(c.tables) {
+	stored, err := changes.DecodeConfigHash(data)
+	if err != nil {
 		return nil
 	}
-	var rows int64
-	for _, name := range c.configuredNames() {
-		var n sql.NullFloat64
-		if c.db.QueryRowContext(ctx, `SELECT reltuples FROM pg_class WHERE oid = to_regclass($1)`, c.qualified(name)).Scan(&n) == nil && n.Valid && n.Float64 > 0 {
-			rows += int64(n.Float64)
-		}
+	changed, _ := config.ChangedTables(stored, c.cfg.Hash(c.tables))
+	if len(changed) == 0 {
+		return nil
 	}
-	return []config.Warning{{Section: "changes", Message: fmt.Sprintf("the synced-column or scope configuration changed since since_changes was written: the next serve start rebuilds since_changes; about %d rows will be compared (the planner's estimate). Devices keep their cursors and see only rows that changed; run `since rebuild` to do it now", rows)}}
+	rows := c.estimatedRows(ctx, changed)
+	return []config.Warning{{Section: "changes", Message: fmt.Sprintf("the synced-column or scope configuration changed for table(s) %s since since_changes was written: the next serve start rebuilds those tables; about %d rows will be compared (the planner's estimate). Devices keep their cursors and see only rows that changed; run `since rebuild` to do it now", strings.Join(changed, ", "), rows)}}
+}
+
+// removedWarnings lists the tables that have live entries in since_changes
+// but are no longer configured, with their entry counts, and what the next
+// rebuild does with them under changes.removedTables.
+func (c *Catalog) removedWarnings(ctx context.Context) []config.Warning {
+	if c.cfg == nil {
+		return nil
+	}
+	rows, err := c.db.QueryContext(ctx, `SELECT source_table, count(*) FROM `+qualifiedTable+
+		` WHERE NOT deleted AND source_table <> ALL($1::text[]) GROUP BY source_table ORDER BY source_table`,
+		pq.Array(append(c.configuredNames(), changes.Bookkeeping)))
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []config.Warning
+	for rows.Next() {
+		var table string
+		var n int64
+		if rows.Scan(&table, &n) != nil {
+			return out
+		}
+		msg := fmt.Sprintf("table %s is no longer configured; its %d entries stay in since_changes (changes.removedTables is %q; set it to %q to mark them deleted at the next rebuild)",
+			table, n, config.RemovedTablesKeep, config.RemovedTablesDelete)
+		if c.cfg.Changes.RemovedTables == config.RemovedTablesDelete {
+			msg = fmt.Sprintf("table %s is no longer configured; its %d entries will be marked deleted at the next rebuild (changes.removedTables is %q; set it to %q to keep them)",
+				table, n, config.RemovedTablesDelete, config.RemovedTablesKeep)
+		}
+		out = append(out, config.Warning{Section: "changes", Message: msg})
+	}
+	return out
+}
+
+// firstSetupWarnings says what the first serve start does when
+// since_changes has no entries and no feed position: it fills the table
+// from the synced tables, and devices wait for that.
+func (c *Catalog) firstSetupWarnings(ctx context.Context) []config.Warning {
+	var used bool
+	err := c.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM `+qualifiedTable+` WHERE source_table <> $1)
+		OR EXISTS (SELECT 1 FROM `+qualifiedTable+` WHERE `+bk("$2")+`)`, changes.Bookkeeping, changes.DocFeedPosition).Scan(&used)
+	if err != nil || used {
+		return nil
+	}
+	rows := c.estimatedRows(ctx, c.configuredNames())
+	return []config.Warning{{Section: "changes", Message: fmt.Sprintf("the first serve start fills since_changes from the synced tables (about %d rows, a statistics estimate); devices receive no changes until that fill finishes", rows)}}
 }
 
 // configuredNames lists the introspected tables, sorted.

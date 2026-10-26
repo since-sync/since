@@ -255,7 +255,7 @@ func TestServeLifecycle(t *testing.T) {
 			}
 			for _, want := range []string{"# TYPE since_changes_applied_through gauge", "# TYPE since_changes_feed_lag_seconds gauge", "# TYPE since_changes_lease_held gauge",
 				"# TYPE since_changes_caught_up gauge", "# TYPE since_changes_last_keepalive_age_seconds gauge",
-				"# TYPE since_changes_oldest_unapplied_commit_seconds gauge", "# TYPE since_changes_failed_sessions_total counter"} {
+				"# TYPE since_changes_oldest_unapplied_commit_timestamp_seconds gauge", "# TYPE since_changes_failed_sessions_total counter"} {
 				if !strings.Contains(body, want) {
 					t.Errorf("missing %q in:\n%s", want, body)
 				}

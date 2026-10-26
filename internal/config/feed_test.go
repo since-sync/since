@@ -33,3 +33,24 @@ func TestFeedDefaultsAndValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestFeedMaxBackoffSeconds(t *testing.T) {
+	cfg, err := Parse([]byte(strings.Replace(feedBase, "%s", "", 1)), Resolver{})
+	if err != nil || cfg.Feed.MaxBackoffSeconds != 30 {
+		t.Errorf("default = %+v %v", cfg.Feed, err)
+	}
+	cfg, err = Parse([]byte(strings.Replace(feedBase, "%s", `, "feed": { "maxBackoffSeconds": 5 }`, 1)), Resolver{})
+	if err != nil || cfg.Feed.MaxBackoffSeconds != 5 {
+		t.Errorf("explicit = %+v %v", cfg.Feed, err)
+	}
+	for _, c := range []struct{ feed, want string }{
+		{`, "feed": { "maxBackoffSeconds": 0 }`, "feed.maxBackoffSeconds: 0 is not allowed; omit it for the default (30)"},
+		{`, "feed": { "maxBackoffSeconds": -2 }`, "feed.maxBackoffSeconds: -2 is not allowed; omit it for the default (30)"},
+		{`, "feed": { "maxBackoffSeconds": 99999 }`, "feed.maxBackoffSeconds: must be from 1 to 3600 seconds"},
+	} {
+		_, err := Parse([]byte(strings.Replace(feedBase, "%s", c.feed, 1)), Resolver{})
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: want %q, got %v", c.feed, c.want, err)
+		}
+	}
+}

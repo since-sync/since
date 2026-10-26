@@ -187,7 +187,7 @@ func typeError(err error) error {
 var (
 	rootKeys     = []string{"mode", "schema", "auth", "defaults", "tables", "journal", "feed", "alerts", "connections", "pull", "changes"}
 	pullKeys     = []string{"maxRows"}
-	changesKeys  = []string{"retentionDays", "batchRows", "transactionSeconds", "leaseSeconds", "leaseRenewSeconds", "retryAfterSeconds", "localJournal"}
+	changesKeys  = []string{"retentionDays", "batchRows", "transactionSeconds", "leaseSeconds", "leaseRenewSeconds", "retryAfterSeconds", "probeRows", "removedTables", "localJournal"}
 	connKeys     = []string{"read", "write"}
 	alertsKeys   = []string{"email"}
 	emailKeys    = []string{"smtp", "from", "to", "digestMinutes"}
@@ -195,7 +195,7 @@ var (
 	authKeys     = []string{"issuer", "jwks", "audience", "scopeClaim", "scopeCipher", "deviceClaim"}
 	cipherKeys   = []string{"alg", "key"}
 	journalKeys  = []string{"retentionHours", "deletedKeyDays", "path"}
-	feedKeys     = []string{"publication", "slot"}
+	feedKeys     = []string{"publication", "slot", "maxBackoffSeconds"}
 	tableKeys    = []string{"scopes", "scopeFk", "exclude", "conflictResolution", "writable"}
 	conflictKeys = []string{"strategy", "timestamp", "columns"}
 )
@@ -217,6 +217,11 @@ func checkShape(root map[string]any) error {
 		for _, k := range feedKeys {
 			if s, present := f[k].(string); present && s == "" {
 				v.addf("feed.%s: %q is not a Postgres identifier; use lowercase letters, digits and underscores", k, s)
+			}
+		}
+		if n, ok := f["maxBackoffSeconds"].(json.Number); ok {
+			if i, err := n.Int64(); err == nil && i <= 0 {
+				v.addf("feed.maxBackoffSeconds: %d is not allowed; omit it for the default (%d)", i, DefaultMaxBackoffSeconds)
 			}
 		}
 	}
@@ -271,6 +276,9 @@ func checkChangesPresent(v *ValidationError, c map[string]any) {
 			}
 		}
 	}
+	if s, ok := c["removedTables"].(string); ok && s == "" {
+		v.addf("changes.removedTables: %q is not allowed; omit it for the default (%q), or use %q or %q", s, DefaultRemovedTables, RemovedTablesDelete, RemovedTablesKeep)
+	}
 	if s, ok := c["localJournal"].(string); ok && strings.TrimSpace(s) == "" {
 		v.addf("changes.localJournal: %q is not allowed; omit it for the default (%q), or use false to turn the local journal off", s, DefaultJournalPath)
 	}
@@ -285,6 +293,7 @@ var changesDefaults = []struct{ key, def string }{
 	{"leaseSeconds", fmt.Sprint(DefaultLeaseSeconds)},
 	{"leaseRenewSeconds", fmt.Sprintf("half of leaseSeconds, %d with the default lease", DefaultLeaseRenewSeconds)},
 	{"retryAfterSeconds", fmt.Sprint(DefaultRetryAfterSeconds)},
+	{"probeRows", fmt.Sprint(DefaultProbeRows)},
 }
 
 func (v *ValidationError) unknownFields(path string, obj map[string]any, known []string) {

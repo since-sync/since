@@ -20,31 +20,47 @@
 //     when the child is compared. A child whose parent was never fed got
 //     scope "" from the feed; its parent's insert here rescopes it.
 //  2. Then the deletes: page each table's live entries by key and ask the
-//     source which keys still exist; the missing ones are applied as
-//     deletes, children before parents.
-//  3. Clear the rebuild mark, store the configuration hash, and on a first
+//     source which keys still exist, probeRows keys at a time; the missing
+//     ones are applied as deletes, children before parents. Tables that
+//     have live entries but are no longer configured come first: all their
+//     live entries are marked deleted (children before parents by the
+//     parent key their entries still carry, else by table name).
+//  3. Clear the rebuild mark, store the configuration hashes, and on a first
 //     setup record DocSetupEnd, in one short write transaction.
+//
+// The mark may name the tables to rebuild (a configuration change that
+// touched only some): the scan and the delete phase then cover those
+// tables and the removed ones alone. No tables means all of them.
 //
 // Progress (phase, table, last key) is kept in the rebuild mark every few
 // batches, so a long rebuild that is interrupted resumes where it stopped.
-// It counts only for the reason and configuration hash it was recorded
-// under: anything else starts again from the beginning. Starting again is
+// It counts only for the reason and the hashes of the tables being
+// rebuilt it was recorded under: anything else starts again from the beginning. Starting again is
 // always safe, because only differences are written.
 package rebuild
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/since-sync/since/internal/changes"
 	"github.com/since-sync/since/internal/changes/apply"
 	"github.com/since-sync/since/internal/config"
 )
+
+// ErrInterruptedWaitingForLease is what a rebuild run on demand returns
+// when it is stopped while still waiting for the writer lease: it never
+// started, so nothing was written.
+var ErrInterruptedWaitingForLease = errors.New("interrupted while waiting for the lease; nothing was written")
 
 // Row is one source row as a scan reads it.
 type Row struct {
@@ -80,6 +96,14 @@ type Options struct {
 	// BatchRows is the number of rows per scan batch, and so per
 	// synthetic source transaction. Default apply.DefaultBatchRows.
 	BatchRows int
+	// RemovedTables is what the delete phase does with the live entries
+	// of tables that are no longer configured: config.RemovedTablesDelete
+	// marks them deleted; anything else (the default, "keep") leaves them
+	// alone after logging the tables once.
+	RemovedTables string
+	// ProbeRows is the number of keys one Exists call asks about in the
+	// delete phase. Default config.DefaultProbeRows.
+	ProbeRows int
 	// ProgressEvery is the number of batches between progress records
 	// (and progress log lines). Default 10.
 	ProgressEvery int
@@ -111,15 +135,19 @@ type Mark struct {
 	// From is the feed position the mark was set at, when the feeder set
 	// it; empty otherwise.
 	From string `json:"from"`
+	// Tables are the tables to rebuild; empty means all of them. Names
+	// that are not configured stand for removed tables (their entries are
+	// marked deleted whatever the mark says).
+	Tables []string `json:"tables,omitempty"`
 	// Progress is where a running rebuild got to; nil before it starts.
 	Progress *Progress `json:"progress,omitempty"`
 }
 
 // Progress is the point a rebuild has reached.
 type Progress struct {
-	// Reason and Hash are the mark's reason and the configuration hash
-	// the progress was made under. Progress under another reason or hash
-	// does not count.
+	// Reason and Hash are the mark's reason and the digest of the hashes
+	// of the tables being rebuilt the progress was made under. Progress
+	// under another reason or hash does not count.
 	Reason string `json:"reason"`
 	Hash   string `json:"hash"`
 	// Phase is "scan" or "deletes"; Table the table in progress; Key the
@@ -142,6 +170,8 @@ type Result struct {
 	// for deletes; Written entry writes (positions assigned); Deleted the
 	// entries whose source row was gone.
 	Scanned, Checked, Written, Deleted int64
+	// Tables are the configured tables it rebuilt (scanned and checked).
+	Tables []string
 	// Took is how long it ran.
 	Took time.Duration
 }
@@ -162,6 +192,9 @@ type Rebuilder struct {
 func New(cfg *config.Config, tables map[string]config.TableInfo, a *apply.Applier, sc Scanner, opts Options) *Rebuilder {
 	if opts.BatchRows <= 0 {
 		opts.BatchRows = apply.DefaultBatchRows
+	}
+	if opts.ProbeRows <= 0 {
+		opts.ProbeRows = config.DefaultProbeRows
 	}
 	if opts.ProgressEvery <= 0 {
 		opts.ProgressEvery = DefaultProgressEvery
@@ -199,16 +232,18 @@ func ReadMark(ctx context.Context, src apply.Source) (*Mark, error) {
 	return &m, nil
 }
 
-// Run rebuilds since_changes. The rebuild mark decides the reason: when
-// there is none, Run sets one with reason (changes.RebuildOnDemand when
-// reason is empty) before it starts, so an interrupted run is finished by
-// the next one. hash is the configuration hash the entries are written
-// under; it is stored when the rebuild ends.
+// Run rebuilds since_changes. The rebuild mark decides the reason and the
+// tables: when there is none, Run sets one with reason
+// (changes.RebuildOnDemand when reason is empty) for every table before it
+// starts, so an interrupted run is finished by the next one. hashes are
+// the per-table configuration hashes (config.Hash) the entries are
+// written under; they are stored when the rebuild ends, for the tables it
+// rebuilt.
 //
 // src is the applier's source, holding the writer lease: every write is
 // fenced. On an error the progress recorded so far stands and the mark
 // stays; running again resumes.
-func (r *Rebuilder) Run(ctx context.Context, src apply.Source, reason, hash string) (Result, error) {
+func (r *Rebuilder) Run(ctx context.Context, src apply.Source, reason string, hashes map[string]string) (Result, error) {
 	began := time.Now()
 	mark, err := ReadMark(ctx, src)
 	if err != nil {
@@ -223,31 +258,63 @@ func (r *Rebuilder) Run(ctx context.Context, src apply.Source, reason, hash stri
 			return Result{}, err
 		}
 	}
-	run := &runner{r: r, src: src, mark: mark, hash: hash}
-	run.res = Result{Reason: mark.Reason, FirstSetup: mark.Reason == changes.RebuildNeverFed}
+	scan := r.tablesOf(mark)
+	removed, err := r.removedTables(ctx, src)
+	if err != nil {
+		return Result{}, err
+	}
+	run := &runner{r: r, src: src, mark: mark, tables: scan, hashes: hashes, hash: digest(scan, hashes)}
+	run.res = Result{Reason: mark.Reason, Tables: scan, FirstSetup: mark.Reason == changes.RebuildNeverFed}
 	at := mark.Progress
-	if at != nil && (at.Reason != mark.Reason || at.Hash != hash || !slices.Contains(r.order, at.Table)) {
+	if at != nil && (at.Reason != mark.Reason || at.Hash != run.hash || (at.Phase == phaseScan && !slices.Contains(scan, at.Table))) {
 		at = nil
 	}
 	run.res.Resumed = at != nil
-	attrs := []any{"reason", mark.Reason, "tables", r.order}
+	attrs := []any{"reason", mark.Reason, "tables", scan}
 	if at != nil {
 		attrs = append(attrs, "resumed at", describe(at))
 	}
 	r.opts.Log.Info("since_changes rebuild started", attrs...)
+	for _, t := range removed {
+		if r.opts.RemovedTables == config.RemovedTablesDelete {
+			r.opts.Log.Info("since_changes rebuild: a table is no longer configured; its live entries will be marked deleted",
+				"table", t.Table, "live entries", t.Live)
+		} else {
+			r.opts.Log.Info("since_changes rebuild: a table is no longer configured; its entries are kept (changes.removedTables is \"keep\")",
+				"table", t.Table, "live entries", t.Live)
+		}
+	}
+	if r.opts.RemovedTables != config.RemovedTablesDelete {
+		removed = nil
+	}
 
 	if at == nil || at.Phase == phaseScan {
-		for _, table := range r.from(r.order, at, phaseScan) {
+		for _, table := range r.from(scan, at, phaseScan) {
 			if err := run.scan(ctx, table, startKey(at, phaseScan, table)); err != nil {
 				return run.res, run.failed(err)
 			}
 		}
 		at = nil
 	}
-	deletes := slices.Clone(r.order)
-	slices.Reverse(deletes)
+	// Removed tables first: their children entries (the ones that carry a
+	// parent key) go before the rest, and the configured tables follow
+	// children before parents.
+	deletes := make([]string, 0, len(removed)+len(scan))
+	for _, t := range removed {
+		deletes = append(deletes, t.Table)
+	}
+	nRemoved := len(deletes)
+	for _, t := range slices.Backward(scan) {
+		deletes = append(deletes, t)
+	}
 	for _, table := range r.from(deletes, at, phaseDeletes) {
-		if err := run.deletes(ctx, table, startKey(at, phaseDeletes, table)); err != nil {
+		var err error
+		if slices.Index(deletes, table) < nRemoved {
+			err = run.deleteAll(ctx, table, startKey(at, phaseDeletes, table))
+		} else {
+			err = run.deletes(ctx, table, startKey(at, phaseDeletes, table))
+		}
+		if err != nil {
 			return run.res, run.failed(err)
 		}
 	}
@@ -259,6 +326,58 @@ func (r *Rebuilder) Run(ctx context.Context, src apply.Source, reason, hash stri
 		"entries checked for deletes", run.res.Checked, "written", run.res.Written, "deleted", run.res.Deleted,
 		"took", run.res.Took.Round(time.Millisecond), "first setup", run.res.FirstSetup)
 	return run.res, nil
+}
+
+// tablesOf is the configured tables the mark asks to rebuild, parents
+// first: all of them when the mark names none.
+func (r *Rebuilder) tablesOf(m *Mark) []string {
+	if len(m.Tables) == 0 {
+		return slices.Clone(r.order)
+	}
+	var out []string
+	for _, t := range r.order {
+		if slices.Contains(m.Tables, t) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// removedTables lists the tables that have live entries but are not
+// configured, in the order their entries are marked deleted: tables whose
+// entries carry a parent key (scopeFk children) first, then the rest, each
+// group by name.
+func (r *Rebuilder) removedTables(ctx context.Context, src apply.Source) ([]changes.LiveTable, error) {
+	rtx, err := src.BeginRead(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer rtx.Rollback(context.WithoutCancel(ctx))
+	out, err := rtx.LiveTables(ctx, r.order)
+	if err != nil {
+		return nil, fmt.Errorf("list the entries of tables no longer configured: %w", err)
+	}
+	slices.SortStableFunc(out, func(a, b changes.LiveTable) int {
+		if (a.Parented > 0) != (b.Parented > 0) {
+			if a.Parented > 0 {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.Table, b.Table)
+	})
+	return out, nil
+}
+
+// digest identifies the tables a rebuild covers and their hashes, so
+// progress recorded under another set or another configuration of them
+// does not count.
+func digest(tables []string, hashes map[string]string) string {
+	h := sha256.New()
+	for _, t := range tables {
+		fmt.Fprintf(h, "%s=%s\n", t, hashes[t])
+	}
+	return hex.EncodeToString(h.Sum(nil)[:16])
 }
 
 // from returns the tables of list from the table at names onwards, when
@@ -313,8 +432,13 @@ type runner struct {
 	r    *Rebuilder
 	src  apply.Source
 	mark *Mark
-	hash string
-	res  Result
+	// tables are the configured tables being rebuilt, parents first.
+	tables []string
+	// hashes are the configuration hashes of all configured tables; hash
+	// is the digest of those of scan.
+	hashes map[string]string
+	hash   string
+	res    Result
 }
 
 // failed logs where a run stopped and passes err on.
@@ -332,7 +456,16 @@ func (run *runner) failed(err error) error {
 
 // apply applies one synthetic source transaction and counts its writes.
 func (run *runner) apply(ctx context.Context, txn apply.Txn) error {
-	first, last, err := run.r.applier.Apply(ctx, run.src, txn)
+	return run.counted(run.r.applier.Apply(ctx, run.src, txn))
+}
+
+// applyRemoved is apply for the deletes of a table no longer configured.
+func (run *runner) applyRemoved(ctx context.Context, txn apply.Txn) error {
+	return run.counted(run.r.applier.ApplyRemoved(ctx, run.src, txn))
+}
+
+// counted adds the writes of one applied transaction to the result.
+func (run *runner) counted(first, last int64, err error) error {
 	if err != nil {
 		return err
 	}
@@ -412,9 +545,9 @@ func (run *runner) deletes(ctx context.Context, table string, after *string) err
 		if len(keys) == 0 {
 			break
 		}
-		found, err := run.r.scanner.Exists(ctx, table, keys)
+		found, err := run.probe(ctx, table, keys)
 		if err != nil {
-			return fmt.Errorf("check the rows of %s: %w", table, err)
+			return err
 		}
 		txn := apply.Txn{CommitAt: run.r.opts.Now()}
 		for _, k := range keys {
@@ -444,6 +577,58 @@ func (run *runner) deletes(ctx context.Context, table string, after *string) err
 	if deleted > 0 {
 		run.r.opts.Log.Info("since_changes rebuild marked entries deleted", "table", table, "entries checked", checked, "deleted", deleted)
 	}
+	return nil
+}
+
+// probe asks the source which of keys exist, ProbeRows keys per call.
+func (run *runner) probe(ctx context.Context, table string, keys []string) (map[string]bool, error) {
+	found := make(map[string]bool, len(keys))
+	for start := 0; start < len(keys); start += run.r.opts.ProbeRows {
+		got, err := run.r.scanner.Exists(ctx, table, keys[start:min(start+run.r.opts.ProbeRows, len(keys))])
+		if err != nil {
+			return nil, fmt.Errorf("check the rows of %s: %w", table, err)
+		}
+		maps.Copy(found, got)
+	}
+	return found, nil
+}
+
+// deleteAll marks deleted every live entry of table, a table that is no
+// longer configured, after the doc id after points at. Nothing is asked of
+// the source: the table is not synced any more, so none of its entries has
+// a row to keep it.
+func (run *runner) deleteAll(ctx context.Context, table string, after *string) error {
+	var deleted int64
+	batches := 0
+	for {
+		keys, err := run.liveKeys(ctx, table, after)
+		if err != nil {
+			return fmt.Errorf("read the entries of %s: %w", table, err)
+		}
+		if len(keys) == 0 {
+			break
+		}
+		txn := apply.Txn{CommitAt: run.r.opts.Now(), Changes: make([]apply.Change, len(keys))}
+		for i, k := range keys {
+			txn.Changes[i] = apply.Change{Table: table, Op: apply.Delete, OldKey: k}
+		}
+		if err := run.applyRemoved(ctx, txn); err != nil {
+			return fmt.Errorf("apply the deletes of %s: %w", table, err)
+		}
+		deleted += int64(len(keys))
+		run.res.Checked += int64(len(keys))
+		run.res.Deleted += int64(len(keys))
+		key := keys[len(keys)-1]
+		after = &key
+		batches++
+		if err := run.checkpoint(ctx, batches, phaseDeletes, table, key, "entries deleted", deleted); err != nil {
+			return err
+		}
+		if len(keys) < run.r.opts.BatchRows {
+			break
+		}
+	}
+	run.r.opts.Log.Info("since_changes rebuild marked the entries of a table no longer configured deleted", "table", table, "deleted", deleted)
 	return nil
 }
 
@@ -493,8 +678,8 @@ func (run *runner) finish(ctx context.Context) error {
 			return err
 		}
 	}
-	if run.hash != "" {
-		if err := setJSON(ctx, tx, changes.DocConfigHash, map[string]string{"hash": run.hash}); err != nil {
+	if run.hashes != nil {
+		if err := run.storeHashes(ctx, tx); err != nil {
 			return err
 		}
 	}
@@ -502,6 +687,35 @@ func (run *runner) finish(ctx context.Context) error {
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// storeHashes stores the configuration hashes: the current ones for the
+// tables this run rebuilt, the stored ones for the others (a table the
+// mark did not name, whose configuration may have changed since, must
+// still read as changed at the next start), and nothing for a table that
+// is no longer configured.
+func (run *runner) storeHashes(ctx context.Context, tx changes.WriteTx) error {
+	var stored map[string]string
+	if data, ok, err := tx.Get(ctx, changes.DocConfigHash); err != nil {
+		return err
+	} else if ok {
+		if stored, err = changes.DecodeConfigHash(data); err != nil {
+			return err
+		}
+	}
+	next := make(map[string]string, len(run.hashes))
+	for name, h := range run.hashes {
+		if slices.Contains(run.tables, name) {
+			next[name] = h
+		} else if old, ok := stored[name]; ok {
+			next[name] = old
+		}
+	}
+	data, err := changes.EncodeConfigHash(next)
+	if err != nil {
+		return err
+	}
+	return tx.Set(ctx, changes.DocConfigHash, data)
 }
 
 // counter reads an {"n": int} bookkeeping row.

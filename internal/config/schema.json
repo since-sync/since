@@ -166,6 +166,13 @@
           "type": "string",
           "pattern": "^[a-z_][a-z0-9_]{0,62}$",
           "description": "Replication slot Since owns. Default since."
+        },
+        "maxBackoffSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600,
+          "default": 30,
+          "description": "The longest the feed waits between attempts to reconnect after the connection is lost."
         }
       }
     },
@@ -247,6 +254,18 @@
           "maximum": 60,
           "default": 2,
           "description": "The Retry-After a pull sends with an empty page, so devices wait before asking again."
+        },
+        "probeRows": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000,
+          "default": 1000,
+          "description": "The keys one existence probe of a rebuild's delete phase asks the source about, in a single query."
+        },
+        "removedTables": {
+          "enum": ["delete", "keep"],
+          "default": "keep",
+          "description": "What a rebuild does with the entries of a table that is no longer configured: delete marks its live entries deleted so devices drop the rows; keep leaves them alone."
         },
         "localJournal": {
           "description": "This instance's local copy of since_changes, for checks and page selection. A file path, or false to turn it off. It is derived data and never the source of truth.",

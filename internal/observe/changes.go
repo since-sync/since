@@ -26,7 +26,7 @@ const (
 	// GaugeChangesOldestUnapplied is that oldest commit time in unix
 	// seconds, 0 when there is none: a lag with an old commit time is a
 	// slow feeder, a lag with a recent one a large transaction arriving.
-	GaugeChangesOldestUnapplied = "since_changes_oldest_unapplied_commit_seconds"
+	GaugeChangesOldestUnapplied = "since_changes_oldest_unapplied_commit_timestamp_seconds"
 	GaugeChangesLeaseHeld       = "since_changes_lease_held"
 	// CounterChangesFailedSessions counts feed sessions that ended in an
 	// error while writing since_changes: reconnects, lost leases, and a

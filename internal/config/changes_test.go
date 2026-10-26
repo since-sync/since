@@ -19,7 +19,7 @@ func TestChangesDefaults(t *testing.T) {
 	cfg := mustParse(t, minimal)
 	ch := cfg.Changes
 	if ch.RetentionDays != 90 || ch.BatchRows != 5000 || ch.TransactionSeconds != 30 ||
-		ch.LeaseSeconds != 15 || ch.LeaseRenewSeconds != 5 || ch.RetryAfterSeconds != 2 {
+		ch.LeaseSeconds != 15 || ch.LeaseRenewSeconds != 5 || ch.RetryAfterSeconds != 2 || ch.ProbeRows != 1000 || ch.RemovedTables != "keep" {
 		t.Errorf("defaults = %+v", ch)
 	}
 	if !ch.LocalJournal.Enabled() || ch.LocalJournal.Path != "since.db" {
@@ -114,6 +114,8 @@ func TestChangesPresentZeroIsRejected(t *testing.T) {
 		{`"leaseSeconds": 0`, "changes.leaseSeconds: 0 is not allowed; omit it for the default (15)"},
 		{`"leaseRenewSeconds": 0`, "changes.leaseRenewSeconds: 0 is not allowed; omit it for the default"},
 		{`"retryAfterSeconds": 0`, "changes.retryAfterSeconds: 0 is not allowed; omit it for the default (2)"},
+		{`"probeRows": 0`, "changes.probeRows: 0 is not allowed; omit it for the default (1000)"},
+		{`"probeRows": -5`, "changes.probeRows: -5 is not allowed; omit it for the default (1000)"},
 		{`"retentionDays": -3`, "changes.retentionDays: -3 is not allowed; omit it for the default (90)"},
 		{`"localJournal": ""`, `changes.localJournal: "" is not allowed; omit it for the default ("since.db")`},
 		{`"localJournal": "  "`, "changes.localJournal:"},
@@ -181,4 +183,15 @@ func TestParseForSetupToleratesUnresolvedReferences(t *testing.T) {
 			t.Errorf("%s: ParseForSetup must still fail", name)
 		}
 	}
+}
+
+func TestChangesRemovedTables(t *testing.T) {
+	for _, v := range []string{"delete", "keep"} {
+		cfg := mustParse(t, changesSrc(`, "changes": { "removedTables": "`+v+`" }`))
+		if cfg.Changes.RemovedTables != v {
+			t.Errorf("removedTables %q parsed as %q", v, cfg.Changes.RemovedTables)
+		}
+	}
+	wantError(t, changesSrc(`, "changes": { "removedTables": "purge" }`), Resolver{}, `changes.removedTables: "purge" is not one of "delete" or "keep"`)
+	wantError(t, changesSrc(`, "changes": { "removedTables": "" }`), Resolver{}, "changes.removedTables:")
 }

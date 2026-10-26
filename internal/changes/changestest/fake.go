@@ -14,6 +14,7 @@ import (
 	"maps"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -161,6 +162,11 @@ func (r *readTx) Children(ctx context.Context, table string, parents []string) (
 func (r *readTx) LiveKeys(ctx context.Context, table string, after *string, limit int) ([]string, error) {
 	r.count()
 	return r.tx.LiveKeys(ctx, table, after, limit)
+}
+
+func (r *readTx) LiveTables(ctx context.Context, except []string) ([]changes.LiveTable, error) {
+	r.count()
+	return r.tx.LiveTables(ctx, except)
 }
 
 func (r *readTx) Rollback(ctx context.Context) error { return r.tx.Rollback(ctx) }
@@ -346,6 +352,33 @@ func (tx *tx) LiveKeys(_ context.Context, table string, after *string, limit int
 	if len(out) > limit {
 		out = out[:limit]
 	}
+	return out, nil
+}
+
+func (tx *tx) LiveTables(_ context.Context, except []string) ([]changes.LiveTable, error) {
+	if err := tx.check(); err != nil {
+		return nil, err
+	}
+	byTable := map[string]*changes.LiveTable{}
+	for k, e := range tx.rows {
+		if e.Deleted || slices.Contains(except, k.Table) {
+			continue
+		}
+		lt := byTable[k.Table]
+		if lt == nil {
+			lt = &changes.LiveTable{Table: k.Table}
+			byTable[k.Table] = lt
+		}
+		lt.Live++
+		if e.Parent != nil {
+			lt.Parented++
+		}
+	}
+	out := make([]changes.LiveTable, 0, len(byTable))
+	for _, lt := range byTable {
+		out = append(out, *lt)
+	}
+	slices.SortFunc(out, func(a, b changes.LiveTable) int { return strings.Compare(a.Table, b.Table) })
 	return out, nil
 }
 

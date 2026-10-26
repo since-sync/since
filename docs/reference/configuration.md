@@ -183,6 +183,7 @@ On every table devices write that decides by `latest`, `check-config` verifies t
 | --- | --- | --- | --- |
 | `publication` | identifier | `since_pub` | The Postgres publication the feed reads. It must include every configured table and publish insert, update, delete and truncate (the default for a new publication). |
 | `slot` | identifier | `since` | The replication slot Since owns. Created on first start; never share it between servers. |
+| `maxBackoffSeconds` | 1 to 3600 | `30` | The longest the feed waits between attempts to reconnect after the connection is lost. `0` or a negative number is an error that names the default. |
 
 On a Postgres that other applications or other Since servers share, give each Since server its own `publication` and `slot` names.
 
@@ -219,6 +220,8 @@ Tuning for `since.since_changes`, the table Since keeps in your database to reco
 | `leaseSeconds` | 2 to 300 | `15` | How long the writer lease lasts without a renewal. Another instance takes over once it has expired. |
 | `leaseRenewSeconds` | positive integer | `5`, or half of `leaseSeconds` when only the lease is set | How often the instance holding the lease renews it. Must be less than `leaseSeconds`, and at most half of it, so one missed renewal does not lose the lease. |
 | `retryAfterSeconds` | 1 to 60 | `2` | The `Retry-After` a pull sends with an empty page. |
+| `probeRows` | 1 to 100000 | `1000` | The keys one existence probe of a rebuild's delete phase asks the source about, in a single query. |
+| `removedTables` | `"delete"` or `"keep"` | `"keep"` | What a rebuild does with the entries of a table that is no longer configured. `delete` marks its live entries deleted, so devices drop the rows; `keep` leaves them alone and logs the table names and counts. |
 | `localJournal` | file path, or `false` | `"since.db"` | The local copy of the change table, or `false` to turn it off. |
 
 ```jsonc

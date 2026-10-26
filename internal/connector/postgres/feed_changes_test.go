@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math/rand"
 	"os"
 	"strings"
@@ -785,10 +786,8 @@ func TestFeedChangesRules(t *testing.T) {
 	if pos, _ := r.counters(); setupEnd == 0 || setupEnd != pos {
 		t.Errorf("setup end %d, counter %d", setupEnd, pos)
 	}
-	var hash string
-	r.su.QueryRow(`SELECT data->>'hash' FROM since.since_changes WHERE source_table = '~since' AND doc_id = 'config_hash'`).Scan(&hash)
-	if hash != r.cfg.Hash(r.cat.tables) {
-		t.Errorf("config hash = %q", hash)
+	if hashes := r.storedHashes(); !maps.Equal(hashes, r.cfg.Hash(r.cat.tables)) {
+		t.Errorf("config hashes = %v", hashes)
 	}
 
 	// A child inserted before its parent in one transaction: the parent
@@ -1258,4 +1257,18 @@ func TestFeedChangesLargeTransactionShortLease(t *testing.T) {
 		t.Errorf("the replay took %v, longer than the clean run's %v", replay, clean)
 	}
 	r.checkInvariants()
+}
+
+// storedHashes reads the per-table hashes the change table keeps.
+func (r *changesRun) storedHashes() map[string]string {
+	r.t.Helper()
+	var data []byte
+	if err := r.su.QueryRow(`SELECT data FROM since.since_changes WHERE source_table = '~since' AND doc_id = 'config_hash'`).Scan(&data); err != nil {
+		r.t.Fatalf("config_hash: %v", err)
+	}
+	hashes, err := changes.DecodeConfigHash(data)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return hashes
 }

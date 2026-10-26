@@ -57,7 +57,7 @@ func TestChangesGauges(t *testing.T) {
 		"# TYPE since_changes_caught_up gauge\nsince_changes_caught_up 0\n",
 		"# TYPE since_changes_feed_lag_seconds gauge\nsince_changes_feed_lag_seconds 0\n",
 		"# TYPE since_changes_last_keepalive_age_seconds gauge\nsince_changes_last_keepalive_age_seconds 0\n",
-		"# TYPE since_changes_oldest_unapplied_commit_seconds gauge\nsince_changes_oldest_unapplied_commit_seconds 0\n",
+		"# TYPE since_changes_oldest_unapplied_commit_timestamp_seconds gauge\nsince_changes_oldest_unapplied_commit_timestamp_seconds 0\n",
 		"# TYPE since_changes_lease_held gauge\nsince_changes_lease_held 0\n",
 		"# TYPE since_changes_failed_sessions_total counter\nsince_changes_failed_sessions_total 0\n",
 	} {
