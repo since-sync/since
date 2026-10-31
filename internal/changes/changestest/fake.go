@@ -154,6 +154,11 @@ func (r *readTx) Lookup(ctx context.Context, table string, ids []string) (map[st
 	return r.tx.Lookup(ctx, table, ids)
 }
 
+func (r *readTx) EntryAny(ctx context.Context, table, id string) (changes.Entry, bool, error) {
+	r.count()
+	return r.tx.EntryAny(ctx, table, id)
+}
+
 func (r *readTx) Children(ctx context.Context, table string, parents []string) ([]changes.Entry, error) {
 	r.count()
 	return r.tx.Children(ctx, table, parents)
@@ -333,6 +338,24 @@ func (tx *tx) Lookup(_ context.Context, table string, ids []string) (map[string]
 		}
 	}
 	return out, nil
+}
+
+func (tx *tx) EntryAny(_ context.Context, table, id string) (changes.Entry, bool, error) {
+	if err := tx.check(); err != nil {
+		return changes.Entry{}, false, err
+	}
+	var best changes.Entry
+	found := false
+	for k, e := range tx.rows {
+		if k.Table != table || k.Doc != id {
+			continue
+		}
+		switch {
+		case !found, !e.Deleted && best.Deleted, e.Deleted == best.Deleted && e.Position > best.Position:
+			best, found = e, true
+		}
+	}
+	return best, found, nil
 }
 
 func (tx *tx) LiveKeys(_ context.Context, table string, after *string, limit int) ([]string, error) {

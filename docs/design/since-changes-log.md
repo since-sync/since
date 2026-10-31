@@ -211,3 +211,21 @@ Two testers (DBA, chaos) tested 029932c in the lean round. Passed: plans (one in
 - A device may hold a row that left its scope until the feed catches up and sends the delete (by design: the change is on its way).
 - A table removed under keep and added back is rebuilt, but entries that still match are not re-emitted; a device installed in between does not receive them until they change. Re-emission needs a force flag in the applier; deferred.
 - Catch-up under the churn test's load measured 1.2 to 12.9 s (median 6.5 s); the test budget is 30 s.
+
+## Step 6: push with version
+
+**Built**
+- Push decides each row from the live database row and the row's entry in `since_changes`, inside the push transaction, per design section 10: the live row is locked `FOR UPDATE`; when it is missing, the entry is read in the same transaction (`EntryAny`: the live entry, else the newest deleted one). A deleted entry, or a pushed `version`, means `gone`; no entry and no `version` means an insert after the scope check. `version` is proof of existence only and is never compared.
+- The scope check reads every parent (and grandparent) it needs with `FOR SHARE` inside the push transaction, on both the batched and the one-at-a-time path; a concurrent parent move waits for the push to commit and the feed then moves the child. Push no longer uses the cached parent scope or reads outside its transaction.
+- Wire: optional `version` per change; `base` and `prev` answer 400 with a hint naming `version`; a top-level `cursor` is accepted and ignored; the per-row `missed` list is gone; `applied` and `conflict` carry the stored row's `version` from RETURNING through the one encoder.
+- Push reads nothing from the old journal and knows nothing of epochs (the journal package stays until step 8). Without a `since_changes` table push answers 503.
+
+**Tests that gate it**
+- The decision table for all three strategies on both paths, in a database of its own: live row; deleted row with and without `version`; purged row with `version` (`gone`) and without (inserted, the compatibility case); insert outside the token's scope; a hard delete the feed has not recorded; an office edit the feed has not recorded (the strategy decides against the live row, the result carries the stored version).
+- A child pushed under a parent whose move the feed has not recorded is rejected for scope, as a new child and as an edit.
+- Over HTTP: create, retry, hard delete: `gone` once the feed records the delete, `gone` with `version` after the entry is purged, inserted again without `version`; `base` and `prev` get the hint.
+- A concurrent parent move against a child push holding the share lock: the move waits, the push decides against the old parent, the feed moves the child.
+
+**Decisions during the build**
+- A missing row with a live entry (a hard delete the feed has not recorded yet) is `gone` even without `version`: any entry proves the row existed.
+- `gone` is decided before the scope check, so it never says whose scope the row was in.

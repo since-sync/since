@@ -225,6 +225,9 @@ func (s *Server) pull(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 }
 
 type pushRequest struct {
+	// Cursor is accepted and ignored (spec-wire.md): each row is decided
+	// from the database row, its entry in since_changes and the version
+	// the device sent, never from where the device's pulls got to.
 	Cursor  string              `json:"cursor"`
 	Changes []engine.PushChange `json:"changes"`
 }
@@ -257,15 +260,15 @@ func (s *Server) push(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	dec := json.NewDecoder(strings.NewReader(string(body)))
 	dec.UseNumber()
 	// An unknown field is refused, not ignored: a guessed "op": "delete"
-	// silently becoming an update, or "version" sent for "base" silently
+	// silently becoming an update, or "base" sent for "version" silently
 	// becoming a create, is worse than an error that names it.
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&req); err != nil {
 		if name, ok := strings.CutPrefix(err.Error(), "json: unknown field "); ok {
-			hint := `a push is {"cursor", "changes"}; a change is {"table", "key", "values"}`
+			hint := `a push is {"changes"}; a change is {"table", "key", "values", "version"}`
 			switch name {
-			case `"base"`, `"prev"`, `"version"`:
-				hint = `push sends each row whole as {"table", "key", "values"}; the table's strategy decides, so no version or earlier values are sent`
+			case `"base"`, `"prev"`:
+				hint = `push sends each row whole as {"table", "key", "values"}, with "version": the version the device last received for the row (omit it for a row created on the device and not yet acknowledged); the table's strategy decides, so no earlier values are sent`
 			}
 			fail(w, http.StatusBadRequest, "bad-request", "unknown field "+name+": "+hint)
 			return
@@ -284,10 +287,6 @@ func (s *Server) push(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 		fail(w, http.StatusRequestEntityTooLarge, "too-many", fmt.Sprintf("%d changes; a push carries at most %d, send the rest in another request", len(req.Changes), max))
 		return
 	}
-	// The cursor is accepted and ignored (spec-wire.md): decisions rest
-	// on the database row and the strategy, and a v2 cursor says nothing
-	// about the old journal, so no missed list is made.
-	seq := engine.NoCursor
 	// The device is the signed claim when the token carries one, else
 	// what the app reported. Either way it only labels; it never decides
 	// access. The database sees it too, for audit triggers.
@@ -299,7 +298,7 @@ func (s *Server) push(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 		source = ""
 	}
 	ctx := connector.WithActor(r.Context(), connector.Actor{Subject: c.Subject, Device: device, DeviceSource: source})
-	results, err := s.pusher.Push(ctx, c.Scope, seq, req.Changes)
+	results, err := s.pusher.Push(ctx, c.Scope, req.Changes)
 	if err != nil {
 		// Nothing in the response is final: the device keeps its changes
 		// and sends the same push again.

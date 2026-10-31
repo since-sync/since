@@ -307,6 +307,13 @@ func (t *sideTx) Lookup(ctx context.Context, table string, docIDs []string) (map
 	return t.WriteTx.Lookup(ctx, table, docIDs)
 }
 
+func (t *sideTx) EntryAny(ctx context.Context, table, docID string) (changes.Entry, bool, error) {
+	if err := t.touch(ctx); err != nil {
+		return changes.Entry{}, false, err
+	}
+	return t.WriteTx.EntryAny(ctx, table, docID)
+}
+
 func (t *sideTx) Children(ctx context.Context, childTable string, parentKeys []string) ([]changes.Entry, error) {
 	if err := t.touch(ctx); err != nil {
 		return nil, err

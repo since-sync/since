@@ -319,7 +319,7 @@ func run(log *slog.Logger, why *exitReason, cfg *config.Config, db *config.Datab
 	puller := engine.NewPuller(cfg, conn.Tables(), conn, changeStore, pages)
 	var pusher *engine.Pusher
 	if cfg.PushEnabled() {
-		pusher = engine.NewPusher(cfg, conn.Tables(), conn, conn, store)
+		pusher = engine.NewPusher(cfg, conn.Tables(), conn, conn)
 	}
 	apiServer := api.New(cfg, verifier, puller, pusher, log)
 	apiServer.Version = version

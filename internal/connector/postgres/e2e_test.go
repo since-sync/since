@@ -151,7 +151,7 @@ func newE2EOn(t *testing.T, dbc *config.Database, su *sql.DB, src string) *e2e {
 	verifier.DeviceClaim = "did"
 
 	puller := engine.NewPuller(cfg, cat.tables, r, pg, nil)
-	pusher := engine.NewPusher(cfg, cat.tables, r, r, store)
+	pusher := engine.NewPusher(cfg, cat.tables, r, r)
 	s := api.New(cfg, verifier, puller, pusher, nil)
 	logs := &syncBuffer{}
 	s.Observe = observe.New(slog.New(slog.NewJSONHandler(logs, nil)), nil)
@@ -487,8 +487,8 @@ func TestE2EPushEchoAndMissed(t *testing.T) {
 	waitHead(2)
 
 	// The client, still holding the cursor from before the server write,
-	// pushes three fields. The journal names the missed sequence; under
-	// the client strategy every column that differs is written.
+	// pushes three fields. Under the client strategy every column that
+	// differs is written.
 	r = push(map[string]any{"title": "Foreman", "notes": "client note", "pay_rate": 33.00}, cursor)
 	if r["status"] != "applied" {
 		t.Fatalf("push after a server write = %v", r)
@@ -1078,8 +1078,8 @@ func TestE2EPushActorReachesTriggers(t *testing.T) {
 func (r *Reader) pushWithoutActor(t *testing.T, ctx context.Context, id string) string {
 	t.Helper()
 	set, _ := scope.Parse([]string{"tenant_id:42", "site_id:7"})
-	p := engine.NewPusher(r.cfg, r.tables, r, r, nil)
-	return string(mustPush(t, p, ctx, set, 0, []engine.PushChange{{Table: "aud_items", Key: map[string]any{"id": id},
+	p := engine.NewPusher(r.cfg, r.tables, r, r)
+	return string(mustPush(t, p, ctx, set, []engine.PushChange{{Table: "aud_items", Key: map[string]any{"id": id},
 		Values: map[string]any{"tenant_id": 42, "site_id": 7, "note": "internal"}}})[0].Status)
 }
 
@@ -1402,7 +1402,8 @@ func TestE2EPushRefusesUnknownFields(t *testing.T) {
 		want   string
 	}{
 		{map[string]any{"table": "employees", "key": map[string]any{"id": uid(1)}, "op": "delete", "values": map[string]any{"notes": "x"}}, `unknown field "op"`},
-		{map[string]any{"table": "employees", "key": map[string]any{"id": uid(1)}, "version": "h:x", "values": map[string]any{"notes": "x"}}, `push sends each row whole as {"table", "key", "values"}`},
+		{map[string]any{"table": "employees", "key": map[string]any{"id": uid(1)}, "base": "h:x", "values": map[string]any{"notes": "x"}}, `with "version": the version the device last received`},
+		{map[string]any{"table": "employees", "key": map[string]any{"id": uid(1)}, "prev": map[string]any{"notes": ""}, "values": map[string]any{"notes": "x"}}, `with "version": the version the device last received`},
 	} {
 		code, out := e.do("POST", "/sync/push", tok, map[string]any{"cursor": "", "changes": []any{c.change}})
 		if code != 400 || !strings.Contains(fmt.Sprint(out["detail"]), c.want) {

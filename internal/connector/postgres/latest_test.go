@@ -38,7 +38,7 @@ func newLatestHarness(t *testing.T, resolution string) *harness {
 	r := NewReader(cat, cfg)
 	s7, _ := scope.Parse([]string{"tenant_id:42", "site_id:7"})
 	h := &harness{t: t, ctx: context.Background(), db: cat.db, reader: r,
-		pusher: engine.NewPusher(cfg, cat.tables, r, r, nil), site7: s7}
+		pusher: engine.NewPusher(cfg, cat.tables, r, r), site7: s7}
 	h.exec(`DELETE FROM work_orders WHERE id = u(1)`)
 	h.exec(`INSERT INTO work_orders (id, tenant_id, site_id, status, notes, edited_at, meta)
 	        VALUES (u(1), 42, 7, 'open', '', '2026-10-12T08:00:00Z', '{"modifiedAt": "2026-10-12T08:00:00Z"}')`)

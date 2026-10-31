@@ -12,6 +12,7 @@ import (
 	"context"
 	"strings"
 
+	"github.com/since-sync/since/internal/changes"
 	"github.com/since-sync/since/internal/config"
 	"github.com/since-sync/since/internal/version"
 )
@@ -118,6 +119,15 @@ type Writer interface {
 type Tx interface {
 	// Get returns the current row, locked, or false when it does not exist.
 	Get(ctx context.Context, table, key string) (Row, bool, error)
+	// Share reads a row under a share lock, or false when it does not
+	// exist: a row the change depends on but does not write, such as the
+	// parent a scopeFk child takes its scope from. It cannot change until
+	// the transaction ends.
+	Share(ctx context.Context, table, key string) (Row, bool, error)
+	// EntryAny reads the row's entry in since_changes inside this
+	// transaction, as changes.Reader.EntryAny does: the live entry, else
+	// the newest deleted one; false when there is none.
+	EntryAny(ctx context.Context, table, key string) (changes.Entry, bool, error)
 	// Insert writes a new row from the given column values and returns it
 	// as stored (defaults applied), with its version.
 	Insert(ctx context.Context, table string, values map[string]any) (Row, error)
@@ -146,6 +156,11 @@ type Batch interface {
 	// not write, such as the parent a scopeFk child takes its scope from.
 	// The rows cannot change until the transaction ends.
 	Share(ctx context.Context, table string, keys []string) (map[string]Row, error)
+	// Entries reads the entries in since_changes of the given keys of
+	// table inside this transaction, by key, as changes.Reader.EntryAny
+	// does for one: the live entry, else the newest deleted one. A key
+	// without any entry is absent.
+	Entries(ctx context.Context, table string, keys []string) (map[string]changes.Entry, error)
 	// Apply executes the writes in order. Each runs in its own savepoint:
 	// a write the database refuses is rolled back alone and reported in
 	// its result, and the others stand. Results align with writes.

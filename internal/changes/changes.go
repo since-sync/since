@@ -294,6 +294,14 @@ type Reader interface {
 	// entry is absent from the map.
 	Lookup(ctx context.Context, table string, docIDs []string) (map[string]Entry, error)
 
+	// EntryAny returns the entry of one document of table whatever its
+	// deleted flag: the live entry when there is one, else the newest
+	// deleted one. ok is false when the document has no entry at all
+	// (never recorded, or purged). Push asks it of a row the database no
+	// longer has: any entry proves the row existed, so a device's create
+	// is not brought back.
+	EntryAny(ctx context.Context, table, docID string) (entry Entry, ok bool, err error)
+
 	// Children returns the live entries of childTable whose Parent is one
 	// of parentKeys: the scopeFk children of a batch of parent rows, in
 	// one query. The store knows nothing of the configuration, so the

@@ -14,23 +14,29 @@ import (
 
 	"github.com/since-sync/since/internal/config"
 	"github.com/since-sync/since/internal/connector"
-	"github.com/since-sync/since/internal/journal"
 	"github.com/since-sync/since/internal/scope"
 	"github.com/since-sync/since/internal/version"
 )
 
-// PushChange is one row a device sends: its key and its values as the
-// device holds them, the whole row. There is no operation, no version and
-// no client-made id: the device tracks nothing. The server decides from the
-// database row and the table's strategy whether the row is written. Devices
-// never delete through push: a row removed locally is local eviction, and a
-// row meant to go away everywhere is soft-deleted, which syncs as a row.
+// PushChange is one row a device sends: its key, its values as the device
+// holds them (the whole row), and the version it last received for the row,
+// if any. There is no operation and no client-made id. The server decides
+// from the database row and the table's strategy whether the row is
+// written. Devices never delete through push: a row removed locally is
+// local eviction, and a row meant to go away everywhere is soft-deleted,
+// which syncs as a row.
 type PushChange struct {
 	Table string         `json:"table"`
 	Key   map[string]any `json:"key"`
 	// Values is the row as the device holds it. Columns whose value
 	// already equals the database's are not written.
 	Values map[string]any `json:"values"`
+	// Version is the version the device last received for the row, from a
+	// pull or a push result; empty for a row the device created and has
+	// not had acknowledged. It is never compared with anything: it only
+	// proves the row existed, so a row the database no longer has is gone
+	// rather than created again.
+	Version string `json:"version,omitempty"`
 }
 
 // Status is a per-change outcome.
@@ -82,22 +88,13 @@ type Result struct {
 	// LogDetail, when set, replaces Detail in logs and operator reports:
 	// Detail may quote values the device sent, LogDetail never does.
 	LogDetail string `json:"-"`
-	// Missed lists the journal sequences for this row after the client's
-	// cursor, so a client can see it was behind before it even pulls.
-	Missed []uint64 `json:"missed,omitempty"`
 }
-
-// NoCursor is the push cursor of a device whose cursor is too old to say
-// what it missed: its changes are decided as usual, without a missed list.
-const NoCursor = ^uint64(0)
 
 // Pusher applies changes.
 type Pusher struct {
-	cfg     *config.Config
-	tables  map[string]config.TableInfo
-	writer  connector.Writer
-	reader  connector.Reader
-	journal journal.Store
+	cfg    *config.Config
+	tables map[string]config.TableInfo
+	writer connector.Writer
 	// MaxChanges caps one request. Default 500.
 	MaxChanges int
 	// rank orders tables parents first along their foreign keys, so a
@@ -109,9 +106,12 @@ type Pusher struct {
 }
 
 // NewPusher builds a Pusher. tables is the catalog's view, for primary keys
-// and column types.
-func NewPusher(cfg *config.Config, tables map[string]config.TableInfo, w connector.Writer, r connector.Reader, j journal.Store) *Pusher {
-	return &Pusher{cfg: cfg, tables: tables, writer: w, reader: r, journal: j, MaxChanges: 500, rank: cfg.FKRanks(tables), wire: wireDecoder(w, r)}
+// and column types. Every row a push reads, the rows it writes, the parents
+// it checks scope against and their entries in since_changes, it reads
+// through w, in the push's own transaction; r is asked only for its
+// WireDecoder when w has none.
+func NewPusher(cfg *config.Config, tables map[string]config.TableInfo, w connector.Writer, r connector.Reader) *Pusher {
+	return &Pusher{cfg: cfg, tables: tables, writer: w, MaxChanges: 500, rank: cfg.FKRanks(tables), wire: wireDecoder(w, r)}
 }
 
 // wireDecoder is the connector's WireDecoder, found on the writer or the
@@ -164,18 +164,27 @@ func unavailable(err error) error {
 	return unavailableError{err}
 }
 
-// Push applies the changes in order and returns one Result per change.
-// cursor is the client's pull cursor. A connector that can batch gets the
-// whole push in one transaction; otherwise each change has its own.
+// Push applies the changes in order and returns one Result per change. A
+// connector that can batch gets the whole push in one transaction;
+// otherwise each change has its own.
+//
+// Each row is decided from the live database row and its entry in
+// since_changes (docs/design/since-changes.md, section 10):
+//
+//   - the row exists: the table's strategy decides, against the live row;
+//   - the row is missing and has an entry, or the device sent a version:
+//     the row existed and was deleted on the server, so it is gone;
+//   - the row is missing, has no entry and no version came with it: it is
+//     inserted, after the scope check.
 //
 // An error means the request as a whole could not be processed (see
 // ErrUnavailable). With a batching connector nothing was written, or the
 // commit's outcome is unknown; without one, changes before the failure
 // were committed. Either way the device sends the same request again and
 // gets the results it would have had.
-func (p *Pusher) Push(ctx context.Context, set scope.Set, cursor uint64, changes []PushChange) ([]Result, error) {
+func (p *Pusher) Push(ctx context.Context, set scope.Set, changes []PushChange) ([]Result, error) {
 	if bw, ok := p.writer.(connector.BatchWriter); ok {
-		return p.pushBatch(ctx, bw, set, cursor, changes)
+		return p.pushBatch(ctx, bw, set, changes)
 	}
 	out := make([]Result, len(changes))
 	for _, i := range p.order(changes) {
@@ -185,7 +194,7 @@ func (p *Pusher) Push(ctx context.Context, set scope.Set, cursor uint64, changes
 				Detail: fmt.Sprintf("over the limit of %d changes per request", p.MaxChanges)}
 			continue
 		}
-		r, err := p.one(ctx, set, cursor, c)
+		r, err := p.one(ctx, set, c)
 		if err != nil {
 			return nil, err
 		}
@@ -199,7 +208,7 @@ func (p *Pusher) Push(ctx context.Context, set scope.Set, cursor uint64, changes
 // change is decided in memory in order, and the writes go to the database
 // together. A change to a row an earlier change in the same push already
 // wrote is decided after that write lands, against the row it produced.
-func (p *Pusher) pushBatch(ctx context.Context, bw connector.BatchWriter, set scope.Set, cursor uint64, changes []PushChange) ([]Result, error) {
+func (p *Pusher) pushBatch(ctx context.Context, bw connector.BatchWriter, set scope.Set, changes []PushChange) ([]Result, error) {
 	out := make([]Result, len(changes))
 	var todo []prepared
 	for i, c := range changes {
@@ -208,7 +217,7 @@ func (p *Pusher) pushBatch(ctx context.Context, bw connector.BatchWriter, set sc
 				Detail: fmt.Sprintf("over the limit of %d changes per request", p.MaxChanges)}
 			continue
 		}
-		pr, done := p.prepare(ctx, cursor, c)
+		pr, done := p.prepare(c)
 		if done != nil {
 			out[i] = *done
 			continue
@@ -246,6 +255,28 @@ func (p *Pusher) pushBatch(ctx context.Context, bw connector.BatchWriter, set sc
 			return nil, unavailable(err)
 		}
 		rows[table] = got
+	}
+	// The entries of the rows that are missing, one read per table: an
+	// entry, live or deleted, says the row existed.
+	existed := map[string]map[string]bool{}
+	for _, table := range sortedTableNames(keys) {
+		var missing []string
+		for _, k := range keys[table] {
+			if _, ok := rows[table][k]; !ok {
+				missing = append(missing, k)
+			}
+		}
+		if len(missing) == 0 {
+			continue
+		}
+		got, err := b.Entries(ctx, table, missing)
+		if err != nil {
+			return nil, unavailable(err)
+		}
+		existed[table] = map[string]bool{}
+		for k := range got {
+			existed[table][k] = true
+		}
 	}
 
 	// Decide in order, queueing writes. A second change to a row with a
@@ -321,15 +352,32 @@ func (p *Pusher) pushBatch(ctx context.Context, bw connector.BatchWriter, set sc
 		}
 		shared[table] = got
 	}
-	local := func(table, key string) (connector.Row, bool, bool) {
+	// A row a scope check needs that was not read above (a grandparent)
+	// is share-read here, in the same transaction, on first use.
+	local := func(ctx context.Context, table, key string) (connector.Row, bool, error) {
 		if r, ok := rows[table][key]; ok {
-			return r, true, true
+			return r, true, nil
 		}
 		if r, ok := shared[table][key]; ok {
-			return r, true, true
+			return r, true, nil
 		}
-		// Locked or share-read in this transaction and not there.
-		return connector.Row{}, false, seen[table+"\x00"+key]
+		if seen[table+"\x00"+key] {
+			// Locked or share-read in this transaction and not there.
+			return connector.Row{}, false, nil
+		}
+		seen[table+"\x00"+key] = true
+		got, err := b.Share(ctx, table, []string{key})
+		if err != nil {
+			return connector.Row{}, false, unavailable(err)
+		}
+		r, ok := got[key]
+		if ok {
+			if shared[table] == nil {
+				shared[table] = map[string]connector.Row{}
+			}
+			shared[table][key] = r
+		}
+		return r, ok, nil
 	}
 	for _, pr := range todo {
 		id := pr.c.Table + "\x00" + pr.key
@@ -343,7 +391,7 @@ func (p *Pusher) pushBatch(ctx context.Context, bw connector.BatchWriter, set sc
 			}
 		}
 		current, exists := rows[pr.c.Table][pr.key]
-		res, w, err := p.decide(ctx, set, pr, current, exists, local)
+		res, w, err := p.decide(ctx, set, pr, current, exists, existed[pr.c.Table][pr.key], local)
 		if err != nil {
 			return nil, unavailable(err)
 		}
@@ -389,7 +437,7 @@ type prepared struct {
 
 // prepare checks a change against the config and the catalog alone. It
 // returns the change ready to decide, or its final result.
-func (p *Pusher) prepare(ctx context.Context, cursor uint64, c PushChange) (prepared, *Result) {
+func (p *Pusher) prepare(c PushChange) (prepared, *Result) {
 	res := Result{Table: c.Table, Key: c.Key}
 	fail := func(r Result) (prepared, *Result) { return prepared{}, &r }
 
@@ -432,22 +480,13 @@ func (p *Pusher) prepare(ctx context.Context, cursor uint64, c PushChange) (prep
 	if !p.cfg.PushEnabled() || !t.IsWritable() {
 		return fail(reject(res, ReasonReadOnly, "table does not accept client writes"))
 	}
-
-	// 3. What the device missed on this row, from the journal alone.
-	if p.journal != nil && cursor != NoCursor {
-		if entries, err := p.journal.Since(ctx, c.Table, key, cursor); err == nil {
-			for _, e := range entries {
-				res.Missed = append(res.Missed, e.Seq)
-			}
-		}
-	}
 	return prepared{t: t, c: c, key: key, values: values, res: res}, nil
 }
 
 // one applies a single change in its own transaction, for connectors that
 // cannot batch.
-func (p *Pusher) one(ctx context.Context, set scope.Set, cursor uint64, c PushChange) (Result, error) {
-	pr, done := p.prepare(ctx, cursor, c)
+func (p *Pusher) one(ctx context.Context, set scope.Set, c PushChange) (Result, error) {
+	pr, done := p.prepare(c)
 	if done != nil {
 		return *done, nil
 	}
@@ -460,7 +499,20 @@ func (p *Pusher) one(ctx context.Context, set scope.Set, cursor uint64, c PushCh
 	if err != nil {
 		return Result{}, unavailable(err)
 	}
-	res, w, err := p.decide(ctx, set, pr, current, exists, nil)
+	existed := false
+	if !exists {
+		if _, existed, err = tx.EntryAny(ctx, c.Table, pr.key); err != nil {
+			return Result{}, unavailable(err)
+		}
+	}
+	shared := func(ctx context.Context, table, key string) (connector.Row, bool, error) {
+		r, ok, err := tx.Share(ctx, table, key)
+		if err != nil {
+			return connector.Row{}, false, unavailable(err)
+		}
+		return r, ok, nil
+	}
+	res, w, err := p.decide(ctx, set, pr, current, exists, existed, shared)
 	if err != nil {
 		return Result{}, unavailable(err)
 	}
@@ -491,26 +543,27 @@ func (p *Pusher) one(ctx context.Context, set scope.Set, cursor uint64, c PushCh
 // and returns either the final result or the write to perform with the
 // result it will have once written (its Version filled in then).
 //
-// local, when set, finds rows this push has already read or written, so a
-// new child can be checked against a parent created earlier in the push.
-func (p *Pusher) decide(ctx context.Context, set scope.Set, pr prepared, current connector.Row, exists bool, local lookup) (Result, *connector.Write, error) {
+// current and exists are the live row, locked. existed says the row,
+// missing now, has an entry in since_changes. rows reads the other rows a
+// scope check needs, in the push's transaction under a share lock, and
+// finds those this push has already read or written, so a new child can be
+// checked against a parent created earlier in the push.
+func (p *Pusher) decide(ctx context.Context, set scope.Set, pr prepared, current connector.Row, exists, existed bool, rows lookup) (Result, *connector.Write, error) {
 	t, c, key, values, res := pr.t, pr.c, pr.key, pr.values, pr.res
 	info := p.tables[c.Table]
 	pk := info.PrimaryKey[0]
 
 	if !exists {
 		// A new row, or a create the device is retrying after the server
-		// deleted it. The journal remembers deleted keys, so a row the
-		// server deleted is not brought back.
-		deleted, err := p.deletedOnServer(ctx, c.Table, key)
-		if err != nil {
-			return res, nil, err
-		}
-		if deleted {
+		// deleted it. An entry in since_changes (deleted, or live because
+		// the feed has not recorded the delete yet) proves the row existed,
+		// and so does a version the device received for it, which outlives
+		// a purged entry: either way the row is not brought back.
+		if existed || c.Version != "" {
 			res.Status = Gone
 			return res, nil, nil
 		}
-		if err := p.insertScope(ctx, t, set, values, local); err != nil {
+		if err := p.insertScope(ctx, t, set, values, rows); err != nil {
 			if errors.Is(err, ErrUnavailable) {
 				return res, nil, err
 			}
@@ -542,7 +595,7 @@ func (p *Pusher) decide(ctx context.Context, set scope.Set, pr prepared, current
 
 	// The row exists. Outside the token's scope it is indistinguishable
 	// from a row the device may not touch.
-	inScope, err := p.rowInScope(ctx, t, set, current, local)
+	inScope, err := p.rowInScope(ctx, t, set, current, rows)
 	if err != nil {
 		return res, nil, unavailable(err)
 	}
@@ -605,23 +658,6 @@ func (p *Pusher) decide(ctx context.Context, set scope.Set, pr prepared, current
 	return res, &connector.Write{Table: c.Table, Key: key, Values: changed}, nil
 }
 
-// deletedOnServer reports whether the row was deleted on the server. The
-// journal remembers a deleted key for journal.deletedKeyDays, long after
-// the entries themselves are pruned, so a create a device retries after a
-// week offline is still recognized. A journal that was lost forgets.
-func (p *Pusher) deletedOnServer(ctx context.Context, table, key string) (bool, error) {
-	if p.journal == nil {
-		return false, nil
-	}
-	deleted, err := p.journal.WasDeleted(ctx, table, key)
-	if err != nil {
-		// Unknown is not "not deleted": writing the row could bring back
-		// one the server deleted.
-		return false, unavailable(fmt.Errorf("journal: %w", err))
-	}
-	return deleted, nil
-}
-
 // ---- helpers ----
 
 // timeAt reads the time a row carries in column, or column.key inside a
@@ -671,7 +707,7 @@ func parseTime(s string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-func (p *Pusher) insertScope(ctx context.Context, t config.Table, set scope.Set, values map[string]any, local lookup) error {
+func (p *Pusher) insertScope(ctx context.Context, t config.Table, set scope.Set, values map[string]any, rows lookup) error {
 	if fkCol, parent, isFk := t.Fk(); isFk {
 		v, ok := values[fkCol]
 		if !ok || v == nil {
@@ -681,7 +717,7 @@ func (p *Pusher) insertScope(ctx context.Context, t config.Table, set scope.Set,
 		if err != nil {
 			return fmt.Errorf("%s: %w", fkCol, err)
 		}
-		ok, err = p.parentVisible(ctx, parent, key, set, local, 0)
+		ok, err = p.parentVisible(ctx, parent, key, set, rows, 0)
 		if err != nil {
 			return err
 		}
@@ -705,9 +741,11 @@ func (p *Pusher) insertScope(ctx context.Context, t config.Table, set scope.Set,
 
 // parentVisible reports whether the row of table with key exists and is in
 // the token's scope: through its own scope columns, or, for a scopeFk
-// table, through its parent. A row created earlier in the same push counts
-// (local). A lookup that failed is ErrUnavailable.
-func (p *Pusher) parentVisible(ctx context.Context, table, key string, set scope.Set, local lookup, depth int) (bool, error) {
+// table, through its parent. The row is read through rows, in the push's
+// transaction under a share lock (or as this push wrote it), so its scope
+// cannot move before the push commits. A read that failed is
+// ErrUnavailable.
+func (p *Pusher) parentVisible(ctx context.Context, table, key string, set scope.Set, rows lookup, depth int) (bool, error) {
 	if depth > len(p.cfg.Tables) {
 		return false, nil
 	}
@@ -715,28 +753,15 @@ func (p *Pusher) parentVisible(ctx context.Context, table, key string, set scope
 	if !configured {
 		return false, nil
 	}
-	var vals map[string]any
-	if local != nil {
-		row, ok, known := local(table, key)
-		switch {
-		case ok:
-			vals = map[string]any(row.Values)
-		case known:
-			// Read in this push's transaction and not there.
-			return false, nil
-		}
+	row, ok, err := rows(ctx, table, key)
+	if err != nil {
+		return false, err
 	}
+	if !ok {
+		return false, nil
+	}
+	vals := map[string]any(row.Values)
 	if fkCol, grand, isFk := pt.Fk(); isFk {
-		if vals == nil {
-			rows, err := p.reader.Fetch(ctx, table, []string{key})
-			if err != nil {
-				return false, unavailable(err)
-			}
-			if len(rows) == 0 {
-				return false, nil
-			}
-			vals = map[string]any(rows[0].Values)
-		}
 		v, ok := vals[fkCol]
 		if !ok || v == nil {
 			return false, nil
@@ -745,30 +770,17 @@ func (p *Pusher) parentVisible(ctx context.Context, table, key string, set scope
 		if err != nil {
 			return false, nil
 		}
-		return p.parentVisible(ctx, grand, gk, set, local, depth+1)
+		return p.parentVisible(ctx, grand, gk, set, rows, depth+1)
 	}
 	if len(pt.ScopeColumns()) == 0 {
 		return true, nil
 	}
-	var ps scope.Row
-	if vals != nil {
-		ps = scope.RowFrom(pt, vals)
-	} else {
-		m, ok, err := p.reader.ParentScope(table, key)
-		if err != nil {
-			return false, unavailable(err)
-		}
-		if !ok {
-			return false, nil
-		}
-		ps = scope.Row(m)
-	}
-	return scope.Matches(pt, set, ps), nil
+	return scope.Matches(pt, set, scope.RowFrom(pt, vals)), nil
 }
 
-// lookup returns a row read in the push's transaction: exists says
-// whether it is there, known whether it was read at all.
-type lookup func(table, key string) (row connector.Row, exists, known bool)
+// lookup reads a row a change depends on, in the push's transaction under a
+// share lock: exists says whether it is there. An error is ErrUnavailable.
+type lookup func(ctx context.Context, table, key string) (row connector.Row, exists bool, err error)
 
 // parentError names a parent the change cannot use. A missing parent and
 // one outside the token's scope read the same, so the answer does not
@@ -814,7 +826,7 @@ func (p *Pusher) parentIDs(pr prepared) []string {
 	return ids
 }
 
-func (p *Pusher) rowInScope(ctx context.Context, t config.Table, set scope.Set, row connector.Row, local lookup) (bool, error) {
+func (p *Pusher) rowInScope(ctx context.Context, t config.Table, set scope.Set, row connector.Row, rows lookup) (bool, error) {
 	if fkCol, parent, isFk := t.Fk(); isFk {
 		v := row.Values[fkCol]
 		if v == nil {
@@ -824,7 +836,7 @@ func (p *Pusher) rowInScope(ctx context.Context, t config.Table, set scope.Set, 
 		if err != nil {
 			return false, nil
 		}
-		return p.parentVisible(ctx, parent, key, set, local, 0)
+		return p.parentVisible(ctx, parent, key, set, rows, 0)
 	}
 	return scope.Matches(t, set, scope.RowFrom(t, map[string]any(row.Values))), nil
 }

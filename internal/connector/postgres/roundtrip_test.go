@@ -173,10 +173,10 @@ func pushBackUnchanged(t *testing.T, d *config.Database, owner *sql.DB, cases []
 		versions[row.Key] = row.Version
 	}
 	for name, p := range map[string]*engine.Pusher{
-		"batched":    engine.NewPusher(cfg, r.tables, r, r, nil),
-		"sequential": engine.NewPusher(cfg, r.tables, sequentialOnly{r}, r, nil),
+		"batched":    engine.NewPusher(cfg, r.tables, r, r),
+		"sequential": engine.NewPusher(cfg, r.tables, sequentialOnly{r}, r),
 	} {
-		res, err := p.Push(ctx, set, 0, sent)
+		res, err := p.Push(ctx, set, sent)
 		if err != nil {
 			t.Fatalf("%s push: %v", name, err)
 		}

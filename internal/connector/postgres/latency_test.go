@@ -49,7 +49,7 @@ func TestPushLatency(t *testing.T) {
 			changes[i] = engine.PushChange{Table: "employees", Key: map[string]any{"id": id}, Values: map[string]any{"title": title}}
 		}
 		start := time.Now()
-		res := mustPush(t, p, context.Background(), h.site7, 0, changes)
+		res := mustPush(t, p, context.Background(), h.site7, changes)
 		took := time.Since(start)
 		for _, r := range res {
 			if r.Status != engine.Applied {
@@ -59,8 +59,8 @@ func TestPushLatency(t *testing.T) {
 		t.Logf("%-22s %d rows, %v round trip: %v", name, n, 2*oneWay, took.Round(time.Millisecond))
 		return took
 	}
-	seq := run("transaction per change", engine.NewPusher(cfg, cat.tables, sequentialOnly{r}, r, nil), "Lead")
-	batch := run("batched", engine.NewPusher(cfg, cat.tables, r, r, nil), "Tech II")
+	seq := run("transaction per change", engine.NewPusher(cfg, cat.tables, sequentialOnly{r}, r), "Lead")
+	batch := run("batched", engine.NewPusher(cfg, cat.tables, r, r), "Tech II")
 	if batch*5 > seq {
 		t.Errorf("batched push (%v) should be far faster than per-change (%v)", batch, seq)
 	}

@@ -11,6 +11,7 @@ import (
 
 	"github.com/lib/pq"
 
+	"github.com/since-sync/since/internal/changes"
 	"github.com/since-sync/since/internal/config"
 	"github.com/since-sync/since/internal/connector"
 	"github.com/since-sync/since/internal/connector/postgres/pgtext"
@@ -57,13 +58,23 @@ func (t *pgTx) keyWhere(info config.TableInfo, key string, argOffset int) (strin
 // Get implements connector.Tx with SELECT ... FOR UPDATE, so the row stays
 // locked until the mutation commits or rolls back.
 func (t *pgTx) Get(ctx context.Context, table, key string) (connector.Row, bool, error) {
+	return t.read(ctx, table, key, "FOR UPDATE")
+}
+
+// Share implements connector.Tx with SELECT ... FOR SHARE: a concurrent
+// change to the row (its scope moving) waits for this transaction.
+func (t *pgTx) Share(ctx context.Context, table, key string) (connector.Row, bool, error) {
+	return t.read(ctx, table, key, "FOR SHARE")
+}
+
+func (t *pgTx) read(ctx context.Context, table, key, lock string) (connector.Row, bool, error) {
 	info := t.r.tables[table]
 	cols := t.r.Columns(table)
 	where, args, err := t.keyWhere(info, key, 0)
 	if err != nil {
 		return connector.Row{}, false, err
 	}
-	q := "SELECT " + t.r.textList(table, cols, "") + " FROM " + t.r.qualified(table) + " WHERE " + where + " FOR UPDATE"
+	q := "SELECT " + t.r.textList(table, cols, "") + " FROM " + t.r.qualified(table) + " WHERE " + where + " " + lock
 	rows, err := t.tx.QueryContext(ctx, q, args...)
 	if err != nil {
 		return connector.Row{}, false, redact(err)
@@ -74,6 +85,16 @@ func (t *pgTx) Get(ctx context.Context, table, key string) (connector.Row, bool,
 		return connector.Row{}, false, err
 	}
 	return got[0], true, nil
+}
+
+// EntryAny implements connector.Tx: the row's entry in since_changes, read
+// in this transaction.
+func (t *pgTx) EntryAny(ctx context.Context, table, key string) (changes.Entry, bool, error) {
+	e, ok, err := entryAny(ctx, t.tx, table, key)
+	if err != nil {
+		return changes.Entry{}, false, storeErr(err)
+	}
+	return e, ok, nil
 }
 
 // Insert implements connector.Tx.

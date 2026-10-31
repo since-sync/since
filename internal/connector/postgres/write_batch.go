@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/lib/pq"
 
+	"github.com/since-sync/since/internal/changes"
 	"github.com/since-sync/since/internal/config"
 	"github.com/since-sync/since/internal/connector"
 	"github.com/since-sync/since/internal/connector/postgres/pgtext"
@@ -120,6 +121,72 @@ func (b *pgBatch) read(ctx context.Context, table string, keys []string, lock st
 		out[row.Key] = row
 	}
 	return out, nil
+}
+
+// Entries implements connector.Batch: one read of since_changes for every
+// key, in this transaction, with the store's own query (entryAnyQuery)
+// except that changed_at comes as microseconds since the epoch, which reads
+// the same whatever the session's DateStyle.
+func (b *pgBatch) Entries(ctx context.Context, table string, keys []string) (map[string]changes.Entry, error) {
+	out := make(map[string]changes.Entry, len(keys))
+	if len(keys) == 0 {
+		return out, nil
+	}
+	arr, err := pq.StringArray(keys).Value()
+	if err != nil {
+		return nil, err
+	}
+	res := b.pc.ExecParams(ctx, entriesTextQuery, [][]byte{[]byte(table), []byte(arr.(string))}, nil, nil, nil).Read()
+	if res.Err != nil {
+		b.bad = true
+		var pe *pgconn.PgError
+		if errors.As(res.Err, &pe) && (pe.Code == "42P01" || pe.Code == "3F000") {
+			return nil, changes.ErrNotSetUp
+		}
+		return nil, redact(res.Err)
+	}
+	for _, raw := range res.Rows {
+		e, err := textEntry(raw)
+		if err != nil {
+			b.bad = true
+			return nil, err
+		}
+		out[e.DocID] = e
+	}
+	return out, nil
+}
+
+var entriesTextQuery = `SELECT DISTINCT ON (doc_id) source_table, doc_id, scope, version, coalesce(edits, 0), coalesce(position, 0), coalesce(txn, 0),
+	(extract(epoch FROM changed_at) * 1000000)::bigint, parent, deleted` + entryAnyFrom
+
+// textEntry reads a row of entriesTextQuery in text format.
+func textEntry(raw [][]byte) (changes.Entry, error) {
+	if len(raw) != 10 {
+		return changes.Entry{}, fmt.Errorf("since_changes entry has %d columns, want 10", len(raw))
+	}
+	e := changes.Entry{SourceTable: string(raw[0]), DocID: string(raw[1]), Scope: string(raw[2]), Deleted: string(raw[9]) == "t"}
+	if raw[3] != nil {
+		v := string(raw[3])
+		e.Version = &v
+	}
+	var err error
+	for i, dst := range []*int64{&e.Edits, &e.Position, &e.Txn} {
+		if *dst, err = strconv.ParseInt(string(raw[4+i]), 10, 64); err != nil {
+			return changes.Entry{}, fmt.Errorf("since_changes entry: %w", err)
+		}
+	}
+	if raw[7] != nil {
+		us, err := strconv.ParseInt(string(raw[7]), 10, 64)
+		if err != nil {
+			return changes.Entry{}, fmt.Errorf("since_changes entry: %w", err)
+		}
+		e.ChangedAt = time.UnixMicro(us).UTC()
+	}
+	if raw[8] != nil {
+		p := string(raw[8])
+		e.Parent = &p
+	}
+	return e, nil
 }
 
 // Apply implements connector.Batch. The writes go to the server as one

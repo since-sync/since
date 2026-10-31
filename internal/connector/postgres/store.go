@@ -444,6 +444,21 @@ func (r *readTx) Lookup(ctx context.Context, table string, docIDs []string) (map
 	return out, nil
 }
 
+// EntryAny implements changes.Reader.
+func (r *readTx) EntryAny(ctx context.Context, table, docID string) (changes.Entry, bool, error) {
+	if r.done {
+		return changes.Entry{}, false, errTxDone
+	}
+	if err := lookupAllowed(table); err != nil {
+		return changes.Entry{}, false, err
+	}
+	e, ok, err := entryAny(ctx, r.tx, table, docID)
+	if err != nil {
+		return changes.Entry{}, false, r.fail(err)
+	}
+	return e, ok, nil
+}
+
 // Children implements changes.Reader.
 func (r *readTx) Children(ctx context.Context, childTable string, parentKeys []string) ([]changes.Entry, error) {
 	if r.done {
@@ -973,6 +988,25 @@ func lookupEntries(ctx context.Context, q txQuerier, table string, docIDs []stri
 	return out, nil
 }
 
+// entryAnyQuery selects, per document, its live entry when there is one,
+// else its newest deleted entry: the primary key (source_table, doc_id,
+// scope) answers it. $1 is the table, $2 the doc ids as a text array.
+var entryAnyQuery = `SELECT DISTINCT ON (doc_id) ` + entryColumns + entryAnyFrom
+
+// entryAnyFrom is entryAnyQuery after its select list.
+var entryAnyFrom = ` FROM ` + qualifiedTable + `
+		WHERE source_table = $1 AND doc_id = ANY($2::text[])
+		ORDER BY doc_id, deleted, position DESC`
+
+// entryAny reads one document's entry whatever its deleted flag.
+func entryAny(ctx context.Context, q txQuerier, table, docID string) (changes.Entry, bool, error) {
+	list, err := queryEntries(ctx, q, entryAnyQuery, table, pq.Array([]string{docID}))
+	if err != nil || len(list) == 0 {
+		return changes.Entry{}, false, err
+	}
+	return list[0], true, nil
+}
+
 // childEntries reads the children of many parents in one query, on the
 // (source_table, parent) index. Per document it returns the live row, else
 // the newest deleted row when that lies above applied_through and the
@@ -1002,6 +1036,21 @@ func (w *writeTx) Lookup(ctx context.Context, table string, docIDs []string) (ma
 		return nil, w.fail(ctx, err)
 	}
 	return out, nil
+}
+
+// EntryAny implements changes.Reader.
+func (w *writeTx) EntryAny(ctx context.Context, table, docID string) (changes.Entry, bool, error) {
+	if w.done {
+		return changes.Entry{}, false, errTxDone
+	}
+	if err := lookupAllowed(table); err != nil {
+		return changes.Entry{}, false, err
+	}
+	e, ok, err := entryAny(ctx, w.tx, table, docID)
+	if err != nil {
+		return changes.Entry{}, false, w.fail(ctx, err)
+	}
+	return e, ok, nil
 }
 
 // Children implements changes.Reader.
