@@ -185,3 +185,29 @@ One tester (startup developer, 129k to 500k rows) tested 427e0a7; the DBA and ch
 - Entries of tables no longer configured are not sent.
 - A check still costs the database the `applied_through` read and the vouch; only page selection is local. Making check fully local is a later refinement (an `engine.CheckSource` hook exists).
 - `docs/reference/api/pull.md` still describes the v1 cursor; rewritten in step 9.
+
+### Step 5 beta findings and fixes
+
+Two testers (DBA, chaos) tested 029932c in the lean round. Passed: plans (one index branch per scope key, merged, no sequential scan), first sync of 501k rows in 27 s, the waiting page, every 409 reason on pull and check with the device recovery, handover alone, slot loss alone, churn with four devices at page sizes 1 and default, the step 4 fixes. The panel reviewed the findings in one combined review.
+
+| Finding | Fix |
+| --- | --- |
+| High (chaos): a device kept a stale row when a lease handover and a slot loss coincided with the local journal on (page selection from the copy, live rows from an older snapshot) | A pull reads `applied_through` inside its own snapshot and that bounds every source; the copy answers only when it is at or past it, else the pull's own snapshot does. A selected live entry whose snapshot entry is newer is skipped (a later page brings it); one whose snapshot entry is older ends the page. Integration test: two instances with local journals, four devices, handovers and a slot loss |
+| High (chaos): a first sync got 409 `purged` once any live entry lay below the purge horizon, so after retention every fresh install would loop | A first-sync cursor records A0, the `applied_through` of its first page, until its position passes it; deletes at or below A0 are skipped, later ones sent; a purge horizon at or below A0 does not purge the cursor; `bootstrap` follows the cursor, so it is false on the last page |
+| High (chaos): on a handover the new lease holder exited because the frozen old process still held the replication slot | The replication connection is named `since-feed`; on SQLSTATE 55006 the lease holder terminates the slot's backend if it is a Since instance (anything else is logged and left alone) and retries for up to a lease; a woken old holder renews its lease before reconnecting and cannot write |
+| High (DBA, chaos): `removedTables: delete` never reached devices; keep then delete triggered no rebuild | Pull sends the deletes of unconfigured tables (keyed by the table's real key columns) and still skips their live entries; a device ignores a delete for a table it does not have (spec-device); at start, delete mode with live entries of unconfigured tables marks their rebuild; an added table is rebuilt so its entries are re-emitted at new positions |
+| High (DBA): removing or adding a table changed the scope fingerprint, 409 `scope` for every device | The fingerprint hashes the token's scope claims plus a digest of the scope rules, no table names |
+| Medium (DBA): the local journal was slower than the database path (p50 86 ms against 63 ms) | One packed column, a covering index on (scope, position, doc_id, deleted, meta), one prepared statement per scope key merged lazily; gate test at 1M entries: copy p50 3.7 ms, p99 7.9 ms against 5.8 and 13.4 ms from the database; stays on by default |
+| Medium (chaos, DBA): a corrupt local journal was never rebuilt; copy failures logged four times a second; disk-low watched the wrong disk | Corrupt and not-a-database files rebuild like a missing one with backoff (1 s doubling to 5 min); failures log once a minute with a count; gauge `since_local_journal_behind_positions`; disk-low watches the local journal's directory; `disk.lowPercent` 5 and `disk.lowBytes` 1 GiB, whichever is smaller, warning once an hour |
+| Low (chaos): the cursor was readable base64 exposing scope key and doc_id | With `scopeCipher` set the cursor is sealed (AES-256-GCM, key id in the clear); plain otherwise; devices treat it as opaque |
+| Low (chaos): pages exceeded the limit through closure | A page ends before the entry whose closure would pass `limit` plus `pull.maxRows`; the first entry's closure always goes whole; spec-wire says so |
+| Low (chaos): under load a page did not apply under foreign keys on the database path | Reproduced: a delete was sent for a row briefly out of scope that came back before the feed caught up. A live entry whose row is gone or out of scope is skipped (design 8.3); a referenced row behind the cursor whose version changed goes out with its dependent |
+| Low (several) | Old journal's handover and truncate messages silenced while since_changes is written; durations logged in seconds; local journal file 0600; serve waits for the feed to release the lease before closing pools and logs the release; check-config prints what the next start does per added, changed and removed table |
+
+**Decisions and known items after the fix round**
+- `scopeCipher` has no key rotation yet; the cursor code accepts several keys. `auth.scopeCipher.previousKeys` comes with step 9's config work; until then rotating the key costs devices a re-download.
+- Adding a table with a scope rule no other table has (new scope columns or scopeFk column) still changes the fingerprint; check-config says so.
+- A removed table that was also dropped from the database cannot have its deletes sent (no key columns); devices keep those rows.
+- A device may hold a row that left its scope until the feed catches up and sends the delete (by design: the change is on its way).
+- A table removed under keep and added back is rebuilt, but entries that still match are not re-emitted; a device installed in between does not receive them until they change. Re-emission needs a force flag in the applier; deferred.
+- Catch-up under the churn test's load measured 1.2 to 12.9 s (median 6.5 s); the test budget is 30 s.

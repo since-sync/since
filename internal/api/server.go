@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/since-sync/since/internal/auth"
+	"github.com/since-sync/since/internal/changes"
 	"github.com/since-sync/since/internal/config"
 	"github.com/since-sync/since/internal/connector"
 	"github.com/since-sync/since/internal/engine"
@@ -32,6 +33,11 @@ type Server struct {
 	log     *slog.Logger
 	// MaxBodyBytes caps a push body. Default 4 MiB.
 	MaxBodyBytes int64
+	// cursors seals the cursors devices hold when auth.scopeCipher is
+	// set, so a cursor shows nothing of the scope or the rows it points
+	// at; without it cursors are plain. Either way devices treat them as
+	// opaque.
+	cursors *changes.CursorCodec
 }
 
 // New builds the handler. pusher may be nil in pull mode.
@@ -39,7 +45,64 @@ func New(cfg *config.Config, v *auth.Verifier, puller *engine.Puller, pusher *en
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Server{cfg: cfg, verifier: v, puller: puller, pusher: pusher, log: log, MaxBodyBytes: 4 << 20, Version: "dev"}
+	s := &Server{cfg: cfg, verifier: v, puller: puller, pusher: pusher, log: log, MaxBodyBytes: 4 << 20, Version: "dev"}
+	if sc := cfg.Auth.ScopeCipher; sc != nil {
+		// Validation has checked the key; a key that still fails leaves
+		// the cursors plain, which costs privacy and nothing else.
+		key, err := sc.KeyBytes()
+		if err == nil {
+			err = s.CursorKeys(key)
+		}
+		if err != nil {
+			log.Error("cursors stay plain: the scopeCipher key cannot seal them", "err", err)
+		}
+	}
+	return s
+}
+
+// CursorKeys sets the keys cursors are sealed with: the first seals, every
+// one opens, so a key that was replaced still opens the cursors it sealed
+// while it is listed. No keys makes cursors plain. New sets the scopeCipher
+// key.
+func (s *Server) CursorKeys(keys ...[]byte) error {
+	c, err := changes.NewCursorCodec(keys...)
+	if err != nil {
+		return err
+	}
+	s.cursors = c
+	return nil
+}
+
+// openCursor turns the cursor a device sent into the plain form the
+// puller reads. A sealed cursor that does not open is malformed.
+func (s *Server) openCursor(cursor string) (string, error) {
+	if cursor == "" || !s.cursors.Sealed() {
+		return cursor, nil
+	}
+	c, err := s.cursors.Decode(cursor)
+	if err != nil {
+		return "", engine.CursorRefusal(changes.ReasonMalformed)
+	}
+	return changes.EncodeCursor(c), nil
+}
+
+// sealCursor turns the puller's plain cursor into the one the device
+// receives. sent and plainSent are the cursor the device sent, as it sent
+// it and opened: a page that leaves the cursor where it was answers the
+// same string, unless that string is plain or sealed under a replaced key,
+// which is sealed again under the current one.
+func (s *Server) sealCursor(plain, sent, plainSent string) string {
+	if plain == plainSent && (sent == "" || s.cursors.Current(sent)) {
+		return sent
+	}
+	if !s.cursors.Sealed() {
+		return plain
+	}
+	c, err := changes.DecodeCursor(plain)
+	if err != nil {
+		return plain
+	}
+	return s.cursors.Encode(c)
 }
 
 // Handler returns the routed handler.
@@ -116,12 +179,18 @@ type checkResponse struct {
 }
 
 func (s *Server) check(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
-	has, head, err := s.puller.Check(r.Context(), c.Scope, r.URL.Query().Get("cursor"))
+	sent := r.URL.Query().Get("cursor")
+	cursor, err := s.openCursor(sent)
 	if err != nil {
 		s.engineError(w, err)
 		return
 	}
-	ok(w, checkResponse{HasChanges: has, Cursor: head})
+	has, head, err := s.puller.Check(r.Context(), c.Scope, cursor)
+	if err != nil {
+		s.engineError(w, err)
+		return
+	}
+	ok(w, checkResponse{HasChanges: has, Cursor: s.sealCursor(head, sent, cursor)})
 }
 
 func (s *Server) pull(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
@@ -135,11 +204,18 @@ func (s *Server) pull(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 		}
 		limit = n
 	}
-	res, err := s.puller.Pull(r.Context(), c.Scope, q.Get("cursor"), limit)
+	sent := q.Get("cursor")
+	cursor, err := s.openCursor(sent)
 	if err != nil {
 		s.engineError(w, err)
 		return
 	}
+	res, err := s.puller.Pull(r.Context(), c.Scope, cursor, limit)
+	if err != nil {
+		s.engineError(w, err)
+		return
+	}
+	res.Cursor = s.sealCursor(res.Cursor, sent, cursor)
 	if res.RetryAfter > 0 {
 		// A waiting page: the device pulls again with the same cursor
 		// after this long.

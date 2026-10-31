@@ -39,7 +39,25 @@ const (
 	// over the life of the process: only rows that differed from the
 	// source are written, so a rebuild of a healthy table adds nothing.
 	CounterChangesRebuildRowsWritten = "since_changes_rebuild_rows_written_total"
+	// GaugeLocalJournalBehind is how many positions the local journal's
+	// copy lags applied_through. While it is above zero, pull may read
+	// those positions from the database instead of the copy.
+	GaugeLocalJournalBehind = "since_local_journal_behind_positions"
 )
+
+// LocalProgress is what the local journal tells the gauge.
+type LocalProgress interface {
+	// Behind is how many positions the copy lags applied_through.
+	Behind() int64
+}
+
+// TrackLocalJournal starts the local journal gauge, read at each scrape.
+func (o *Observer) TrackLocalJournal(p LocalProgress) {
+	if o == nil || p == nil {
+		return
+	}
+	o.metrics.SetFunc(GaugeLocalJournalBehind, func() float64 { return float64(p.Behind()) })
+}
 
 // FeedProgress is what the feed tells the since_changes gauges. The
 // Postgres feed implements it.

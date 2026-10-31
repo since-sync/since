@@ -35,7 +35,7 @@ In one local transaction, with foreign keys deferred to commit (SQLite: `PRAGMA 
 
 1. For each change, in order:
    - **upsert**: if the row is pending, skip it (the next push decides it). Otherwise store the row and its `version`.
-   - **delete**: if the row is pending, skip it. Otherwise delete it, and delete the local rows that reference it (its children), unless they are pending.
+   - **delete**: if the row is pending, skip it. Otherwise delete it, and delete the local rows that reference it (its children), unless they are pending. A delete for a table the device does not have is ignored (the table was removed from the server's configuration).
 2. Store the page's cursor.
 3. Commit.
 

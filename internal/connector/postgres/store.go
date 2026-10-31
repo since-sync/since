@@ -55,6 +55,10 @@ type Store struct {
 	// ids alone.
 	mu   sync.Mutex
 	high int64
+
+	// schema is the synced tables' schema, where KeyColumns looks; empty
+	// for a store made with NewStore, which then knows no key columns.
+	schema string
 }
 
 // highest returns the counter regression guard's value.
@@ -91,6 +95,7 @@ func NewStore(db *sql.DB, leaseTTL time.Duration) *Store {
 // catalog.
 func (c *Catalog) ChangeStore(leaseTTL time.Duration) *Store {
 	s := NewStore(c.db, leaseTTL)
+	s.schema = c.schema
 	if db, err := sql.Open("postgres", c.dsn); err == nil {
 		db.SetMaxOpenConns(1)
 		db.SetMaxIdleConns(1)
@@ -1465,4 +1470,39 @@ func (s *Store) EntriesAfter(ctx context.Context, after, upTo int64, limit int) 
 		WHERE position > $1 AND position <= $2 AND `+notBookkeeping+`
 		ORDER BY position, scope COLLATE "C", doc_id COLLATE "C" LIMIT $3`, after, upTo, limit)
 	return out, storeErr(err)
+}
+
+// KeyColumns returns the primary key columns of a table of the synced
+// schema, in key order, whether or not it is configured: pull names the
+// key of each delete of a table removed from the configuration with them
+// (engine.KeyColumnSource). ok is false when the table, or its primary
+// key, does not exist.
+func (s *Store) KeyColumns(ctx context.Context, table string) ([]string, bool, error) {
+	if s.schema == "" {
+		return nil, false, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT a.attname
+		FROM pg_index i
+		JOIN pg_class c ON c.oid = i.indrelid
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) ON true
+		JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum
+		WHERE i.indisprimary AND n.nspname = $1 AND c.relname = $2
+		ORDER BY k.ord`, s.schema, table)
+	if err != nil {
+		return nil, false, storeErr(err)
+	}
+	defer rows.Close()
+	var cols []string
+	for rows.Next() {
+		var c string
+		if err := rows.Scan(&c); err != nil {
+			return nil, false, storeErr(err)
+		}
+		cols = append(cols, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, storeErr(err)
+	}
+	return cols, len(cols) > 0, nil
 }

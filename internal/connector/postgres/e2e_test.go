@@ -267,8 +267,9 @@ func TestE2EBootstrapThenIncremental(t *testing.T) {
 		}
 		cursor = body["cursor"].(string)
 		if body["more"] != true {
-			if body["bootstrap"] != true {
-				t.Errorf("last bootstrap page should still say bootstrap=true: %v", body)
+			// Its cursor has passed the end of the first setup scan.
+			if body["bootstrap"] != false {
+				t.Errorf("the last page of a first sync says bootstrap=true: %v", body)
 			}
 			break
 		}

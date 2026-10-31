@@ -705,3 +705,94 @@ func TestMergeTables(t *testing.T) {
 		t.Errorf("all = %v, want nil", got)
 	}
 }
+
+// A table removed while changes.removedTables was keep leaves no trace in
+// the stored hashes; switching the setting to delete must still mark its
+// entries deleted at the next start, because the entries are asked, not
+// only the hashes.
+func TestRemovedTableKeptThenDeleted(t *testing.T) {
+	r := newChangesRunWith(t, `"batchRows": 5000`)
+	base := func(removed string) string {
+		return strings.Replace(pushCfg, `"mode": "pull-push",`, fmt.Sprintf(`"mode": "pull-push", "feed": { "slot": %q }, "changes": { "batchRows": 5000%s },`, r.slot, removed), 1)
+	}
+	without := func(src string) string {
+		out := strings.Replace(src, `"training_records": { "scopeFk": { "employee_id": "employees" },
+                          "conflictResolution": { "strategy": "latest", "timestamp": "taken_at" } },
+`, "", 1)
+		if out == src {
+			t.Fatal("the table was not removed from the configuration")
+		}
+		return out
+	}
+	r.start()
+	r.settle()
+	var live int
+	r.su.QueryRow(`SELECT count(*) FROM since.since_changes WHERE source_table = 'training_records' AND NOT deleted`).Scan(&live)
+	if live == 0 {
+		t.Fatal("the fixture has no training_records entries")
+	}
+	// Removed under keep: the entries stay, and the hashes forget the table.
+	r.restartWith(without(base("")))
+	var left int
+	r.su.QueryRow(`SELECT count(*) FROM since.since_changes WHERE source_table = 'training_records' AND NOT deleted`).Scan(&left)
+	if left != live {
+		t.Fatalf("keep: %d live entries of %d", left, live)
+	}
+	if h := r.storedHashes(); h["training_records"] != "" {
+		t.Fatalf("stored hashes %v still know the removed table", h)
+	}
+	// Now the setting becomes delete, with nothing else changed.
+	r.restartWith(without(base(`, "removedTables": "delete"`)))
+	res := r.feed.lastRebuild()
+	if res.Reason != changes.RebuildConfigChanged || res.Deleted != int64(live) {
+		t.Fatalf("rebuild %+v, want a config-changed rebuild that marks all %d entries deleted", res, live)
+	}
+	r.su.QueryRow(`SELECT count(*) FROM since.since_changes WHERE source_table = 'training_records' AND NOT deleted`).Scan(&left)
+	if left != 0 {
+		t.Errorf("%d live entries of the removed table remain", left)
+	}
+	// And it is done once.
+	r.restartWith(without(base(`, "removedTables": "delete"`)))
+	if again := r.feed.lastRebuild(); again.Reason != "" {
+		t.Errorf("a rebuild ran again: %+v", again)
+	}
+	r.checkInvariants()
+}
+
+// A table added to the configuration is rebuilt at the next start: its
+// rows get entries at new positions, past every cursor a device holds.
+func TestAddedTableIsRebuiltAtNewPositions(t *testing.T) {
+	r := newChangesRunWith(t, `"batchRows": 5000`)
+	full := strings.Replace(pushCfg, `"mode": "pull-push",`, fmt.Sprintf(`"mode": "pull-push", "feed": { "slot": %q }, "changes": { "batchRows": 5000 },`, r.slot), 1)
+	less := strings.Replace(full, `,
+    "assets": { "scopes": { "team._id": true }, "conflictResolution": "client" }`, "", 1)
+	if less == full {
+		t.Fatal("the table was not removed from the configuration")
+	}
+	r.restartWith(less)
+	r.settle()
+	var n int
+	r.su.QueryRow(`SELECT count(*) FROM since.since_changes WHERE source_table = 'assets'`).Scan(&n)
+	if n != 0 {
+		t.Fatalf("%d entries of a table that was never configured", n)
+	}
+	var sourceRows int
+	r.su.QueryRow(`SELECT count(*) FROM assets`).Scan(&sourceRows)
+	if sourceRows == 0 {
+		t.Fatal("the fixture has no assets")
+	}
+	var applied int64
+	r.su.QueryRow(`SELECT (data->>'n')::bigint FROM since.since_changes WHERE source_table = '~since' AND doc_id = 'applied_through'`).Scan(&applied)
+
+	r.restartWith(full)
+	res := r.feed.lastRebuild()
+	if res.Reason != changes.RebuildConfigChanged || !slices.Equal(res.Tables, []string{"assets"}) {
+		t.Fatalf("rebuild %+v, want a config-changed rebuild of assets alone", res)
+	}
+	var live int
+	var lowest int64
+	r.su.QueryRow(`SELECT count(*), coalesce(min(position), 0) FROM since.since_changes WHERE source_table = 'assets' AND NOT deleted`).Scan(&live, &lowest)
+	if live != sourceRows || lowest <= applied {
+		t.Errorf("assets: %d live entries of %d rows, lowest position %d, applied_through was %d: every row needs an entry past the old cursors", live, sourceRows, lowest, applied)
+	}
+}

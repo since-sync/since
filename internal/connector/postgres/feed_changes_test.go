@@ -554,6 +554,8 @@ type changesRun struct {
 	cancel context.CancelFunc
 	done   chan error
 	feed   *Feed
+	// log is the feed's log; nil discards it.
+	log *slog.Logger
 }
 
 func newChangesRun(t *testing.T, batchRows int) *changesRun {
@@ -584,7 +586,17 @@ func (r *changesRun) start() {
 	ctx, cancel := context.WithCancel(context.Background())
 	r.cancel = cancel
 	r.done = make(chan error, 1)
-	f := NewFeed(r.cat, r.cfg, r.d, NewReader(r.cat, r.cfg), r.jstore, quietLog())
+	r.begin(ctx)
+	r.waitStreaming()
+}
+
+// begin starts the feed without waiting for it to stream.
+func (r *changesRun) begin(ctx context.Context) {
+	log := r.log
+	if log == nil {
+		log = quietLog()
+	}
+	f := NewFeed(r.cat, r.cfg, r.d, NewReader(r.cat, r.cfg), r.jstore, log)
 	f.StatusInterval = 200 * time.Millisecond
 	f.MinBackoff = 10 * time.Millisecond
 	f.MaxBackoff = 50 * time.Millisecond
@@ -592,7 +604,6 @@ func (r *changesRun) start() {
 	r.feed = f
 	go func() { r.done <- f.Run(ctx) }()
 	r.t.Cleanup(r.stop)
-	r.waitStreaming()
 }
 
 // waitStreaming waits until the feed streams from its slot: the slot is

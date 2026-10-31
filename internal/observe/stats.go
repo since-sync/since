@@ -13,35 +13,42 @@ import (
 // and reports both in every alert email and as gauges on /metrics.
 type Stats struct {
 	journalPath string
+	// extraDisks are other directories Since keeps files in (the local
+	// journal's), checked for free space like the journal's own.
+	extraDisks []string
+	// low is the free space under which a disk of the given total counts
+	// as nearly full.
+	low func(total uint64) uint64
 	// entries returns the journal's entry count; optional.
 	entries func(ctx context.Context) (int64, error)
 	metrics *Metrics
 
-	mu        sync.Mutex
-	since     time.Time
-	cpuPeak   float64 // fraction of available cores, over one sample interval
-	cpuSum    float64
-	cpuN      int
-	memPeak   uint64
-	lastCPU   time.Duration
-	lastAt    time.Time
-	diskLow   bool
-	onDiskLow func(free, total uint64)
+	mu      sync.Mutex
+	since   time.Time
+	cpuPeak float64 // fraction of available cores, over one sample interval
+	cpuSum  float64
+	cpuN    int
+	memPeak uint64
+	lastCPU time.Duration
+	lastAt  time.Time
+	// diskWarned is when each disk path was last reported low.
+	diskWarned map[string]time.Time
+	onDiskLow  func(path string, free, total uint64)
 }
 
 // Interval between samples.
 const statsInterval = 15 * time.Second
 
-// Disk-low thresholds: alert when free space falls under either, and again
-// only after it has recovered above diskRecover.
-const (
-	diskLowRatio = 0.10
-	diskLowBytes = 1 << 30
-	diskRecover  = 0.15
-)
+// diskWarnEvery is the shortest time between two disk-low warnings for
+// one disk: while a disk stays low it is reported once an hour.
+const diskWarnEvery = time.Hour
+
+// defaultLow is the disk-low threshold when none is set: 5% of the disk
+// or 1 GiB, whichever is smaller (the configuration's disk defaults).
+func defaultLow(total uint64) uint64 { return min(total/100*5, 1<<30) }
 
 func newStats(journalPath string, entries func(context.Context) (int64, error), m *Metrics) *Stats {
-	s := &Stats{journalPath: journalPath, entries: entries, metrics: m, since: time.Now()}
+	s := &Stats{journalPath: journalPath, entries: entries, metrics: m, since: time.Now(), low: defaultLow, diskWarned: map[string]time.Time{}}
 	s.lastCPU, s.lastAt = processCPU(), time.Now()
 	return s
 }
@@ -85,25 +92,35 @@ func (s *Stats) sample() {
 	}
 
 	s.metrics.Set("since_journal_bytes", float64(journalBytes(s.journalPath)))
-	free, total, ok := diskSpaceOf(s.journalPath)
-	if !ok || total == 0 {
-		return
+	if free, total, ok := diskSpaceOf(s.journalPath); ok && total > 0 {
+		s.metrics.Set("since_disk_free_bytes", float64(free))
+		s.metrics.Set("since_disk_total_bytes", float64(total))
+		s.checkDisk(now, s.journalPath, free, total)
 	}
-	s.metrics.Set("since_disk_free_bytes", float64(free))
-	s.metrics.Set("since_disk_total_bytes", float64(total))
-	ratio := float64(free) / float64(total)
+	for _, dir := range s.extraDisks {
+		if free, total, ok := diskSpaceOf(dir); ok && total > 0 {
+			s.metrics.Set("since_disk_free_bytes", float64(free), "path", dir)
+			s.metrics.Set("since_disk_total_bytes", float64(total), "path", dir)
+			s.checkDisk(now, dir, free, total)
+		}
+	}
+}
+
+// checkDisk reports a disk that is under its threshold, at most once an
+// hour for each path.
+func (s *Stats) checkDisk(now time.Time, path string, free, total uint64) {
 	s.mu.Lock()
-	low := ratio < diskLowRatio || free < diskLowBytes
-	fire := low && !s.diskLow
-	if low {
-		s.diskLow = true
-	} else if ratio > diskRecover && free >= diskLowBytes {
-		s.diskLow = false
+	low := free < s.low(total)
+	fire := low && (s.diskWarned[path].IsZero() || now.Sub(s.diskWarned[path]) >= diskWarnEvery)
+	if fire {
+		s.diskWarned[path] = now
+	} else if !low {
+		delete(s.diskWarned, path)
 	}
 	cb := s.onDiskLow
 	s.mu.Unlock()
 	if fire && cb != nil {
-		cb(free, total)
+		cb(path, free, total)
 	}
 }
 

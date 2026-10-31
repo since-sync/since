@@ -8,6 +8,8 @@ package observe
 import (
 	"context"
 	"log/slog"
+	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -109,13 +111,48 @@ func (o *Observer) TrackStats(journalPath string, entries func(context.Context) 
 		return
 	}
 	o.stats = newStats(journalPath, entries, o.metrics)
-	o.stats.onDiskLow = func(free, total uint64) {
-		o.Critical(DiskLow, "the disk holding the journal is nearly full",
-			"free", bytesText(free), "total", bytesText(total), "journal", journalPath)
+	o.stats.onDiskLow = func(path string, free, total uint64) {
+		o.DiskLow(path, free, total)
 	}
 	if o.mail != nil {
 		o.mail.stats = o.stats
 	}
+}
+
+// TrackDisks sets when a disk counts as nearly full (low returns the free
+// space under which a disk of the given size does) and names more
+// directories than the journal's whose disks are watched: the local
+// journal's. Directories on the same path as one already watched are
+// ignored. Call it after TrackStats.
+func (o *Observer) TrackDisks(low func(total uint64) uint64, dirs ...string) {
+	if o == nil || o.stats == nil {
+		return
+	}
+	s := o.stats
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if low != nil {
+		s.low = low
+	}
+	for _, d := range dirs {
+		d = filepath.Clean(d)
+		if d == filepath.Clean(s.journalPath) || d == filepath.Dir(filepath.Clean(s.journalPath)) || slices.Contains(s.extraDisks, d) {
+			continue
+		}
+		s.extraDisks = append(s.extraDisks, d)
+	}
+}
+
+// DiskLow reports that the disk holding path is nearly full. It is a
+// warning: logged, counted and listed in the next report, and repeated
+// at most once an hour while the disk stays low.
+func (o *Observer) DiskLow(path string, free, total uint64) {
+	if o == nil {
+		return
+	}
+	o.log.Warn("the disk holding a journal is nearly full; a full disk stops the feed or the local journal",
+		"event", string(DiskLow), "path", path, "free", bytesText(free), "total", bytesText(total))
+	o.Warning("disk-low: the disk holding " + path + " is nearly full; free space or move the journal to a larger volume")
 }
 
 // Metrics returns the counters, for the /metrics handler.

@@ -55,6 +55,7 @@ import (
 	"github.com/since-sync/since/internal/changes"
 	"github.com/since-sync/since/internal/changes/apply"
 	"github.com/since-sync/since/internal/config"
+	"github.com/since-sync/since/internal/observe"
 )
 
 // ErrInterruptedWaitingForLease is what a rebuild run on demand returns
@@ -324,7 +325,7 @@ func (r *Rebuilder) Run(ctx context.Context, src apply.Source, reason string, ha
 	run.res.Took = time.Since(began)
 	r.opts.Log.Info("since_changes rebuild finished", "reason", mark.Reason, "rows compared", run.res.Scanned,
 		"entries checked for deletes", run.res.Checked, "written", run.res.Written, "deleted", run.res.Deleted,
-		"took", run.res.Took.Round(time.Millisecond), "first setup", run.res.FirstSetup)
+		"took", observe.Seconds(run.res.Took), "first setup", run.res.FirstSetup)
 	return run.res, nil
 }
 

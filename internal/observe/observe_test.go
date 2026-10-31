@@ -237,27 +237,101 @@ func TestStatsGaugesAndDiskLow(t *testing.T) {
 		}
 	}
 
-	// Crossing under 10% free mails once; staying low does not repeat;
-	// recovering above 15% re-arms it.
+	// Under the threshold (the smaller of 5% and 1 GiB: 1 GiB of 100)
+	// warns once an hour; staying low does not repeat before the hour is
+	// up; the warning is in the next report, not an immediate mail.
 	free = 5 << 30
 	o.stats.sample()
+	free = 512 << 20
 	o.stats.sample()
-	waitFor(t, func() bool { return len(f.messages()) == 1 })
-	time.Sleep(100 * time.Millisecond)
-	if n := len(f.messages()); n != 1 {
-		t.Fatalf("disk-low should fire once per crossing, got %d", n)
+	o.stats.sample()
+	if n := len(f.messages()); n != 0 {
+		t.Fatalf("disk-low is a warning, not an immediate notice: %d mails", n)
 	}
-	if !strings.Contains(f.messages()[0], "disk-low") || !strings.Contains(f.messages()[0], "free: 5.0 GiB") {
-		t.Errorf("notice = %s", f.messages()[0])
+	if got := o.Metrics().Value("since_warnings_total"); got != 1 {
+		t.Fatalf("warnings = %v, want 1 (once for a disk that stays low)", got)
 	}
-	free = 20 << 30
+	o.stats.mu.Lock()
+	for k := range o.stats.diskWarned {
+		o.stats.diskWarned[k] = time.Now().Add(-61 * time.Minute)
+	}
+	o.stats.mu.Unlock()
 	o.stats.sample()
-	o.mail.mu.Lock()
-	o.mail.lastSent = map[Kind]time.Time{}
-	o.mail.mu.Unlock()
-	free = 4 << 30
+	if got := o.Metrics().Value("since_warnings_total"); got != 2 {
+		t.Fatalf("warnings = %v, want 2 an hour later", got)
+	}
+	o.digestLines(t, "disk-low")
+}
+
+// digestLines checks that the next report lists a warning with want.
+func (o *Observer) digestLines(t *testing.T, want string) {
+	t.Helper()
+	_, body := o.mail.digest.take(time.Now(), "")
+	if !strings.Contains(body, want) {
+		t.Errorf("report does not list %q:\n%s", want, body)
+	}
+}
+
+// The local journal's directory is watched like the journal's own; the
+// threshold is the smaller of the percent and the byte count.
+func TestDiskLowWatchesTheLocalJournalDirectory(t *testing.T) {
+	dir := t.TempDir()
+	local := filepath.Join(dir, "local")
+	space := map[string][2]uint64{} // path -> free, total
+	diskSpaceOf = func(p string) (uint64, uint64, bool) { v, ok := space[p]; return v[0], v[1], ok }
+	defer func() { diskSpaceOf = diskSpace }()
+	journal := filepath.Join(dir, "since.db")
+	space[journal] = [2]uint64{900 << 30, 1000 << 30}
+	space[local] = [2]uint64{3 << 30, 100 << 30}
+
+	f := startSMTP(t)
+	o := New(quiet(), mailer(f))
+	o.TrackStats(journal, nil)
+	o.TrackDisks(func(total uint64) uint64 { return min(total/100*5, 1<<30) }, dir, local, local)
+	if got := o.stats.extraDisks; len(got) != 1 || got[0] != local {
+		t.Fatalf("extra disks = %v (the journal's own directory and repeats are not watched twice)", got)
+	}
 	o.stats.sample()
-	waitFor(t, func() bool { return len(f.messages()) == 2 })
+	if got := o.Metrics().Value("since_warnings_total"); got != 0 {
+		t.Fatalf("3 GiB free of 100 GiB is above 1 GiB, warned %v", got)
+	}
+	space[local] = [2]uint64{900 << 20, 100 << 30}
+	o.stats.sample()
+	if got := o.Metrics().Value("since_warnings_total"); got != 1 {
+		t.Fatalf("900 MiB free is low, warned %v", got)
+	}
+	if v := o.Metrics().Value("since_disk_free_bytes", "path", local); v != float64(900<<20) {
+		t.Errorf("gauge for the local journal's disk = %v", v)
+	}
+	// A small disk is judged by its share: 5% of 10 GiB is 512 MiB.
+	space[local] = [2]uint64{600 << 20, 10 << 30}
+	o.stats.mu.Lock()
+	delete(o.stats.diskWarned, local)
+	o.stats.mu.Unlock()
+	o.stats.sample()
+	if got := o.Metrics().Value("since_warnings_total"); got != 1 {
+		t.Fatalf("600 MiB of 10 GiB is above 5%%, warned %v", got)
+	}
+}
+
+type fakeLocal struct{ n int64 }
+
+func (f *fakeLocal) Behind() int64 { return f.n }
+
+func TestLocalJournalBehindGauge(t *testing.T) {
+	o := New(quiet(), nil)
+	p := &fakeLocal{n: 12}
+	o.TrackLocalJournal(p)
+	if got := o.Metrics().Value(GaugeLocalJournalBehind); got != 12 {
+		t.Fatalf("gauge = %v", got)
+	}
+	p.n = 0
+	if got := o.Metrics().Value(GaugeLocalJournalBehind); got != 0 {
+		t.Fatalf("gauge = %v", got)
+	}
+	if !strings.Contains(o.Metrics().Render(), "since_local_journal_behind_positions 0") {
+		t.Errorf("render:\n%s", o.Metrics().Render())
+	}
 }
 
 func TestBytesText(t *testing.T) {

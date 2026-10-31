@@ -24,6 +24,7 @@ import (
 
 	"github.com/since-sync/since/internal/changes"
 	"github.com/since-sync/since/internal/changes/rebuild"
+	"github.com/since-sync/since/internal/observe"
 )
 
 // changeSide holds what a feed needs to write since_changes: the store,
@@ -63,7 +64,23 @@ func (c *changeSide) hold(ctx context.Context) error {
 	held := c.held
 	c.mu.Unlock()
 	if held {
-		return nil
+		// A process that was stopped (a paused container, a suspended
+		// machine) wakes up believing it still holds the lease, and its
+		// renewal ticker has not run yet. Ask the database before
+		// reconnecting: Renew succeeds only for a lease of ours that is
+		// still live, and extends it. Nothing is written on a belief; the
+		// write transactions check the lease too.
+		rctx, cancel := context.WithTimeout(ctx, max(c.lease, time.Second))
+		ok, err := c.store.Renew(rctx, c.owner, c.lease)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("check the writer lease: %w", err)
+		}
+		if ok {
+			return nil
+		}
+		c.log.Warn("the writer lease ran out or was taken while this process was not running; acquiring it again", "owner", c.owner)
+		c.lost()
 	}
 	if _, err := c.acquire(ctx); err != nil {
 		return err
@@ -177,7 +194,15 @@ func (c *changeSide) release() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := c.store.Release(ctx, c.owner); err != nil {
-		c.log.Warn("writer lease release failed", "err", redact(err))
+		c.log.Warn("writer lease release failed; it expires by itself", "owner", c.owner, "err", redact(err))
+		return
+	}
+	c.mu.Lock()
+	was := c.held
+	c.held = false
+	c.mu.Unlock()
+	if was {
+		c.log.Info("writer lease released", "owner", c.owner)
 	}
 }
 
@@ -228,7 +253,7 @@ func (t *sideTx) end() {
 	t.side.open.Add(-1)
 	if d := time.Since(t.began); d > t.side.txLimit && !t.side.slowLogged {
 		t.side.slowLogged = true
-		t.side.log.Warn("a since_changes write transaction ran longer than changes.transactionSeconds; lower changes.batchRows", "took", d.Round(time.Millisecond), "limit", t.side.txLimit)
+		t.side.log.Warn("a since_changes write transaction ran longer than changes.transactionSeconds; lower changes.batchRows", "took", observe.Seconds(d), "limit", observe.Seconds(t.side.txLimit))
 	}
 }
 
@@ -443,7 +468,7 @@ func (c *changeSide) waitVisible(ctx context.Context, db *sql.DB, xid uint32) er
 	}
 	if !waited && !c.waitLogged {
 		c.waitLogged = true
-		c.log.Warn("a committed source transaction stayed invisible past changes.transactionSeconds; a synchronous standby is holding commits. The feed goes on.", "xid", xid, "waited", c.txLimit)
+		c.log.Warn("a committed source transaction stayed invisible past changes.transactionSeconds; a synchronous standby is holding commits. The feed goes on.", "xid", xid, "waited", observe.Seconds(c.txLimit))
 	}
 	return nil
 }

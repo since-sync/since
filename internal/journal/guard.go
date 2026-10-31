@@ -104,7 +104,7 @@ func Prepare(ctx context.Context, path string, opt GuardOptions) (*Guard, error)
 				}
 			}
 		}
-		log.Error("journal failed its integrity check and was moved aside; starting a fresh journal, and clients will bootstrap",
+		log.Error("journal failed its integrity check and was moved aside; starting a fresh journal",
 			"moved_to", moved, "detail", detail)
 		if opt.OnDamaged != nil {
 			opt.OnDamaged(moved, detail)

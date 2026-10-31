@@ -87,6 +87,7 @@ This works with Kubernetes secrets, Vault Agent, Infisical, and AWS Secrets Mana
 | `connections` | object | `{}` | Caps on connections to the source database. |
 | `pull` | object | `{}` | Bounds on pull pages. |
 | `changes` | object | `{}` | Tuning for Since's own change table. See [`changes`](#changes). |
+| `disk` | object | `{}` | When the disks holding the journals count as nearly full. See [`disk`](#disk). |
 | `alerts` | object | `{}` | Operator email. |
 
 ### `auth`
@@ -208,6 +209,21 @@ Each is a cap. A request that finds every connection busy waits for one, so a re
 
 A larger page means fewer round trips on a first sync and a larger response to hold in memory, on the server and the device. Pages are capped by row count, not size; see [Large rows](api/pull.md#large-rows).
 
+### `disk`
+
+Both journals (the change journal and the local journal) are SQLite files that grow with the data. The `disk-low` warning fires when the free space on the disk holding either of them is under the smaller of two limits, so a small disk is judged by its share and a very large one by an absolute amount.
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `lowPercent` | 1 to 100 | `5` | Free space, as a percent of the disk, under which it counts as nearly full. |
+| `lowBytes` | positive integer | `1073741824` (1 GiB) | Free space, in bytes, under which it counts as nearly full. |
+
+```jsonc
+"disk": { "lowPercent": 10, "lowBytes": 5368709120 }   // under 10% or 5 GiB, whichever is smaller
+```
+
+`0` or a negative number is an error that names the key and its default. The check runs every 15 seconds, on the directory of `journal.path` and the directory of `changes.localJournal` (once, when they are the same). `/metrics` carries `since_disk_free_bytes` and `since_disk_total_bytes` for each, the local journal's with a `path` label.
+
 ### `changes`
 
 Tuning for `since.since_changes`, the table Since keeps in your database to record every change. Every field is optional. A field that is in the file must be a real value: `0` or a negative number (or `""` for `localJournal`) is an error that names the key and its default, for example `changes.retentionDays: 0 is not allowed; omit it for the default (90)`. Leave a key out to get its default.
@@ -222,7 +238,7 @@ Tuning for `since.since_changes`, the table Since keeps in your database to reco
 | `retryAfterSeconds` | 1 to 60 | `2` | The `Retry-After` a pull sends with an empty page. |
 | `probeRows` | 1 to 100000 | `1000` | The keys one existence probe of a rebuild's delete phase asks the source about, in a single query. |
 | `removedTables` | `"delete"` or `"keep"` | `"keep"` | What a rebuild does with the entries of a table that is no longer configured. `delete` marks its live entries deleted, so devices drop the rows; `keep` leaves them alone and logs the table names and counts. |
-| `localJournal` | file path, or `false` | `"since.db"` | The local copy of the change table, or `false` to turn it off. |
+| `localJournal` | file path, or `false` | `"since.db"` | The local copy of the change table, or `false` to turn it off. The file is readable by its owner alone (mode `0600`) and holds every scope's entries. A file that is corrupt or is not a database is replaced like a missing one, at most once a second at first, then waiting twice as long after each replacement, up to five minutes, so a failing disk does not loop; meanwhile pulls read the database. Copy failures are logged once a minute with a count. `since_local_journal_behind_positions` on `/metrics` is how far the copy lags `applied_through`. |
 
 ```jsonc
 "changes": { "retentionDays": 30, "leaseSeconds": 20 }   // renew defaults to 10
@@ -267,10 +283,10 @@ No email ever contains row values. When the server shuts down with problems not 
 | `feed-down` | The change feed has made no progress for 2 minutes: disconnected, or failing on the same transaction at every reconnect. |
 | `slot-at-risk` | The replication slot holds more WAL than `max_slot_wal_keep_size` allows (`unreserved`), or Postgres has invalidated it (`lost`). |
 | `feed-stopped` | The feed hit an error it cannot retry and the server is exiting. |
-| `epoch-rotated` | The journal started a new epoch; every device will download its scope again. |
+| `epoch-rotated` | The change journal started a new epoch. Only a server that does not write `since_changes` reports it as an event; pull reads `since_changes`, whose cursors do not depend on the epoch, so otherwise no device is affected and it is only logged. |
 | `journal-damaged` | The journal failed its integrity check and was replaced. |
 | `schema-changed` | A configured table's columns changed under the running server; restart it. |
-| `disk-low` | The journal's disk has under 10% or under 1 GiB free. A full disk stops the feed. Fires once per crossing and again only after free space recovers above 15%. |
+| `disk-low` | Not an immediate notice: a warning in the next report, and a log line, when the disk holding the journal or the local journal has free space under the smaller of `disk.lowPercent` and `disk.lowBytes` (5% or 1 GiB by default). A full disk stops the feed. Repeated at most once an hour while the disk stays low. |
 
 `check-config` validates the block without sending anything; `since alert-test --config since.json` sends a sample report with live stats, to prove the settings work and show what the report looks like.
 
@@ -293,6 +309,7 @@ Validation has two layers, and a configuration is valid only when both pass. The
 - no scope column or `scopeFk` column is excluded;
 - the timestamp column is not a scope, `scopeFk` or excluded column;
 - `retentionHours`, `deletedKeyDays` and `pull.maxRows` are not negative, and `connections.read` and `connections.write` are at most 500; a number left out or set to `0` takes its default;
+- the `disk` values are not `0` or negative, and `lowPercent` is at most 100;
 - the `changes` values are inside their bounds, a `changes` key that is present is not `0`, negative or (for `localJournal`) empty, `leaseRenewSeconds` is less than `leaseSeconds` (and at most half of it), and `transactionSeconds` is not shorter than `leaseRenewSeconds`;
 - the database connection is complete and the type is supported (`check-config --offline` skips this when no connection variable is set).
 
@@ -323,6 +340,12 @@ All problems from both layers are reported together, each with the path to the f
 ## Changing the configuration
 
 Edit the file and restart the server. The new process validates the file and the catalog before it serves anything, and refuses to start if either fails, so run `since check-config` against the edited file first. During a rolling restart the new process waits for the old one to release the journal (see [deployment.md](../deployment.md#the-journal)), then takes over. Clients keep their cursors across restarts.
+
+### Adding and removing tables
+
+Adding a table to `tables` and restarting rebuilds that table before the feed resumes: its rows are written to `since_changes` at new positions, so every device, whatever its cursor, receives them on its next pull. Removing a table does nothing to devices that already hold its rows unless `changes.removedTables` is `delete`: then the next start marks the table's live entries deleted, devices receive the deletes and drop the rows (a device ignores a delete for a table it does not have). That holds whenever the table has live entries and is not configured, however it came to be: it is checked at every start, not only at the start after the edit. With `keep` the entries stay and are not sent.
+
+`since check-config` says what the next start will do, under `since_changes, at the next start of serve:`, for each added or changed table and each removed table with live entries, with the count.
 
 ### Changing the schema
 

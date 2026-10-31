@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -259,6 +260,13 @@ func run(log *slog.Logger, why *exitReason, cfg *config.Config, db *config.Datab
 		}
 		return int64(head - oldest + 1), nil
 	})
+	// The local journal's directory is watched too, with the thresholds
+	// the disk section sets.
+	var diskDirs []string
+	if cfg.Changes.LocalJournal.Enabled() {
+		diskDirs = append(diskDirs, filepath.Dir(cfg.Changes.LocalJournal.Path))
+	}
+	obs.TrackDisks(cfg.Disk.LowThreshold, diskDirs...)
 	obs.Start(ctx)
 
 	keys, err := auth.KeysFromConfig(cfg.Auth.JWKS)
@@ -304,6 +312,8 @@ func run(log *slog.Logger, why *exitReason, cfg *config.Config, db *config.Datab
 	pages, localJournal := wirePageSource(ctx, changeStore, cfg.Changes, cfg.Journal.Path, log)
 	if localJournal == nil {
 		pages = nil
+	} else {
+		obs.TrackLocalJournal(localJournal)
 	}
 	log.Debug("page source chosen", "local journal", localJournal != nil)
 	puller := engine.NewPuller(cfg, conn.Tables(), conn, changeStore, pages)
@@ -345,9 +355,23 @@ func run(log *slog.Logger, why *exitReason, cfg *config.Config, db *config.Datab
 	}()
 
 	feedErr := make(chan error, 1)
+	feedDone := make(chan struct{})
 	go func() {
 		defer recovered(log, "the feed")
+		defer close(feedDone)
 		feedErr <- feed.Run(ctx)
+	}()
+	// However run ends, the feed gets to finish before the connections
+	// close: it gives the writer lease up on its way out, and a process
+	// that exited first would leave it to expire, so the next start would
+	// wait a full lease for it.
+	defer func() {
+		stop()
+		select {
+		case <-feedDone:
+		case <-time.After(feedStopWait):
+			log.Warn("the feed did not stop in time; the writer lease is left to expire", "waited seconds", feedStopWait.Seconds())
+		}
 	}()
 
 	// feedFatal records a non-nil feed error so run can return it after
@@ -398,6 +422,10 @@ func run(log *slog.Logger, why *exitReason, cfg *config.Config, db *config.Datab
 	defer feedMu.Unlock()
 	return feedFatal
 }
+
+// feedStopWait is how long run waits for the feed to stop, and give up the
+// writer lease, once the server has shut down.
+const feedStopWait = 10 * time.Second
 
 // newLogger writes JSON when stderr is not a terminal, which is what log
 // collectors parse, and readable text when a person is watching.
@@ -534,11 +562,54 @@ func checkConfig(args []string) {
 	}
 	if len(warnings) == 0 {
 		fmt.Println("catalog: ok")
+	} else {
+		fmt.Printf("catalog: ok, %d warning(s)\n", len(warnings))
+		for _, w := range warnings {
+			fmt.Println("  " + w.String())
+		}
+	}
+	printConfigChanges(cfg, db)
+}
+
+// configChanger is a connector that can say what the next start of serve
+// rebuilds because the configuration changed. The Postgres connector is
+// the only one today.
+type configChanger interface {
+	ConfigChanges(ctx context.Context) ([]string, error)
+}
+
+// printConfigChanges tells what the next start of serve will do to
+// since_changes because of the configuration: tables added or changed
+// are rebuilt, and tables no longer configured are marked deleted or
+// kept. It prints nothing when there is nothing to say, and never fails
+// check-config: a database where since_changes is not set up yet is
+// reported elsewhere.
+func printConfigChanges(cfg *config.Config, db *config.Database) {
+	if db == nil || !slices.Contains(connector.Types(), string(db.Type)) {
 		return
 	}
-	fmt.Printf("catalog: ok, %d warning(s)\n", len(warnings))
-	for _, w := range warnings {
-		fmt.Println("  " + w.String())
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	conn, err := connector.Open(ctx, db, cfg)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	cc, ok := conn.(configChanger)
+	if !ok {
+		return
+	}
+	lines, err := cc.ConfigChanges(ctx)
+	if err != nil {
+		fmt.Printf("since_changes: could not tell what the next start rebuilds: %v\n", err)
+		return
+	}
+	if len(lines) == 0 {
+		return
+	}
+	fmt.Println("since_changes, at the next start of serve:")
+	for _, l := range lines {
+		fmt.Println("  " + l)
 	}
 }
 

@@ -85,6 +85,12 @@ func (c *Config) validate(skipSecrets bool) error {
 			v.addf("connections.%s: must be from 1 to 500, got %d", f.name, f.n)
 		}
 	}
+	if c.Disk.LowPercent < 0 || c.Disk.LowPercent > 100 {
+		v.addf("disk.lowPercent: must be from 1 to 100, got %d", c.Disk.LowPercent)
+	}
+	if c.Disk.LowBytes < 0 {
+		v.addf("disk.lowBytes: must be a positive number of bytes, got %d", c.Disk.LowBytes)
+	}
 	if c.Pull.MaxRows < 0 {
 		v.addf("pull.maxRows: must be a positive number of rows, got %d; omit it for the default of %d", c.Pull.MaxRows, DefaultPullMaxRows)
 	}

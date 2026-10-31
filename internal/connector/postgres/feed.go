@@ -220,7 +220,7 @@ func (f *Feed) Run(ctx context.Context) error {
 		// or in recovery is retried at MinBackoff without growing: it will
 		// accept connections as soon as it is ready.
 		backoff = nextBackoff(streamed, serverStarting(err), backoff, f.MinBackoff, f.MaxBackoff)
-		f.log.Error("feed disconnected; reconnecting", "err", redact(err), "in", backoff)
+		f.log.Error("feed disconnected; reconnecting", "err", redact(err), "in", observe.Seconds(backoff))
 		select {
 		case <-ctx.Done():
 			return nil
@@ -292,11 +292,13 @@ func (f *Feed) session(ctx context.Context) (streamed bool, err error) {
 	if dial == nil {
 		dial = pgconn.Connect
 	}
-	conn, err := dial(ctx, DSN(f.db)+"&replication=database")
+	conn, err := dial(ctx, replicationDSN(f.db))
 	if err != nil {
 		return false, redact(err)
 	}
-	defer conn.Close(context.Background())
+	// startReplication may replace the connection when it takes a busy
+	// slot over; whichever is current is closed.
+	defer func() { conn.Close(context.Background()) }()
 	// pgoutput prints every value under this walsender's session
 	// settings, which DSN sets in options; a feed that hashed text printed
 	// any other way would give rows versions the readers never compute.
@@ -331,10 +333,15 @@ func (f *Feed) session(ctx context.Context) (streamed bool, err error) {
 	ackable := func() pglogrepl.LSN { return min(jPos, fPos) }
 
 	slot, pub := f.cfg.Feed.Slot, f.cfg.Feed.Publication
-	err = pglogrepl.StartReplication(ctx, conn, slot, start, pglogrepl.StartReplicationOptions{
+	conn, err = f.startReplication(ctx, conn, slot, start, pglogrepl.StartReplicationOptions{
 		PluginArgs: []string{"proto_version '1'", "publication_names " + pq.QuoteLiteral(pub)},
 	})
 	if err != nil {
+		if slotInUse(err) {
+			// Retried by Run with its backoff: the holder goes away, or
+			// is taken over (startReplication) once the lease is held.
+			return false, fmt.Errorf("start replication on slot %q: it is held by another session: %w", slot, redact(err))
+		}
 		return false, &setupError{fmt.Errorf("start replication on slot %q: %w", slot, redact(err))}
 	}
 	// Persist the journal's start so a fresh journal records where it
@@ -487,7 +494,7 @@ func (f *Feed) commit(ctx context.Context, m *mapper, entries []journal.Entry, p
 				// and takes as long: say which one, so an operator can
 				// tell a feed stuck on it from a passing failure.
 				f.log.Error("a source transaction failed to apply after running longer than the writer lease; if it fails the same way again the feed is stuck on it",
-					"lsn", pos.String(), "rows", len(txn.Changes), "elapsed", took.Round(time.Millisecond), "lease", f.side.lease, "err", redact(err))
+					"lsn", pos.String(), "rows", len(txn.Changes), "elapsed", observe.Seconds(took), "lease", observe.Seconds(f.side.lease), "err", redact(err))
 			}
 			return sideErr(fmt.Errorf("since_changes: %w", err))
 		}
@@ -509,8 +516,15 @@ func (f *Feed) commit(ctx context.Context, m *mapper, entries []journal.Entry, p
 		if err != nil {
 			return &fatalError{fmt.Errorf("journal: %w", err)}
 		}
-		f.log.Warn("journal epoch rotated after truncate", "epoch", epoch)
-		f.Observe.Critical(observe.EpochRotated, "a configured table was truncated; journal epoch rotated", "epoch", epoch)
+		if f.side != nil {
+			// Pull reads since_changes, where the truncate is applied as
+			// deletes devices receive; the journal's epoch is no concern of
+			// theirs, so nothing is reported as affecting them.
+			f.log.Info("journal epoch rotated after truncate; devices are not affected, since_changes carries the deletes", "epoch", epoch)
+		} else {
+			f.log.Warn("journal epoch rotated after truncate", "epoch", epoch)
+			f.Observe.Critical(observe.EpochRotated, "a configured table was truncated; journal epoch rotated", "epoch", epoch)
+		}
 	}
 	if _, err := f.store.Append(ctx, entries, journal.Position{Connector: connectorName, Pos: pos.String()}); err != nil {
 		return &fatalError{fmt.Errorf("journal: %w", err)}
@@ -573,27 +587,42 @@ func (f *Feed) changesStart(ctx context.Context, slot pglogrepl.LSN) (start pglo
 		f.rebuildNeeded(why, slot.String(), ok)
 		mark, start = &rebuildMark{Reason: why, From: slot.String()}, slot
 	}
+	// With changes.removedTables set to delete, live entries of a table
+	// that is no longer configured are marked deleted by a rebuild, however
+	// the table came to be unconfigured: the hashes only know of tables
+	// removed since they were stored (a table removed while the setting was
+	// keep has none), so the entries themselves are asked.
+	gone, err := f.liveUnconfigured(ctx)
+	if err != nil {
+		return 0, "", err
+	}
+	var changed, removed []string
 	if !haveStored {
 		// Nothing stored yet: the first start, or entries written before
 		// the hashes were kept. Nothing to compare with.
 		if err := f.side.storeConfigHash(ctx, hashes); err != nil {
 			return 0, "", err
 		}
-		return start, rebuildReason(mark), nil
+		if len(gone) == 0 {
+			return start, rebuildReason(mark), nil
+		}
+	} else {
+		// A stored old-form hash has no table hashes: every table changed.
+		changed, removed = config.ChangedTables(stored, hashes)
 	}
-	// A stored old-form hash has no table hashes: every table changed.
-	changed, removed := config.ChangedTables(stored, hashes)
+	removed = mergeTables(removed, gone, false)
 	if len(changed) == 0 && len(removed) == 0 {
 		return start, rebuildReason(mark), nil
 	}
+	allTables := haveStored && stored == nil
 	var tables []string
-	if stored != nil {
+	if !allTables {
 		tables = append(slices.Clone(changed), removed...)
 	}
 	switch {
 	case mark == nil:
 		f.log.Warn("the synced-column or scope configuration changed since since_changes was last written; rebuilding the tables it touched before the feed resumes",
-			"tables", tablesText(tables), "removed tables", removed)
+			"tables", tablesText(tables), "added or changed tables", changed, "removed tables", removed, "removed tables with live entries", gone)
 		if err := f.side.markRebuild(ctx, changes.RebuildConfigChanged, start.String(), tables); err != nil {
 			return 0, "", err
 		}
@@ -603,7 +632,7 @@ func (f *Feed) changesStart(ctx context.Context, slot pglogrepl.LSN) (start pglo
 	default:
 		// The pending rebuild is partial: it grows to cover these tables
 		// too, and progress made before does not count.
-		union := mergeTables(mark.Tables, tables, stored == nil)
+		union := mergeTables(mark.Tables, tables, allTables)
 		if !slices.Equal(union, mark.Tables) {
 			f.log.Info("the configuration changed again; the pending rebuild now covers more tables", "tables", tablesText(union))
 			if err := f.side.markRebuild(ctx, mark.Reason, mark.From, union); err != nil {
@@ -613,6 +642,32 @@ func (f *Feed) changesStart(ctx context.Context, slot pglogrepl.LSN) (start pglo
 		}
 	}
 	return start, rebuildReason(mark), nil
+}
+
+// liveUnconfigured lists, sorted, the tables that are not configured and
+// still have live entries, when changes.removedTables is delete (a rebuild
+// is the only thing that marks them deleted). With keep it is empty.
+func (f *Feed) liveUnconfigured(ctx context.Context) ([]string, error) {
+	if f.cfg.Changes.RemovedTables != config.RemovedTablesDelete {
+		return nil, nil
+	}
+	rtx, err := f.side.BeginRead(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer rtx.Rollback(context.WithoutCancel(ctx))
+	live, err := rtx.LiveTables(ctx, f.cfg.TableNames())
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, t := range live {
+		if t.Live > 0 {
+			out = append(out, t.Table)
+		}
+	}
+	slices.Sort(out)
+	return out, nil
 }
 
 // tablesText names tables for a log line; no tables means all of them.
@@ -733,6 +788,12 @@ func (f *Feed) startPosition(ctx context.Context, conn *pgconn.PgConn) (start, s
 		epoch, err := f.store.RotateEpoch(ctx)
 		if err != nil {
 			return &fatalError{err}
+		}
+		if f.side != nil {
+			// Cursors come from since_changes, which does not depend on the
+			// journal's epoch: no device bootstraps because it turned.
+			f.log.Info("journal epoch rotated; devices are not affected, their cursors come from since_changes", "why", why, "epoch", epoch)
+			return nil
 		}
 		critical(f.Observe, f.log, observe.EpochRotated, "feed cannot resume exactly; journal epoch rotated, every client will bootstrap", "why", why, "epoch", epoch)
 		return nil

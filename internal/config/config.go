@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"errors"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -81,6 +82,44 @@ type Config struct {
 	// Changes tunes the since_changes table: retention, batching, the
 	// writer lease and the local journal.
 	Changes Changes `json:"changes"`
+	// Disk sets when the disks holding the journals count as nearly full.
+	Disk Disk `json:"disk"`
+}
+
+// Disk sets the disk-low warning: it fires when the free space on a disk
+// Since keeps a journal on is under the smaller of LowPercent of the disk
+// and LowBytes, so a small disk is judged by its share and a very large
+// one by an absolute amount.
+type Disk struct {
+	// LowPercent is the free share, in percent of the disk, under which
+	// the disk counts as nearly full. Default 5.
+	LowPercent int `json:"lowPercent,omitempty"`
+	// LowBytes is the free space, in bytes, under which the disk counts
+	// as nearly full. Default 1 GiB.
+	LowBytes int64 `json:"lowBytes,omitempty"`
+}
+
+// Defaults of the disk section.
+const (
+	DefaultDiskLowPercent = 5
+	DefaultDiskLowBytes   = 1 << 30
+)
+
+// LowThreshold is the free space under which a disk of total bytes is
+// nearly full: whichever of the two settings is smaller.
+func (d Disk) LowThreshold(total uint64) uint64 {
+	pct, bytes := d.LowPercent, d.LowBytes
+	if pct <= 0 {
+		pct = DefaultDiskLowPercent
+	}
+	if bytes <= 0 {
+		bytes = DefaultDiskLowBytes
+	}
+	share := total / 100 * uint64(pct)
+	if total <= math.MaxUint64/100 {
+		share = total * uint64(pct) / 100
+	}
+	return min(share, uint64(bytes))
 }
 
 // Changes tunes the since_changes table. Every field is optional and
@@ -575,6 +614,12 @@ func (c *Config) applyDefaults() {
 		c.Feed.MaxBackoffSeconds = DefaultMaxBackoffSeconds
 	}
 	c.Changes.applyDefaults()
+	if c.Disk.LowPercent == 0 {
+		c.Disk.LowPercent = DefaultDiskLowPercent
+	}
+	if c.Disk.LowBytes == 0 {
+		c.Disk.LowBytes = DefaultDiskLowBytes
+	}
 	if e := c.Alerts.Email; e != nil && e.DigestMinutes == 0 {
 		e.DigestMinutes = DefaultDigestMinutes
 	}

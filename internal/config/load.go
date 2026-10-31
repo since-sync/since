@@ -185,8 +185,9 @@ func typeError(err error) error {
 // Known field names per object. Unknown fields are reported with their path
 // and a suggestion, which encoding/json alone cannot do.
 var (
-	rootKeys     = []string{"mode", "schema", "auth", "defaults", "tables", "journal", "feed", "alerts", "connections", "pull", "changes"}
+	rootKeys     = []string{"mode", "schema", "auth", "defaults", "tables", "journal", "feed", "alerts", "connections", "pull", "changes", "disk"}
 	pullKeys     = []string{"maxRows"}
+	diskKeys     = []string{"lowPercent", "lowBytes"}
 	changesKeys  = []string{"retentionDays", "batchRows", "transactionSeconds", "leaseSeconds", "leaseRenewSeconds", "retryAfterSeconds", "probeRows", "removedTables", "localJournal", "localPollMillis"}
 	connKeys     = []string{"read", "write"}
 	alertsKeys   = []string{"email"}
@@ -230,6 +231,18 @@ func checkShape(root map[string]any) error {
 	}
 	if c, ok := root["pull"].(map[string]any); ok {
 		v.unknownFields("pull", c, pullKeys)
+	}
+	if c, ok := root["disk"].(map[string]any); ok {
+		v.unknownFields("disk", c, diskKeys)
+		for _, f := range []struct{ key, def string }{
+			{"lowPercent", fmt.Sprint(DefaultDiskLowPercent)}, {"lowBytes", fmt.Sprint(DefaultDiskLowBytes)},
+		} {
+			if n, ok := c[f.key].(json.Number); ok {
+				if i, err := n.Int64(); err == nil && i <= 0 {
+					v.addf("disk.%s: %d is not allowed; omit it for the default (%s)", f.key, i, f.def)
+				}
+			}
+		}
 	}
 	if c, ok := root["changes"].(map[string]any); ok {
 		v.unknownFields("changes", c, changesKeys)

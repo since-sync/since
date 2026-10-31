@@ -319,6 +319,29 @@ func TestServeLifecycle(t *testing.T) {
 	if exiting["reason"] != "signal SIGTERM" || exiting["status"] != float64(0) || exiting["pid"] != pid {
 		t.Errorf("exiting line = %v", exiting)
 	}
+	// A clean stop gives the writer lease up before the process ends, and
+	// says so: the next start does not wait for it to expire.
+	released := strings.Index(logs.String(), "writer lease released")
+	if released < 0 || released > strings.LastIndex(logs.String(), "since exiting") {
+		t.Errorf("the lease release was not logged before the exit:\n%s", logs.String())
+	}
+	hp := os.Getenv("SINCE_TEST_PG")
+	host, port, _ := strings.Cut(hp, ":")
+	if port == "" {
+		port = "5432"
+	}
+	su, err := sql.Open("postgres", fmt.Sprintf("host=%s port=%s user=postgres password=postgres dbname=app sslmode=disable", host, port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer su.Close()
+	var live bool
+	if err := su.QueryRow(`SELECT (data->>'expires')::timestamptz > clock_timestamp() FROM since.since_changes WHERE source_table = '~since' AND doc_id = 'lease'`).Scan(&live); err != nil {
+		t.Fatal(err)
+	}
+	if live {
+		t.Error("the writer lease is still live after a clean exit")
+	}
 }
 
 // lastLine returns the last JSON log line with msg, failing the test when

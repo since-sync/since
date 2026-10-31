@@ -2,7 +2,10 @@ package local
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -325,7 +328,8 @@ func TestCopyHeldBehind(t *testing.T) {
 func TestFileDeletedMidLoad(t *testing.T) {
 	o := newOrigin()
 	populate(o, 40)
-	j, path := testJournal(t, o, Options{BatchRows: 4})
+	clock := &fakeClock{t: time.Date(2026, 10, 31, 12, 0, 0, 0, time.UTC)}
+	j, path := testJournal(t, o, Options{BatchRows: 4, Now: clock.now})
 	o.afterEntriesFn = func(n int) {
 		if n == 3 {
 			os.Remove(path)
@@ -346,6 +350,7 @@ func TestFileDeletedMidLoad(t *testing.T) {
 
 	// Deleted while idle: pulls go on from the database until the copy
 	// has caught up again, with the same pages throughout.
+	clock.advance(time.Minute) // the backoff of the first replacement is over
 	os.Remove(path)
 	os.Remove(path + "-wal")
 	os.Remove(path + "-shm")
@@ -504,6 +509,9 @@ func TestNotReadyUntilVerified(t *testing.T) {
 }
 
 func TestManyScopesAreMergedInOrder(t *testing.T) {
+	was := chunkScopes
+	chunkScopes = 7
+	t.Cleanup(func() { chunkScopes = was })
 	o := newOrigin()
 	var scopes []string
 	for i := 0; i < chunkScopes*2+37; i++ {
@@ -587,4 +595,273 @@ func TestSharedFileIsNeverDeleted(t *testing.T) {
 		t.Fatalf("the other table is gone: %d %v", n, err)
 	}
 	j.Close()
+}
+
+// fakeClock is a clock the tests move by hand.
+type fakeClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *fakeClock) now() time.Time { c.mu.Lock(); defer c.mu.Unlock(); return c.t }
+func (c *fakeClock) advance(d time.Duration) {
+	c.mu.Lock()
+	c.t = c.t.Add(d)
+	c.mu.Unlock()
+}
+
+func TestMetaRoundTrip(t *testing.T) {
+	v, p := "h:abc", "parent-1"
+	at := time.Date(2026, 3, 4, 5, 6, 7, 123456789, time.UTC)
+	for _, e := range []changes.Entry{
+		{SourceTable: "employees", DocID: "e1", Scope: "site_id:1", Version: &v, Edits: 3, Position: 9, Txn: 7, ChangedAt: at, Parent: &p, Deleted: true},
+		{SourceTable: "t", DocID: "", Scope: "*", Edits: 0, Position: 1},
+		{SourceTable: "", DocID: "x", Scope: "*", Version: &v, Edits: -1, Position: 2, Txn: 1 << 40},
+	} {
+		meta := appendMeta(nil, &e)
+		row := e.DocID + string(meta)
+		var strs [2]string
+		got, err := decodeEntry(row, len(e.DocID), e.Scope, e.Position, &strs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got, e) {
+			t.Errorf("round trip: got %+v want %+v", got, e)
+		}
+		// Every truncation is refused, never a panic.
+		for n := 1; n < len(meta); n++ {
+			decodeEntry(e.DocID+string(meta[:n]), len(e.DocID), e.Scope, e.Position, &strs)
+		}
+	}
+}
+
+// A page starting inside a position, with keys on both sides of the
+// cursor's scope, comes out as the database's would.
+func TestPageBoundsAroundTheCursorScope(t *testing.T) {
+	o := newOrigin()
+	for i, sc := range []string{"a", "b", "c"} {
+		for k := 0; k < 4; k++ {
+			o.put(changes.Entry{SourceTable: "t", DocID: fmt.Sprint(k), Scope: sc, Edits: 1, Position: int64(1 + (i+k)%3), Txn: 1})
+		}
+	}
+	j, _ := testJournal(t, o, Options{BatchRows: 100})
+	catchUp(t, j)
+	scopes := []string{"c", "a", "b", "a", ""}
+	for _, after := range []changes.Position{{}, {Pos: 1, Scope: "b", DocID: "1"}, {Pos: 2, Scope: "a", DocID: "9"}, {Pos: 2, Scope: "zz"}, {Pos: 3, Scope: "c", DocID: "3"}} {
+		for _, skip := range []bool{false, true} {
+			for _, limit := range []int{1, 3, 100} {
+				got, err := j.Page(context.Background(), scopes, after, o.applied, limit, skip)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want, _ := o.Page(context.Background(), []string{"a", "b", "c"}, after, o.applied, limit, skip)
+				if !reflect.DeepEqual(got, want) {
+					t.Errorf("after %+v skip %v limit %d:\n got %v\nwant %v", after, skip, limit, got, want)
+				}
+			}
+		}
+	}
+}
+
+func TestCorruptFileIsReplacedWithBackoff(t *testing.T) {
+	for _, damage := range []string{"corrupt", "notadb"} {
+		t.Run(damage, func(t *testing.T) {
+			o := newOrigin()
+			populate(o, 30)
+			clock := &fakeClock{t: time.Date(2026, 10, 31, 12, 0, 0, 0, time.UTC)}
+			j, path := testJournal(t, o, Options{BatchRows: 10, Now: clock.now})
+			catchUp(t, j)
+			samePulls(t, j, o, o.applied)
+			spoil := func() {
+				j.Close()
+				j.mu.Lock()
+				defer j.mu.Unlock()
+				switch damage {
+				case "notadb":
+					os.Remove(path + "-wal")
+					os.Remove(path + "-shm")
+					if err := os.WriteFile(path, []byte(strings.Repeat("this is not a database ", 400)), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				default:
+					// Overwrite pages in the middle of the file.
+					b, err := os.ReadFile(path)
+					if err != nil || len(b) < 8192 {
+						t.Fatalf("file: %v %d", err, len(b))
+					}
+					for i := 4096; i < len(b); i++ {
+						b[i] = 0xAB
+					}
+					os.Remove(path + "-wal")
+					os.Remove(path + "-shm")
+					if err := os.WriteFile(path, b, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				db, err := sql.Open("sqlite3", "file:"+path+"?_busy_timeout=5000")
+				if err != nil {
+					t.Fatal(err)
+				}
+				j.db = db
+			}
+			before := j.Rebuilds()
+			spoil()
+			o.setApplied(o.applied + 0)
+			// The first sight of the damage replaces the file at once.
+			if err := j.Cycle(context.Background()); err != nil {
+				t.Fatalf("cycle: %v", err)
+			}
+			if j.Rebuilds() != before+1 {
+				t.Fatalf("rebuilds = %d, want %d", j.Rebuilds(), before+1)
+			}
+			catchUp(t, j)
+			samePulls(t, j, o, o.applied)
+			// Damaged again at once: the replacement waits.
+			spoil()
+			err := j.Cycle(context.Background())
+			if err == nil || !strings.Contains(err.Error(), "waits") {
+				t.Fatalf("second replacement within the wait: %v", err)
+			}
+			if j.Rebuilds() != before+1 {
+				t.Fatalf("rebuilds moved during the wait: %d", j.Rebuilds())
+			}
+			// Once the wait has passed it is replaced, and the wait doubled.
+			clock.advance(1100 * time.Millisecond)
+			if err := j.Cycle(context.Background()); err != nil {
+				t.Fatalf("after the wait: %v", err)
+			}
+			if j.Rebuilds() != before+2 || j.replaceWait != 2*time.Second {
+				t.Fatalf("rebuilds %d wait %v", j.Rebuilds(), j.replaceWait)
+			}
+			catchUp(t, j)
+			samePulls(t, j, o, o.applied)
+		})
+	}
+}
+
+func TestReplaceWaitDoublesToAnUpperBoundAndStartsOver(t *testing.T) {
+	o := newOrigin()
+	populate(o, 5)
+	clock := &fakeClock{t: time.Date(2026, 10, 31, 12, 0, 0, 0, time.UTC)}
+	j, _ := testJournal(t, o, Options{Now: clock.now})
+	ctx := context.Background()
+	var waits []time.Duration
+	for i := 0; i < 12; i++ {
+		if err := j.replaceFile(ctx, "test"); err != nil {
+			t.Fatal(err)
+		}
+		waits = append(waits, j.replaceWait)
+		clock.advance(j.replaceWait)
+	}
+	want := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second, 32 * time.Second, 64 * time.Second,
+		128 * time.Second, 256 * time.Second, 300 * time.Second, 300 * time.Second, 300 * time.Second}
+	if !reflect.DeepEqual(waits, want) {
+		t.Fatalf("waits = %v", waits)
+	}
+	// A long quiet spell starts the wait over.
+	clock.advance(time.Hour)
+	if err := j.replaceFile(ctx, "test"); err != nil || j.replaceWait != time.Second {
+		t.Fatalf("after a quiet hour: wait %v err %v", j.replaceWait, err)
+	}
+}
+
+func TestFileIsPrivate(t *testing.T) {
+	o := newOrigin()
+	populate(o, 10)
+	j, path := testJournal(t, o, Options{})
+	catchUp(t, j)
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		fi, err := os.Stat(path + suffix)
+		if err != nil {
+			continue // the log files exist only while there is something in them
+		}
+		if fi.Mode().Perm() != 0o600 {
+			t.Errorf("%s has mode %v, want 0600", path+suffix, fi.Mode().Perm())
+		}
+	}
+	if fi, err := os.Stat(path); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("main file: %v %v", fi, err)
+	}
+}
+
+func TestBehindCountsPositionsNotCopied(t *testing.T) {
+	o := newOrigin()
+	populate(o, 40)
+	j, _ := testJournal(t, o, Options{BatchRows: 5})
+	if j.Behind() != 0 {
+		t.Fatalf("behind before any cycle: %d", j.Behind())
+	}
+	o.afterEntriesFn = func(n int) {
+		if n == 2 {
+			o.mu.Lock()
+			o.calls["stop"]++
+			o.mu.Unlock()
+		}
+	}
+	catchUp(t, j)
+	if j.Behind() != 0 {
+		t.Fatalf("behind after catching up: %d", j.Behind())
+	}
+	o.put(changes.Entry{SourceTable: "t", DocID: "late", Scope: "site_id:1", Edits: 1, Position: o.applied + 10, Txn: 1})
+	// Read applied_through the way a cycle does, without copying.
+	j.appliedSeen.Store(o.applied)
+	if got := j.Behind(); got != 10 {
+		t.Fatalf("behind = %d, want 10", got)
+	}
+}
+
+// failingOrigin makes the copy fail on demand.
+type failingOrigin struct {
+	*fakeOrigin
+	fail error
+}
+
+func (f *failingOrigin) AppliedThrough(ctx context.Context) (int64, error) {
+	if f.fail != nil {
+		return 0, f.fail
+	}
+	return f.fakeOrigin.AppliedThrough(ctx)
+}
+
+type lines struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *lines) Write(p []byte) (int, error) { l.mu.Lock(); defer l.mu.Unlock(); return l.b.Write(p) }
+func (l *lines) String() string              { l.mu.Lock(); defer l.mu.Unlock(); return l.b.String() }
+
+func TestFailingCyclesLogOncePerMinuteWithACount(t *testing.T) {
+	o := &failingOrigin{fakeOrigin: newOrigin(), fail: errors.New("database is away")}
+	populate(o.fakeOrigin, 5)
+	clock := &fakeClock{t: time.Date(2026, 10, 31, 12, 0, 0, 0, time.UTC)}
+	var out lines
+	log := slog.New(slog.NewTextHandler(&out, nil))
+	path := filepath.Join(t.TempDir(), "local.db")
+	j, err := Open(context.Background(), path, o, Options{Now: clock.now, Log: log, OwnsFile: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { j.Close() })
+	out.b.Reset()
+	cycle := func() { j.noteCycle(j.Cycle(context.Background())) }
+	cycle() // the first failure is logged at once
+	for i := 0; i < 50; i++ {
+		clock.advance(time.Second)
+		cycle()
+	}
+	count := func() int { return strings.Count(out.String(), "copy failed") }
+	if count() != 1 {
+		t.Fatalf("%d lines in 50 seconds:\n%s", count(), out.String())
+	}
+	clock.advance(15 * time.Second)
+	cycle()
+	if count() != 2 || !strings.Contains(out.String(), `"failed cycles since the last line"=51`) {
+		t.Fatalf("lines:\n%s", out.String())
+	}
+	o.fail = nil
+	cycle()
+	if !strings.Contains(out.String(), "copying again") {
+		t.Fatalf("no recovery line:\n%s", out.String())
+	}
 }

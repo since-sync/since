@@ -73,15 +73,30 @@ func newCrewE2E(t *testing.T) *e2e {
 // below applied_through.
 func (e *e2e) settle() {
 	e.t.Helper()
+	e.settleWithin(settleWithin)
+}
+
+// settleWithin is how long settle waits. Under the churn of
+// TestPullPagesApplyUnderForeignKeys on a loaded two-core machine the
+// feed took up to 12.9 s to apply the backlog (measured over twelve runs
+// with two busy loops beside the test: 1.2 s to 12.9 s, median 6.5 s), so
+// the old 12 s was too short; 30 s leaves room over the worst case seen.
+const settleWithin = 30 * time.Second
+
+// settleWithin is settle waiting at most d.
+func (e *e2e) settleWithin(d time.Duration) {
+	e.t.Helper()
 	id := mathrand.Int63n(1<<40) + 1<<41
 	if _, err := e.su.Exec(`INSERT INTO shift_types VALUES (u($1), 43, 'marker')`, id); err != nil {
 		e.t.Fatal(err)
 	}
-	for i := 0; i < 600; i++ {
+	start := time.Now()
+	for time.Since(start) < d {
 		var ok bool
 		e.su.QueryRow(`SELECT EXISTS (SELECT 1 FROM since.since_changes WHERE source_table = 'shift_types' AND doc_id = $1
 			AND position <= (SELECT (data->>'n')::bigint FROM since.since_changes WHERE source_table = '~since' AND doc_id = 'applied_through'))`, uid(id)).Scan(&ok)
 		if ok {
+			e.t.Logf("since_changes caught up in %v", time.Since(start).Round(time.Millisecond))
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -98,6 +113,10 @@ type sqliteDevice struct {
 	cursor string
 	pages  int
 	waits  int
+	// su, when set, lets a failure name the entries involved; history
+	// is every operation applied per row id, for the same purpose.
+	su      *sql.DB
+	history map[string][]string
 }
 
 // deviceTables are the device's tables: a row's data and version, and the
@@ -143,6 +162,10 @@ func (d *sqliteDevice) apply(page map[string]any) {
 		ch := c.(map[string]any)
 		table := ch["table"].(string)
 		id := ch["key"].(map[string]any)["id"].(string)
+		if d.history != nil {
+			c, _ := changes.DecodeCursor(d.cursor)
+			d.history[id] = append(d.history[id], fmt.Sprintf("page %d after %d: %v", d.pages, c.Pos, ch["op"]))
+		}
 		if ch["op"] == "delete" {
 			if _, err := tx.Exec(`DELETE FROM `+table+` WHERE id = ?`, id); err != nil {
 				d.t.Fatal(err)
@@ -169,15 +192,60 @@ func (d *sqliteDevice) apply(page map[string]any) {
 		}
 	}
 	if err := tx.Commit(); err != nil {
+		d.explainFailure(page)
 		d.t.Fatalf("page %d does not apply under foreign keys: %v\n%v", d.pages, err, page["changes"])
 	}
 	d.cursor = page["cursor"].(string)
 	d.pages++
 }
 
+// explainFailure logs, for a page that failed its foreign keys, the
+// cursors around it and the entries of every row the page refers to.
+func (d *sqliteDevice) explainFailure(page map[string]any) {
+	if d.su == nil {
+		return
+	}
+	before, _ := changes.DecodeCursor(d.cursor)
+	after, _ := changes.DecodeCursor(page["cursor"].(string))
+	d.t.Logf("cursor before %+v after %+v", before, after)
+	for _, c := range page["changes"].([]any) {
+		ch := c.(map[string]any)
+		ids := []string{ch["key"].(map[string]any)["id"].(string)}
+		if row, ok := ch["row"].(map[string]any); ok {
+			for _, col := range []string{"employee_id", "crew_id"} {
+				if v, ok := row[col].(string); ok {
+					ids = append(ids, v)
+				}
+			}
+		}
+		for _, id := range ids {
+			var held int
+			for table := range deviceTables {
+				var n int
+				d.db.QueryRow(`SELECT count(*) FROM `+table+` WHERE id = ?`, id).Scan(&n)
+				held += n
+			}
+			rows, _ := d.su.Query(`SELECT source_table, scope, position, deleted, coalesce(version, '') FROM since.since_changes WHERE doc_id = $1 ORDER BY position`, id)
+			for rows.Next() {
+				var tbl, sc, v string
+				var p int64
+				var del bool
+				rows.Scan(&tbl, &sc, &p, &del, &v)
+				d.t.Logf("  %s (device holds %d): %s %q at %d deleted %v %s", id, held, tbl, sc, p, del, v)
+			}
+			rows.Close()
+			d.t.Logf("  %s history %v", id, d.history[id])
+		}
+	}
+}
+
 // pullAll pulls until more is false, waiting briefly on a waiting page.
 func (d *sqliteDevice) pullAll(e *e2e, tok string, limit int) {
 	d.t.Helper()
+	d.su = e.su
+	if d.history == nil {
+		d.history = map[string][]string{}
+	}
 	waiting := 0
 	for i := 0; ; i++ {
 		if i > 20000 || waiting > 250 {

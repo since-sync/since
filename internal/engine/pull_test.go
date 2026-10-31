@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -27,6 +28,15 @@ type memStore struct {
 	identity      string
 	vouch         string // the reason Vouch gives
 	reads         int    // read transactions begun
+	horizon       int64  // the purge horizon: a position below it is purged
+	// keyCols are the key columns of tables not configured.
+	keyCols map[string][]string
+}
+
+func (s *memStore) PurgeHorizon(context.Context) (int64, error) { return s.horizon, nil }
+func (s *memStore) KeyColumns(_ context.Context, table string) ([]string, bool, error) {
+	c, ok := s.keyCols[table]
+	return c, ok, nil
 }
 
 func (s *memStore) Identity(context.Context) (string, error) { return s.identity, nil }
@@ -39,6 +49,9 @@ func (s *memStore) Vouch(_ context.Context, identity, gen string, pos int64) (st
 	}
 	if identity != s.identity || !slices.ContainsFunc(s.gens, func(g changes.Generation) bool { return g.ID == gen }) {
 		return changes.ReasonRestored, nil
+	}
+	if pos < s.horizon {
+		return changes.ReasonPurged, nil
 	}
 	return "", nil
 }
@@ -176,12 +189,16 @@ func (w *world) entry(table, id, scopeKey string, deleted bool) int64 {
 
 func (w *world) pull(keys []string, cursor string, limit int) *PullResult {
 	w.t.Helper()
-	res, err := w.p.pull(context.Background(), keys, cursor, limit)
+	res, err := w.p.pull(context.Background(), keys, fingerprint(keys), cursor, limit)
 	if err != nil {
 		w.t.Fatal(err)
 	}
 	return res
 }
+
+// fingerprint stands for a token's scope fingerprint in tests that name
+// the scope keys directly.
+func fingerprint(keys []string) string { return changes.ScopeFingerprint(keys, "test") }
 
 func ops(res *PullResult) string {
 	var s []string
@@ -226,8 +243,9 @@ func TestPullMoveBetweenHeldScopesKeepsRow(t *testing.T) {
 		want := []string{"u:e:e1", "u:e:e1", ""}
 		if rowSite == 9 {
 			// The old scope's delete is dropped; the live entry's page sends
-			// the delete, because the row is now outside the held scopes.
-			want = []string{"", "d:e:e1", ""}
+			// nothing either: the row has left the held scopes, and that
+			// change, still on its way, brings the delete.
+			want = []string{"", "", ""}
 		}
 		if !slices.Equal(got, want) {
 			t.Errorf("row in site %d: pages %q, want %q", rowSite, got, want)
@@ -358,20 +376,30 @@ func TestPullChildFollowsParent(t *testing.T) {
 	}
 }
 
+// bootstrap is true while the cursor a page hands out is below the end of
+// the first setup scan: false on the last page of a first sync.
 func TestPullBootstrap(t *testing.T) {
 	w := newWorld(t)
-	w.row("employees", "e1", emp(7))
-	w.entry("employees", "e1", k7, false)
+	for _, id := range []string{"e1", "e2", "e3"} {
+		w.row("employees", id, emp(7))
+		w.entry("employees", id, k7, false)
+	}
 	if !w.pull([]string{k7}, "", 0).Bootstrap {
 		t.Error("no setup_end: a first sync is bootstrap")
 	}
-	w.store.docs[changes.DocSetupEnd] = `{"n": 1}`
-	first := w.pull([]string{k7}, "", 0)
-	if !first.Bootstrap {
-		t.Error("from position 0 before setup_end: bootstrap")
+	w.store.docs[changes.DocSetupEnd] = `{"n": 3}`
+	var got []bool
+	cursor := ""
+	for {
+		res := w.pull([]string{k7}, cursor, 1)
+		got = append(got, res.Bootstrap)
+		cursor = res.Cursor
+		if !res.More {
+			break
+		}
 	}
-	if w.pull([]string{k7}, first.Cursor, 0).Bootstrap {
-		t.Error("past setup_end: not bootstrap")
+	if want := []bool{true, true, false, false}; !slices.Equal(got, want) {
+		t.Errorf("bootstrap by page %v, want %v", got, want)
 	}
 }
 
@@ -381,36 +409,38 @@ func TestPullRefusals(t *testing.T) {
 	w := newWorld(t)
 	w.row("employees", "e1", emp(7))
 	w.entry("employees", "e1", k7, false)
-	good := w.pull([]string{k7}, "", 0).Cursor
-	other := changes.EncodeCursor(changes.Cursor{Identity: "cluster", Generation: "00000000000000ff", Pos: 1, Fingerprint: changes.ScopeFingerprint([]string{k7})})
 	set := scope.Set{"tenant_id": "42", "site_id": "7"}
+	first, err := w.p.Pull(context.Background(), set, "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	good := first.Cursor
+	other := changes.EncodeCursor(changes.Cursor{Identity: "cluster", Generation: "00000000000000ff", Pos: 1, Fingerprint: w.p.Fingerprint(set)})
 	for _, c := range []struct {
 		cursor, reason, vouch string
-		keys                  []string
+		set                   scope.Set
 	}{
 		{"c:abc.12345678:5", changes.ReasonMalformed, "", nil},
 		{"b:abc:0:0:", changes.ReasonMalformed, "", nil},
 		{"v2.not-base64!", changes.ReasonMalformed, "", nil},
 		{"v2." + strings.TrimPrefix(good, "v2.")[:6], changes.ReasonMalformed, "", nil},
-		{good, changes.ReasonScope, "", []string{k8}},
+		{good, changes.ReasonScope, "", scope.Set{"tenant_id": "42", "site_id": "8"}},
 		{other, changes.ReasonRestored, "", nil},
 		{good, changes.ReasonPurged, changes.ReasonPurged, nil},
 	} {
 		w.store.vouch = c.vouch
-		keys := c.keys
-		if keys == nil {
-			keys = []string{k7}
+		s := c.set
+		if s == nil {
+			s = set
 		}
-		_, err := w.p.pull(context.Background(), keys, c.cursor, 0)
+		_, err := w.p.Pull(context.Background(), s, c.cursor, 0)
 		var ce *CursorError
 		if !errors.As(err, &ce) || ce.Reason != c.reason || ce.Detail == "" {
 			t.Errorf("pull %q: %v, want %s", c.cursor, err, c.reason)
 		}
-		if c.keys == nil {
-			_, _, err = w.p.Check(context.Background(), set, c.cursor)
-			if !errors.As(err, &ce) || ce.Reason != c.reason {
-				t.Errorf("check %q: %v, want %s", c.cursor, err, c.reason)
-			}
+		_, _, err = w.p.Check(context.Background(), s, c.cursor)
+		if !errors.As(err, &ce) || ce.Reason != c.reason {
+			t.Errorf("check %q: %v, want %s", c.cursor, err, c.reason)
 		}
 	}
 }
@@ -492,5 +522,314 @@ func TestPullSkipsRowWhoseOwnChangeIsOnItsWay(t *testing.T) {
 	res := w.pull(keys, start.Cursor, 0)
 	if ops(res) != "u:e:e3" || res.More || res.RetryAfter != 0 {
 		t.Errorf("page = %q more %v retry %v", ops(res), res.More, res.RetryAfter)
+	}
+}
+
+// fixedPages is a page source that answers one selection whatever it is
+// asked: a local copy ahead of or behind the pull's snapshot.
+type fixedPages struct{ entries []changes.Entry }
+
+func (f *fixedPages) Page(context.Context, []string, changes.Position, int64, int, bool) ([]changes.Entry, error) {
+	return f.entries, nil
+}
+func (f *fixedPages) HasChanges(context.Context, []string, changes.Position, int64) (bool, error) {
+	return len(f.entries) > 0, nil
+}
+
+// The selected entries are checked against the live entries in the pull's
+// snapshot: a live entry newer than applied_through skips the row (a
+// later page brings it), an older one ends the page before it.
+func TestPullSelectionAgainstSnapshot(t *testing.T) {
+	keys := []string{k7}
+	at := func(id string, pos int64) changes.Entry {
+		return changes.Entry{SourceTable: "employees", DocID: id, Scope: k7, Position: pos}
+	}
+	t.Run("live entry past applied_through", func(t *testing.T) {
+		w := newWorld(t)
+		w.row("employees", "e1", emp(7))
+		w.entry("employees", "e1", k7, false)
+		start := w.pull(keys, "", 0)
+		w.row("employees", "e1", emp(7))
+		w.pos = 4
+		w.entry("employees", "e1", k7, false) // at 5, by a transaction not applied in full
+		w.store.docs[changes.DocAppliedThrough] = `{"n": 4}`
+		w.p.pages = &fixedPages{[]changes.Entry{at("e1", 2)}} // a selection that has not seen it
+		res := w.pull(keys, start.Cursor, 0)
+		c, _ := changes.DecodeCursor(res.Cursor)
+		if ops(res) != "" || res.More || c.Place() != changes.Through(4) {
+			t.Errorf("page %q more %v at %+v; want nothing, the row comes with its entry at 5", ops(res), res.More, c.Place())
+		}
+	})
+	t.Run("live entry older than the selection", func(t *testing.T) {
+		w := newWorld(t)
+		w.row("employees", "e0", emp(7))
+		w.row("employees", "e1", emp(7))
+		w.entry("employees", "e0", k7, false)
+		w.entry("employees", "e1", k7, false)
+		start := w.pull(keys, "", 1) // e0
+		w.pos = 6
+		w.store.docs[changes.DocAppliedThrough] = `{"n": 6}`
+		// The selection has e1 at 6; the snapshot's live entry is at 2.
+		w.p.pages = &fixedPages{[]changes.Entry{at("e1", 6)}}
+		res := w.pull(keys, start.Cursor, 0)
+		if len(res.Changes) != 0 || res.Cursor != start.Cursor || !res.More || res.RetryAfter <= 0 {
+			t.Errorf("first entry in flight: %q %v, want a waiting page", ops(res), res.More)
+		}
+		w.row("employees", "e2", emp(7))
+		w.store.entries = append(w.store.entries, at("e2", 5))
+		w.p.pages = &fixedPages{[]changes.Entry{at("e2", 5), at("e1", 6)}}
+		res = w.pull(keys, start.Cursor, 0)
+		c, _ := changes.DecodeCursor(res.Cursor)
+		if ops(res) != "u:e:e2" || !res.More || c.Pos != 5 {
+			t.Errorf("page %q more %v at %d, want e2 alone, ending before e1", ops(res), res.More, c.Pos)
+		}
+	})
+}
+
+// pullAll pulls from cursor until more is false and returns every page's
+// operations and the last result.
+func (w *world) pullAll(keys []string, cursor string, limit int) ([]string, *PullResult) {
+	w.t.Helper()
+	var got []string
+	for i := 0; ; i++ {
+		if i > 1000 {
+			w.t.Fatal("the pull never ended")
+		}
+		res := w.pull(keys, cursor, limit)
+		if o := ops(res); o != "" {
+			got = append(got, o)
+		}
+		cursor = res.Cursor
+		if !res.More {
+			return got, res
+		}
+	}
+}
+
+// A first sync whose live entries all lie below the purge horizon ends:
+// its cursors carry A0, and a horizon at or below A0 does not purge them.
+func TestFirstSyncBelowPurgeHorizon(t *testing.T) {
+	w := newWorld(t)
+	for i := range 115 {
+		id := fmt.Sprintf("e%03d", i)
+		w.row("employees", id, emp(7))
+		w.pos += 150
+		w.entry("employees", id, k7, false)
+	}
+	w.pos = 25000
+	w.store.docs[changes.DocAppliedThrough] = `{"n": 25000}`
+	w.store.horizon = 20000
+	got, last := w.pullAll([]string{k7}, "", 50)
+	n := 0
+	for _, o := range got {
+		n += len(strings.Fields(o))
+	}
+	if n != 115 || len(got) != 3 {
+		t.Errorf("%d rows in %d pages, want 115 in 3", n, len(got))
+	}
+	if c, _ := changes.DecodeCursor(last.Cursor); c.FirstSync != 0 || c.Place() != changes.Through(25000) {
+		t.Errorf("the last cursor %+v still carries A0", c)
+	}
+	// An incremental cursor below the horizon is purged as before.
+	stale := changes.EncodeCursor(changes.Cursor{Identity: "cluster", Generation: w.store.gens[0].ID, Pos: 300, Fingerprint: fingerprint([]string{k7})})
+	var ce *CursorError
+	if _, err := w.p.pull(context.Background(), []string{k7}, fingerprint([]string{k7}), stale, 50); !errors.As(err, &ce) || ce.Reason != changes.ReasonPurged {
+		t.Errorf("a cursor without A0 below the horizon: %v", err)
+	}
+}
+
+// A first sync sends no deletes for rows deleted before it began (the
+// device never held them), on any page; a delete after A0 is sent, even
+// when a purge ran meanwhile; bootstrap is false on its last page.
+func TestFirstSyncDeletes(t *testing.T) {
+	w := newWorld(t)
+	keys := []string{k7}
+	w.row("employees", "e1", emp(7))
+	w.row("employees", "e2", emp(7))
+	w.entry("employees", "e1", k7, false)
+	w.entry("employees", "old", k7, true) // deleted before the first sync
+	w.entry("employees", "e2", k7, false)
+	w.entry("employees", "old2", k7, true)
+	w.store.docs[changes.DocSetupEnd] = `{"n": 4}`
+	first := w.pull(keys, "", 1)
+	if ops(first) != "u:e:e1" || !first.More || !first.Bootstrap {
+		t.Fatalf("first page %q more %v bootstrap %v", ops(first), first.More, first.Bootstrap)
+	}
+	if c, _ := changes.DecodeCursor(first.Cursor); c.FirstSync != 4 {
+		t.Fatalf("A0 = %d, want 4", c.FirstSync)
+	}
+	// While the first sync runs: e1 is deleted, and housekeeping purges
+	// up to a horizon at A0.
+	w.gone("employees", "e1")
+	w.entry("employees", "e1", k7, true)
+	w.store.horizon = 4
+	got, last := w.pullAll(keys, first.Cursor, 1)
+	if strings.Join(got, " ") != "u:e:e2 d:e:e1" {
+		t.Errorf("the rest of the first sync = %q, want e2 and the delete of e1 only", got)
+	}
+	if last.Bootstrap {
+		t.Error("bootstrap on the last page of a first sync")
+	}
+}
+
+// The deletes of a table no longer configured go out, keyed by the
+// table's key columns; its live entries do not. Without key columns (the
+// table is gone) nothing is sent.
+func TestPullRemovedTableDeletes(t *testing.T) {
+	w := newWorld(t)
+	keys := []string{k7}
+	w.row("employees", "e1", emp(7))
+	w.entry("employees", "e1", k7, false)
+	start := w.pull(keys, "", 0)
+	w.store.keyCols = map[string][]string{"gadgets": {"gid", "n"}}
+	w.entry("gadgets", connector.JoinKey([]string{"g1", "1"}), k7, false)
+	w.entry("gadgets", connector.JoinKey([]string{"g2", "2"}), k7, true)
+	w.entry("gizmos", "z1", k7, true)
+	res := w.pull(keys, start.Cursor, 0)
+	if len(res.Changes) != 1 {
+		t.Fatalf("changes %+v, want the delete of g2 alone", res.Changes)
+	}
+	c := res.Changes[0]
+	if c.Table != "gadgets" || c.Op != "delete" || c.Key["gid"] != "g2" || c.Key["n"] != "2" || len(c.Key) != 2 {
+		t.Errorf("change %+v", c)
+	}
+}
+
+// The scope fingerprint depends on the token's claims and what the scopes
+// mean, never on which tables are configured: adding or removing a table
+// keeps a cursor, changing a table's scope columns answers scope.
+func TestFingerprintIgnoresTables(t *testing.T) {
+	w := newWorld(t)
+	w.row("employees", "e1", emp(7))
+	w.entry("employees", "e1", k7, false)
+	set := scope.Set{"tenant_id": "42", "site_id": "7"}
+	res, err := w.p.Pull(context.Background(), set, "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	with := func(edit func(string) string) *Puller {
+		cfg, err := config.Parse([]byte(edit(memCfg)), config.Resolver{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return NewPuller(cfg, w.p.tables, w.reader, w.store, nil)
+	}
+	for name, c := range map[string]struct {
+		edit   func(string) string
+		reason string
+	}{
+		"a table added": {func(s string) string {
+			return strings.Replace(s, `"badges":`, `"crews": { "scopes": { "tenant_id": true, "site_id": true } }, "badges":`, 1)
+		}, ""},
+		"a table removed": {func(s string) string {
+			return strings.Replace(s, `,
+    "badges": { "scopes": { "tenant_id": true, "site_id": true } }`, "", 1)
+		}, ""},
+		"a scope column changed": {func(s string) string {
+			return strings.Replace(s, `"badges": { "scopes": { "tenant_id": true, "site_id": true } }`, `"badges": { "scopes": { "tenant_id": true } }`, 1)
+		}, changes.ReasonScope},
+	} {
+		p := with(c.edit)
+		_, err := p.Pull(context.Background(), set, res.Cursor, 0)
+		var ce *CursorError
+		switch {
+		case c.reason == "" && err != nil:
+			t.Errorf("%s: %v", name, err)
+		case c.reason != "" && (!errors.As(err, &ce) || ce.Reason != c.reason):
+			t.Errorf("%s: %v, want %s", name, err, c.reason)
+		}
+	}
+	if w.p.Fingerprint(set) == w.p.Fingerprint(scope.Set{"tenant_id": "42", "site_id": "8"}) {
+		t.Error("the claims do not count")
+	}
+}
+
+// A page carries at most limit plus pull.maxRows changes: it ends before
+// the entry whose closure would take it past that, and the first entry's
+// closure goes whole, whatever its size.
+func TestPullClosureCap(t *testing.T) {
+	const chainCfg = `{
+  "mode": "pull-push",
+  "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
+  "defaults": { "conflictResolution": "client" },
+  "tables": {
+    "c1": { "scopes": { "tenant_id": true, "site_id": true } },
+    "c2": { "scopes": { "tenant_id": true, "site_id": true } },
+    "c3": { "scopes": { "tenant_id": true, "site_id": true } }
+  }
+}`
+	cfg, err := config.Parse([]byte(chainCfg), config.Resolver{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := func(target string) []config.ForeignKey {
+		return []config.ForeignKey{{Columns: []string{"ref"}, TargetTable: target, TargetColumns: []string{"id"}}}
+	}
+	tables := map[string]config.TableInfo{
+		"c1": {PrimaryKey: []string{"id"}},
+		"c2": {PrimaryKey: []string{"id"}, ForeignKeys: ref("c1")},
+		"c3": {PrimaryKey: []string{"id"}, ForeignKeys: ref("c2")},
+	}
+	w := newWorld(t)
+	w.p = NewPuller(cfg, tables, w.reader, w.store, nil)
+	w.p.MaxRows = 2
+	row := func(table, id, to string) {
+		v := emp(7)
+		if to != "" {
+			v["ref"] = to
+		}
+		w.row(table, id, v)
+	}
+	// Two chains c3 -> c2 -> c1, the dependents' entries first.
+	for _, n := range []string{"a", "b"} {
+		row("c1", n+"1", "")
+		row("c2", n+"2", n+"1")
+		row("c3", n+"3", n+"2")
+	}
+	for _, id := range []string{"a3", "b3", "a2", "b2", "a1", "b1"} {
+		w.entry("c"+id[1:], id, k7, false)
+	}
+	// limit 1: the first entry's closure (three rows) exceeds 1 + 2 and
+	// goes whole.
+	res := w.pull([]string{k7}, "", 1)
+	if ops(res) != "u:c:a1 u:c:a2 u:c:a3" {
+		t.Errorf("limit 1: %q", ops(res))
+	}
+	// limit 2: a3 with its closure is three changes; b3 with its own would
+	// make six, past 2 + 2, so the page ends before b3.
+	res = w.pull([]string{k7}, "", 2)
+	c, _ := changes.DecodeCursor(res.Cursor)
+	if ops(res) != "u:c:a1 u:c:a2 u:c:a3" || !res.More || c.Pos != 1 {
+		t.Errorf("limit 2: %q more %v at %d", ops(res), res.More, c.Pos)
+	}
+	w.p.MaxRows = 4 // 2 + 4: both chains fit
+	if res = w.pull([]string{k7}, "", 2); len(res.Changes) != 6 {
+		t.Errorf("limit 2, maxRows 4: %q", ops(res))
+	}
+}
+
+// A referenced row the device holds by its entry, but that changed since
+// (it may have left the device's scopes and come back while the feed was
+// behind), goes out with its dependent: the page applies under foreign
+// keys whatever the device did with it.
+func TestPullHeldReferenceThatChangedGoesWithIt(t *testing.T) {
+	w := newWorld(t)
+	keys := []string{k7}
+	w.row("employees", "e1", emp(7))
+	w.entry("employees", "e1", k7, false)
+	v := version.Of(w.reader.rows["employees"]["e1"])
+	w.store.entries[0].Version = &v
+	start := w.pull(keys, "", 0)
+	// The row changes; its entry has not caught up.
+	w.row("employees", "e1", version.Row{"tenant_id": "42", "site_id": "7", "notes": "moved and back"})
+	w.row("badges", "b1", version.Row{"tenant_id": "42", "site_id": "7", "employee_id": "e1"})
+	w.entry("badges", "b1", k7, false)
+	if got := ops(w.pull(keys, start.Cursor, 0)); got != "u:e:e1 u:b:b1" {
+		t.Errorf("page = %q, want the changed employee ahead of the badge", got)
+	}
+	// Unchanged, it is held and does not go again.
+	w.row("employees", "e1", emp(7))
+	if got := ops(w.pull(keys, start.Cursor, 0)); got != "u:b:b1" {
+		t.Errorf("page = %q, want the badge alone", got)
 	}
 }

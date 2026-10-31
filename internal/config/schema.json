@@ -210,6 +210,26 @@
         }
       }
     },
+    "disk": {
+      "description": "When the disks holding the journals count as nearly full. The disk-low warning fires when free space is under the smaller of lowPercent of the disk and lowBytes.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "lowPercent": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 5,
+          "description": "Free space, in percent of the disk, under which it counts as nearly full."
+        },
+        "lowBytes": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1073741824,
+          "description": "Free space, in bytes, under which a disk counts as nearly full."
+        }
+      }
+    },
     "changes": {
       "description": "Tuning for the since_changes table that holds every change. Every field is optional.",
       "type": "object",

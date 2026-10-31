@@ -13,6 +13,7 @@ import (
 	"math/big"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -65,6 +66,10 @@ func cursorError(reason string) *CursorError {
 	return &CursorError{Reason: reason, Detail: cursorDetails[reason]}
 }
 
+// CursorRefusal is the 409 answer for reason, for a caller that refuses a
+// cursor before pull sees it (a sealed cursor that does not open).
+func CursorRefusal(reason string) *CursorError { return cursorError(reason) }
+
 // ErrNotFed is a since_changes that no instance has fed yet: it has no
 // generation, so no cursor could be vouched for.
 var ErrNotFed = errors.New("since_changes has no generation yet: no instance has fed it")
@@ -95,6 +100,20 @@ type Puller struct {
 	// refs lists, per table, the references its rows make to configured
 	// tables (scopeFk and declared foreign keys).
 	refs map[string][]refSpec
+	// rules is the digest of the configuration's scope rules, part of
+	// every cursor's fingerprint.
+	rules string
+	// keyCols caches the key columns of tables no longer configured, so
+	// their deletes can name their keys.
+	keyCols sync.Map // table -> []string (nil: unknown)
+}
+
+// KeyColumnSource is a store that can name the primary key columns of a
+// table that is not configured (any more): the deletes of a removed
+// table's rows carry their keys by column name. ok is false when the
+// table does not exist.
+type KeyColumnSource interface {
+	KeyColumns(ctx context.Context, table string) (cols []string, ok bool, err error)
 }
 
 // refSpec is one reference a table's rows make: the target table and the
@@ -114,7 +133,39 @@ func NewPuller(cfg *config.Config, tables map[string]config.TableInfo, r connect
 		retry = time.Duration(config.DefaultRetryAfterSeconds) * time.Second
 	}
 	return &Puller{cfg: cfg, tables: tables, reader: r, store: store, pages: pages,
-		MaxRows: cfg.Pull.MaxRowsOr(), RetryAfter: retry, refs: referenceSpecs(cfg, tables)}
+		MaxRows: cfg.Pull.MaxRowsOr(), RetryAfter: retry, refs: referenceSpecs(cfg, tables), rules: scopeRules(cfg)}
+}
+
+// scopeRules is the digest of what the scopes mean: each table's rule
+// (its scope columns, "*" for an unscoped table, or its scopeFk column
+// and its parent's rule), with no table named, so the set of tables does
+// not enter it (changes.ScopeRules).
+func scopeRules(cfg *config.Config) string {
+	own := func(t config.Table) string {
+		if t.Unscoped {
+			return changes.ScopeEveryone
+		}
+		return "s:" + strings.Join(t.ScopeColumns(), ",")
+	}
+	var rules []string
+	for _, t := range cfg.Tables {
+		if col, parent, ok := t.Fk(); ok {
+			rules = append(rules, "fk:"+col+">"+own(cfg.Tables[parent]))
+			continue
+		}
+		rules = append(rules, own(t))
+	}
+	return changes.ScopeRules(rules)
+}
+
+// Fingerprint is the scope fingerprint of a token's scope: its claims and
+// the configuration's scope rules (changes.ScopeFingerprint).
+func (p *Puller) Fingerprint(set scope.Set) string {
+	claims := make([]string, 0, len(set))
+	for dim, v := range set {
+		claims = append(claims, changes.ScopeKey([]string{dim + ":" + v}))
+	}
+	return changes.ScopeFingerprint(claims, p.rules)
 }
 
 // referenceSpecs lists the references of every configured table to
@@ -203,8 +254,10 @@ func (p *Puller) ScopeKeys(set scope.Set) []string {
 }
 
 // readCursor decodes a cursor and vouches for it: malformed, then scope,
-// then what the voucher says (purged or restored).
-func readCursor(ctx context.Context, v CheckSource, cursor, fingerprint string) (changes.Cursor, error) {
+// then what the voucher says (purged or restored). A first sync's cursor
+// (FirstSync set) is not purged by a purge horizon at or below its A0:
+// the deleted entries a purge removes there are ones a first sync skips.
+func (p *Puller) readCursor(ctx context.Context, v CheckSource, cursor, fingerprint string) (changes.Cursor, error) {
 	c, err := changes.DecodeCursor(cursor)
 	if err != nil {
 		return changes.Cursor{}, cursorError(changes.ReasonMalformed)
@@ -215,6 +268,15 @@ func readCursor(ctx context.Context, v CheckSource, cursor, fingerprint string) 
 	reason, err := v.Vouch(ctx, c.Identity, c.Generation, c.Pos)
 	if err != nil {
 		return changes.Cursor{}, err
+	}
+	if reason == changes.ReasonPurged && c.FirstSync > 0 {
+		horizon, err := p.store.PurgeHorizon(ctx)
+		if err != nil {
+			return changes.Cursor{}, err
+		}
+		if horizon <= c.FirstSync {
+			reason = ""
+		}
 	}
 	if reason != "" {
 		return changes.Cursor{}, cursorError(reason)
@@ -234,7 +296,7 @@ func (p *Puller) Check(ctx context.Context, set scope.Set, cursor string) (bool,
 	if cs, ok := p.pages.(CheckSource); ok {
 		v = cs
 	}
-	c, err := readCursor(ctx, v, cursor, changes.ScopeFingerprint(keys))
+	c, err := p.readCursor(ctx, v, cursor, p.Fingerprint(set))
 	if err != nil {
 		return false, "", err
 	}
@@ -267,18 +329,17 @@ func (p *Puller) Check(ctx context.Context, set scope.Set, cursor string) (bool,
 // Pull returns the next page after the cursor for the token's scope. An
 // empty cursor starts a first sync.
 func (p *Puller) Pull(ctx context.Context, set scope.Set, cursor string, limit int) (*PullResult, error) {
-	return p.pull(ctx, p.ScopeKeys(set), cursor, limit)
+	return p.pull(ctx, p.ScopeKeys(set), p.Fingerprint(set), cursor, limit)
 }
 
-func (p *Puller) pull(ctx context.Context, keys []string, cursor string, limit int) (*PullResult, error) {
+func (p *Puller) pull(ctx context.Context, keys []string, fingerprint, cursor string, limit int) (*PullResult, error) {
 	if limit <= 0 || limit > p.MaxRows {
 		limit = p.MaxRows
 	}
-	fingerprint := changes.ScopeFingerprint(keys)
 	first := cursor == ""
 	var cur changes.Cursor
 	if !first {
-		c, err := readCursor(ctx, p.store, cursor, fingerprint)
+		c, err := p.readCursor(ctx, p.store, cursor, fingerprint)
 		if err != nil {
 			return nil, err
 		}
@@ -286,7 +347,9 @@ func (p *Puller) pull(ctx context.Context, keys []string, cursor string, limit i
 	}
 
 	// One snapshot for everything below: applied_through, the entries,
-	// the live entries and the rows.
+	// the live entries and the rows. applied_through as this snapshot has
+	// it is upTo for every page source: the local copy answers only when
+	// it holds every entry up to it, and the database otherwise.
 	tx, err := p.store.BeginRead(ctx)
 	if err != nil {
 		return nil, err
@@ -305,6 +368,12 @@ func (p *Puller) pull(ctx context.Context, keys []string, cursor string, limit i
 		return nil, err
 	}
 	after := cur.Place()
+	// A0: a first sync skips the deleted entries up to applied_through as
+	// its first page found it. The device never held those rows.
+	a0 := cur.FirstSync
+	if first {
+		a0 = upTo
+	}
 	src := p.pages
 	if src == nil {
 		var ok bool
@@ -312,25 +381,24 @@ func (p *Puller) pull(ctx context.Context, keys []string, cursor string, limit i
 			return nil, errors.New("the change store has no page source")
 		}
 	}
-	// A device with nothing yet needs no deletes.
-	firstPage := after.Pos == 0
-	entries, err := src.Page(ctx, keys, after, upTo, limit, firstPage)
+	entries, full, err := selectPage(ctx, src, keys, after, upTo, a0, limit)
 	if err != nil {
 		return nil, err
 	}
 
-	b := newBuilder(p, tx, keys, after, firstPage)
-	page, err := b.build(ctx, entries)
+	b := newBuilder(p, tx, keys, after, upTo)
+	page, err := b.build(ctx, entries, limit)
 	if err != nil {
 		return nil, err
 	}
-	res := &PullResult{Changes: page.changes, Bootstrap: !setupDone || after.Pos < setupEnd}
+	res := &PullResult{Changes: page.changes}
+	place := after
 	if page.waiting {
 		res.Cursor, res.More, res.RetryAfter = cursor, true, p.RetryAfter
+		res.Bootstrap = !setupDone || place.Pos < setupEnd
 		return res, nil
 	}
-	full := len(entries) >= limit
-	place := changes.Through(upTo)
+	place = changes.Through(upTo)
 	switch {
 	case page.early:
 		place = page.end
@@ -341,9 +409,13 @@ func (p *Puller) pull(ctx context.Context, keys []string, cursor string, limit i
 		place = after
 	}
 	res.More = page.early || full
+	res.Bootstrap = !setupDone || place.Pos < setupEnd
 
 	next := changes.Cursor{Identity: cur.Identity, Generation: cur.Generation, Fingerprint: fingerprint,
 		Pos: place.Pos, Scope: place.Scope, DocID: place.DocID}
+	if a0 > 0 && changes.ComparePositions(place, changes.Through(a0)) < 0 {
+		next.FirstSync = a0
+	}
 	if first {
 		if next.Identity, err = p.store.Identity(ctx); err != nil {
 			return nil, err
@@ -356,6 +428,44 @@ func (p *Puller) pull(ctx context.Context, keys []string, cursor string, limit i
 	}
 	res.Cursor = changes.EncodeCursor(next)
 	return res, nil
+}
+
+// selectPage selects the next entries after `after`, up to upTo, at most
+// limit. Deleted entries at or below a0 are left out (a first sync's
+// device never held them); those after it are included. full reports that
+// the selection stopped at limit, so more entries may follow its last.
+//
+// upTo is passed to every call as it stands, so the local copy answers
+// only when it holds every entry up to it. Below a0 the source is asked
+// for live entries only; what it returns past a0 is dropped and asked for
+// again with the deleted ones.
+func selectPage(ctx context.Context, src changes.PageSource, keys []string, after changes.Position, upTo, a0 int64, limit int) ([]changes.Entry, bool, error) {
+	if a0 <= 0 || changes.ComparePositions(after, changes.Through(a0)) >= 0 {
+		entries, err := src.Page(ctx, keys, after, upTo, limit, false)
+		return entries, len(entries) >= limit, err
+	}
+	live, err := src.Page(ctx, keys, after, upTo, limit, true)
+	if err != nil {
+		return nil, false, err
+	}
+	below := live
+	for i, e := range live {
+		if e.Position > a0 {
+			below = live[:i]
+			break
+		}
+	}
+	if len(below) == len(live) && len(live) >= limit {
+		return live, true, nil
+	}
+	if len(below) == len(live) && len(live) < limit && upTo <= a0 {
+		return live, false, nil
+	}
+	rest, err := src.Page(ctx, keys, changes.Through(a0), upTo, limit-len(below), false)
+	if err != nil {
+		return nil, false, err
+	}
+	return append(below, rest...), len(rest) >= limit-len(below), nil
 }
 
 // counterRow reads the {"n": int} value of a bookkeeping row in the
@@ -407,18 +517,22 @@ type pageDoc struct {
 	idx []int
 	// upsert: its row exists and is in one of the device's scopes now.
 	upsert bool
-	// skip: it goes without an operation (ownChangeOnItsWay).
+	// skip: it goes without an operation (its change is on its way).
 	skip bool
+	// removed: its table is no longer configured; only its deleted
+	// entries are here, and they go out as deletes.
+	removed bool
 }
 
 // builder turns one page of entries into changes (design section 8,
 // steps 3 to 6). Everything it reads goes through the pull's snapshot.
 type builder struct {
-	p         *Puller
-	tx        changes.ReadTx
-	keys      map[string]bool
-	after     changes.Position
-	firstPage bool
+	p     *Puller
+	tx    changes.ReadTx
+	keys  map[string]bool
+	after changes.Position
+	// upTo is applied_through in the pull's snapshot.
+	upTo int64
 
 	// rows holds every row read, nil for a key read and not found.
 	rows map[docKey]*connector.Row
@@ -432,8 +546,8 @@ type builder struct {
 	visiting    map[docKey]bool
 }
 
-func newBuilder(p *Puller, tx changes.ReadTx, keys []string, after changes.Position, firstPage bool) *builder {
-	b := &builder{p: p, tx: tx, keys: map[string]bool{}, after: after, firstPage: firstPage,
+func newBuilder(p *Puller, tx changes.ReadTx, keys []string, after changes.Position, upTo int64) *builder {
+	b := &builder{p: p, tx: tx, keys: map[string]bool{}, after: after, upTo: upTo,
 		rows: map[docKey]*connector.Row{}, live: map[docKey]*changes.Entry{}, scopes: map[docKey]string{},
 		blockedMemo: map[docKey]bool{}, visiting: map[docKey]bool{}}
 	for _, k := range keys {
@@ -455,33 +569,74 @@ type built struct {
 	end   changes.Position
 }
 
-func (b *builder) build(ctx context.Context, entries []changes.Entry) (built, error) {
+func (b *builder) build(ctx context.Context, entries []changes.Entry, limit int) (built, error) {
 	var docs []*pageDoc
 	byKey := map[docKey]*pageDoc{}
 	for i, e := range entries {
-		if _, ok := b.p.cfg.Tables[e.SourceTable]; !ok {
-			// A table no longer configured: the device has no use for it.
+		_, configured := b.p.cfg.Tables[e.SourceTable]
+		if !configured && !e.Deleted {
+			// A live entry of a table no longer configured: the device
+			// has no use for it. Its deletes still go out, so a device
+			// that holds the table drops the rows.
 			continue
 		}
 		dk := docKey{e.SourceTable, e.DocID}
 		d := byKey[dk]
 		if d == nil {
-			d = &pageDoc{dk: dk}
+			d = &pageDoc{dk: dk, removed: !configured}
 			byKey[dk] = d
 			docs = append(docs, d)
 		}
 		d.idx = append(d.idx, i)
 	}
-	want := make([]docKey, len(docs))
-	for i, d := range docs {
-		want[i] = d.dk
+	want := make([]docKey, 0, len(docs))
+	for _, d := range docs {
+		if !d.removed {
+			want = append(want, d.dk)
+		}
 	}
 	if err := b.load(ctx, want); err != nil {
 		return built{}, err
 	}
+
+	// The selected entries against the live ones in the snapshot (only a
+	// live entry can disagree; a deleted one is never written again).
+	// A live entry past upTo means the document changed again in a source
+	// transaction not applied in full yet: skip it, its new entry brings
+	// it to a later page. A live entry older than the selected one means
+	// the selection is ahead of the snapshot: the page ends before it.
+	cut := len(entries)
 	var queue []docKey
 	for _, d := range docs {
+		if d.removed {
+			continue
+		}
+		l := b.live[d.dk]
+		hasLive := false
+		for _, i := range d.idx {
+			e := entries[i]
+			if e.Deleted {
+				continue
+			}
+			hasLive = true
+			switch {
+			case l != nil && l.Position > b.upTo:
+				d.skip = true
+			case l != nil && l.Position < e.Position:
+				cut = min(cut, i)
+			}
+		}
+		if d.skip {
+			continue
+		}
 		d.upsert = b.visible(d.dk)
+		if !d.upsert && hasLive {
+			// Its entry says the device may hold it, and the row is gone
+			// or out of the device's scopes: that change is on its way and
+			// its own entry brings the delete. Until then the device keeps
+			// the row, so nothing that refers to it breaks.
+			d.skip = true
+		}
 		if d.upsert {
 			queue = append(queue, d.dk)
 		}
@@ -495,8 +650,10 @@ func (b *builder) build(ctx context.Context, entries []changes.Entry) (built, er
 	// disagrees with it) is skipped instead: that change brings it to a
 	// later page, together with what it depends on, and until then the
 	// device keeps the version it has, which depends on nothing new.
-	cut := len(entries)
 	for _, d := range docs {
+		if d.idx[0] >= cut {
+			break
+		}
 		if !d.upsert || !b.blocked(d.dk) {
 			continue
 		}
@@ -506,6 +663,12 @@ func (b *builder) build(ctx context.Context, entries []changes.Entry) (built, er
 		}
 		cut = d.idx[0]
 		break
+	}
+	// A page carries at most limit plus pull.maxRows changes: it ends
+	// before the first entry whose closure would take it past that. The
+	// first entry's closure always goes, whatever its size.
+	if c := b.closureCut(docs, entries, cut, limit+b.p.MaxRows); c < cut {
+		cut = c
 	}
 	if cut == 0 && len(entries) > 0 {
 		return built{waiting: true, changes: []Change{}}, nil
@@ -525,50 +688,155 @@ func (b *builder) build(ctx context.Context, entries []changes.Entry) (built, er
 		}
 	}
 	emitted := map[docKey]bool{}
-	var emit func(dk docKey)
-	emit = func(dk docKey) {
-		// Referenced rows the device lacks go out ahead of their first
-		// dependent, parents first.
-		for _, ref := range b.references(dk) {
-			if emitted[ref] || sent[ref] || b.status(ref) != refSent {
-				continue
-			}
-			emitted[ref] = true
-			emit(ref)
-			out.changes = append(out.changes, b.p.change(*b.rows[ref]))
-		}
-	}
 	for _, d := range docs {
 		if d.idx[0] >= cut {
 			break
 		}
-		if d.upsert {
+		switch {
+		case d.removed:
+			if c, ok, err := b.removedDelete(ctx, d.dk); err != nil {
+				return built{}, err
+			} else if ok {
+				out.changes = append(out.changes, c)
+			}
+		case d.upsert:
 			if emitted[d.dk] {
 				continue
 			}
 			emitted[d.dk] = true
-			emit(d.dk)
+			// Referenced rows the device lacks go out ahead of their first
+			// dependent, parents first.
+			for _, ref := range b.closure(d.dk, func(ref docKey) bool { return emitted[ref] || sent[ref] }) {
+				emitted[ref] = true
+				out.changes = append(out.changes, b.p.change(*b.rows[ref]))
+			}
 			out.changes = append(out.changes, b.p.change(*b.rows[d.dk]))
-			continue
+		case d.skip || b.dropDelete(d, entries, cut):
+		default:
+			out.changes = append(out.changes, Change{Table: d.dk.table, Key: b.p.keyMap(d.dk.table, d.dk.key), Op: "delete"})
 		}
-		if d.skip || b.dropDelete(d, entries, cut) {
-			continue
-		}
-		out.changes = append(out.changes, Change{Table: d.dk.table, Key: b.p.keyMap(d.dk.table, d.dk.key), Op: "delete"})
 	}
 	return out, nil
 }
 
-// dropDelete says whether a document whose row is gone or out of the
-// device's scopes goes without an operation in this page. A first page
-// sends no deletes. Otherwise, when every entry of it here is a deleted
-// one and its live entry is in another of the device's scopes, the device
-// keeps the document: that live entry, on this page or a later one, or
-// the change still in flight after it, decides.
-func (b *builder) dropDelete(d *pageDoc, entries []changes.Entry, cut int) bool {
-	if b.firstPage {
-		return true
+// closure lists the referenced rows that go out ahead of dk, parents
+// first: those in the device's scopes whose entry lies beyond the cursor,
+// except the ones done says are already taken care of.
+func (b *builder) closure(dk docKey, done func(docKey) bool) []docKey {
+	var list []docKey
+	seen := map[docKey]bool{dk: true}
+	var walk func(docKey)
+	walk = func(dk docKey) {
+		for _, ref := range b.references(dk) {
+			if seen[ref] || done(ref) || b.status(ref) != refSent {
+				continue
+			}
+			seen[ref] = true
+			walk(ref)
+			list = append(list, ref)
+		}
 	}
+	walk(dk)
+	return list
+}
+
+// closureCut is the index of the first entry, before cut, whose document
+// and closure would take the page past max changes; cut when none would.
+// It counts each referenced row with its first dependent, an upper bound
+// of what the page sends, and never cuts before the first operation.
+func (b *builder) closureCut(docs []*pageDoc, entries []changes.Entry, cut, max int) int {
+	counted := map[docKey]bool{}
+	total := 0
+	for _, d := range docs {
+		if d.idx[0] >= cut {
+			break
+		}
+		size := 0
+		switch {
+		case d.upsert:
+			if counted[d.dk] {
+				continue
+			}
+			refs := b.closure(d.dk, func(ref docKey) bool { return counted[ref] })
+			size = len(refs) + 1
+			if total > 0 && total+size > max {
+				return d.idx[0]
+			}
+			counted[d.dk] = true
+			for _, r := range refs {
+				counted[r] = true
+			}
+		case d.removed, !d.skip && !b.dropDelete(d, entries, cut):
+			size = 1
+			if total > 0 && total+size > max {
+				return d.idx[0]
+			}
+		}
+		total += size
+	}
+	return cut
+}
+
+// removedDelete is the delete of a row of a table no longer configured,
+// its key named by the table's key columns as the store reads them. ok is
+// false when they cannot be known (the table is gone from the database
+// too): the delete is then not sent, and a device that still has such a
+// table keeps those rows.
+func (b *builder) removedDelete(ctx context.Context, dk docKey) (Change, bool, error) {
+	cols, err := b.p.removedKeyColumns(ctx, dk.table)
+	if err != nil || len(cols) == 0 {
+		return Change{}, false, err
+	}
+	parts := connector.SplitKey(dk.key)
+	if len(parts) != len(cols) {
+		return Change{}, false, nil
+	}
+	key := make(map[string]any, len(cols))
+	for i, c := range cols {
+		key[c] = parts[i]
+	}
+	return Change{Table: dk.table, Key: key, Op: "delete"}, true, nil
+}
+
+// removedKeyColumns returns the key columns of a table that is not
+// configured, asking the store once per table; nil when unknown.
+func (p *Puller) removedKeyColumns(ctx context.Context, table string) ([]string, error) {
+	if v, ok := p.keyCols.Load(table); ok {
+		return v.([]string), nil
+	}
+	var src KeyColumnSource
+	for st := p.store; st != nil; {
+		if ks, ok := st.(KeyColumnSource); ok {
+			src = ks
+			break
+		}
+		u, ok := st.(interface{ Unwrap() changes.Store })
+		if !ok {
+			break
+		}
+		st = u.Unwrap()
+	}
+	var cols []string
+	if src != nil {
+		c, ok, err := src.KeyColumns(ctx, table)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			cols = c
+		}
+	}
+	p.keyCols.Store(table, cols)
+	return cols, nil
+}
+
+// dropDelete says whether a document whose row is gone or out of the
+// device's scopes goes without an operation in this page: when every
+// entry of it here is a deleted one and its live entry is in another of
+// the device's scopes, the device keeps the document. That live entry, on
+// this page or a later one, or the change still in flight after it,
+// decides.
+func (b *builder) dropDelete(d *pageDoc, entries []changes.Entry, cut int) bool {
 	for _, i := range d.idx {
 		if i < cut && !entries[i].Deleted {
 			return false
@@ -604,9 +872,10 @@ const (
 	// or one whose scope disagrees with the row.
 	refBlocked
 	// refHeld: the device already holds it (its live entry is at or
-	// before the cursor).
+	// before the cursor, and the row has not changed since).
 	refHeld
-	// refSent: it goes out in this page.
+	// refSent: it goes out in this page: its entry lies beyond the
+	// cursor, or the row changed since its entry behind the cursor.
 	refSent
 )
 
@@ -619,6 +888,13 @@ func (b *builder) status(dk docKey) int {
 		return refBlocked
 	}
 	if changes.ComparePositions(l.At(), b.after) <= 0 {
+		if l.Version != nil && *l.Version != b.rows[dk].Version {
+			// Its entry is behind the cursor but the row has changed since:
+			// the device may not hold it as it stands (or at all, if it
+			// left the device's scopes and came back while the feed was
+			// behind), so it goes out with its dependent.
+			return refSent
+		}
 		return refHeld
 	}
 	return refSent
