@@ -43,7 +43,6 @@ CREATE TABLE vectors (
   c_interval interval, c_json json, c_jsonb jsonb, c_text_arr text[], c_enum wp4_mood,
   c_inet inet, c_domain wp4_posint, c_oid oid
 );
-ALTER TABLE vectors REPLICA IDENTITY FULL;
 CREATE PUBLICATION wp4_pub FOR TABLE vectors;
 `
 

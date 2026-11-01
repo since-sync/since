@@ -2,11 +2,11 @@ package mongodb
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 
 	"github.com/since-sync/since/internal/config"
 	"github.com/since-sync/since/internal/connector"
-	"github.com/since-sync/since/internal/journal"
 	"github.com/since-sync/since/internal/observe"
 )
 
@@ -49,31 +49,10 @@ func (c *Connector) FromWire(v any, _ config.Column) (any, error) { return v, ni
 // Close implements connector.Connector.
 func (c *Connector) Close() error { return c.close() }
 
-// Snapshot is not implemented yet.
-func (c *Connector) Snapshot(context.Context, string, []string, []string, *string, int) ([]connector.Row, string, bool, error) {
-	return nil, "", false, connector.ErrNotImplemented
-}
-
 // Fetch is not implemented yet.
 func (c *Connector) Fetch(context.Context, string, []string) ([]connector.Row, error) {
 	return nil, connector.ErrNotImplemented
 }
-
-// ParentScope is not implemented yet.
-func (c *Connector) ParentScope(string, string) (map[string]string, bool, error) {
-	return nil, false, connector.ErrNotImplemented
-}
-
-// Invalidate is not implemented yet; there is no cache to drop.
-func (c *Connector) Invalidate(string, string) {}
-
-// ChildRows is not implemented yet.
-func (c *Connector) ChildRows(context.Context, string, string, string, func([]connector.Row) error) error {
-	return connector.ErrNotImplemented
-}
-
-// LiveColumns is not implemented yet.
-func (c *Connector) LiveColumns(string) ([]string, error) { return nil, connector.ErrNotImplemented }
 
 // Begin is not implemented yet.
 func (c *Connector) Begin(context.Context) (connector.Tx, error) {
@@ -81,6 +60,6 @@ func (c *Connector) Begin(context.Context) (connector.Tx, error) {
 }
 
 // Feed is not implemented yet: serve refuses a MongoDB configuration.
-func (c *Connector) Feed(journal.Store, *observe.Observer, *slog.Logger) (connector.FeedRunner, error) {
-	return nil, connector.ErrNotImplemented
+func (c *Connector) Feed(*observe.Observer, *slog.Logger) (connector.FeedRunner, error) {
+	return nil, fmt.Errorf("since_changes feeding is not implemented for MongoDB yet: %w", connector.ErrNotImplemented)
 }

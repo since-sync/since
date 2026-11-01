@@ -1,13 +1,166 @@
 package postgres
 
 import (
+	"log/slog"
+	"strconv"
+
 	"github.com/jackc/pglogrepl"
 
+	"github.com/since-sync/since/internal/changes"
 	"github.com/since-sync/since/internal/changes/apply"
 	"github.com/since-sync/since/internal/config"
 	"github.com/since-sync/since/internal/connector"
 	"github.com/since-sync/since/internal/connector/postgres/pgtext"
+	"github.com/since-sync/since/internal/observe"
 )
+
+// action tells the session what to do after a message.
+type action int
+
+const (
+	actNone    action = iota
+	actCommit         // the transaction is complete: apply it, then acknowledge pos
+	actAdvance        // nothing changed; persist and acknowledge pos
+)
+
+// decoder turns pgoutput messages into the source transactions the applier
+// writes to since_changes. All it knows is Postgres's stream: relation
+// messages, tuples, and LSNs. It talks to no socket, so it is tested with
+// messages built by hand.
+type decoder struct {
+	cfg    *config.Config
+	schema string
+	tables map[string]config.TableInfo
+	rels   map[uint32]*pglogrepl.RelationMessage
+	log    *slog.Logger
+	obs    *observe.Observer
+	// live returns a table's columns as the database has them now, to tell
+	// a real schema change from a description that predates the catalog.
+	live func(table string) ([]string, error)
+
+	inTx bool
+	txn  apply.Txn
+	// warned keeps each schema change to one report per table.
+	warned map[string]bool
+}
+
+func newDecoder(cfg *config.Config, schema string, tables map[string]config.TableInfo, live func(string) ([]string, error), obs *observe.Observer, log *slog.Logger) *decoder {
+	if log == nil {
+		log = slog.Default()
+	}
+	return &decoder{cfg: cfg, schema: schema, tables: tables, live: live, obs: obs, log: log,
+		rels: map[uint32]*pglogrepl.RelationMessage{}, warned: map[string]bool{}}
+}
+
+// handle consumes one message. On a commit it returns the transaction and
+// the LSN to persist and acknowledge: the end of the transaction, so a
+// restart never replays it.
+func (d *decoder) handle(msg pglogrepl.Message) (apply.Txn, pglogrepl.LSN, action) {
+	switch x := msg.(type) {
+	case *pglogrepl.RelationMessage:
+		d.rels[x.RelationID] = x
+		if d.configured(x) {
+			names := make([]string, len(x.Columns))
+			for i, c := range x.Columns {
+				names[i] = c.Name
+			}
+			d.checkColumns(x.RelationName, names)
+		}
+	case *pglogrepl.BeginMessage:
+		d.inTx = true
+		d.txn = apply.Txn{XID: strconv.FormatUint(uint64(x.Xid), 10)}
+	case *pglogrepl.CommitMessage:
+		t := d.txn
+		t.CommitAt = x.CommitTime
+		d.inTx, d.txn = false, apply.Txn{}
+		return t, x.TransactionEndLSN, actCommit
+	case *pglogrepl.InsertMessage:
+		d.collect(x.RelationID, apply.Insert, nil, x.Tuple)
+	case *pglogrepl.UpdateMessage:
+		// REPLICA IDENTITY DEFAULT sends the old key ('K') when the key
+		// changed; FULL sends the whole old row ('O'). The key is all the
+		// applier needs of either.
+		var oldKey *pglogrepl.TupleData
+		if x.OldTupleType == 'O' || x.OldTupleType == 'K' {
+			oldKey = x.OldTuple
+		}
+		d.collect(x.RelationID, apply.Update, oldKey, x.NewTuple)
+	case *pglogrepl.DeleteMessage:
+		if x.OldTupleType == 'O' || x.OldTupleType == 'K' {
+			d.collect(x.RelationID, apply.Delete, x.OldTuple, nil)
+		}
+	case *pglogrepl.TruncateMessage:
+		for _, id := range x.RelationIDs {
+			if r, ok := d.rels[id]; ok && d.configured(r) {
+				d.txn.Changes = append(d.txn.Changes, apply.Change{Table: r.RelationName, Op: apply.Truncate})
+			}
+		}
+	}
+	return apply.Txn{}, 0, actNone
+}
+
+// collect adds one row change of a configured table to the transaction in
+// progress.
+func (d *decoder) collect(relID uint32, op apply.Op, oldTup, newTup *pglogrepl.TupleData) {
+	r, ok := d.rels[relID]
+	if !ok || !d.configured(r) {
+		return
+	}
+	d.txn.Changes = append(d.txn.Changes, changeOf(r, d.tables[r.RelationName], d.cfg.Tables[r.RelationName], op, oldTup, newTup))
+}
+
+// keepalive is called for a primary keepalive. Outside a transaction the
+// server's WAL end is safe to persist and acknowledge: every transaction
+// that touched the publication before it has already been delivered.
+func (d *decoder) keepalive(serverWALEnd pglogrepl.LSN) (pglogrepl.LSN, action) {
+	if d.inTx {
+		return 0, actNone
+	}
+	return serverWALEnd, actAdvance
+}
+
+// configured reports whether a relation is a synced table. Since's own
+// schema never is, whatever the configuration says: the publication
+// lists the synced tables explicitly, and this is the defence should it
+// ever carry since_changes, which the feed must never read back.
+func (d *decoder) configured(r *pglogrepl.RelationMessage) bool {
+	if r.Namespace == changes.Schema || r.Namespace != d.schema {
+		return false
+	}
+	_, ok := d.cfg.Tables[r.RelationName]
+	return ok
+}
+
+// checkColumns compares the columns a stream describes for a table with
+// the catalog read at startup, and reports a change once per table. A
+// description that differs only because it predates the catalog (old
+// changes replayed after a migration and a restart) is not reported: the
+// table must differ now from what the server loaded.
+func (d *decoder) checkColumns(table string, names []string) {
+	info, ok := d.tables[table]
+	if !ok || d.warned[table] || sameColumns(names, info) {
+		return
+	}
+	if d.live != nil {
+		if live, err := d.live(table); err == nil && sameColumns(live, info) {
+			return
+		}
+	}
+	d.warned[table] = true
+	critical(d.obs, d.log, observe.SchemaChanged, "table columns changed since startup; versions may differ from the reader until restart", "table", table)
+}
+
+func sameColumns(names []string, info config.TableInfo) bool {
+	if len(names) != len(info.Columns) {
+		return false
+	}
+	for _, n := range names {
+		if _, ok := info.Columns[n]; !ok {
+			return false
+		}
+	}
+	return true
+}
 
 // The feed decodes a pgoutput tuple with pgtext, the same decoder every
 // other read path uses: pgoutput prints each value with the type's output

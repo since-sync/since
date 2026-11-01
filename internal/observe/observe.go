@@ -25,12 +25,6 @@ const (
 	FeedDown Kind = "feed-down"
 	// FeedStopped: the feed hit an error it cannot retry; the server exits.
 	FeedStopped Kind = "feed-stopped"
-	// EpochRotated: the journal started a new epoch; every device will
-	// download its whole scope again.
-	EpochRotated Kind = "epoch-rotated"
-	// JournalDamaged: the journal failed its integrity check and was
-	// replaced.
-	JournalDamaged Kind = "journal-damaged"
 	// SchemaChanged: a configured table's columns changed under a running
 	// server.
 	SchemaChanged Kind = "schema-changed"
@@ -38,8 +32,8 @@ const (
 	// max_slot_wal_keep_size allows (unreserved), or Postgres invalidated
 	// it (lost).
 	SlotAtRisk Kind = "slot-at-risk"
-	// DiskLow: the disk holding the journal is nearly full; a full disk
-	// stops the feed.
+	// DiskLow: the disk holding the local journal is nearly full; a full
+	// disk stops the local journal copy.
 	DiskLow Kind = "disk-low"
 	// RebuildNeeded: since_changes no longer matches the source (the
 	// replication slot was lost, or the table was never fed) and is marked
@@ -104,13 +98,13 @@ func New(log *slog.Logger, mail *Mailer) *Observer {
 	return &Observer{log: log, metrics: NewMetrics(), mail: mail, devSeen: map[string]time.Time{}}
 }
 
-// TrackStats samples CPU, memory, the journal and its disk while the
-// server runs, for /metrics and every email. entries may be nil.
-func (o *Observer) TrackStats(journalPath string, entries func(context.Context) (int64, error)) {
+// TrackStats samples CPU and memory while the server runs, for /metrics
+// and every email. Disks are added with TrackDisks.
+func (o *Observer) TrackStats() {
 	if o == nil {
 		return
 	}
-	o.stats = newStats(journalPath, entries, o.metrics)
+	o.stats = newStats(o.metrics)
 	o.stats.onDiskLow = func(path string, free, total uint64) {
 		o.DiskLow(path, free, total)
 	}
@@ -120,10 +114,9 @@ func (o *Observer) TrackStats(journalPath string, entries func(context.Context) 
 }
 
 // TrackDisks sets when a disk counts as nearly full (low returns the free
-// space under which a disk of the given size does) and names more
-// directories than the journal's whose disks are watched: the local
-// journal's. Directories on the same path as one already watched are
-// ignored. Call it after TrackStats.
+// space under which a disk of the given size does) and names the
+// directories whose disks are watched: the local journal's. Directories
+// already watched are ignored. Call it after TrackStats.
 func (o *Observer) TrackDisks(low func(total uint64) uint64, dirs ...string) {
 	if o == nil || o.stats == nil {
 		return
@@ -136,7 +129,7 @@ func (o *Observer) TrackDisks(low func(total uint64) uint64, dirs ...string) {
 	}
 	for _, d := range dirs {
 		d = filepath.Clean(d)
-		if d == filepath.Clean(s.journalPath) || d == filepath.Dir(filepath.Clean(s.journalPath)) || slices.Contains(s.extraDisks, d) {
+		if slices.Contains(s.extraDisks, d) {
 			continue
 		}
 		s.extraDisks = append(s.extraDisks, d)
@@ -150,9 +143,9 @@ func (o *Observer) DiskLow(path string, free, total uint64) {
 	if o == nil {
 		return
 	}
-	o.log.Warn("the disk holding a journal is nearly full; a full disk stops the feed or the local journal",
+	o.log.Warn("the disk holding the local journal is nearly full; a full disk stops the local journal",
 		"event", string(DiskLow), "path", path, "free", bytesText(free), "total", bytesText(total))
-	o.Warning("disk-low: the disk holding " + path + " is nearly full; free space or move the journal to a larger volume")
+	o.Warning("disk-low: the disk holding " + path + " is nearly full; free space or move the local journal to a larger volume")
 }
 
 // Metrics returns the counters, for the /metrics handler.
@@ -276,14 +269,6 @@ func (o *Observer) SlotRetained(bytes float64) {
 		return
 	}
 	o.metrics.Set("since_feed_slot_retained_bytes", bytes)
-}
-
-// FeedEntries counts journal entries the feed appended.
-func (o *Observer) FeedEntries(n int) {
-	if o == nil || n == 0 {
-		return
-	}
-	o.metrics.Add("since_feed_entries_total", float64(n))
 }
 
 // PushContended counts a push turned away for contention (a lost

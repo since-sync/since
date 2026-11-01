@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"net/mail"
 	"net/url"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -68,13 +66,6 @@ func (c *Config) validate(skipSecrets bool) error {
 	c.validateDefaults(&v)
 	if !skipSecrets {
 		c.validateAlerts(&v)
-	}
-
-	if c.Journal.DeletedKeyDays <= 0 {
-		v.addf("journal.deletedKeyDays: must be a positive number of days, got %d", c.Journal.DeletedKeyDays)
-	}
-	if c.Journal.RetentionHours <= 0 {
-		v.addf("journal.retentionHours: must be a positive number of hours, got %d", c.Journal.RetentionHours)
 	}
 
 	c.validateChanges(&v)
@@ -182,8 +173,6 @@ func (c *Config) validateChanges(v *ValidationError) {
 	}
 	if p := ch.LocalJournal.Path; p != strings.TrimSpace(p) || (!ch.LocalJournal.Off && strings.TrimSpace(p) == "") {
 		v.add("changes.localJournal: must be a file path without surrounding spaces, or false")
-	} else if ch.LocalJournal.Enabled() && sameFile(ch.LocalJournal.Path, c.Journal.Path) {
-		v.addf("changes.localJournal: %q is the same file as journal.path; they are separate databases, so give the local journal its own path (the default is %q), or false to turn it off", ch.LocalJournal.Path, DefaultLocalJournalPath)
 	}
 }
 
@@ -476,18 +465,4 @@ func joinStrategies() string {
 		s[i] = string(k)
 	}
 	return strings.Join(s, ", ")
-}
-
-// sameFile reports whether two configured paths name one file: the same
-// absolute path once cleaned, or, when both exist, the same file on disk
-// (a link, or another spelling of the directory).
-func sameFile(a, b string) bool {
-	aa, err1 := filepath.Abs(a)
-	bb, err2 := filepath.Abs(b)
-	if err1 == nil && err2 == nil && aa == bb {
-		return true
-	}
-	fa, err1 := os.Stat(a)
-	fb, err2 := os.Stat(b)
-	return err1 == nil && err2 == nil && os.SameFile(fa, fb)
 }

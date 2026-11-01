@@ -1,7 +1,6 @@
 package config
 
 import (
-	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
@@ -47,23 +46,12 @@ func TestPushZeroIsRejected(t *testing.T) {
 	mustParse(t, changesSrc(`, "push": {}`))
 }
 
-// The local journal is a copy in a file of its own: naming the old
-// journal's file for both is refused, however the path is spelled.
-func TestLocalJournalSameFileAsJournalIsRefused(t *testing.T) {
-	dir := t.TempDir()
-	same := filepath.Join(dir, "since.db")
-	wantError(t, changesSrc(`, "journal": { "path": "`+same+`" }, "changes": { "localJournal": "`+same+`" }`), Resolver{},
-		"changes.localJournal:", "is the same file as journal.path")
-	wantError(t, changesSrc(`, "journal": { "path": "`+same+`" }, "changes": { "localJournal": "`+dir+`/./sub/../since.db" }`), Resolver{},
-		"is the same file as journal.path")
-	wantError(t, changesSrc(`, "journal": { "path": "x.db" }, "changes": { "localJournal": "./x.db" }`), Resolver{},
-		"is the same file as journal.path")
-
-	// Different files, the defaults, and no local journal are fine.
-	mustParse(t, changesSrc(`, "journal": { "path": "`+same+`" }, "changes": { "localJournal": "`+filepath.Join(dir, "local.db")+`" }`))
-	mustParse(t, changesSrc(`, "journal": { "path": "`+same+`" }, "changes": { "localJournal": false }`))
-	cfg := mustParse(t, minimal)
-	if cfg.Journal.Path == cfg.Changes.LocalJournal.Path {
-		t.Errorf("the defaults name one file: %q", cfg.Journal.Path)
-	}
+// A file that still has the old journal section is refused, naming each
+// removed key and the setting that replaces the file's place.
+func TestJournalSectionIsRefused(t *testing.T) {
+	wantError(t, changesSrc(`, "journal": { "path": "since.db" }`), Resolver{},
+		"journal"+".path: was removed with the old journal", "changes.localJournal")
+	wantError(t, changesSrc(`, "journal": { "retentionHours": 72, "deletedKeyDays": 30 }`), Resolver{},
+		"journal"+".deletedKeyDays: was removed", "journal"+".retentionHours: was removed")
+	wantError(t, changesSrc(`, "journal": {}`), Resolver{}, "journal: was removed")
 }

@@ -18,23 +18,18 @@ import (
 	"github.com/since-sync/since/internal/changes"
 	"github.com/since-sync/since/internal/changes/apply"
 	"github.com/since-sync/since/internal/config"
-	"github.com/since-sync/since/internal/journal"
 	"github.com/since-sync/since/internal/observe"
 )
 
-// connectorName keys the feed's position in the journal.
-const connectorName = "postgres"
-
-// Feed consumes logical replication into the journal. It owns one
-// replication slot, appends each transaction's entries together with the
-// LSN reached, and acknowledges that LSN to Postgres only after the
-// journal has committed it, so a restart resumes exactly.
+// Feed consumes logical replication into since_changes. It owns one
+// replication slot, writes each transaction through the applier together
+// with the LSN reached, and acknowledges that LSN to Postgres only after
+// since_changes has committed it, so a restart resumes exactly.
 type Feed struct {
 	cat    *Catalog
 	cfg    *config.Config
 	db     *config.Database
 	reader *Reader
-	store  journal.Store
 	log    *slog.Logger
 	// MinBackoff and MaxBackoff bound the reconnect delay. Defaults 1s and
 	// feed.maxBackoffSeconds (30s).
@@ -52,13 +47,12 @@ type Feed struct {
 	// DownAlert is how long the feed must be disconnected before it is
 	// reported as down. Default 2 minutes; short blips are normal.
 	DownAlert time.Duration
-	// progressed is when the feed last journaled a transaction or advanced
+	// progressed is when the feed last applied a transaction or advanced
 	// its position; Run uses it to tell a recovery from a failure loop.
 	progressed time.Time
 
-	// side and applier write since_changes, set by WriteChanges. Until
-	// pull reads since_changes (step 5) the feed writes both it and the
-	// journal, and acknowledges a position only once both hold it.
+	// side and applier write since_changes, set by WriteChanges. The feed
+	// cannot run without them.
 	side    *changeSide
 	applier *apply.Applier
 	// progress is how far behind the source the feed is, for the gauges.
@@ -72,11 +66,11 @@ type Feed struct {
 	rebuildLogged bool
 }
 
-// WriteChanges makes the feed write since_changes as well as the journal:
+// WriteChanges gives the feed the store it writes since_changes through:
 // Run takes the writer lease as owner (this instance's id) once and holds
 // it across reconnects, every source transaction goes through the
-// applier, and a position is acknowledged to Postgres only after both
-// since_changes and the journal have committed it.
+// applier, and a position is acknowledged to Postgres only after
+// since_changes has committed it.
 func (f *Feed) WriteChanges(store changes.Store, owner string) {
 	c := f.cfg.Changes
 	f.side = &changeSide{store: store, owner: owner, lease: c.Lease(), renew: c.LeaseRenew(), txLimit: c.Transaction(), log: f.log}
@@ -105,11 +99,11 @@ func (f *Feed) waitVisible(ctx context.Context, t apply.Txn) error {
 }
 
 // NewFeed builds a Feed over an open catalog and reader.
-func NewFeed(cat *Catalog, cfg *config.Config, db *config.Database, reader *Reader, store journal.Store, log *slog.Logger) *Feed {
+func NewFeed(cat *Catalog, cfg *config.Config, db *config.Database, reader *Reader, log *slog.Logger) *Feed {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Feed{cat: cat, cfg: cfg, db: db, reader: reader, store: store, log: log, progress: newProgress(),
+	return &Feed{cat: cat, cfg: cfg, db: db, reader: reader, log: log, progress: newProgress(),
 		MinBackoff: time.Second, MaxBackoff: maxBackoff(cfg), StatusInterval: 10 * time.Second, DownAlert: 2 * time.Minute}
 }
 
@@ -131,8 +125,7 @@ func critical(o *observe.Observer, log *slog.Logger, kind observe.Kind, msg stri
 	log.Error(msg, attrs...)
 }
 
-// fatalError wraps a condition the feed must not retry: a journal write
-// failure, or a slot or publication problem on the first connection.
+// fatalError wraps a condition the feed must not retry: a slot or publication problem on the first connection.
 type fatalError struct{ err error }
 
 func (e *fatalError) Error() string { return e.err.Error() }
@@ -147,36 +140,35 @@ func (e *setupError) Unwrap() error { return e.err }
 
 // Run streams until ctx ends. It returns nil on cancellation, and an error
 // only for conditions that cannot be retried. Connection loss reconnects
-// with backoff; the HTTP server keeps serving from the journal meanwhile.
+// with backoff; the HTTP server keeps serving from since_changes meanwhile.
 //
-// When the feed writes since_changes, Run holds the writer lease for the
-// life of the process: it acquires it before the first session (a
-// standby waits there), renews it on its own connection throughout, keeps
-// it across reconnects, and releases it on exit. Only a lost lease (or a
-// counter that went back) makes the next session acquire it again, which
-// starts a new generation.
+// Run holds the writer lease for the life of the process: it acquires it
+// before the first session (a standby waits there), renews it on its own
+// connection throughout, keeps it across reconnects, and releases it on
+// exit. Only a lost lease (or a counter that went back) makes the next
+// session acquire it again, which starts a new generation.
 func (f *Feed) Run(ctx context.Context) error {
+	if f.side == nil {
+		return &fatalError{errors.New("the feed has no since_changes store to write; call WriteChanges first")}
+	}
 	first := true
 	backoff := f.MinBackoff
 	var downSince time.Time
 	alerted := false
 	go f.watchSlot(ctx, 30*time.Second)
-	if f.side != nil {
+	if f.cat != nil {
 		if err := checkPrimary(ctx, f.cat.db); err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
 			return &fatalError{err}
 		}
-		go f.side.keep(ctx)
-		defer f.side.release()
 	}
+	go f.side.keep(ctx)
+	defer f.side.release()
 	for {
 		began := time.Now()
-		var err error
-		if f.side != nil {
-			err = f.side.hold(ctx)
-		}
+		err := f.side.hold(ctx)
 		streamed := false
 		if err == nil {
 			streamed, err = f.session(ctx)
@@ -186,13 +178,11 @@ func (f *Feed) Run(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return nil
 		}
-		if f.side != nil {
-			f.Observe.ChangesSessionFailed()
-			if errors.Is(err, changes.ErrLeaseLost) || errors.Is(err, changes.ErrRestored) {
-				f.side.lost()
-			}
+		f.Observe.ChangesSessionFailed()
+		if errors.Is(err, changes.ErrLeaseLost) || errors.Is(err, changes.ErrRestored) {
+			f.side.lost()
 		}
-		// Only a session that moved the feed forward (journaled a
+		// Only a session that moved the feed forward (applied a
 		// transaction or advanced its position) ends an outage. One that
 		// starts streaming and then fails on the same transaction every
 		// time, a revoked grant say, is still down: the alert must fire
@@ -271,22 +261,19 @@ func nextBackoff(streamed, starting bool, current, min, max time.Duration) time.
 // persisted; the caller uses it to decide whether a failure resets the
 // reconnect backoff.
 func (f *Feed) session(ctx context.Context) (streamed bool, err error) {
-	if f.side != nil {
-		// Run holds the lease before a session starts: a standby waits
-		// there, before it opens a replication connection, and never
-		// decodes what it may not write. A renewal that finds the lease
-		// lost ends this session.
-		sctx, stop := context.WithCancelCause(ctx)
-		defer stop(nil)
-		f.side.attach(stop)
-		defer f.side.attach(nil)
-		defer func() {
-			if cause := context.Cause(sctx); errors.Is(cause, changes.ErrLeaseLost) {
-				err = cause
-			}
-		}()
-		ctx = sctx
-	}
+	// Run holds the lease before a session starts: a standby waits there,
+	// before it opens a replication connection, and never decodes what it
+	// may not write. A renewal that finds the lease lost ends this session.
+	sctx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	f.side.attach(stop)
+	defer f.side.attach(nil)
+	defer func() {
+		if cause := context.Cause(sctx); errors.Is(cause, changes.ErrLeaseLost) {
+			err = cause
+		}
+	}()
+	ctx = sctx
 
 	dial := f.dial
 	if dial == nil {
@@ -306,31 +293,26 @@ func (f *Feed) session(ctx context.Context) (streamed bool, err error) {
 		return false, &setupError{err}
 	}
 
-	// jPos and fPos are how far the journal and since_changes hold the
-	// stream. A transaction is written to each one that lacks it, and a
-	// position is acknowledged once both hold it, so the stream resumes
-	// from the one further behind.
-	jPos, slotStart, err := f.startPosition(ctx, conn)
+	// fPos is how far since_changes holds the stream: the stream resumes
+	// from there, and a position is acknowledged once since_changes holds
+	// it.
+	slotStart, err := f.slotPosition(ctx, conn)
 	if err != nil {
 		return false, err
 	}
-	start, fPos := jPos, jPos
-	if f.side != nil {
-		var reason string
-		if fPos, reason, err = f.changesStart(ctx, slotStart); err != nil {
-			return false, sideErr(err)
-		}
-		// The slot exists, so every change committed after its start is
-		// replayed once streaming begins; the rebuild runs first, under the
-		// lease, and the overlap writes nothing for rows it left equal.
-		if reason != "" {
-			if _, err := f.runRebuild(ctx, reason); err != nil {
-				return false, sideErr(fmt.Errorf("since_changes rebuild: %w", err))
-			}
-		}
-		start = min(jPos, fPos)
+	fPos, reason, err := f.changesStart(ctx, slotStart)
+	if err != nil {
+		return false, sideErr(err)
 	}
-	ackable := func() pglogrepl.LSN { return min(jPos, fPos) }
+	// The slot exists, so every change committed after its start is
+	// replayed once streaming begins; the rebuild runs first, under the
+	// lease, and the overlap writes nothing for rows it left equal.
+	if reason != "" {
+		if _, err := f.runRebuild(ctx, reason); err != nil {
+			return false, sideErr(fmt.Errorf("since_changes rebuild: %w", err))
+		}
+	}
+	start := fPos
 
 	slot, pub := f.cfg.Feed.Slot, f.cfg.Feed.Publication
 	conn, err = f.startReplication(ctx, conn, slot, start, pglogrepl.StartReplicationOptions{
@@ -344,33 +326,23 @@ func (f *Feed) session(ctx context.Context) (streamed bool, err error) {
 		}
 		return false, &setupError{fmt.Errorf("start replication on slot %q: %w", slot, redact(err))}
 	}
-	// Persist the journal's start so a fresh journal records where it
-	// began and so callers can tell the feed is live. It is the journal's
-	// own position, never the stream's start: the stream may begin
-	// further back for since_changes, and the journal must not.
-	if _, err := f.store.Append(ctx, nil, journal.Position{Connector: connectorName, Pos: jPos.String()}); err != nil {
-		return false, &fatalError{fmt.Errorf("journal: %w", err)}
-	}
-	// Replication has started and the start position is durable: this
-	// session reached streaming, whatever happens to it from here on.
+	// Replication has started: this session reached streaming, whatever
+	// happens to it from here on.
 	streamed = true
 	f.log.Info("feed streaming", "slot", slot, "publication", pub, "from", start.String())
 	f.Observe.FeedState(true)
 	// Housekeeping runs for as long as this session holds the lease.
 	defer f.startHousekeeping(ctx)()
 
-	m := newMapper(f.cfg, f.cat.schema, f.cat.tables, f.reader, f.log)
-	m.History = f.store
-	m.Obs = f.Observe
-	m.collect = f.side != nil
+	m := newDecoder(f.cfg, f.cat.schema, f.cat.tables, f.reader.liveColumns, f.Observe, f.log)
 	acked := start
 	ack := func(reply bool) error {
 		return pglogrepl.SendStandbyStatusUpdate(ctx, conn, pglogrepl.StandbyStatusUpdate{
 			WALWritePosition: acked, WALFlushPosition: acked, WALApplyPosition: acked, ReplyRequested: reply})
 	}
-	// advanced moves acked to what both sides hold.
+	// advanced moves acked to what since_changes holds.
 	advanced := func() bool {
-		if a := ackable(); a > acked {
+		if a := fPos; a > acked {
 			acked = a
 			f.progressed = time.Now()
 			return true
@@ -418,21 +390,12 @@ func (f *Feed) session(ctx context.Context) (streamed bool, err error) {
 					// all that lies past its position is its own last
 					// write) and the slot is confirmed there at once, so it
 					// retains no WAL for nothing.
-					if f.side != nil && pos > fPos && pos > f.ownEnd && time.Since(keptAt) >= f.StatusInterval {
+					if pos > fPos && pos > f.ownEnd && time.Since(keptAt) >= f.StatusInterval {
 						if err := f.side.setFeedPosition(ctx, pos, ""); err != nil {
 							return streamed, sideErr(err)
 						}
 						fPos, keptAt = pos, time.Now()
 						f.ownEnd = walInsertPosition(ctx, f.cat.db)
-					}
-					if f.side == nil {
-						fPos = pos
-					}
-					if pos > jPos {
-						if _, err := f.store.Append(ctx, nil, journal.Position{Connector: connectorName, Pos: pos.String()}); err != nil {
-							return streamed, &fatalError{fmt.Errorf("journal: %w", err)}
-						}
-						jPos = pos
 					}
 					if advanced() && !pk.ReplyRequested {
 						if err := ack(false); err != nil {
@@ -458,14 +421,11 @@ func (f *Feed) session(ctx context.Context) (streamed bool, err error) {
 				if b, ok := lm.(*pglogrepl.BeginMessage); ok {
 					f.progress.began(b.CommitTime)
 				}
-				entries, pos, act, err := m.handle(ctx, lm)
-				if err != nil {
-					return streamed, err
-				}
+				txn, pos, act := m.handle(lm)
 				if act != actCommit {
 					continue
 				}
-				if err := f.commit(ctx, m, entries, pos, &jPos, &fPos); err != nil {
+				if err := f.commit(ctx, txn, pos, &fPos); err != nil {
 					return streamed, err
 				}
 				f.progress.applied()
@@ -478,61 +438,35 @@ func (f *Feed) session(ctx context.Context) (streamed bool, err error) {
 	}
 }
 
-// commit writes one committed source transaction to whichever of
-// since_changes and the journal does not hold it yet: since_changes first,
-// through the applier, then the journal. A transaction replayed after a
-// restart between the two is written only to the one that lacks it.
-func (f *Feed) commit(ctx context.Context, m *mapper, entries []journal.Entry, pos pglogrepl.LSN, jPos, fPos *pglogrepl.LSN) error {
-	txn, rotate := m.takeTxn()
-	if f.side == nil {
-		*fPos = max(*fPos, pos)
-	} else if pos > *fPos {
-		txn.FeedPosition = pos.String()
-		began := time.Now()
-		first, _, err := f.applier.Apply(ctx, f.side, txn)
-		if err != nil {
-			if took := time.Since(began); took >= f.side.lease && ctx.Err() == nil {
-				// The replay plans and writes the same transaction again
-				// and takes as long: say which one, so an operator can
-				// tell a feed stuck on it from a passing failure.
-				f.log.Error("a source transaction failed to apply after running longer than the writer lease; if it fails the same way again the feed is stuck on it",
-					"lsn", pos.String(), "rows", len(txn.Changes), "elapsed", observe.Seconds(took), "lease", observe.Seconds(f.side.lease), "err", redact(err))
-			}
-			return sideErr(fmt.Errorf("since_changes: %w", err))
-		}
-		if first == 0 {
-			// Nothing to write: possibly the replay of a transaction
-			// whose batches all committed before its final write failed.
-			// Their positions still wait for applied_through.
-			if err := f.side.catchUpApplied(ctx); err != nil {
-				return sideErr(fmt.Errorf("since_changes: %w", err))
-			}
-		}
-		*fPos = pos
-	}
-	if pos <= *jPos {
+// commit writes one committed source transaction to since_changes through
+// the applier. A transaction at or before since_changes' position is a
+// replay after a restart and is skipped.
+func (f *Feed) commit(ctx context.Context, txn apply.Txn, pos pglogrepl.LSN, fPos *pglogrepl.LSN) error {
+	if pos <= *fPos {
 		return nil
 	}
-	if rotate {
-		epoch, err := f.store.RotateEpoch(ctx)
-		if err != nil {
-			return &fatalError{fmt.Errorf("journal: %w", err)}
+	txn.FeedPosition = pos.String()
+	began := time.Now()
+	first, _, err := f.applier.Apply(ctx, f.side, txn)
+	if err != nil {
+		if took := time.Since(began); took >= f.side.lease && ctx.Err() == nil {
+			// The replay plans and writes the same transaction again
+			// and takes as long: say which one, so an operator can
+			// tell a feed stuck on it from a passing failure.
+			f.log.Error("a source transaction failed to apply after running longer than the writer lease; if it fails the same way again the feed is stuck on it",
+				"lsn", pos.String(), "rows", len(txn.Changes), "elapsed", observe.Seconds(took), "lease", observe.Seconds(f.side.lease), "err", redact(err))
 		}
-		if f.side != nil {
-			// Pull reads since_changes, where the truncate is applied as
-			// deletes devices receive; the journal's epoch is no concern of
-			// theirs, so nothing is reported as affecting them.
-			f.log.Info("journal epoch rotated after truncate; devices are not affected, since_changes carries the deletes", "epoch", epoch)
-		} else {
-			f.log.Warn("journal epoch rotated after truncate", "epoch", epoch)
-			f.Observe.Critical(observe.EpochRotated, "a configured table was truncated; journal epoch rotated", "epoch", epoch)
+		return sideErr(fmt.Errorf("since_changes: %w", err))
+	}
+	if first == 0 {
+		// Nothing to write: possibly the replay of a transaction
+		// whose batches all committed before its final write failed.
+		// Their positions still wait for applied_through.
+		if err := f.side.catchUpApplied(ctx); err != nil {
+			return sideErr(fmt.Errorf("since_changes: %w", err))
 		}
 	}
-	if _, err := f.store.Append(ctx, entries, journal.Position{Connector: connectorName, Pos: pos.String()}); err != nil {
-		return &fatalError{fmt.Errorf("journal: %w", err)}
-	}
-	f.Observe.FeedEntries(len(entries))
-	*jPos = pos
+	*fPos = pos
 	return nil
 }
 
@@ -552,8 +486,8 @@ func sideErr(err error) error {
 // position, unless the slot is past it (the slot was lost and created
 // again, or something else acknowledged beyond it) or there is none (the
 // feed never wrote since_changes). Then changes are missing from it: it
-// resumes at the slot, marked as needing a rebuild. There is no epoch to
-// rotate: cursors stay valid, and the rebuild writes only what differs.
+// resumes at the slot, marked as needing a rebuild. Cursors stay valid,
+// and the rebuild writes only what differs.
 //
 // A configuration hash that differs from the stored one marks a rebuild
 // too (config-changed), unless one is marked already: that rebuild
@@ -749,104 +683,41 @@ func walInsertPosition(ctx context.Context, db *sql.DB) pglogrepl.LSN {
 	return lsn
 }
 
-// startPosition decides where the journal starts from its persisted
-// position and the slot's state, creating the slot and rotating the epoch
-// as the spec's four cases require. slotStart is where the slot itself
-// starts: its confirmed position, or the consistent point of the slot it
-// created. since_changes decides its own start against it.
-func (f *Feed) startPosition(ctx context.Context, conn *pgconn.PgConn) (start, slotStart pglogrepl.LSN, err error) {
+// slotPosition makes sure the replication slot is usable and returns where
+// it starts: its confirmed position, or the consistent point of the slot it
+// created. A slot that was dropped or invalidated is created again; the
+// changes it missed are since_changes' to find out (changesStart compares
+// this position with its own and marks a rebuild), and no cursor is
+// affected.
+func (f *Feed) slotPosition(ctx context.Context, conn *pgconn.PgConn) (pglogrepl.LSN, error) {
 	slot := f.cfg.Feed.Slot
-	pos, havePos, err := f.store.Position(ctx, connectorName)
-	if err != nil {
-		return 0, 0, &fatalError{err}
-	}
 	slotLSN, haveSlot, lost, err := slotState(ctx, conn, slot)
 	if err != nil {
-		return 0, 0, err
+		return 0, err
 	}
 	if lost {
 		// Postgres invalidated the slot (it held more WAL than
 		// max_slot_wal_keep_size allows): it can never stream again. Drop
 		// it and start over as if it had been dropped.
 		if err := pglogrepl.DropReplicationSlot(ctx, conn, slot, pglogrepl.DropReplicationSlotOptions{}); err != nil {
-			return 0, 0, &setupError{fmt.Errorf("drop invalidated replication slot %q: %w", slot, redact(err))}
+			return 0, &setupError{fmt.Errorf("drop invalidated replication slot %q: %w", slot, redact(err))}
 		}
 		f.log.Warn("dropped invalidated replication slot", "slot", slot)
 		haveSlot = false
 	}
-	create := func() (pglogrepl.LSN, error) {
-		res, err := pglogrepl.CreateReplicationSlot(ctx, conn, slot, "pgoutput", pglogrepl.CreateReplicationSlotOptions{Mode: pglogrepl.LogicalReplication})
-		if err != nil {
-			return 0, &setupError{fmt.Errorf("create replication slot %q: %w", slot, redact(err))}
-		}
-		lsn, err := pglogrepl.ParseLSN(res.ConsistentPoint)
-		if err != nil {
-			return 0, err
-		}
-		f.log.Info("created replication slot", "slot", slot, "at", res.ConsistentPoint)
-		return lsn, nil
+	if haveSlot {
+		return slotLSN, nil
 	}
-	rotate := func(why string) error {
-		epoch, err := f.store.RotateEpoch(ctx)
-		if err != nil {
-			return &fatalError{err}
-		}
-		if f.side != nil {
-			// Cursors come from since_changes, which does not depend on the
-			// journal's epoch: no device bootstraps because it turned.
-			f.log.Info("journal epoch rotated; devices are not affected, their cursors come from since_changes", "why", why, "epoch", epoch)
-			return nil
-		}
-		critical(f.Observe, f.log, observe.EpochRotated, "feed cannot resume exactly; journal epoch rotated, every client will bootstrap", "why", why, "epoch", epoch)
-		return nil
+	res, err := pglogrepl.CreateReplicationSlot(ctx, conn, slot, "pgoutput", pglogrepl.CreateReplicationSlotOptions{Mode: pglogrepl.LogicalReplication})
+	if err != nil {
+		return 0, &setupError{fmt.Errorf("create replication slot %q: %w", slot, redact(err))}
 	}
-	// A slot decodes only what commits after its consistent point, and
-	// creating one waits for every transaction open at that moment. A
-	// device that bootstraps meanwhile reads rows the slot will never
-	// report changes to, so the epoch turns after the slot exists, never
-	// before: every cursor issued while it was being created answers 409
-	// and that device bootstraps again.
-	switch {
-	case !haveSlot && !havePos:
-		lsn, err := create()
-		if err != nil {
-			return 0, 0, err
-		}
-		if _, err := f.store.RotateEpoch(ctx); err != nil {
-			return 0, 0, &fatalError{err}
-		}
-		return lsn, lsn, nil
-	case haveSlot && havePos:
-		start, err := pglogrepl.ParseLSN(pos.Pos)
-		if err != nil {
-			return 0, 0, &fatalError{fmt.Errorf("persisted position %q: %w", pos.Pos, err)}
-		}
-		if start < slotLSN {
-			if err := rotate("the slot advanced past the journal's position"); err != nil {
-				return 0, 0, err
-			}
-			return slotLSN, slotLSN, nil
-		}
-		return start, slotLSN, nil
-	case haveSlot && !havePos:
-		if err := rotate("the journal is new but the slot already exists"); err != nil {
-			return 0, 0, err
-		}
-		return slotLSN, slotLSN, nil
-	default: // !haveSlot && havePos
-		why := "the replication slot was dropped; changes since " + pos.Pos + " are lost"
-		if lost {
-			why = "the replication slot was invalidated by max_slot_wal_keep_size; changes since " + pos.Pos + " are lost"
-		}
-		lsn, err := create()
-		if err != nil {
-			return 0, 0, err
-		}
-		if err := rotate(why); err != nil {
-			return 0, 0, err
-		}
-		return lsn, lsn, nil
+	lsn, err := pglogrepl.ParseLSN(res.ConsistentPoint)
+	if err != nil {
+		return 0, err
 	}
+	f.log.Info("created replication slot", "slot", slot, "at", res.ConsistentPoint)
+	return lsn, nil
 }
 
 // slotState reads the slot's confirmed flush LSN over the replication

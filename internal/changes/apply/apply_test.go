@@ -104,7 +104,7 @@ func TestInsertScopes(t *testing.T) {
 		emp("e1", "s1", "ann"),
 		Change{Table: "statuses", Op: Insert, Key: "open", Values: map[string]any{"id": "open"}},
 		Change{Table: "sites", Op: Insert, Key: "s2", Values: map[string]any{"id": "s2", "tenant_id": int64(42), "site_id": nil}},
-		emp("e2", "", "orphan"),
+		emp("e2", "", "parentless"),
 		Change{Table: "ignored", Op: Insert, Key: "x", Values: map[string]any{"id": "x"}},
 	)
 	if first != 1 || last != 5 {

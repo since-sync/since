@@ -28,7 +28,6 @@ import (
 	_ "github.com/since-sync/since/internal/connector/mongodb"
 	_ "github.com/since-sync/since/internal/connector/postgres"
 	"github.com/since-sync/since/internal/engine"
-	"github.com/since-sync/since/internal/journal"
 	"github.com/since-sync/since/internal/observe"
 )
 
@@ -188,7 +187,7 @@ func recovered(log *slog.Logger, where string) {
 	}
 }
 
-// run serves check, pull and push while the feed fills the journal. A feed
+// run serves check, pull and push while the feed fills since_changes. A feed
 // error that cannot be retried stops the server. why records what stopped
 // it.
 func run(log *slog.Logger, why *exitReason, cfg *config.Config, db *config.Database, listen string, warnings []config.Warning) error {
@@ -223,19 +222,6 @@ func run(log *slog.Logger, why *exitReason, cfg *config.Config, db *config.Datab
 		obs.Warning(w.String())
 	}
 
-	// The journal is guarded before anything connects: a server waiting
-	// for another to release it (a rolling update) holds no database
-	// connections and serves nothing, so it is not ready until it owns
-	// the journal.
-	guard, err := journal.Prepare(ctx, cfg.Journal.Path, journal.GuardOptions{Log: log,
-		OnDamaged: func(movedTo, detail string) {
-			obs.Critical(observe.JournalDamaged, "the journal failed its integrity check and was replaced", "moved to", movedTo, "detail", detail)
-		}})
-	if err != nil {
-		return fmt.Errorf("journal: %w", err)
-	}
-	defer guard.Release()
-
 	// The database settings' type picks the connector; everything below
 	// calls only the connector API.
 	conn, err := connector.Open(ctx, db, cfg)
@@ -244,27 +230,10 @@ func run(log *slog.Logger, why *exitReason, cfg *config.Config, db *config.Datab
 	}
 	defer conn.Close()
 
-	store, err := journal.OpenSQLite(cfg.Journal.Path)
-	if err != nil {
-		return fmt.Errorf("journal: %w", err)
-	}
-	defer store.Close()
-
-	// Stats for /metrics and every email. Sequences are contiguous between
-	// the oldest and newest entry, so the count needs no table scan.
-	obs.TrackStats(cfg.Journal.Path, func(ctx context.Context) (int64, error) {
-		head, err := store.Head(ctx)
-		if err != nil || head == 0 {
-			return 0, err
-		}
-		oldest, err := store.Oldest(ctx)
-		if err != nil || oldest == 0 {
-			return 0, err
-		}
-		return int64(head - oldest + 1), nil
-	})
-	// The local journal's directory is watched too, with the thresholds
-	// the disk section sets.
+	// Stats for /metrics and every email.
+	obs.TrackStats()
+	// The local journal's directory is watched, with the thresholds the
+	// disk section sets.
 	var diskDirs []string
 	if cfg.Changes.LocalJournal.Enabled() {
 		diskDirs = append(diskDirs, filepath.Dir(cfg.Changes.LocalJournal.Path))
@@ -294,12 +263,11 @@ func run(log *slog.Logger, why *exitReason, cfg *config.Config, db *config.Datab
 	verifier.DeviceClaim = cfg.Auth.DeviceClaim
 	verifier.Audience = cfg.Auth.Audience
 
-	feed, err := conn.Feed(store, obs, log)
+	feed, err := conn.Feed(obs, log)
 	if err != nil {
 		return fmt.Errorf("the %s connector cannot follow changes: %w", db.Type, err)
 	}
-	// The feed also writes since_changes, as the instance named owner. The
-	// journal feed above keeps running until pull reads since_changes.
+	// The feed writes since_changes, as the instance named owner.
 	owner, changeStore := wireChanges(conn, feed, cfg.Changes.Lease(), obs, log)
 	if changeStore != nil {
 		log.Info("the feed writes since_changes", "owner", owner, "lease seconds", cfg.Changes.LeaseSeconds)
@@ -312,7 +280,7 @@ func run(log *slog.Logger, why *exitReason, cfg *config.Config, db *config.Datab
 	// when there is one. Without it the engine reads since_changes in each
 	// pull's own snapshot (a nil page source), which is the database
 	// source wirePageSource would return.
-	pages, localJournal := wirePageSource(ctx, changeStore, cfg.Changes, cfg.Journal.Path, log)
+	pages, localJournal := wirePageSource(ctx, changeStore, cfg.Changes, log)
 	if localJournal == nil {
 		pages = nil
 	} else {
@@ -332,30 +300,6 @@ func run(log *slog.Logger, why *exitReason, cfg *config.Config, db *config.Datab
 		Handler:           apiServer.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-
-	// Retention.
-	go func() {
-		defer recovered(log, "journal retention")
-		t := time.NewTicker(10 * time.Minute)
-		defer t.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-				if n, err := store.Prune(ctx, time.Now().Add(-cfg.Journal.Retention())); err != nil {
-					log.Warn("prune failed", "err", err)
-				} else if n > 0 {
-					log.Info("pruned journal", "entries", n)
-				}
-				if n, err := store.PruneDeletedKeys(ctx, time.Now().Add(-cfg.Journal.DeletedKeyRetention())); err != nil {
-					log.Warn("prune of deleted keys failed", "err", err)
-				} else if n > 0 {
-					log.Info("pruned deleted keys", "keys", n)
-				}
-			}
-		}
-	}()
 
 	feedErr := make(chan error, 1)
 	feedDone := make(chan struct{})
@@ -415,7 +359,7 @@ func run(log *slog.Logger, why *exitReason, cfg *config.Config, db *config.Datab
 	if err != nil {
 		return err
 	}
-	log.Info("since listening", "addr", ln.Addr().String(), "mode", cfg.Mode, "tables", len(cfg.Tables), "journal", cfg.Journal.Path, "db", describeDB(cfg, db),
+	log.Info("since listening", "addr", ln.Addr().String(), "mode", cfg.Mode, "tables", len(cfg.Tables), "db", describeDB(cfg, db),
 		"slot", cfg.Feed.Slot, "publication", cfg.Feed.Publication)
 	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		why.set("http server: " + err.Error())
@@ -464,7 +408,7 @@ func alertTest(args []string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if err := m.SendTest(ctx, cfg.Journal.Path); err != nil {
+	if err := m.SendTest(ctx); err != nil {
 		fmt.Fprintf(os.Stderr, "since: test email not sent: %v\n", err)
 		os.Exit(1)
 	}
@@ -491,10 +435,6 @@ func checkConfig(args []string) {
 	if !ok {
 		os.Exit(1)
 	}
-	if err := journalDriverCheck(); err != nil {
-		fmt.Fprintf(os.Stderr, "journal: %v\n", err)
-		os.Exit(1)
-	}
 
 	// The catalog check runs before the summary is printed: it drops the
 	// inherited defaults a table has no column for, so the summary shows
@@ -512,7 +452,6 @@ func checkConfig(args []string) {
 	fmt.Printf("config %s: ok\n", *configPath)
 	fmt.Printf("  mode: %s\n", cfg.Mode)
 	fmt.Printf("  auth: issuer %s, scope claim %q, %s\n", cfg.Auth.Issuer, cfg.Auth.ScopeClaim, describeAudience(cfg.Auth.Audience))
-	fmt.Printf("  journal: retention %dh, deleted keys %dd\n", cfg.Journal.RetentionHours, cfg.Journal.DeletedKeyDays)
 	fmt.Printf("  feed: publication %s, slot %s\n", cfg.Feed.Publication, cfg.Feed.Slot)
 	fmt.Printf("  changes: %s\n", describeChanges(cfg.Changes))
 	if cfg.PushEnabled() {
@@ -777,20 +716,6 @@ func describeAudience(aud string) string {
 		return "any audience (set auth.audience if this issuer serves other applications)"
 	}
 	return fmt.Sprintf("audience %q", aud)
-}
-
-// journalDriverCheck opens a journal in memory, so a binary that cannot
-// open one (built without cgo, which the SQLite driver needs) is caught by
-// check-config instead of at the first serve.
-func journalDriverCheck() error {
-	s, err := journal.OpenSQLite(":memory:")
-	if err != nil {
-		if strings.Contains(err.Error(), "CGO_ENABLED=0") {
-			return errors.New("this binary was built without cgo, which the SQLite journal needs; rebuild with CGO_ENABLED=1 (make build does)")
-		}
-		return err
-	}
-	return s.Close()
 }
 
 // describeDB is the connection as the server uses it: the schema the

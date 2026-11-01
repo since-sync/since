@@ -127,31 +127,6 @@
         "$ref": "#/$defs/table"
       }
     },
-    "journal": {
-      "description": "Bounds on the server's change journal.",
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "retentionHours": {
-          "description": "How long journal entries are kept. Must exceed the longest bootstrap.",
-          "type": "integer",
-          "minimum": 1,
-          "default": 168
-        },
-        "deletedKeyDays": {
-          "description": "How long the key of a deleted row is remembered after its journal entries are pruned, so a retried create cannot bring the row back.",
-          "type": "integer",
-          "minimum": 1,
-          "default": 365
-        },
-        "path": {
-          "description": "SQLite file the journal lives in. Default since.db in the working directory.",
-          "type": "string",
-          "minLength": 1,
-          "default": "since.db"
-        }
-      }
-    },
     "feed": {
       "description": "Change-feed objects on the source database. Postgres only.",
       "type": "object",
@@ -238,7 +213,7 @@
       }
     },
     "disk": {
-      "description": "When the disks holding the journals count as nearly full. The disk-low warning fires when free space is under the smaller of lowPercent of the disk and lowBytes.",
+      "description": "When the disk holding the local journal counts as nearly full. The disk-low warning fires when free space is under the smaller of lowPercent of the disk and lowBytes.",
       "type": "object",
       "additionalProperties": false,
       "properties": {

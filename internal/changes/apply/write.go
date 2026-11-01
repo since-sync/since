@@ -224,7 +224,7 @@ func (w *writer) bulk(ctx context.Context, o op) error {
 		if o.kind == opTruncate {
 			n, err = w.truncate(ctx, o.table, limit)
 		} else {
-			n, err = w.orphan(ctx, o.table, limit)
+			n, err = w.unscope(ctx, o.table, limit)
 		}
 		if err != nil {
 			return err
@@ -252,9 +252,9 @@ func (w *writer) truncate(ctx context.Context, table string, limit int) (int, er
 	return n, nil
 }
 
-// orphan moves up to limit live children of table to no scope: each old
+// unscope moves up to limit live children of table to no scope: each old
 // row is marked deleted, then the live row is written under no scope.
-func (w *writer) orphan(ctx context.Context, table string, limit int) (int, error) {
+func (w *writer) unscope(ctx context.Context, table string, limit int) (int, error) {
 	list, err := w.tx.ScopedChildren(ctx, table, limit)
 	if err != nil || len(list) == 0 {
 		return 0, err

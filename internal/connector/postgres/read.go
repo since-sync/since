@@ -28,11 +28,6 @@ type Reader struct {
 	cfg    *config.Config
 	tables map[string]config.TableInfo
 
-	parentMu    sync.Mutex
-	parentCache map[string]parentEntry
-	// ParentTTL bounds how long a parent's scope is cached. Default 5m.
-	ParentTTL time.Duration
-
 	// probes counts the existence queries the rebuild's delete phase has
 	// made (Exists), so a test can compare batch sizes.
 	probeMu sync.Mutex
@@ -46,15 +41,9 @@ func (r *Reader) probes(table string) int {
 	return r.probed[table]
 }
 
-type parentEntry struct {
-	scope map[string]string
-	at    time.Time
-}
-
 // NewReader builds a Reader over the catalog's connection.
 func NewReader(cat *Catalog, cfg *config.Config) *Reader {
-	return &Reader{cat: cat, db: cat.db, schema: cat.schema, cfg: cfg, tables: cat.tables,
-		parentCache: map[string]parentEntry{}, ParentTTL: 5 * time.Minute}
+	return &Reader{cat: cat, db: cat.db, schema: cat.schema, cfg: cfg, tables: cat.tables}
 }
 
 // Columns returns the synced columns of a table in catalog order: every
@@ -85,17 +74,13 @@ func quoteAll(cols []string, prefix string) []string {
 	return out
 }
 
-// Snapshot implements connector.Reader.
-func (r *Reader) Snapshot(ctx context.Context, table string, scopeCols, scopeVals []string, after *string, limit int) ([]connector.Row, string, bool, error) {
-	return r.page(ctx, table, true, scopeCols, scopeVals, after, limit)
-}
-
-// page is Snapshot. Unscoped, it reads every row of the table with no
-// scope filter and no join to a scopeFk parent, so a child whose parent
-// is missing is read too: the rebuild's scan.
-func (r *Reader) page(ctx context.Context, table string, scoped bool, scopeCols, scopeVals []string, after *string, limit int) ([]connector.Row, string, bool, error) {
-	t, ok := r.cfg.Tables[table]
-	if !ok {
+// scan reads one keyset page of the whole table in primary key order,
+// with no scope filter and no join to a scopeFk parent, so a child whose
+// parent is missing is read too: the rebuild's scan. The page after the
+// key after points at (nil for the first) holds up to limit rows; more is
+// true when rows remain.
+func (r *Reader) scan(ctx context.Context, table string, after *string, limit int) ([]connector.Row, string, bool, error) {
+	if _, ok := r.cfg.Tables[table]; !ok {
 		return nil, "", false, fmt.Errorf("table %q is not configured", table)
 	}
 	info := r.tables[table]
@@ -109,31 +94,7 @@ func (r *Reader) page(ctx context.Context, table string, scoped bool, scopeCols,
 	args := []any{}
 	sb.WriteString("SELECT " + r.textList(table, cols, "t.") + " FROM " + r.qualified(table) + " t")
 
-	// Scope: on this table, or on the parent through the foreign key.
 	var where []string
-	fkCol, parent, isFk := t.Fk()
-	switch {
-	case !scoped:
-		// The rebuild reads the whole table.
-	case isFk:
-		pinfo := r.tables[parent]
-		ptarget := pinfo.PrimaryKey
-		for _, fk := range info.ForeignKeys {
-			if len(fk.Columns) == 1 && fk.Columns[0] == fkCol && len(fk.TargetColumns) == 1 {
-				ptarget = fk.TargetColumns
-			}
-		}
-		sb.WriteString(" JOIN " + r.qualified(parent) + " p ON p." + pq.QuoteIdentifier(ptarget[0]) + " = t." + pq.QuoteIdentifier(fkCol))
-		for i, c := range scopeCols {
-			args = append(args, scopeVals[i])
-			where = append(where, fmt.Sprintf("%s = $%d", scopeExpr("p.", c), len(args)))
-		}
-	default:
-		for i, c := range scopeCols {
-			args = append(args, scopeVals[i])
-			where = append(where, fmt.Sprintf("%s = $%d", scopeExpr("t.", c), len(args)))
-		}
-	}
 
 	// Keyset pagination on the primary key, composite keys via row comparison.
 	if after != nil {
@@ -264,122 +225,6 @@ func keysWhere(info config.TableInfo, keys []string) (string, []any) {
 	return "(" + strings.Join(quoteAll(pk, ""), ", ") + ") IN (SELECT * FROM unnest(" + strings.Join(arrays, ", ") + "))", args
 }
 
-// childPage bounds how many child rows revocation holds in memory at once.
-const childPage = 1000
-
-// ChildRows calls each with every synced row of table whose fkCol holds
-// parentKey, for access revocation when a parent moves or is deleted. Rows
-// come a page at a time in primary key order, so a work order with tens of
-// thousands of checklist items never sits in memory whole. The key is
-// cast to fkCol's type, so an index on fkCol serves the lookup.
-func (r *Reader) ChildRows(ctx context.Context, table, fkCol, parentKey string, each func([]connector.Row) error) error {
-	info := r.tables[table]
-	cols := r.Columns(table)
-	pk := info.PrimaryKey[0]
-	base := "SELECT " + r.textList(table, cols, "") + " FROM " + r.qualified(table) +
-		" WHERE " + pq.QuoteIdentifier(fkCol) + " = $1::" + colType(info, fkCol)
-	after := ""
-	for {
-		q, args := base, []any{parentKey}
-		if after != "" {
-			q += " AND " + pq.QuoteIdentifier(pk) + " > $2::" + colType(info, pk)
-			args = append(args, after)
-		}
-		q += fmt.Sprintf(" ORDER BY %s LIMIT %d", pq.QuoteIdentifier(pk), childPage)
-		rows, err := r.db.QueryContext(ctx, q, args...)
-		if err != nil {
-			return redact(err)
-		}
-		page, err := r.scanRows(rows, table, cols, info, childPage)
-		rows.Close()
-		if err != nil {
-			return err
-		}
-		if len(page) > 0 {
-			if err := each(page); err != nil {
-				return err
-			}
-			after = page[len(page)-1].Key
-		}
-		if len(page) < childPage {
-			return nil
-		}
-	}
-}
-
-// ParentScope implements connector.Reader with a small TTL cache, since the
-// same parent is looked up for every one of its children's changes.
-func (r *Reader) ParentScope(table, key string) (map[string]string, bool, error) {
-	ck := table + "\x00" + key
-	r.parentMu.Lock()
-	if e, ok := r.parentCache[ck]; ok && time.Since(e.at) < r.ParentTTL {
-		r.parentMu.Unlock()
-		return e.scope, e.scope != nil, nil
-	}
-	r.parentMu.Unlock()
-
-	t := r.cfg.Tables[table]
-	info := r.tables[table]
-	cols := t.ScopeColumns()
-	if len(cols) == 0 || len(info.PrimaryKey) == 0 {
-		return nil, false, fmt.Errorf("table %q is not a scoped table with a primary key", table)
-	}
-	parts := connector.SplitKey(key)
-	if len(parts) != len(info.PrimaryKey) {
-		return nil, false, nil
-	}
-	where := make([]string, len(parts))
-	args := make([]any, len(parts))
-	for i, p := range parts {
-		where[i] = fmt.Sprintf("%s = $%d::%s", pq.QuoteIdentifier(info.PrimaryKey[i]), i+1, colType(info, info.PrimaryKey[i]))
-		args[i] = p
-	}
-	exprs := make([]string, len(cols))
-	for i, c := range cols {
-		exprs[i] = scopeExpr("", c)
-	}
-	q := "SELECT " + strings.Join(exprs, ", ") + " FROM " + r.qualified(table) + " WHERE " + strings.Join(where, " AND ")
-	dest := make([]any, len(cols))
-	ptrs := make([]any, len(cols))
-	for i := range dest {
-		ptrs[i] = &dest[i]
-	}
-	err := r.db.QueryRow(q, args...).Scan(ptrs...)
-	var scope map[string]string
-	switch {
-	case err == sql.ErrNoRows, keyCannotMatch(err):
-		scope = nil
-	case err != nil:
-		return nil, false, redact(err)
-	default:
-		scope = map[string]string{}
-		for i, c := range cols {
-			if dest[i] == nil {
-				scope = nil // a NULL scope column: never deliverable
-				break
-			}
-			scope[c] = asText(dest[i])
-		}
-	}
-	// Only found parents are cached: a parent missing now may be written
-	// a moment later, and its child must not be refused until the feed
-	// catches up.
-	if scope != nil {
-		r.parentMu.Lock()
-		r.parentCache[ck] = parentEntry{scope: scope, at: time.Now()}
-		r.parentMu.Unlock()
-	}
-	return scope, scope != nil, nil
-}
-
-// Invalidate drops a parent from the cache; the feed calls it when a
-// scoped table's row changes.
-func (r *Reader) Invalidate(table, key string) {
-	r.parentMu.Lock()
-	delete(r.parentCache, table+"\x00"+key)
-	r.parentMu.Unlock()
-}
-
 // textList is the select list for cols: each column through its type's
 // output function, so the row arrives as the text Postgres prints for it,
 // exactly what pgoutput sends the feed. lib/pq would otherwise parse
@@ -489,9 +334,9 @@ func colType(info config.TableInfo, col string) string {
 	return "text"
 }
 
-// LiveColumns returns the table's columns as the database has them now,
+// liveColumns returns the table's columns as the database has them now,
 // leaving out dropped and generated columns as the catalog does.
-func (r *Reader) LiveColumns(table string) ([]string, error) {
+func (r *Reader) liveColumns(table string) ([]string, error) {
 	rows, err := r.db.Query(`
 	    SELECT a.attname FROM pg_attribute a
 	    JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace

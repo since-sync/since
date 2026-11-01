@@ -11,13 +11,12 @@ import (
 	"time"
 
 	"github.com/since-sync/since/internal/config"
-	"github.com/since-sync/since/internal/journal"
 	"github.com/since-sync/since/internal/observe"
 )
 
 // The feed's failure paths: what happens when the replication connection
-// drops, when the database is unreachable for a while, and when the
-// journal cannot be written.
+// drops, when the database is unreachable for a while, and when every
+// session fails on the same transaction.
 
 func quietObserver() *observe.Observer {
 	return observe.New(slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
@@ -26,18 +25,19 @@ func quietObserver() *observe.Observer {
 // startFeed runs a feed with short backoffs and an observer against the
 // given connection settings. It returns the observer and a channel that
 // receives Run's result.
-func (f *feedRun) startFeed(store journal.Store, dbc *config.Database, downAlert time.Duration) (*observe.Observer, chan error, context.CancelFunc) {
+func (f *feedRun) startFeed(dbc *config.Database, downAlert time.Duration) (*observe.Observer, chan error, context.CancelFunc) {
 	f.t.Helper()
 	obs := quietObserver()
 	ctx, cancel := context.WithCancel(context.Background())
-	feed := NewFeed(f.cat, f.cfg, dbc, f.reader, store, nil)
+	feed := NewFeed(f.cat, f.cfg, dbc, f.reader, nil)
 	feed.StatusInterval = time.Second
+	feed.WriteChanges(f.pg, "feed-fail")
 	feed.MinBackoff, feed.MaxBackoff = 50*time.Millisecond, 200*time.Millisecond
 	feed.DownAlert = downAlert
 	feed.Observe = obs
 	done := make(chan error, 1)
 	go func() { done <- feed.Run(ctx) }()
-	f.waitFor(func() bool { _, ok, _ := store.Position(ctx, connectorName); return ok })
+	f.waitFirstSetup()
 	f.waitFor(func() bool { return obs.Metrics().Value("since_feed_up") == 1 })
 	return obs, done, cancel
 }
@@ -59,12 +59,11 @@ func stopFeed(t *testing.T, cancel context.CancelFunc, done chan error, wantErr 
 
 func TestFeedReconnectsAfterConnectionKilled(t *testing.T) {
 	f := newFeedRun(t)
-	store := openStore(t)
-	obs, done, cancel := f.startFeed(store, f.dbc, time.Minute)
+	obs, done, cancel := f.startFeed(f.dbc, time.Minute)
 	defer f.exec(`DELETE FROM assets WHERE id IN (u(950), u(951))`)
 
 	f.exec(`INSERT INTO assets (id, team, name) VALUES (u(950), '{"_id":"t1"}', 'before')`)
-	f.waitHead(store, 1)
+	f.waitEntry("assets", uid(950))
 
 	// Kill the walsender serving our slot, as a network drop or a database
 	// restart would.
@@ -74,10 +73,7 @@ func TestFeedReconnectsAfterConnectionKilled(t *testing.T) {
 	// A change made while the feed was gone is not lost: the slot held it.
 	f.exec(`INSERT INTO assets (id, team, name) VALUES (u(951), '{"_id":"t1"}', 'during')`)
 	f.waitFor(func() bool { return obs.Metrics().Value("since_feed_up") == 1 })
-	f.waitHead(store, 2)
-	if es, _ := store.Since(context.Background(), "assets", uid(951), 0); len(es) != 1 {
-		t.Errorf("change during the gap = %v", es)
-	}
+	f.waitEntry("assets", uid(951))
 	if n := obs.Metrics().Value("since_critical_events_total", "kind", "feed-down"); n != 0 {
 		t.Errorf("a short drop is not an outage: %v feed-down alerts", n)
 	}
@@ -86,11 +82,10 @@ func TestFeedReconnectsAfterConnectionKilled(t *testing.T) {
 
 func TestFeedDownAlertFiresOnceAndRecovers(t *testing.T) {
 	f := newFeedRun(t)
-	store := openStore(t)
 	p := newToggleProxy(t, net.JoinHostPort(f.dbc.Host, strconv.Itoa(f.dbc.Port)))
 	viaProxy := *f.dbc
 	viaProxy.Host, viaProxy.Port = "127.0.0.1", p.port
-	obs, done, cancel := f.startFeed(store, &viaProxy, 2*time.Second)
+	obs, done, cancel := f.startFeed(&viaProxy, 2*time.Second)
 	defer f.exec(`DELETE FROM assets WHERE id = u(952)`)
 
 	// The database becomes unreachable: connections refused.
@@ -107,36 +102,9 @@ func TestFeedDownAlertFiresOnceAndRecovers(t *testing.T) {
 	f.exec(`INSERT INTO assets (id, team, name) VALUES (u(952), '{"_id":"t1"}', 'while down')`)
 	p.up()
 	f.waitFor(func() bool { return obs.Metrics().Value("since_feed_up") == 1 })
-	f.waitHead(store, 1)
-	if es, _ := store.Since(context.Background(), "assets", uid(952), 0); len(es) != 1 {
-		t.Errorf("change made while unreachable = %v", es)
-	}
+	f.waitEntry("assets", uid(952))
 	stopFeed(t, cancel, done, false)
 	p.down()
-}
-
-func TestFeedJournalFailureIsFatal(t *testing.T) {
-	f := newFeedRun(t)
-	store, err := journal.OpenSQLite(t.TempDir() + "/j.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, done, cancel := f.startFeed(store, f.dbc, time.Minute)
-	defer f.exec(`DELETE FROM assets WHERE id = u(953)`)
-	defer cancel()
-
-	// The journal can no longer be written: retrying would only hold WAL
-	// forever, so the feed stops and says why.
-	store.Close()
-	f.exec(`INSERT INTO assets (id, team, name) VALUES (u(953), '{"_id":"t1"}', 'unwritable')`)
-	select {
-	case err := <-done:
-		if err == nil {
-			t.Fatal("a journal write failure must stop the feed with an error")
-		}
-	case <-time.After(15 * time.Second):
-		t.Fatal("the feed kept running with an unwritable journal")
-	}
 }
 
 // toggleProxy forwards TCP to target and can refuse connections on demand,
@@ -216,31 +184,22 @@ func (p *toggleProxy) up() {
 
 // TestFeedDownAlertFiresWhenEveryReconnectFailsAgain: the feed connects
 // and starts streaming each time, then fails on the same transaction (here
-// a revoked grant breaks the parent lookup for a scopeFk child). That is
-// an outage, not a run of brief drops: the alert fires.
+// a revoked grant on since_changes breaks its write). That is an outage,
+// not a run of brief drops: the alert fires.
 func TestFeedDownAlertFiresWhenEveryReconnectFailsAgain(t *testing.T) {
 	f := newFeedRun(t)
-	store := openStore(t)
-	su := superDB(t, f.dbc)
 	defer f.exec(`DELETE FROM employees WHERE id = u(954)`)
-	defer f.exec(`DELETE FROM training_records WHERE id = u(955)`)
-	defer su.Exec(`GRANT SELECT ON employees TO since_rw`)
-	// The parent exists before the feed starts, so the stream never
-	// carried it and the child's stamp must look it up.
-	f.exec(`INSERT INTO employees (id, tenant_id, site_id, first_name) VALUES (u(954), 42, 7, 'Grant')`)
-	obs, done, cancel := f.startFeed(store, f.dbc, 2*time.Second)
-	if _, err := su.Exec(`REVOKE SELECT ON employees FROM since_rw`); err != nil {
+	obs, done, cancel := f.startFeed(f.dbc, 2*time.Second)
+	if _, err := f.su.Exec(`REVOKE INSERT ON since.since_changes FROM since_rw`); err != nil {
 		t.Fatal(err)
 	}
-	su.Exec(`INSERT INTO training_records (id, employee_id, course) VALUES (u(955), u(954), 'Lockout')`)
+	defer f.su.Exec(`GRANT INSERT ON since.since_changes TO since_rw`)
+	f.su.Exec(`INSERT INTO employees (id, tenant_id, site_id, first_name) VALUES (u(954), 42, 7, 'Grant')`)
 
 	f.waitFor(func() bool { return obs.Metrics().Value("since_critical_events_total", "kind", "feed-down") == 1 })
 
 	// Granted again, the feed catches up with nothing lost.
-	su.Exec(`GRANT SELECT ON employees TO since_rw`)
-	f.waitFor(func() bool {
-		es, _ := store.Since(context.Background(), "training_records", uid(955), 0)
-		return len(es) == 1
-	})
+	f.su.Exec(`GRANT INSERT ON since.since_changes TO since_rw`)
+	f.waitEntry("employees", uid(954))
 	stopFeed(t, cancel, done, false)
 }

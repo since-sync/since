@@ -7,7 +7,6 @@ import (
 	"github.com/since-sync/since/internal/config"
 	"github.com/since-sync/since/internal/connector"
 	"github.com/since-sync/since/internal/connector/postgres/pgtext"
-	"github.com/since-sync/since/internal/journal"
 	"github.com/since-sync/since/internal/observe"
 )
 
@@ -43,8 +42,8 @@ func OpenConnector(ctx context.Context, d *config.Database, cfg *config.Config) 
 }
 
 // Feed implements connector.Connector with logical replication.
-func (c *Connector) Feed(store journal.Store, obs *observe.Observer, log *slog.Logger) (connector.FeedRunner, error) {
-	f := NewFeed(c.Catalog, c.cfg, c.db, c.Reader, store, log)
+func (c *Connector) Feed(obs *observe.Observer, log *slog.Logger) (connector.FeedRunner, error) {
+	f := NewFeed(c.Catalog, c.cfg, c.db, c.Reader, log)
 	f.Observe = obs
 	return f, nil
 }

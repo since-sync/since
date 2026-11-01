@@ -187,7 +187,7 @@ func (b *pgBatch) read(ctx context.Context, table string, keys []string, lock st
 
 // Entries implements connector.Batch: one read of since_changes for every
 // key, in this transaction, with the store's own query (entryAnyQuery)
-// except that changed_at comes as microseconds since the epoch, which reads
+// except that changed_at comes as microseconds since 1970, which reads
 // the same whatever the session's DateStyle.
 func (b *pgBatch) Entries(ctx context.Context, table string, keys []string) (map[string]changes.Entry, error) {
 	out := make(map[string]changes.Entry, len(keys))
@@ -219,7 +219,7 @@ func (b *pgBatch) Entries(ctx context.Context, table string, keys []string) (map
 }
 
 var entriesTextQuery = `SELECT DISTINCT ON (doc_id) source_table, doc_id, scope, version, coalesce(edits, 0), coalesce(position, 0), coalesce(txn, 0),
-	(extract(epoch FROM changed_at) * 1000000)::bigint, parent, deleted` + entryAnyFrom
+	(extract(EPOCH FROM changed_at) * 1000000)::bigint, parent, deleted` + entryAnyFrom
 
 // textEntry reads a row of entriesTextQuery in text format.
 func textEntry(raw [][]byte) (changes.Entry, error) {

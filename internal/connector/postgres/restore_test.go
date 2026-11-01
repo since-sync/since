@@ -260,4 +260,3 @@ func TestFailoverLosingNothing(t *testing.T) {
 		})
 	}
 }
-

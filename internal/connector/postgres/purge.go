@@ -317,7 +317,7 @@ func (f *Feed) PurgeNow(ctx context.Context) (changes.PurgeResult, error) {
 // PurgeChanges runs `since purge` on this connector's database: the store
 // keeps since_changes, owner names this process in the lease.
 func (c *Connector) PurgeChanges(ctx context.Context, store changes.Store, owner string, log *slog.Logger) (changes.PurgeResult, error) {
-	f := NewFeed(c.Catalog, c.cfg, c.db, c.Reader, nil, log)
+	f := NewFeed(c.Catalog, c.cfg, c.db, c.Reader, log)
 	f.WriteChanges(store, owner)
 	return f.PurgeNow(ctx)
 }

@@ -68,7 +68,7 @@ func doAt(srv *httptest.Server, method, path, token string) (int, map[string]any
 
 // instance is one Since process on the test database: a catalog of its
 // own, a feed writing since_changes under the lease as owner, a local
-// journal, and the HTTP surface reading pages from that journal.
+// journal, and the HTTP surface reading pages from it.
 type instance struct {
 	t     *testing.T
 	name  string
@@ -113,7 +113,7 @@ func (in *instance) start() {
 	in.mu.Lock()
 	defer in.mu.Unlock()
 	ctx, cancel := context.WithCancel(context.Background())
-	f := NewFeed(in.cat, in.cfg, in.dbc, NewReader(in.cat, in.cfg), openStore(in.t), quietLog())
+	f := NewFeed(in.cat, in.cfg, in.dbc, NewReader(in.cat, in.cfg), quietLog())
 	f.StatusInterval = 200 * time.Millisecond
 	f.MinBackoff = 20 * time.Millisecond
 	f.MaxBackoff = 200 * time.Millisecond

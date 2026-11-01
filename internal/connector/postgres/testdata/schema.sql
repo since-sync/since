@@ -95,7 +95,6 @@ CREATE TABLE hr.badges (
     label text,
     PRIMARY KEY (id)
 );
-ALTER TABLE hr.badges REPLICA IDENTITY FULL;
 
 -- Field work edited only from phones; resolution by the latest edit time,
 -- either a column or a key inside a json document.
@@ -110,7 +109,6 @@ CREATE TABLE public.work_orders (
     PRIMARY KEY (id)
 );
 CREATE INDEX work_orders_scope_idx ON public.work_orders (tenant_id, site_id);
-ALTER TABLE public.work_orders REPLICA IDENTITY FULL;
 
 CREATE TABLE public.assets (
     id uuid NOT NULL,
@@ -141,16 +139,6 @@ CREATE TABLE public.gadgets (
 ALTER TABLE ONLY public.gadgets
     ADD CONSTRAINT gadgets_pkey PRIMARY KEY (id);
 
-ALTER TABLE public.gadgets REPLICA IDENTITY FULL;
-
--- The feed stamps deletes and detects scope moves from the old tuple.
-ALTER TABLE public.audit_log REPLICA IDENTITY FULL;
-ALTER TABLE public.employees REPLICA IDENTITY FULL;
-ALTER TABLE public.shift_types REPLICA IDENTITY FULL;
-ALTER TABLE public.sites REPLICA IDENTITY FULL;
-ALTER TABLE public.tenants REPLICA IDENTITY FULL;
-ALTER TABLE public.training_records REPLICA IDENTITY FULL;
-ALTER TABLE public.assets REPLICA IDENTITY FULL;
 
 -- Roles and grants used by the tests. Run as a superuser.
 CREATE ROLE since_ro LOGIN PASSWORD 'x';

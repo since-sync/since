@@ -23,28 +23,42 @@ func openReader(t *testing.T) *Reader {
 	return NewReader(cat, cfg)
 }
 
-func TestSnapshotScopedAndPaged(t *testing.T) {
+func TestScanPagesTheWholeTable(t *testing.T) {
 	r := openReader(t)
 	ctx := context.Background()
 
-	// Site 7 of tenant 42 holds employees 1 and 2.
-	rows, last, more, err := r.Snapshot(ctx, "employees", []string{"site_id", "tenant_id"}, []string{"7", "42"}, nil, 1)
-	if err != nil {
-		t.Fatal(err)
+	// Every employee of the fixture, in key order, two at a time.
+	var all []connector.Row
+	var after *string
+	pages := 0
+	for {
+		rows, last, more, err := r.scan(ctx, "employees", after, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		all = append(all, rows...)
+		pages++
+		if !more {
+			break
+		}
+		after = &last
 	}
-	if len(rows) != 1 || rows[0].Key != uid(1) || !more || last != uid(1) {
-		t.Fatalf("page1: keys=%s more=%v last=%s", keysOf(rows), more, last)
+	if len(all) < 4 || pages < 2 || keysOf(all[:1]) != uid(1) {
+		t.Fatalf("scan: %d rows in %d pages, keys=%s", len(all), pages, keysOf(all))
 	}
-	rows, last, more, err = r.Snapshot(ctx, "employees", []string{"site_id", "tenant_id"}, []string{"7", "42"}, &last, 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if keysOf(rows) != uid(2) || more || last != uid(2) {
-		t.Fatalf("page2: keys=%s more=%v last=%s", keysOf(rows), more, last)
+	for i := 1; i < len(all); i++ {
+		if all[i-1].Key >= all[i].Key {
+			t.Fatalf("keys out of order: %s", keysOf(all))
+		}
 	}
 
 	// Excluded columns are absent; everything else is present and typed.
-	row := rows[0]
+	var row connector.Row
+	for _, x := range all {
+		if x.Key == uid(2) {
+			row = x
+		}
+	}
 	if _, leaked := row.Values["password_hash"]; leaked {
 		t.Error("excluded column delivered")
 	}
@@ -65,40 +79,10 @@ func TestSnapshotScopedAndPaged(t *testing.T) {
 		t.Errorf("version = %q", row.Version)
 	}
 
-	// Tenant 43 sees only its own employee; a wrong site sees nothing.
-	rows, _, _, _ = r.Snapshot(ctx, "employees", []string{"site_id", "tenant_id"}, []string{"9", "43"}, nil, 10)
-	if keysOf(rows) != uid(4) {
-		t.Errorf("tenant 43 keys = %s", keysOf(rows))
-	}
-	rows, _, _, _ = r.Snapshot(ctx, "employees", []string{"site_id", "tenant_id"}, []string{"9", "42"}, nil, 10)
-	if len(rows) != 0 {
-		t.Errorf("site 9 is not tenant 42's; got %s", keysOf(rows))
-	}
-
-	// Tenant-only table.
-	rows, _, _, _ = r.Snapshot(ctx, "shift_types", []string{"tenant_id"}, []string{"42"}, nil, 10)
-	if keysOf(rows) != uid(1)+","+uid(2) {
-		t.Errorf("shift_types for tenant 42 = %s", keysOf(rows))
-	}
-}
-
-func TestSnapshotThroughForeignKey(t *testing.T) {
-	r := openReader(t)
-	ctx := context.Background()
-	// training_records reaches scope through employees. Site 7 → employees 1, 2 → records 1, 2.
-	rows, _, _, err := r.Snapshot(ctx, "training_records", []string{"site_id", "tenant_id"}, []string{"7", "42"}, nil, 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if keysOf(rows) != "00000000-0000-0000-0000-000000000001,00000000-0000-0000-0000-000000000002" {
-		t.Errorf("site 7 training records = %s", keysOf(rows))
-	}
-	if rows[0].Values["employee_id"] != uid(1) || rows[0].Values["score"] != int64(91) {
-		t.Errorf("values = %v", rows[0].Values)
-	}
-	rows, _, _, _ = r.Snapshot(ctx, "training_records", []string{"site_id", "tenant_id"}, []string{"8", "42"}, nil, 10)
-	if keysOf(rows) != "00000000-0000-0000-0000-000000000003" {
-		t.Errorf("site 8 training records = %s", keysOf(rows))
+	// A scopeFk child is read whether or not its parent exists.
+	kids, _, _, err := r.scan(ctx, "training_records", nil, 100)
+	if err != nil || len(kids) < 3 || kids[0].Values["employee_id"] != uid(1) || kids[0].Values["score"] != int64(91) {
+		t.Errorf("training records: %v %v", kids, err)
 	}
 }
 
@@ -119,15 +103,15 @@ func TestFetchByKey(t *testing.T) {
 	if !got[uid(1)] || !got[uid(2)] {
 		t.Errorf("fetched keys = %v", got)
 	}
-	// A fetched row's version equals its snapshot version.
-	snap, _, _, _ := r.Snapshot(ctx, "employees", []string{"site_id", "tenant_id"}, []string{"7", "42"}, nil, 10)
+	// A fetched row's version equals its scanned version.
+	snap, _, _, _ := r.scan(ctx, "employees", nil, 100)
 	byKey := map[string]string{}
 	for _, row := range snap {
 		byKey[row.Key] = row.Version
 	}
 	for _, row := range rows {
 		if byKey[row.Key] != row.Version {
-			t.Errorf("row %s: fetch version %s != snapshot version %s", row.Key, row.Version, byKey[row.Key])
+			t.Errorf("row %s: fetch version %s != scanned version %s", row.Key, row.Version, byKey[row.Key])
 		}
 	}
 	// uuid keys work the same way.
@@ -135,24 +119,6 @@ func TestFetchByKey(t *testing.T) {
 	if err != nil || len(tr) != 1 {
 		t.Errorf("uuid fetch: %v %v", tr, err)
 	}
-}
-
-func TestParentScope(t *testing.T) {
-	r := openReader(t)
-	s, ok, err := r.ParentScope("employees", uid(3))
-	if err != nil || !ok || s["tenant_id"] != "42" || s["site_id"] != "8" {
-		t.Fatalf("parent scope = %v ok=%v err=%v", s, ok, err)
-	}
-	if _, ok, _ := r.ParentScope("employees", uid(999)); ok {
-		t.Error("missing parent must report not found")
-	}
-	// Cached: a second call does not hit the database (observable only by
-	// timing in general; here just assert it is stable).
-	s2, _, _ := r.ParentScope("employees", uid(3))
-	if s2["site_id"] != "8" {
-		t.Error("cached parent scope differs")
-	}
-	r.Invalidate("employees", uid(3))
 }
 
 func TestVersionStableAcrossReads(t *testing.T) {
@@ -168,28 +134,18 @@ func TestVersionStableAcrossReads(t *testing.T) {
 	}
 }
 
-func TestSnapshotAndParentScopeByPath(t *testing.T) {
+func TestScanDecodesAPathScopedColumn(t *testing.T) {
 	r := openReader(t)
-	ctx := context.Background()
-	rows, _, more, err := r.Snapshot(ctx, "assets", []string{"team._id"}, []string{"t1"}, nil, 10)
+	rows, _, more, err := r.scan(context.Background(), "assets", nil, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if keysOf(rows) != uid(1)+","+uid(2) || more {
-		t.Fatalf("t1 assets = %s more=%v", keysOf(rows), more)
+	if len(rows) < 2 || more || rows[0].Key != uid(1) {
+		t.Fatalf("assets = %s more=%v", keysOf(rows), more)
 	}
 	team, ok := rows[0].Values["team"].(map[string]any)
 	if !ok || team["_id"] != "t1" {
 		t.Errorf("team delivered whole and decoded, got %T %v", rows[0].Values["team"], rows[0].Values["team"])
-	}
-	ps, found, err := r.ParentScope("assets", uid(3))
-	if err != nil || !found || ps["team._id"] != "t2" {
-		t.Errorf("ParentScope(3) = %v %v %v", ps, found, err)
-	}
-	for _, k := range []string{uid(4), uid(5), uid(999)} {
-		if _, found, err := r.ParentScope("assets", k); found || err != nil {
-			t.Errorf("ParentScope(%s) should be absent: %v %v", k, found, err)
-		}
 	}
 }
 
@@ -201,8 +157,7 @@ func keysOf(rows []connector.Row) string {
 	return strings.Join(ks, ",")
 }
 
-// TestKeyLookupsUseIndexes checks that fetching by key, looking up a
-// parent's scope and loading a parent's children each use an index: a key
+// TestKeyLookupsUseIndexes checks that fetching by key uses an index: a key
 // compared as text forces a full scan of the table on every pull page.
 func TestKeyLookupsUseIndexes(t *testing.T) {
 	su := superDB(t, testDB(t))
@@ -260,23 +215,16 @@ func TestKeyLookupsUseIndexes(t *testing.T) {
 	if rows, err := r.Fetch(ctx, "idx_parents", []string{key}); err != nil || len(rows) != 1 {
 		t.Fatalf("fetch: %v %d", err, len(rows))
 	}
-	if _, ok, err := r.ParentScope("idx_parents", key); err != nil || !ok {
-		t.Fatalf("parent scope: %v %v", err, ok)
-	}
-	var n int
-	if err := r.ChildRows(ctx, "idx_children", "parent_id", key, func(rows []connector.Row) error { n += len(rows); return nil }); err != nil || n != 1 {
-		t.Fatalf("child rows: %v %d", err, n)
-	}
 
 	// A backend reports its statistics when it exits; an idle one waits
 	// ten seconds.
 	cat.Close()
 	deadline := time.Now().Add(5 * time.Second)
-	for idxScans() < idxBefore+3 && time.Now().Before(deadline) {
+	for idxScans() < idxBefore+1 && time.Now().Before(deadline) {
 		time.Sleep(100 * time.Millisecond)
 	}
-	if got := idxScans() - idxBefore; got < 3 {
-		t.Errorf("index scans = %d, want 3", got)
+	if got := idxScans() - idxBefore; got < 1 {
+		t.Errorf("index scans = %d, want 1", got)
 	}
 	if got := seqScans() - seqBefore; got != 0 {
 		t.Errorf("sequential scans = %d, want 0", got)

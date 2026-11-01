@@ -1,50 +1,10 @@
 package postgres
 
 import (
-	"context"
 	"fmt"
 	"strings"
 	"testing"
-
-	"github.com/jackc/pglogrepl"
 )
-
-// A parent and its child written in one transaction: the child is stamped
-// from the parent the stream carried, not from a lookup that may not see
-// the parent yet.
-func TestMapChildOfParentInSameTransaction(t *testing.T) {
-	h := newMapHarness(t)
-	// The source knows no parent 7: a live lookup would miss it.
-	entries, _, _ := h.tx(
-		&pglogrepl.InsertMessage{RelationID: 1, Tuple: tuple("7", "42", "9", "Ana", "\x00NULL", "\x00NULL")},
-		&pglogrepl.InsertMessage{RelationID: 2, Tuple: tuple("c1", "7", "MSHA")},
-	)
-	var child bool
-	for _, e := range entries {
-		if e.Table == "training_records" && e.Key == "c1" && strings.Join(e.Scopes, ",") == "site_id:9,tenant_id:42" {
-			child = true
-		}
-	}
-	if !child {
-		t.Errorf("child not journaled under its parent's scope: %+v", entries)
-	}
-	// A later transaction still knows the parent from the stream, and its
-	// move is what a child created after it is stamped with.
-	entries, _, _ = h.tx(
-		&pglogrepl.UpdateMessage{RelationID: 1, OldTupleType: 'O', OldTuple: tuple("7", "42", "9", "Ana", "\x00NULL", "\x00NULL"),
-			NewTuple: tuple("7", "42", "10", "Ana", "\x00NULL", "\x00NULL")},
-		&pglogrepl.InsertMessage{RelationID: 2, Tuple: tuple("c2", "7", "MSHA")},
-	)
-	child = false
-	for _, e := range entries {
-		if e.Key == "c2" && strings.Join(e.Scopes, ",") == "site_id:10,tenant_id:42" {
-			child = true
-		}
-	}
-	if !child {
-		t.Errorf("child after a move: %+v", entries)
-	}
-}
 
 // retestSchema: teams own projects, tasks reach scope through projects,
 // comments reference tasks with a team of their own; statuses are an unscoped
@@ -63,8 +23,6 @@ func retestSchema(t *testing.T) *e2e {
 		`CREATE TABLE public.rt_comments (id uuid PRIMARY KEY, team_id uuid NOT NULL, task_id uuid NOT NULL REFERENCES public.rt_tasks (id), body text)`,
 		`CREATE INDEX ON public.rt_projects (team_id)`, `CREATE INDEX ON public.rt_tasks (project_id)`,
 		`CREATE INDEX ON public.rt_comments (team_id)`, `CREATE INDEX ON public.rt_comments (task_id)`, `CREATE INDEX ON public.rt_projects (status_id)`,
-		`ALTER TABLE public.rt_statuses REPLICA IDENTITY FULL`, `ALTER TABLE public.rt_projects REPLICA IDENTITY FULL`,
-		`ALTER TABLE public.rt_tasks REPLICA IDENTITY FULL`, `ALTER TABLE public.rt_comments REPLICA IDENTITY FULL`,
 		`GRANT SELECT ON public.rt_statuses TO since_rw`,
 		`GRANT SELECT, INSERT, UPDATE ON public.rt_tasks, public.rt_comments TO since_rw`,
 		`GRANT SELECT, INSERT ON public.rt_projects TO since_rw`,
@@ -187,9 +145,8 @@ func TestE2ERetestFindings(t *testing.T) {
 
 	t.Run("a whole row that would change a protected column is refused", func(t *testing.T) {
 		su := e.su
-		h0, _ := e.store.Head(context.Background())
 		su.Exec(`UPDATE public.rt_projects SET approved_by = 'boss' WHERE id = u(700)`)
-		e.waitHead(h0, 1)
+		e.waitSynced("rt_projects", uid(700))
 		_, res := pushOne(e, red, map[string]any{"table": "rt_projects", "key": map[string]any{"id": uid(700)},
 			"values": map[string]any{"id": uid(700), "team_id": uid(1), "name": "renamed", "approved_by": nil, "budget": 10, "due": "2026-10-24", "status_id": 1}})
 		// The device's copy predates the approval. Since judges nothing:

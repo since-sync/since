@@ -75,17 +75,3 @@ func (cfg *Config) parentSets(tables map[string]TableInfo) map[string]map[string
 	}
 	return parents
 }
-
-// ApplyBefore orders two changes the way a device can apply them under
-// foreign-key constraints: every delete before every upsert, deletes of
-// children before their parents, upserts of parents before their children.
-// Changes it does not order (same table, or same rank) keep their order.
-func ApplyBefore(aDelete bool, aRank int, bDelete bool, bRank int) bool {
-	if aDelete != bDelete {
-		return aDelete
-	}
-	if aDelete {
-		return aRank > bRank
-	}
-	return aRank < bRank
-}

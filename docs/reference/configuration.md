@@ -55,8 +55,7 @@ The file is JSON with `//` line comments allowed. Unknown fields are errors, so 
     "employees": { "exclude": ["password_hash"] },
     "training_records": { "scopeFk": { "employee_id": "employees" } },
     "shift_types": { "scopes": { "tenant_id": true }, "writable": false }
-  },
-  "journal": { "retentionHours": 168 }
+  }
 }
 ```
 
@@ -82,12 +81,11 @@ This works with Kubernetes secrets, Vault Agent, Infisical, and AWS Secrets Mana
 | `auth` | object | required | How client tokens are verified. |
 | `defaults` | object | `{}` | Settings every table inherits unless it says otherwise. See [`defaults`](#defaults). |
 | `tables` | object | required, at least one | The synced tables, by name. An entry may be `{}` when the defaults say everything. |
-| `journal` | object | `{}` | Bounds on the change journal. |
 | `feed` | object | `{}` | The change-feed objects on the source database. |
 | `connections` | object | `{}` | Caps on connections to the source database. |
 | `pull` | object | `{}` | Bounds on pull pages. |
 | `changes` | object | `{}` | Tuning for Since's own change table. See [`changes`](#changes). |
-| `disk` | object | `{}` | When the disks holding the journals count as nearly full. See [`disk`](#disk). |
+| `disk` | object | `{}` | When the disk holding the local journal counts as nearly full. See [`disk`](#disk). |
 | `alerts` | object | `{}` | Operator email. |
 
 ### `auth`
@@ -170,14 +168,6 @@ The `server` strategy and per-column rules (`"columns": { ... }`) were removed; 
 
 On every table devices write that decides by `latest`, `check-config` verifies that the timestamp column exists, is a date or time column (or is a key in a json column), and is not a scope, foreign-key, or excluded column. A number column is an error. For a MongoDB collection whose fields declare no types, it warns that the type cannot be verified, and each pushed row's value is checked instead.
 
-### `journal`
-
-| Field | Type | Default | Meaning |
-| --- | --- | --- | --- |
-| `retentionHours` | positive integer | `168` | How long journal entries are kept. Set it above the longest time a device stays offline: a device whose cursor falls off retention downloads its whole scope again. Must also exceed the longest bootstrap. The journal holds keys and versions only, so a long window is cheap. |
-| `deletedKeyDays` | positive integer | `365` | How long the key of a deleted row is remembered after its entries are pruned, so a create a device retries for that row comes back `gone` rather than writing it again. About 60 bytes per deleted row. |
-| `path` | file path | `since.db` | Where the journal lives (never the same file as `changes.localJournal`: `check-config` refuses that), relative to the working directory. Use local or block storage that survives a redeploy; network filesystems are refused. The file is created `0600` and a journal others can read is refused. See [deployment.md](../deployment.md#the-journal). |
-
 ### `feed`
 
 | Field | Type | Default | Meaning |
@@ -227,7 +217,7 @@ A larger page means fewer round trips on a first sync and a larger response to h
 
 ### `disk`
 
-Both journals (the change journal and the local journal) are SQLite files that grow with the data. The `disk-low` warning fires when the free space on the disk holding either of them is under the smaller of two limits, so a small disk is judged by its share and a very large one by an absolute amount.
+The local journal is a SQLite file that grows with the data. The `disk-low` warning fires when the free space on the disk holding it is under the smaller of two limits, so a small disk is judged by its share and a very large one by an absolute amount.
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
@@ -238,7 +228,7 @@ Both journals (the change journal and the local journal) are SQLite files that g
 "disk": { "lowPercent": 10, "lowBytes": 5368709120 }   // under 10% or 5 GiB, whichever is smaller
 ```
 
-`0` or a negative number is an error that names the key and its default. The check runs every 15 seconds, on the directory of `journal.path` and the directory of `changes.localJournal` (once, when they are the same). `/metrics` carries `since_disk_free_bytes` and `since_disk_total_bytes` for each, the local journal's with a `path` label.
+`0` or a negative number is an error that names the key and its default. The check runs every 15 seconds, on the directory of `changes.localJournal`. `/metrics` carries `since_disk_free_bytes` and `since_disk_total_bytes` with a `path` label.
 
 ### `changes`
 
@@ -255,7 +245,7 @@ Tuning for `since.since_changes`, the table Since keeps in your database to reco
 | `retryAfterSeconds` | 1 to 60 | `2` | The `Retry-After` a pull sends with an empty page. |
 | `probeRows` | 1 to 100000 | `1000` | The keys one existence probe of a rebuild's delete phase asks the source about, in a single query. |
 | `removedTables` | `"delete"` or `"keep"` | `"keep"` | What a rebuild does with the entries of a table that is no longer configured. `delete` marks its live entries deleted, so devices drop the rows; `keep` leaves them alone and logs the table names and counts. |
-| `localJournal` | file path, or `false` | `"since-changes.db"` | The local copy of the change table, or `false` to turn it off. It is a file of its own: naming the same file as `journal.path` is an error. The file is readable by its owner alone (mode `0600`) and holds every scope's entries. A file up to 128 MiB is checked whole when the server starts (`PRAGMA quick_check`); a larger one is checked by its header alone, because the whole check reads the file (9.4 s for 1 GB with a cold cache, measured) and the server must start quickly. Every failed read of the file is followed by the whole check, whatever its size. A file that is corrupt, fails the check or is not a database is replaced like a missing one, at most once a second at first, then waiting twice as long after each replacement, up to five minutes, so a failing disk does not loop; meanwhile pulls read the database. Copy failures are logged once a minute with a count. `since_local_journal_behind_positions` on `/metrics` is how far the copy lags `applied_through`. |
+| `localJournal` | file path, or `false` | `"since-changes.db"` | The local copy of the change table, or `false` to turn it off. The file is readable by its owner alone (mode `0600`) and holds every scope's entries. A file up to 128 MiB is checked whole when the server starts (`PRAGMA quick_check`); a larger one is checked by its header alone, because the whole check reads the file (9.4 s for 1 GB with a cold cache, measured) and the server must start quickly. Every failed read of the file is followed by the whole check, whatever its size. A file that is corrupt, fails the check or is not a database is replaced like a missing one, at most once a second at first, then waiting twice as long after each replacement, up to five minutes, so a failing disk does not loop; meanwhile pulls read the database. Copy failures are logged once a minute with a count. `since_local_journal_behind_positions` on `/metrics` is how far the copy lags `applied_through`. |
 
 ```jsonc
 "changes": { "retentionDays": 30, "leaseSeconds": 20 }   // renew defaults to 10
@@ -287,7 +277,7 @@ Email for what devices cannot see. Optional; without it, the same events are in 
 
 **The report** goes out every `digestMinutes`, whether or not anything happened. Its arrival is the liveness signal: a server that is down cannot say so, so if reports stop, the server, its disk, or its mail path is broken. The subject says at a glance whether to open it: `report: all clear`, or `report: 4 push problems, 1 warnings`. Each report carries:
 
-- **Server stats**: CPU peak and average over the window (sampled every 15 seconds, as a share of the cores the process may use, container limits respected), peak memory, journal size and entry count, and free space on the journal's disk.
+- **Server stats**: CPU peak and average over the window (sampled every 15 seconds, as a share of the cores the process may use, container limits respected), peak memory, and free space on the local journal's disk.
 - **Push problems**: changes that were `rejected` or came back `conflict`, as counts by table, outcome and reason, the rows involved most often, and who sent them (the token's `sub`, and the `Since-Device` header when the app sends one).
 - **Warnings**, such as a missing index.
 
@@ -300,10 +290,8 @@ No email ever contains row values. When the server shuts down with problems not 
 | `feed-down` | The change feed has made no progress for 2 minutes: disconnected, or failing on the same transaction at every reconnect. |
 | `slot-at-risk` | The replication slot holds more WAL than `max_slot_wal_keep_size` allows (`unreserved`), or Postgres has invalidated it (`lost`). |
 | `feed-stopped` | The feed hit an error it cannot retry and the server is exiting. |
-| `epoch-rotated` | The change journal started a new epoch. Only a server that does not write `since_changes` reports it as an event; pull reads `since_changes`, whose cursors do not depend on the epoch, so otherwise no device is affected and it is only logged. |
-| `journal-damaged` | The journal failed its integrity check and was replaced. |
 | `schema-changed` | A configured table's columns changed under the running server; restart it. |
-| `disk-low` | Not an immediate notice: a warning in the next report, and a log line, when the disk holding the journal or the local journal has free space under the smaller of `disk.lowPercent` and `disk.lowBytes` (5% or 1 GiB by default). A full disk stops the feed. Repeated at most once an hour while the disk stays low. |
+| `disk-low` | Not an immediate notice: a warning in the next report, and a log line, when the disk holding the local journal has free space under the smaller of `disk.lowPercent` and `disk.lowBytes` (5% or 1 GiB by default). A full disk stops the local journal. Repeated at most once an hour while the disk stays low. |
 
 `check-config` validates the block without sending anything; `since alert-test --config since.json` sends a sample report with live stats, to prove the settings work and show what the report looks like.
 
@@ -325,7 +313,7 @@ Validation has two layers, and a configuration is valid only when both pass. The
 - every `scopeFk` target is a configured table that declares `scopes` (one hop);
 - no scope column or `scopeFk` column is excluded;
 - the timestamp column is not a scope, `scopeFk` or excluded column;
-- `retentionHours`, `deletedKeyDays` and `pull.maxRows` are not negative, and `connections.read` and `connections.write` are at most 500; a number left out or set to `0` takes its default;
+- `pull.maxRows` is not negative, and `connections.read` and `connections.write` are at most 500; a number left out or set to `0` takes its default;
 - the `disk` values are not `0` or negative, and `lowPercent` is at most 100;
 - the `changes` values are inside their bounds, a `changes` key that is present is not `0`, negative or (for `localJournal`) empty, `leaseRenewSeconds` is less than `leaseSeconds` (and at most half of it), and `transactionSeconds` is not shorter than `leaseRenewSeconds`;
 - the database connection is complete and the type is supported (`check-config --offline` skips this when no connection variable is set).
@@ -336,7 +324,7 @@ Validation has two layers, and a configuration is valid only when both pass. The
 - every `scopes` column and every `exclude` column exists (a misspelled exclusion would otherwise leak the column forever);
 - every `scopeFk` column exists and, where the database declares foreign keys, its constraint points at the configured target table (a mismatch is an error; a schema with no declared foreign keys passes on the file's word);
 - on a writable `latest` table, the timestamp column exists and is a date or time column (a key in a json column is checked at push time);
-- the change feed is enabled and readable by the role: `wal_level=logical`, the `REPLICATION` attribute on the role, and the configured publication (`since_pub` by default) on Postgres; a replica set on MongoDB; `CHANGE_TRACKING` on SQL Server; row-format binlog on MySQL; on Postgres the configured publication must also include every configured table, with every column and no row filter, and must publish insert, update, delete and truncate, every configured table needs `REPLICA IDENTITY FULL`, and a replication slot of the configured name, if one exists, must belong to this database;
+- the change feed is enabled and readable by the role: `wal_level=logical`, the `REPLICATION` attribute on the role, and the configured publication (`since_pub` by default) on Postgres; a replica set on MongoDB; `CHANGE_TRACKING` on SQL Server; row-format binlog on MySQL; on Postgres the configured publication must also include every configured table, with every column and no row filter, and must publish insert, update, delete and truncate, and a replication slot of the configured name, if one exists, must belong to this database;
 - the role can use the schema and read every configured table (`USAGE` and `SELECT`);
 - on Postgres, `since.since_changes` exists with its columns, primary key and four indexes, the role has `USAGE` on the `since` schema and `SELECT`, `INSERT`, `UPDATE` and `DELETE` on the table, and the four bookkeeping rows are present; anything missing names `since setup`;
 - in `pull-push` mode the role can write to every writable table.
@@ -364,7 +352,7 @@ A cursor below the horizon answers 409 `purged`. A cursor whose generation is un
 
 ## Changing the configuration
 
-Edit the file and restart the server. The new process validates the file and the catalog before it serves anything, and refuses to start if either fails, so run `since check-config` against the edited file first. During a rolling restart the new process waits for the old one to release the journal (see [deployment.md](../deployment.md#the-journal)), then takes over. Clients keep their cursors across restarts.
+Edit the file and restart the server. The new process validates the file and the catalog before it serves anything, and refuses to start if either fails, so run `since check-config` against the edited file first. During a rolling restart the new process waits for the old one to give up the writer lease, then takes over. Clients keep their cursors across restarts.
 
 ### Adding and removing tables
 
@@ -413,11 +401,6 @@ GRANT USAGE ON SCHEMA public TO since;
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO since;
 -- pull-push mode only, and only the tables that accept client writes:
 GRANT INSERT, UPDATE ON employees, training_records TO since;
-
--- Every synced table, so deletes and scope changes can be stamped:
-ALTER TABLE employees REPLICA IDENTITY FULL;
-ALTER TABLE training_records REPLICA IDENTITY FULL;
-ALTER TABLE shift_types REPLICA IDENTITY FULL;
 ```
 
 Then run `since setup` (above) to create `since.since_changes` and the publication.

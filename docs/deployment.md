@@ -31,14 +31,12 @@ Devices learn what happened to their pushes from the response, but a response ca
 | `since_push_problem_devices` | Distinct devices with a push problem in the last hour. One series; which devices they are is in the log and the report. |
 | `since_http_requests_total{route,code}` | `check`, `pull`, `push` responses. |
 | `since_feed_up` | 1 while the change feed is streaming. |
-| `since_feed_entries_total` | Journal entries appended by the feed. |
 | `since_feed_slot_retained_bytes` | WAL the replication slot holds back on the database server, sampled every 30 seconds. It grows while the feed is down or behind. |
 | `since_critical_events_total{kind}` | Feed down or stopped, epoch rotations, damaged journal, schema changes, disk low, slot at risk, and `source-unavailable`: requests failing with 503 because the source database refused or did not answer (unreachable, a revoked grant, a read-only database). |
 | `since_warnings_total` | Warnings such as missing indexes. |
 | `since_alert_emails_total{result}` | Alert emails sent and failed. |
 | `since_process_cpu_ratio` | CPU over the last 15 seconds, as a share of the cores available. |
 | `since_process_memory_bytes` | Resident memory. |
-| `since_journal_bytes` | Journal size on disk, including its WAL. |
 | `since_disk_free_bytes`, `since_disk_total_bytes` | Space on the journal's disk. |
 
   Device ids are never metric labels: a label per device would turn thousands of devices into thousands of series and burden whatever scrapes them. Counts live on `/metrics`; names live in the log and the email report.

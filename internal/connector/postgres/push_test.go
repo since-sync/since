@@ -725,10 +725,9 @@ func TestPushRefusesValuesOfTheWrongKind(t *testing.T) {
 	}
 }
 
-// TestPushChildUnderParentThatLeftTheScope: a parent's scope, once read,
-// is cached for lookups; a push must not trust that cache. The parent
-// moves to another site, no change feed runs to invalidate the cache, and
-// a child created under it by a token of the old site is refused.
+// TestPushChildUnderParentThatLeftTheScope: a push reads the parent's live
+// row. The parent moves to another site, no change feed runs, and a child
+// created under it by a token of the old site is refused.
 func TestPushChildUnderParentThatLeftTheScope(t *testing.T) {
 	h := newHarness(t)
 	h.exec(`INSERT INTO employees (id, tenant_id, site_id, first_name) VALUES (u(301), 42, 7, 'Mover') ON CONFLICT (id) DO UPDATE SET site_id = 7`)
@@ -739,10 +738,6 @@ func TestPushChildUnderParentThatLeftTheScope(t *testing.T) {
 	child := func(n int64) engine.PushChange {
 		return engine.PushChange{Table: "training_records", Key: map[string]any{"id": uid(n)},
 			Values: map[string]any{"id": uid(n), "employee_id": uid(301), "course": "c", "taken_at": "2026-10-17T10:00:00Z"}}
-	}
-	// Warm every cache with the parent in site 7.
-	if _, ok, err := h.reader.ParentScope("employees", uid(301)); err != nil || !ok {
-		t.Fatalf("parent scope: %v %v", ok, err)
 	}
 	if res := h.push(h.site7, child(302)); res.Status != engine.Applied {
 		t.Fatalf("child while the parent is in scope: %+v", res)

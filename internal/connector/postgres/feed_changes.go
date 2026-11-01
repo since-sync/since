@@ -5,8 +5,8 @@ package postgres
 // transactions the applier runs in, the wait for a source transaction to
 // become visible, where the feed resumes from as since_changes records it,
 // and how far behind the source the feed is (docs/design/since-changes.md,
-// sections 5 and 7). Nothing here reads the old journal: the feeder never consults
-// a local journal while applying (section 8a).
+// sections 5 and 7). The feeder never consults a local journal while
+// applying (section 8a).
 
 import (
 	"context"
@@ -453,16 +453,16 @@ func (c *changeSide) setFeedPosition(ctx context.Context, lsn pglogrepl.LSN, reb
 const visiblePoll = 50 * time.Millisecond
 
 // fullXID widens a 32-bit transaction id from the stream into the 64-bit
-// xid8 pg_visible_in_snapshot takes, using the epoch of xmax, the next
+// xid8 pg_visible_in_snapshot takes, using the high half of xmax, the next
 // transaction id of a current snapshot. The transaction is older than
-// xmax, so a 32-bit id at or above xmax's low half belongs to the epoch
-// before.
+// xmax, so a 32-bit id at or above xmax's low half belongs to the
+// previous high half.
 func fullXID(xid uint32, xmax uint64) uint64 {
-	epoch := xmax >> 32
-	if uint64(xid) >= xmax&0xffffffff && epoch > 0 {
-		epoch--
+	high := xmax >> 32
+	if uint64(xid) >= xmax&0xffffffff && high > 0 {
+		high--
 	}
-	return epoch<<32 | uint64(xid)
+	return high<<32 | uint64(xid)
 }
 
 // waitVisible waits until the source transaction xid is visible to new

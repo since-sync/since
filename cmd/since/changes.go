@@ -43,7 +43,7 @@ type changeStorer interface {
 	ChangeStore(leaseTTL time.Duration) *postgres.Store
 }
 
-// changeFeeder is a feed that can write since_changes next to the journal.
+// changeFeeder is a feed that can write since_changes.
 type changeFeeder interface {
 	WriteChanges(store changes.Store, owner string)
 }
@@ -174,8 +174,7 @@ func (t *observedTx) fenced(err error) error {
 
 // wireChanges makes the feed write since_changes when the connector keeps
 // it, and starts the gauges, fed by the store wrapper and by the feed's
-// own progress. The old journal feed keeps running beside it (the bridge
-// until pull reads since_changes). It returns the owner id, or "" when the
+// own progress. It returns the owner id, or "" when the
 // connector has no change store.
 func wireChanges(conn any, feed any, leaseTTL time.Duration, obs *observe.Observer, log *slog.Logger) (owner string, store changes.Store) {
 	cs, ok := conn.(changeStorer)

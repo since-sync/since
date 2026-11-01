@@ -46,15 +46,10 @@ var Strategies = []Strategy{StrategyLatest, StrategyClient, StrategyCreateOnly}
 
 // Defaults applied by Load when a field is omitted.
 const (
-	DefaultMode           = ModePull
-	DefaultStrategy       = StrategyLatest
-	DefaultScopeClaim     = "scope"
-	DefaultRetentionHours = 168
-	DefaultDeletedKeyDays = 365
-	DefaultJournalPath    = "since.db"
-	// DefaultLocalJournalPath is the local journal's file. It is never the
-	// old journal's file: the two are separate databases and check-config
-	// refuses a file that names one path for both.
+	DefaultMode       = ModePull
+	DefaultStrategy   = StrategyLatest
+	DefaultScopeClaim = "scope"
+	// DefaultLocalJournalPath is the local journal's file.
 	DefaultLocalJournalPath = "since-changes.db"
 )
 
@@ -72,8 +67,6 @@ type Config struct {
 	Defaults Defaults `json:"defaults"`
 	// Tables lists every synced table by name.
 	Tables map[string]Table `json:"tables"`
-	// Journal bounds the server's change journal.
-	Journal Journal `json:"journal"`
 	// Feed names the change-feed objects on the source database.
 	Feed Feed `json:"feed"`
 	// Alerts sends operators email about what devices cannot see. Optional.
@@ -87,14 +80,14 @@ type Config struct {
 	// database.
 	Push Push `json:"push"`
 	// Changes tunes the since_changes table: retention, batching, the
-	// writer lease and the local journal.
+	// writer lease and the local journal file.
 	Changes Changes `json:"changes"`
-	// Disk sets when the disks holding the journals count as nearly full.
+	// Disk sets when the disk holding the local journal counts as nearly full.
 	Disk Disk `json:"disk"`
 }
 
 // Disk sets the disk-low warning: it fires when the free space on a disk
-// Since keeps a journal on is under the smaller of LowPercent of the disk
+// Since keeps the local journal on is under the smaller of LowPercent of the disk
 // and LowBytes, so a small disk is judged by its share and a very large
 // one by an absolute amount.
 type Disk struct {
@@ -198,11 +191,11 @@ const (
 )
 
 // LocalJournal is the "localJournal" setting: a file path, or false for
-// no local journal. The zero value means the default path.
+// no local journal; the zero value means the default path.
 type LocalJournal struct {
 	// Off is true when the file said false.
 	Off bool
-	// Path is the SQLite file; empty means DefaultJournalPath.
+	// Path is the SQLite file; empty means DefaultLocalJournalPath.
 	Path string
 }
 
@@ -448,21 +441,6 @@ type Resolution struct {
 	Columns json.RawMessage `json:"columns,omitempty"`
 }
 
-// Journal bounds the server's change journal.
-type Journal struct {
-	// RetentionHours is how long journal entries are kept. Default 168
-	// (seven days), so a device offline for a week resumes from its
-	// cursor instead of bootstrapping.
-	RetentionHours int `json:"retentionHours"`
-	// DeletedKeyDays is how long the key of a deleted row is remembered
-	// after its journal entries are pruned, so a device retrying a create
-	// for that row cannot bring it back. Default 365.
-	DeletedKeyDays int `json:"deletedKeyDays"`
-	// Path is the SQLite file the journal lives in. Default "since.db",
-	// relative to the working directory.
-	Path string `json:"path,omitempty"`
-}
-
 // Alerts configures operator notifications.
 type Alerts struct {
 	Email *EmailAlerts `json:"email,omitempty"`
@@ -583,16 +561,6 @@ func (t Table) Excluded(column string) bool {
 	return false
 }
 
-// Retention returns the retention window as a duration.
-func (j Journal) Retention() time.Duration {
-	return time.Duration(j.RetentionHours) * time.Hour
-}
-
-// DeletedKeyRetention returns how long deleted keys are remembered.
-func (j Journal) DeletedKeyRetention() time.Duration {
-	return time.Duration(j.DeletedKeyDays) * 24 * time.Hour
-}
-
 // UnmarshalJSON reads a table, where "scopes" is either the object of
 // scope columns or false for a table every token receives.
 func (t *Table) UnmarshalJSON(b []byte) error {
@@ -650,15 +618,6 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Auth.ScopeClaim == "" {
 		c.Auth.ScopeClaim = DefaultScopeClaim
-	}
-	if c.Journal.RetentionHours == 0 {
-		c.Journal.RetentionHours = DefaultRetentionHours
-	}
-	if c.Journal.DeletedKeyDays == 0 {
-		c.Journal.DeletedKeyDays = DefaultDeletedKeyDays
-	}
-	if c.Journal.Path == "" {
-		c.Journal.Path = DefaultJournalPath
 	}
 	if c.Feed.Publication == "" {
 		c.Feed.Publication = DefaultPublication

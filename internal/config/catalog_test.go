@@ -305,24 +305,11 @@ func TestReadOnlyTableMayKeepItsKey(t *testing.T) {
 	}
 }
 
-func TestFKRanksAndApplyOrder(t *testing.T) {
+func TestFKRanks(t *testing.T) {
 	cfg := mustParse(t, twoTables)
 	ranks := cfg.FKRanks(map[string]TableInfo{})
 	if ranks["employees"] != 0 || ranks["training_records"] != 1 {
 		t.Errorf("ranks from scopeFk = %v", ranks)
-	}
-	// Deletes first, children first; then upserts, parents first.
-	if !ApplyBefore(true, 1, true, 0) || ApplyBefore(true, 0, true, 1) {
-		t.Error("child deletes must precede parent deletes")
-	}
-	if !ApplyBefore(false, 0, false, 1) || ApplyBefore(false, 1, false, 0) {
-		t.Error("parent upserts must precede child upserts")
-	}
-	if !ApplyBefore(true, 0, false, 0) || ApplyBefore(false, 0, true, 1) {
-		t.Error("deletes must precede upserts")
-	}
-	if ApplyBefore(false, 1, false, 1) {
-		t.Error("equal changes must keep their order")
 	}
 }
 

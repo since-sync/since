@@ -292,14 +292,13 @@ func TestChangeFeedChecksPublicationAndIdentity(t *testing.T) {
 	}
 	cat.Publication = "since_pub"
 
-	// A table without REPLICA IDENTITY FULL names the ALTER statement.
+	// The default replica identity is enough: the old key is all the feed
+	// reads, so the check asks nothing about it.
 	if _, err := cat.db.Exec(`ALTER TABLE shift_types REPLICA IDENTITY DEFAULT`); err != nil {
 		t.Fatal(err)
 	}
-	defer cat.db.Exec(`ALTER TABLE shift_types REPLICA IDENTITY FULL`)
-	err = cat.ChangeFeed()
-	if err == nil || !strings.Contains(err.Error(), `ALTER TABLE "public"."shift_types" REPLICA IDENTITY FULL;`) {
-		t.Errorf("replica identity: %v", err)
+	if err := cat.ChangeFeed(); err != nil {
+		t.Errorf("a table on the default replica identity: %v", err)
 	}
 }
 
@@ -500,9 +499,6 @@ func TestChangeFeedRejectsPartitionedTable(t *testing.T) {
 		}
 	})
 	if _, err := su.Exec(`CREATE TABLE evts_p1 PARTITION OF evts FOR VALUES FROM (0) TO (1000000)`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := su.Exec(`ALTER TABLE evts REPLICA IDENTITY FULL`); err != nil {
 		t.Fatal(err)
 	}
 	pub := tempPublication(t, su, `FOR TABLE evts WITH (publish = 'insert, update, delete, truncate')`)

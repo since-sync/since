@@ -266,3 +266,13 @@ Two testers (chaos, DBA) tested 8b2f4cb. Every step 5 fix held (takeover 7 of 7,
 - A young deleted entry below the horizon (position order disagreeing with changed_at order) is never purged; accepted as rare and harmless.
 - The load test's churn runs at 60 writes a second because the feed applies about 170 positions a second on the test server; the applier's throughput remains the item for step 10.
 - The Postgres package now takes about 8 minutes; the suite is run with `-timeout 30m`.
+
+## Step 8: the old design removed
+
+**Deleted:** `internal/journal` (the SQLite journal, its guard and lock, epochs, deleted-key memory) and `internal/feed` (decode-time scope stamping, parent cache, orphans, live revocation); `clock.go` and `feed_map.go` (a minimal decoder in `feed_decode.go` turns pgoutput into `apply.Txn`); the feeder's bridge write and epoch rotation; the bootstrap snapshot, catch-up and feed wait; `Reader.Snapshot`, `ParentScope`, `ChildRows` and the parent cache; the `REPLICA IDENTITY FULL` requirement and its messages (the fixture runs on default identity); the `journal` config section (a file that still has it is refused naming each key and `changes.localJournal`); events `epoch-rotated` and `journal-damaged`; metrics `since_feed_entries_total` and `since_journal_bytes`; dead helpers in `config` and `scope`.
+
+**Kept:** push and strategies, scope configuration, check-config, the HTTP API, compression, auth, `pgtext`, everything under `internal/changes` including the local journal, `Reader.Fetch`. The MongoDB feed stub says that since_changes feeding is not implemented for MongoDB yet.
+
+**Tests:** those covering only deleted behaviour went with it; surviving behaviours were rewritten against since_changes (decoder, drift, truncate, keepalive, failure and reconnect, e2e and first sync, many-children ordering over HTTP). Suite green; both gate greps return nothing.
+
+**Decisions:** the server creates the local journal's directory at start and falls back to the database with a warning if it cannot; a binary built without cgo runs with the local journal off. `docs/reference/api/pull.md` and `push.md` still describe the old protocol until step 9.

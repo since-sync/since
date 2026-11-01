@@ -27,7 +27,7 @@ var _ rebuild.Scanner = (*Reader)(nil)
 // it runs; no transaction spans pages. Values come through pgtext, as the
 // feed's do, so a row's version is the one the feed computes.
 func (r *Reader) ScanTable(ctx context.Context, table string, after *string, limit int) ([]rebuild.Row, string, bool, error) {
-	page, last, more, err := r.page(ctx, table, false, nil, nil, after, limit)
+	page, last, more, err := r.scan(ctx, table, after, limit)
 	if err != nil {
 		return nil, "", false, err
 	}
@@ -192,7 +192,7 @@ func (f *Feed) RebuildNow(ctx context.Context) (rebuild.Result, error) {
 // RebuildChanges runs `since rebuild` on this connector's database: the
 // store keeps since_changes, owner names this process in the lease.
 func (c *Connector) RebuildChanges(ctx context.Context, store changes.Store, owner string, log *slog.Logger) (rebuild.Result, error) {
-	f := NewFeed(c.Catalog, c.cfg, c.db, c.Reader, nil, log)
+	f := NewFeed(c.Catalog, c.cfg, c.db, c.Reader, log)
 	f.WriteChanges(store, owner)
 	return f.RebuildNow(ctx)
 }

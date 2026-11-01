@@ -8,6 +8,7 @@ package main
 import (
 	"context"
 	"log/slog"
+	"os"
 	"path/filepath"
 
 	"github.com/since-sync/since/internal/changes"
@@ -40,10 +41,8 @@ func databaseSource(store changes.Store) local.Origin {
 
 // wirePageSource returns what pull and check select pages from, and the
 // local journal when one was started (nil otherwise). The journal's
-// tailer runs until ctx ends. journalPath is the old journal's file: when
-// the local journal is configured at the same path the two share the file
-// (their tables are apart), and the local journal never deletes it.
-func wirePageSource(ctx context.Context, store changes.Store, ch config.Changes, journalPath string, log *slog.Logger) (changes.PageSource, *local.Journal) {
+// tailer runs until ctx ends.
+func wirePageSource(ctx context.Context, store changes.Store, ch config.Changes, log *slog.Logger) (changes.PageSource, *local.Journal) {
 	origin := databaseSource(store)
 	if origin == nil {
 		return nil, nil
@@ -53,10 +52,15 @@ func wirePageSource(ctx context.Context, store changes.Store, ch config.Changes,
 		return origin, nil
 	}
 	path := ch.LocalJournal.Path
+	// The directory is made on the way, as the old journal's was.
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		log.Warn("the local journal's directory could not be made; pull and check read since_changes", "path", path, "err", err)
+		return origin, nil
+	}
 	j, err := local.Open(ctx, path, origin, local.Options{
 		Poll:      ch.LocalPoll(),
 		BatchRows: ch.BatchRows,
-		OwnsFile:  !samePath(path, journalPath),
+		OwnsFile:  true,
 		Log:       log,
 	})
 	if err != nil {
@@ -70,12 +74,4 @@ func wirePageSource(ctx context.Context, store changes.Store, ch config.Changes,
 	}()
 	log.Info("the local journal copies since_changes", "path", path, "poll ms", ch.LocalPollMillis)
 	return j, j
-}
-
-// samePath reports whether two paths name the same file as far as their
-// spelling shows.
-func samePath(a, b string) bool {
-	aa, err1 := filepath.Abs(a)
-	bb, err2 := filepath.Abs(b)
-	return err1 == nil && err2 == nil && aa == bb
 }

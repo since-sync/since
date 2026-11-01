@@ -21,7 +21,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -32,7 +31,6 @@ import (
 	"github.com/since-sync/since/internal/changes"
 	"github.com/since-sync/since/internal/config"
 	"github.com/since-sync/since/internal/engine"
-	"github.com/since-sync/since/internal/journal"
 	"github.com/since-sync/since/internal/observe"
 )
 
@@ -40,10 +38,12 @@ import (
 // entries, and a push round-trip, against the real database.
 
 type e2e struct {
-	t      *testing.T
-	srv    *httptest.Server
-	key    *rsa.PrivateKey
-	store  *journal.SQLite
+	t   *testing.T
+	srv *httptest.Server
+	key *rsa.PrivateKey
+	// base is since_changes' position counter once the first setup has
+	// filled it; head counts from there.
+	base   int64
 	logs   *syncBuffer
 	obs    *observe.Observer
 	reader *Reader
@@ -91,15 +91,9 @@ func newE2EOn(t *testing.T, dbc *config.Database, su *sql.DB, src string) *e2e {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { cat.Close() })
-	store, err := journal.OpenSQLite(filepath.Join(t.TempDir(), "j.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { store.Close() })
-
 	r := NewReader(cat, cfg)
 	feedCtx, stopFeed := context.WithCancel(context.Background())
-	feed := NewFeed(cat, cfg, dbc, r, store, quietLog())
+	feed := NewFeed(cat, cfg, dbc, r, quietLog())
 	feed.StatusInterval = time.Second
 	pg := cat.ChangeStore(cfg.Changes.Lease())
 	feed.WriteChanges(pg, "e2e")
@@ -115,17 +109,6 @@ func newE2EOn(t *testing.T, dbc *config.Database, su *sql.DB, src string) *e2e {
 			time.Sleep(100 * time.Millisecond)
 		}
 	})
-	live := false
-	for i := 0; i < 300; i++ {
-		if _, ok, _ := store.Position(context.Background(), connectorName); ok {
-			live = true
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if !live {
-		t.Fatal("feed did not persist a start position in time")
-	}
 	// Pull reads since_changes: wait for the first setup to fill it.
 	fed := false
 	for i := 0; i < 600 && !fed; i++ {
@@ -157,7 +140,11 @@ func newE2EOn(t *testing.T, dbc *config.Database, su *sql.DB, src string) *e2e {
 	s.Observe = observe.New(slog.New(slog.NewJSONHandler(logs, nil)), nil)
 	srv := httptest.NewServer(s.Handler())
 	t.Cleanup(srv.Close)
-	return &e2e{t: t, srv: srv, key: key, store: store, reader: r, logs: logs, obs: s.Observe, su: su, pg: pg, cfg: cfg, cat: cat, dbc: dbc}
+	base, err := pg.Position(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &e2e{t: t, srv: srv, key: key, base: base, reader: r, logs: logs, obs: s.Observe, su: su, pg: pg, cfg: cfg, cat: cat, dbc: dbc}
 }
 
 func (e *e2e) token(scopes ...string) string { return e.tokenWith(nil, scopes...) }
@@ -323,17 +310,7 @@ func TestE2EBootstrapThenIncremental(t *testing.T) {
 	defer exec(`UPDATE employees SET title = 'Tech' WHERE id = u(3)`)
 	exec(`INSERT INTO employees (id, tenant_id, site_id, first_name) VALUES (u(61), 42, 7, 'Zed')`)
 	exec(`DELETE FROM employees WHERE id = u(61)`)
-	caught := false
-	for i := 0; i < 300; i++ {
-		if h, _ := e.store.Head(context.Background()); h >= 4 {
-			caught = true
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if !caught {
-		t.Fatal("feed did not catch up to the expected journal head in time")
-	}
+	e.waitSynced("employees", uid(61))
 
 	if _, body := e.do("GET", "/sync/check?cursor="+cursor, tok, nil); body["hasChanges"] != true {
 		t.Errorf("check after append = %v", body)
@@ -408,7 +385,7 @@ func TestE2EPushRoundTrip(t *testing.T) {
 // the database, re-enters through logical replication, and the pushing
 // client sees its own version on pull. A server-side write then races the
 // client, whose push is decided by the strategy alone.
-func TestE2EPushEchoAndMissed(t *testing.T) {
+func TestE2EPushEchoAndStaleCursor(t *testing.T) {
 	e := newE2E(t)
 	tok := e.token("tenant_id:42", "site_id:7")
 	ctx := context.Background()
@@ -419,16 +396,6 @@ func TestE2EPushEchoAndMissed(t *testing.T) {
 		}
 	}
 	defer exec(`UPDATE employees SET title = 'Tech', notes = '', pay_rate = 31.50 WHERE id = u(1)`)
-	waitHead := func(n uint64) {
-		t.Helper()
-		for i := 0; i < 300; i++ {
-			if h, _ := e.store.Head(ctx); h >= n {
-				return
-			}
-			time.Sleep(50 * time.Millisecond)
-		}
-		t.Fatalf("feed did not reach journal head %d in time", n)
-	}
 	pullOne := func(cursor string) (map[string]any, string) {
 		t.Helper()
 		code, body := e.do("GET", "/sync/pull?cursor="+cursor, tok, nil)
@@ -463,7 +430,7 @@ func TestE2EPushEchoAndMissed(t *testing.T) {
 		t.Fatalf("push = %v", r)
 	}
 	pushed := r["version"].(string)
-	waitHead(1)
+	e.waitSynced("employees", uid(1))
 	echo, cursor := pullOne(cursor)
 	if echo["op"] != "upsert" || echo["version"] != pushed || echo["row"].(map[string]any)["title"] != "Supervisor" {
 		t.Fatalf("echo = %v, want version %s", echo, pushed)
@@ -473,18 +440,19 @@ func TestE2EPushEchoAndMissed(t *testing.T) {
 	}
 
 	// 2. The same change sent again returns the identical result and
-	// writes nothing: the journal head does not move.
+	// writes nothing: since_changes' position does not move.
+	head := e.head()
 	if again := push(map[string]any{"title": "Supervisor"}, cursor); again["version"] != pushed || again["status"] != "applied" {
 		t.Errorf("retry = %v", again)
 	}
 	time.Sleep(300 * time.Millisecond)
-	if h, _ := e.store.Head(ctx); h != 1 {
-		t.Errorf("retry moved the journal head to %d", h)
+	if h := e.head(); h != head {
+		t.Errorf("retry moved since_changes' position from %d to %d", head, h)
 	}
 
 	// 3. The server changes the row behind the client's back.
 	exec(`UPDATE employees SET title = 'Lead', notes = 'server note', pay_rate = 35.00 WHERE id = u(1)`)
-	waitHead(2)
+	e.waitSynced("employees", uid(1))
 
 	// The client, still holding the cursor from before the server write,
 	// pushes three fields. Under the client strategy every column that
@@ -507,14 +475,14 @@ func TestE2EPushEchoAndMissed(t *testing.T) {
 	}
 
 	// 4. That write echoes too, and the client's next pull is clean after it.
-	waitHead(3)
+	e.waitSynced("employees", uid(1))
 	code, body := e.do("GET", "/sync/pull?cursor="+cursor, tok, nil)
 	if code != 200 {
 		t.Fatalf("pull after the second push: %d %v", code, body)
 	}
 	changes := body["changes"].([]any)
 	if len(changes) != 1 || changes[0].(map[string]any)["version"] != rows[0].Version {
-		t.Errorf("two journal entries for one row should coalesce into one change at the stored version: %v", changes)
+		t.Errorf("two entries for one row should coalesce into one change at the stored version: %v", changes)
 	}
 }
 
@@ -532,7 +500,6 @@ const hrCfg = `{
 func TestE2ETableInAnotherSchema(t *testing.T) {
 	e := newE2EWith(t, hrCfg)
 	tok := e.token("tenant_id:42", "site_id:7")
-	ctx := context.Background()
 
 	// Bootstrap delivers hr.badges as "badges", scoped by the default scopes.
 	code, body := e.do("GET", "/sync/pull?cursor=", tok, nil)
@@ -546,17 +513,12 @@ func TestE2ETableInAnotherSchema(t *testing.T) {
 	}
 	cursor := body["cursor"].(string)
 
-	// The feed journals a change in hr, and pull fetches it from hr.
+	// The feed records a change in hr, and pull fetches it from hr.
 	if _, err := e.reader.db.Exec(`UPDATE hr.badges SET label = 'forklift-2' WHERE id = u(1)`); err != nil {
 		t.Fatal(err)
 	}
 	defer e.reader.db.Exec(`UPDATE hr.badges SET label = 'forklift' WHERE id = u(1)`)
-	for i := 0; i < 300; i++ {
-		if h, _ := e.store.Head(ctx); h >= 1 {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	e.waitSynced("badges", uid(1))
 	code, body = e.do("GET", "/sync/pull?cursor="+cursor, tok, nil)
 	changes, _ = body["changes"].([]any)
 	if code != 200 || len(changes) != 1 || changes[0].(map[string]any)["row"].(map[string]any)["label"] != "forklift-2" {
@@ -712,11 +674,10 @@ func TestE2EWaitingPage(t *testing.T) {
 	e := newE2E(t)
 	tok := e.token("tenant_id:42", "site_id:7")
 	cursor := e.steady(tok)
-	h0, _ := e.store.Head(context.Background())
 	if _, err := e.reader.db.Exec(`UPDATE training_records SET comment = 'later' WHERE id = u(1)`); err != nil {
 		t.Fatal(err)
 	}
-	e.waitHead(h0, 1)
+	e.waitSynced("training_records", uid(1))
 	// The parent's entry as if the feed had not written it yet.
 	if _, err := e.su.Exec(`DELETE FROM since.since_changes WHERE source_table = 'employees' AND doc_id = $1`, uid(1)); err != nil {
 		t.Fatal(err)
@@ -734,11 +695,10 @@ func TestE2EWaitingPage(t *testing.T) {
 		t.Fatalf("waiting page: %d Retry-After %q %+v", resp.StatusCode, resp.Header.Get("Retry-After"), page)
 	}
 	// The parent's entry arrives: both rows go out, in position order.
-	h1, _ := e.store.Head(context.Background())
 	if _, err := e.reader.db.Exec(`UPDATE employees SET notes = 'back' WHERE id = u(1)`); err != nil {
 		t.Fatal(err)
 	}
-	e.waitHead(h1, 1)
+	e.waitSynced("employees", uid(1))
 	_, body := e.do("GET", "/sync/pull?cursor="+cursor, tok, nil)
 	var got []string
 	for _, c := range body["changes"].([]any) {
@@ -810,16 +770,49 @@ func (e *e2e) waitFor(tok, cursor, op string, want ...string) {
 	}
 }
 
-// waitHead waits until the journal holds at least n more entries than at.
-func (e *e2e) waitHead(at uint64, n uint64) {
+// head is how many entries since_changes has written since the harness
+// started, from its position counter.
+func (e *e2e) head() int64 {
 	e.t.Helper()
-	for i := 0; i < 300; i++ {
-		if h, _ := e.store.Head(context.Background()); h >= at+n {
+	p, err := e.pg.Position(context.Background())
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return p - e.base
+}
+
+// waitSynced waits until since_changes agrees with the database about a
+// row, and pull can see it: a live entry at the row's version (or, for a
+// row that is gone, a deleted entry and no live one), at or below
+// applied_through. The feed applies in commit order, so a row that is in
+// sync means every change committed before it is too.
+func (e *e2e) waitSynced(table, key string) {
+	e.t.Helper()
+	ctx := context.Background()
+	for i := 0; i < 600; i++ {
+		rows, err := e.reader.Fetch(ctx, table, []string{key})
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		applied, err := e.pg.AppliedThrough(ctx)
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		var live, dead int
+		var version sql.NullString
+		var position sql.NullInt64
+		e.su.QueryRow(`SELECT count(*) FILTER (WHERE NOT deleted), count(*) FILTER (WHERE deleted), max(version) FILTER (WHERE NOT deleted), max(position) FILTER (WHERE NOT deleted)
+		    FROM since.since_changes WHERE source_table = $1 AND doc_id = $2`, table, key).Scan(&live, &dead, &version, &position)
+		if len(rows) == 1 {
+			if live > 0 && version.String == rows[0].Version && position.Int64 <= applied {
+				return
+			}
+		} else if live == 0 && dead > 0 {
 			return
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	e.t.Fatalf("feed did not journal %d entries in time", n)
+	e.t.Fatalf("since_changes never caught up with %s/%s", table, key)
 }
 
 // Access revocation: when a parent moves to another site, every device
@@ -833,7 +826,6 @@ func TestE2EAccessRevocationOnMove(t *testing.T) {
 		db.Exec(`DELETE FROM training_records WHERE employee_id = $1`, emp)
 		db.Exec(`DELETE FROM employees WHERE id = $1`, emp)
 	})
-	h0, _ := e.store.Head(context.Background())
 	for _, q := range []string{
 		`INSERT INTO employees (id, tenant_id, site_id, first_name) VALUES (u(300), 42, 7, 'Mover')`,
 		`INSERT INTO training_records (id, employee_id, course) VALUES (u(301), u(300), 'Lockout'), (u(302), u(300), 'Confined space')`,
@@ -843,7 +835,7 @@ func TestE2EAccessRevocationOnMove(t *testing.T) {
 		}
 	}
 	site7, site8 := e.token("tenant_id:42", "site_id:7"), e.token("tenant_id:42", "site_id:8")
-	e.waitHead(h0, 3)
+	e.waitSynced("training_records", tr2)
 	c7, c8 := e.steady(site7), e.steady(site8)
 
 	if _, err := db.Exec(`UPDATE employees SET site_id = 8 WHERE id = u(300)`); err != nil {
@@ -873,7 +865,6 @@ func TestE2EAccessRevocationOnCascadeDelete(t *testing.T) {
 		su.Exec(`ALTER TABLE training_records DROP CONSTRAINT training_records_employee_id_fkey`)
 		su.Exec(`ALTER TABLE training_records ADD CONSTRAINT training_records_employee_id_fkey FOREIGN KEY (employee_id) REFERENCES employees (id)`)
 	})
-	h0, _ := e.store.Head(context.Background())
 	for _, q := range []string{
 		`INSERT INTO employees (id, tenant_id, site_id, first_name) VALUES (u(310), 42, 7, 'Leaver')`,
 		`INSERT INTO training_records (id, employee_id, course) VALUES (u(311), u(310), 'a'), (u(312), u(310), 'b')`,
@@ -883,7 +874,7 @@ func TestE2EAccessRevocationOnCascadeDelete(t *testing.T) {
 		}
 	}
 	site7 := e.token("tenant_id:42", "site_id:7")
-	e.waitHead(h0, 3)
+	e.waitSynced("training_records", uid(312))
 	c7 := e.steady(site7)
 
 	if _, err := su.Exec(`DELETE FROM employees WHERE id = u(310)`); err != nil {
@@ -936,8 +927,6 @@ func TestE2EPullAppliesUnderForeignKeys(t *testing.T) {
 		`CREATE TABLE IF NOT EXISTS public.aa_lines (id uuid PRIMARY KEY, order_id uuid NOT NULL REFERENCES public.zz_orders (id) ON DELETE CASCADE, note text)`,
 		`CREATE INDEX IF NOT EXISTS aa_lines_order_id_idx ON public.aa_lines (order_id)`,
 		`CREATE INDEX IF NOT EXISTS zz_orders_scope_idx ON public.zz_orders (tenant_id, site_id)`,
-		`ALTER TABLE public.zz_orders REPLICA IDENTITY FULL`,
-		`ALTER TABLE public.aa_lines REPLICA IDENTITY FULL`,
 		`GRANT SELECT, INSERT, UPDATE ON public.zz_orders, public.aa_lines TO since_rw`,
 		inPublication("public.zz_orders", "public.aa_lines"),
 		`INSERT INTO public.zz_orders VALUES (u(400), 42, 7)`,
@@ -973,11 +962,10 @@ func TestE2EPullAppliesUnderForeignKeys(t *testing.T) {
 	cursor := e.steady(tok)
 
 	// A cascade delete: the children's deletes come before the parent's.
-	h0, _ := e.store.Head(context.Background())
 	if _, err := su.Exec(`DELETE FROM public.zz_orders WHERE id = u(400)`); err != nil {
 		t.Fatal(err)
 	}
-	e.waitHead(h0, 3)
+	e.waitSynced("zz_orders", uid(400))
 	_, body = e.do("GET", "/sync/pull?cursor="+cursor, tok, nil)
 	if got := strings.Join(order(body), " "); got != "delete:aa_lines delete:aa_lines delete:zz_orders" {
 		t.Errorf("cascade order = %s", got)
@@ -993,10 +981,7 @@ func TestE2EPullAppliesUnderForeignKeys(t *testing.T) {
 			break
 		}
 	}
-	// A child's delete can be journaled twice (by the parent's revocation,
-	// when the feed reads the children before the cascade is visible, and
-	// by its own delete); a repeated delete is harmless. The order is what
-	// matters: the parent last.
+	// The order is what matters: the parent's delete last.
 	if n := len(seen); n < 3 || seen[n-1] != "delete:zz_orders" || strings.Count(strings.Join(seen, " "), "zz_orders") != 1 {
 		t.Errorf("cascade order across pages = %s", strings.Join(seen, " "))
 	}
@@ -1010,7 +995,6 @@ func TestE2EPushActorReachesTriggers(t *testing.T) {
 		`CREATE TABLE IF NOT EXISTS public.aud_items (id uuid PRIMARY KEY, tenant_id int NOT NULL, site_id int NOT NULL,
 		   note text, changed_by text, changed_device text, device_source text)`,
 		`CREATE INDEX IF NOT EXISTS aud_items_scope_idx ON public.aud_items (tenant_id, site_id)`,
-		`ALTER TABLE public.aud_items REPLICA IDENTITY FULL`,
 		`CREATE OR REPLACE FUNCTION public.aud_stamp() RETURNS trigger LANGUAGE plpgsql AS $$
 		 BEGIN
 		   NEW.changed_by := current_setting('since.sub', true);
@@ -1092,7 +1076,6 @@ func TestE2EColumnGrantsProtectColumns(t *testing.T) {
 		`CREATE TABLE IF NOT EXISTS public.prot_items (id uuid PRIMARY KEY, tenant_id int NOT NULL, site_id int NOT NULL,
 		   note text, deleted_at timestamptz)`,
 		`CREATE INDEX IF NOT EXISTS prot_items_scope_idx ON public.prot_items (tenant_id, site_id)`,
-		`ALTER TABLE public.prot_items REPLICA IDENTITY FULL`,
 		`GRANT SELECT ON public.prot_items TO since_rw`,
 		`GRANT INSERT (id, tenant_id, site_id, note) ON public.prot_items TO since_rw`,
 		`GRANT UPDATE (note) ON public.prot_items TO since_rw`,
@@ -1199,51 +1182,9 @@ func TestE2EPushCompressed(t *testing.T) {
 	}
 }
 
-// TestE2EDeletedRowStaysDeletedAfterRetention is a device whose create
-// landed but whose response was lost, offline past the journal's
-// retention while the office deletes the row. Its retry must not bring
-// the row back.
-func TestE2EDeletedRowStaysDeletedAfterRetention(t *testing.T) {
-	e := newE2E(t)
-	tok := e.token("tenant_id:42", "site_id:7")
-	e.steady(tok)
-	create := map[string]any{"cursor": "", "changes": []any{map[string]any{
-		"table": "employees", "key": map[string]any{"id": uid(440)},
-		"values": map[string]any{"tenant_id": 42, "site_id": 7, "first_name": "Lost"}}}}
-	defer e.reader.db.Exec(`DELETE FROM employees WHERE id = u(440)`)
-	if code, body := e.do("POST", "/sync/push", tok, create); code != 200 {
-		t.Fatalf("push: %d %v", code, body)
-	}
-	e.reader.db.Exec(`DELETE FROM employees WHERE id = u(440)`)
-	for i := 0; ; i++ {
-		if gone, _ := e.store.WasDeleted(context.Background(), "employees", uid(440)); gone {
-			break
-		}
-		if i == 300 {
-			t.Fatal("the delete was never journaled")
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-
-	// Every entry past retention.
-	e.store.Append(context.Background(), []journal.Entry{{Table: "other", Key: "x", Op: journal.Insert, Scopes: []string{"tenant_id:1"}}}, journal.Position{})
-	if _, err := e.store.Prune(context.Background(), time.Now().Add(time.Hour)); err != nil {
-		t.Fatal(err)
-	}
-	_, body := e.do("POST", "/sync/push", tok, create)
-	if r := body["results"].([]any)[0].(map[string]any); r["status"] != "gone" {
-		t.Errorf("retried create = %v", r)
-	}
-	var n int
-	e.reader.db.QueryRow(`SELECT count(*) FROM employees WHERE id = u(440)`).Scan(&n)
-	if n != 0 {
-		t.Error("the deleted row came back")
-	}
-}
-
 // TestE2EPullNeverSendsRowsOutOfScope pages, one change at a time, through
 // edits made while a row still belonged to site 7 and then its move to site
-// 8. The journal entries are site 7's, but the rows are site 8's by the time
+// 8. The entries are site 7's, but the rows are site 8's by the time
 // they are fetched: site 7 must get deletes, never the rows.
 func TestE2EPullNeverSendsRowsOutOfScope(t *testing.T) {
 	e := newE2E(t)
@@ -1253,18 +1194,17 @@ func TestE2EPullNeverSendsRowsOutOfScope(t *testing.T) {
 		db.Exec(`DELETE FROM training_records WHERE employee_id = $1`, emp)
 		db.Exec(`DELETE FROM employees WHERE id = $1`, emp)
 	})
-	h0, _ := e.store.Head(context.Background())
 	db.Exec(`INSERT INTO employees (id, tenant_id, site_id, first_name) VALUES (u(460), 42, 7, 'Leaky')`)
 	db.Exec(`INSERT INTO training_records (id, employee_id, course) VALUES (u(461), u(460), 'Lockout')`)
-	e.waitHead(h0, 2)
+	e.waitSynced("training_records", tr)
 	site7 := e.token("tenant_id:42", "site_id:7")
 	cursor := e.steady(site7)
 
-	h1, _ := e.store.Head(context.Background())
 	db.Exec(`UPDATE employees SET notes = 'seen at 7' WHERE id = u(460)`)
 	db.Exec(`UPDATE training_records SET course = 'Lockout 2' WHERE id = u(461)`)
 	db.Exec(`UPDATE employees SET site_id = 8, notes = 'site 8 private' WHERE id = u(460)`)
-	e.waitHead(h1, 6) // two edits, then a delete and an upsert each for the move
+	e.waitSynced("employees", emp)
+	e.waitSynced("training_records", tr)
 
 	last := map[string]string{}
 	for i := 0; i < 20; i++ {
@@ -1298,7 +1238,6 @@ func TestE2ETriggerRefusalsAreRejectedPerChange(t *testing.T) {
 		`DO $$ BEGIN CREATE TYPE trig_state AS ENUM ('open', 'done'); EXCEPTION WHEN duplicate_object THEN NULL; END $$`,
 		`CREATE TABLE IF NOT EXISTS public.trig_items (id uuid PRIMARY KEY, tenant_id int NOT NULL, site_id int NOT NULL,
 		   title text, state trig_state)`,
-		`ALTER TABLE public.trig_items REPLICA IDENTITY FULL`,
 		`GRANT SELECT, INSERT, UPDATE, DELETE ON public.trig_items TO since_rw`,
 		inPublication("public.trig_items"),
 		`CREATE OR REPLACE FUNCTION trig_items_rule() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -1422,7 +1361,6 @@ func TestE2EReadOnlyTableWithIntegerKey(t *testing.T) {
 	dbc, su := changesDatabase(t)
 	for _, q := range []string{
 		`CREATE TABLE IF NOT EXISTS public.int_lookup (id bigserial PRIMARY KEY, tenant_id int NOT NULL, name text)`,
-		`ALTER TABLE public.int_lookup REPLICA IDENTITY FULL`,
 		`GRANT SELECT ON public.int_lookup TO since_rw`,
 		inPublication("public.int_lookup"),
 		`INSERT INTO public.int_lookup (id, tenant_id, name) VALUES (1, 42, 'a'), (2, 42, 'b'), (10, 42, 'c'), (3, 43, 'other')`,
@@ -1454,9 +1392,8 @@ func TestE2EReadOnlyTableWithIntegerKey(t *testing.T) {
 	if strings.Join(keys, ",") != "1,2,10" {
 		t.Fatalf("bootstrap keys = %v, want 1,2,10 in key order", keys)
 	}
-	head, _ := e.store.Head(context.Background())
 	su.Exec(`UPDATE public.int_lookup SET name = 'b2' WHERE id = 2`)
-	e.waitHead(head, 1)
+	e.waitSynced("int_lookup", "2")
 	_, page := e.do("GET", "/sync/pull?cursor="+cursor, tok, nil)
 	ch := page["changes"].([]any)
 	if len(ch) != 1 || ch[0].(map[string]any)["row"].(map[string]any)["name"] != "b2" {
@@ -1469,64 +1406,82 @@ func TestE2EReadOnlyTableWithIntegerKey(t *testing.T) {
 	}
 }
 
-// TestE2ERevocationOfManyChildrenKeepsParentOrder moves a parent with more
-// children than one revocation page holds. Every child is revoked and
-// granted, and the journal keeps the order a device applies under foreign
-// keys: the site that gains them gets the parent before its children, the
-// site that loses them gets the children's deletes before the parent's.
+// TestE2ERevocationOfManyChildrenKeepsParentOrder moves a parent with many
+// children. Every child is revoked and granted, and pull keeps the order a
+// device applies under foreign keys: the site that gains them gets the
+// parent before its children, the site that loses them gets the children's
+// deletes before the parent's.
 func TestE2ERevocationOfManyChildrenKeepsParentOrder(t *testing.T) {
 	e := newE2E(t)
 	db := e.reader.db
-	const n = 2*childPage + 300
+	const n = 2300
 	t.Cleanup(func() {
 		db.Exec(`DELETE FROM training_records WHERE employee_id = u(490)`)
 		db.Exec(`DELETE FROM employees WHERE id = u(490)`)
 	})
-	h0, _ := e.store.Head(context.Background())
 	db.Exec(`INSERT INTO employees (id, tenant_id, site_id, first_name) VALUES (u(490), 42, 7, 'Many')`)
 	if _, err := db.Exec(`INSERT INTO training_records (id, employee_id, course)
 	    SELECT gen_random_uuid(), u(490), 'c' || g FROM generate_series(1, $1) g`, n); err != nil {
 		t.Fatal(err)
 	}
-	e.waitHead(h0, n+1)
-	h1, _ := e.store.Head(context.Background())
-	db.Exec(`UPDATE employees SET site_id = 8 WHERE id = u(490)`)
-	e.waitHead(h1, 2*(n+1))
+	site7, site8 := e.token("tenant_id:42", "site_id:7"), e.token("tenant_id:42", "site_id:8")
+	e.waitSynced("employees", uid(490))
+	var lastChild string
+	db.QueryRow(`SELECT id::text FROM training_records WHERE employee_id = u(490) ORDER BY id DESC LIMIT 1`).Scan(&lastChild)
+	e.waitSynced("training_records", lastChild)
+	c7, c8 := e.steady(site7), e.steady(site8)
 
-	order := func(scopes ...string) (parent int, firstChild, lastChild int, children int) {
-		set, _ := scope.Parse(scopes)
-		changes, _, _, err := e.store.After(context.Background(), h1, journal.ScopeKeysFor(e.reader.cfg, set), 3*n)
-		if err != nil {
-			t.Fatal(err)
-		}
+	db.Exec(`UPDATE employees SET site_id = 8 WHERE id = u(490)`)
+	e.waitSynced("employees", uid(490))
+	// Everything the move wrote is applied once a later change is: the
+	// feed applies in commit order.
+	db.Exec(`UPDATE employees SET notes = 'after the move' WHERE id = u(490)`)
+	e.waitSynced("employees", uid(490))
+
+	// order reads every page after the cursor and reports where the
+	// parent's first change (of the given op) and the children's first and
+	// last changes (of that op) fall in the stream a device applies.
+	order := func(tok, cursor, op string) (parent int, firstChild, lastChild int, children int) {
 		parent, firstChild, lastChild = -1, -1, -1
-		for i, c := range changes {
-			switch c.Table {
-			case "employees":
-				parent = i
-			case "training_records":
-				if firstChild < 0 {
-					firstChild = i
+		i := 0
+		for {
+			_, page := e.do("GET", "/sync/pull?limit=500&cursor="+cursor, tok, nil)
+			for _, c := range page["changes"].([]any) {
+				ch := c.(map[string]any)
+				if ch["op"] == op {
+					switch ch["table"] {
+					case "employees":
+						if parent < 0 {
+							parent = i
+						}
+					case "training_records":
+						if firstChild < 0 {
+							firstChild = i
+						}
+						lastChild = i
+						children++
+					}
 				}
-				lastChild = i
-				children++
+				i++
+			}
+			cursor = page["cursor"].(string)
+			if page["more"] != true {
+				return
 			}
 		}
-		return
 	}
-	if p, first, _, k := order("tenant_id:42", "site_id:8"); k != n || p < 0 || p > first {
+	if p, first, _, k := order(site8, c8, "upsert"); k != n || p < 0 || p > first {
 		t.Errorf("gaining site: parent at %d, first child at %d, %d children of %d", p, first, k, n)
 	}
-	if p, _, last, k := order("tenant_id:42", "site_id:7"); k != n || p < last {
+	if p, _, last, k := order(site7, c7, "delete"); k != n || p < last {
 		t.Errorf("losing site: parent delete at %d, last child delete at %d, %d children of %d", p, last, k, n)
 	}
 }
 
 // TestE2EFirstSyncKeepsParentFirstForRowsCreatedDuringIt: a work order and
 // its checklist created while a device is part way through its first sync,
-// after the parent table has been read. The parent arrives through the
-// first sync's catch-up, since the snapshot has passed its table, and
-// before its child.
+// after the parent table has been read. The parent arrives before its
+// child.
 func TestE2EFirstSyncKeepsParentFirstForRowsCreatedDuringIt(t *testing.T) {
 	e := newE2E(t)
 	db := e.reader.db
@@ -1547,10 +1502,9 @@ func TestE2EFirstSyncKeepsParentFirstForRowsCreatedDuringIt(t *testing.T) {
 			// creates a parent and its child.
 			if !inserted && ch["table"] != "employees" {
 				inserted = true
-				h, _ := e.store.Head(context.Background())
 				db.Exec(`INSERT INTO employees (id, tenant_id, site_id, first_name) VALUES (u(500), 42, 7, 'Mid-sync')`)
 				db.Exec(`INSERT INTO training_records (id, employee_id, course) VALUES (u(501), u(500), 'Created during sync')`)
-				e.waitHead(h, 2)
+				e.waitSynced("training_records", uid(501))
 			}
 		}
 		cursor = page["cursor"].(string)

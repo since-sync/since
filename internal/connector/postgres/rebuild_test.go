@@ -394,7 +394,6 @@ func TestRebuildLargeTable(t *testing.T) {
 	d, su := changesDatabase(t)
 	for _, q := range []string{
 		`CREATE TABLE public.counters (id integer PRIMARY KEY, tenant_id integer NOT NULL, n integer)`,
-		`ALTER TABLE public.counters REPLICA IDENTITY FULL`,
 		`GRANT SELECT ON public.counters TO since_rw`,
 		`ALTER PUBLICATION since_pub ADD TABLE public.counters`,
 		fmt.Sprintf(`INSERT INTO public.counters SELECT g, 42 + g %% 2, g FROM generate_series(1, %d) g`, rows),
@@ -415,7 +414,7 @@ func TestRebuildLargeTable(t *testing.T) {
 	t.Cleanup(func() { cat.Close() })
 	pg := cat.ChangeStore(cfg.Changes.Lease())
 	timed := &timedStore{Store: pg}
-	r := &changesRun{t: t, d: d, su: su, cfg: cfg, cat: cat, pg: pg, store: &faultStore{Store: timed}, jstore: openStore(t), slot: slot}
+	r := &changesRun{t: t, d: d, su: su, cfg: cfg, cat: cat, pg: pg, store: &faultStore{Store: timed}, slot: slot}
 	began := time.Now()
 	r.start()
 	t.Logf("first setup of %d rows in %v", rows, time.Since(began).Round(time.Millisecond))
@@ -449,7 +448,7 @@ func TestRebuildLargeTable(t *testing.T) {
 	r.stop()
 	before, _ := r.counters()
 	reader := NewReader(cat, cfg)
-	f := NewFeed(cat, cfg, d, reader, nil, quietLog())
+	f := NewFeed(cat, cfg, d, reader, quietLog())
 	f.WriteChanges(pg, "rebuild-test")
 	again, err := f.RebuildNow(context.Background())
 	if err != nil {
@@ -479,7 +478,7 @@ func TestRebuildLargeTable(t *testing.T) {
 	}
 	cfg.Changes.ProbeRows = batch
 	reader = NewReader(cat, cfg)
-	f = NewFeed(cat, cfg, d, reader, nil, quietLog())
+	f = NewFeed(cat, cfg, d, reader, quietLog())
 	f.WriteChanges(pg, "rebuild-test")
 	if again, err = f.RebuildNow(context.Background()); err != nil || again.Written != 0 || again.Deleted != 0 {
 		t.Fatalf("rebuild at probeRows %d: %+v %v", batch, again, err)
@@ -499,7 +498,7 @@ func TestRebuildNowWaitsForTheLease(t *testing.T) {
 	if _, ok, err := r.pg.Acquire(ctx, "serve", time.Minute); !ok || err != nil {
 		t.Fatalf("acquire as serve: %v %v", ok, err)
 	}
-	f := NewFeed(r.cat, r.cfg, r.d, NewReader(r.cat, r.cfg), nil, quietLog())
+	f := NewFeed(r.cat, r.cfg, r.d, NewReader(r.cat, r.cfg), quietLog())
 	f.WriteChanges(r.pg, "rebuild-test")
 	done := make(chan error, 1)
 	var res rebuild.Result
@@ -594,7 +593,7 @@ func TestRebuildNowInterruptedWaitingForTheLease(t *testing.T) {
 	if _, ok, err := r.pg.Acquire(bg, "serve", time.Minute); !ok || err != nil {
 		t.Fatalf("acquire as serve: %v %v", ok, err)
 	}
-	f := NewFeed(r.cat, r.cfg, r.d, NewReader(r.cat, r.cfg), nil, quietLog())
+	f := NewFeed(r.cat, r.cfg, r.d, NewReader(r.cat, r.cfg), quietLog())
 	f.WriteChanges(r.pg, "rebuild-test")
 	ctx, cancel := context.WithCancel(bg)
 	done := make(chan error, 1)

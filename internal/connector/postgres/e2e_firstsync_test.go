@@ -1,7 +1,6 @@
 package postgres
 
 import (
-	"context"
 	"testing"
 	"time"
 )
@@ -111,10 +110,9 @@ func TestE2EFirstSyncSubtreeMovedToNewParent(t *testing.T) {
 		if !pastTable(page, "employees") {
 			return false
 		}
-		h, _ := e.store.Head(context.Background())
 		db.Exec(`INSERT INTO employees (id, tenant_id, site_id, first_name) VALUES (u(510), 42, 7, 'New lead')`)
 		db.Exec(`UPDATE training_records SET employee_id = u(510) WHERE id = u(2)`)
-		e.waitHead(h, 2)
+		e.waitSynced("training_records", uid(2))
 		return true
 	})
 	if len(d.violations) > 0 {
@@ -140,9 +138,8 @@ func TestE2EFirstSyncParentMovedIntoScope(t *testing.T) {
 		if !pastTable(page, "employees") {
 			return false
 		}
-		h, _ := e.store.Head(context.Background())
 		db.Exec(`UPDATE employees SET site_id = 7 WHERE id = u(3)`)
-		e.waitHead(h, 1)
+		e.waitSynced("employees", uid(3))
 		return true
 	})
 	if len(d.violations) > 0 {
@@ -165,9 +162,8 @@ func TestE2EFirstSyncChildEditedBeforeItsTable(t *testing.T) {
 	t.Cleanup(func() { db.Exec(`UPDATE training_records SET comment = 'ok' WHERE id = u(1)`) })
 	d := newDevice(t)
 	e.firstSync(d, e.token("tenant_id:42", "site_id:7"), func(page map[string]any) bool {
-		h, _ := e.store.Head(context.Background())
 		db.Exec(`UPDATE training_records SET comment = 'edited mid-sync' WHERE id = u(1)`)
-		e.waitHead(h, 1)
+		e.waitSynced("training_records", uid(1))
 		return true
 	})
 	if len(d.violations) > 0 {
@@ -187,11 +183,10 @@ func TestE2EFirstSyncEndsUnderChurn(t *testing.T) {
 	d := newDevice(t)
 	edits := 0
 	e.firstSync(d, e.token("tenant_id:42", "site_id:7"), func(page map[string]any) bool {
-		h, _ := e.store.Head(context.Background())
 		for i := 0; i < 5; i++ {
 			db.Exec(`UPDATE employees SET notes = $1 WHERE id = u(1)`, time.Now().String())
 		}
-		e.waitHead(h, 5)
+		e.waitSynced("employees", uid(1))
 		edits++
 		return edits >= 3
 	})
@@ -216,14 +211,13 @@ func TestE2EIncrementalChildNeverAheadOfItsNewParent(t *testing.T) {
 	d := newDevice(t)
 	tok := e.token("tenant_id:42", "site_id:7")
 	e.firstSync(d, tok, func(map[string]any) bool { return true })
-	h, _ := e.store.Head(context.Background())
 	db.Exec(`UPDATE training_records SET comment = 'edited' WHERE id = u(1)`)
 	for i := 601; i <= 610; i++ {
 		db.Exec(`INSERT INTO employees (id, tenant_id, site_id, first_name) VALUES (u($1), 42, 7, 'filler')`, i)
 	}
 	db.Exec(`INSERT INTO employees (id, tenant_id, site_id, first_name) VALUES (u(600), 42, 7, 'New parent')`)
 	db.Exec(`UPDATE training_records SET employee_id = u(600) WHERE id = u(1)`)
-	e.waitHead(h, 13)
+	e.waitSynced("training_records", uid(1))
 
 	cursor := d.cursor
 	for i := 0; i < 50; i++ {

@@ -1,11 +1,11 @@
 // Package connector defines the internal API every database connector
 // implements (Connector, in api.go): introspect the catalog (primary keys,
-// scope columns, foreign keys, indexes), run scoped snapshot and
-// fetch-by-key queries, apply pushed writes inside a transaction, and decode
-// the native change stream into row events for the shared feed mapper.
+// scope columns, foreign keys, indexes), fetch rows by key, apply pushed
+// writes inside a transaction, and follow the native change stream into
+// since_changes.
 //
-// The engine, the feed mapper and the server contain no database-specific
-// logic, and connectors contain nothing else.
+// The engine and the server contain no database-specific logic, and
+// connectors contain nothing else.
 package connector
 
 import (
@@ -20,7 +20,7 @@ import (
 // KeySep joins the parts of a composite primary key into one string.
 const KeySep = "\x1f"
 
-// JoinKey renders primary-key parts as the journal and protocol key string.
+// JoinKey renders primary-key parts as the protocol key string.
 func JoinKey(parts []string) string { return strings.Join(parts, KeySep) }
 
 // SplitKey is the inverse of JoinKey.
@@ -37,20 +37,9 @@ type Row struct {
 
 // Reader is the read side of a connector: everything pull needs.
 type Reader interface {
-	// Snapshot returns up to limit rows of table within the scope filter,
-	// ordered by primary key, starting after the key after points at (nil
-	// for the first page; an empty key is a key). more is true when rows remain. For a scopeFk table the filter
-	// applies to the parent and the query joins through the foreign key.
-	Snapshot(ctx context.Context, table string, scopeCols, scopeVals []string, after *string, limit int) (rows []Row, lastKey string, more bool, err error)
-
 	// Fetch returns the current rows for the given keys. Keys that no
 	// longer exist are simply absent from the result.
 	Fetch(ctx context.Context, table string, keys []string) ([]Row, error)
-
-	// ParentScope returns the scope column values of the row in table with
-	// the given primary key, as strings, or false when it does not exist.
-	// Used to stamp scopeFk children and to check scope on push.
-	ParentScope(table, key string) (map[string]string, bool, error)
 }
 
 // ConstraintError is a write the database refused for a reason that is

@@ -459,8 +459,8 @@ func (c *Catalog) CanWrite(table string) bool {
 // REPLICATION attribute, that the configured publication exists and
 // publishes insert, update and delete, that no configured table is
 // partitioned, that the publication includes every configured table with
-// every column and no row filter, and that every configured table has
-// REPLICA IDENTITY FULL. Each failure names the statement that fixes it.
+// every column and no row filter. Each failure names the statement that
+// fixes it.
 func (c *Catalog) ChangeFeed() error {
 	var walLevel string
 	if err := c.db.QueryRow(`SHOW wal_level`).Scan(&walLevel); err != nil {
@@ -625,20 +625,6 @@ func (c *Catalog) ChangeFeed() error {
 			c.Publication, strings.Join(incomplete, ", "), c.Publication)
 	}
 
-	var notFull []string
-	for _, name := range names {
-		var ident string
-		if err := c.db.QueryRow(`SELECT c.relreplident FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2`,
-			c.schema, name).Scan(&ident); err != nil {
-			return redact(err)
-		}
-		if ident != "f" {
-			notFull = append(notFull, fmt.Sprintf("ALTER TABLE %s REPLICA IDENTITY FULL;", c.qualified(name)))
-		}
-	}
-	if len(notFull) > 0 {
-		return fmt.Errorf("deletes and scope changes can only be stamped from the old row, which needs REPLICA IDENTITY FULL; run %s", strings.Join(notFull, " "))
-	}
 	return nil
 }
 

@@ -185,7 +185,7 @@ func typeError(err error) error {
 // Known field names per object. Unknown fields are reported with their path
 // and a suggestion, which encoding/json alone cannot do.
 var (
-	rootKeys     = []string{"mode", "schema", "auth", "defaults", "tables", "journal", "feed", "alerts", "connections", "pull", "push", "changes", "disk"}
+	rootKeys     = []string{"mode", "schema", "auth", "defaults", "tables", "feed", "alerts", "connections", "pull", "push", "changes", "disk"}
 	pullKeys     = []string{"maxRows"}
 	pushKeys     = []string{"lockTimeoutSeconds", "transactionSeconds", "maxConcurrent"}
 	diskKeys     = []string{"lowPercent", "lowBytes"}
@@ -196,7 +196,6 @@ var (
 	defaultsKeys = []string{"scopes", "exclude", "conflictResolution", "writable"}
 	authKeys     = []string{"issuer", "jwks", "audience", "scopeClaim", "scopeCipher", "deviceClaim"}
 	cipherKeys   = []string{"alg", "key"}
-	journalKeys  = []string{"retentionHours", "deletedKeyDays", "path"}
 	feedKeys     = []string{"publication", "slot", "maxBackoffSeconds"}
 	tableKeys    = []string{"scopes", "scopeFk", "exclude", "conflictResolution", "writable"}
 	conflictKeys = []string{"strategy", "timestamp", "columns"}
@@ -204,15 +203,22 @@ var (
 
 func checkShape(root map[string]any) error {
 	var v ValidationError
-	v.unknownFields("", root, rootKeys)
+	// The removed journal section is reported on its own, below.
+	rest := make(map[string]any, len(root))
+	for k, val := range root {
+		if k != "journal" {
+			rest[k] = val
+		}
+	}
+	v.unknownFields("", rest, rootKeys)
 	if a, ok := root["auth"].(map[string]any); ok {
 		v.unknownFields("auth", a, authKeys)
 		if sc, ok := a["scopeCipher"].(map[string]any); ok {
 			v.unknownFields("auth.scopeCipher", sc, cipherKeys)
 		}
 	}
-	if j, ok := root["journal"].(map[string]any); ok {
-		v.unknownFields("journal", j, journalKeys)
+	if j, present := root["journal"]; present {
+		checkRemovedJournal(&v, j)
 	}
 	if f, ok := root["feed"].(map[string]any); ok {
 		v.unknownFields("feed", f, feedKeys)
@@ -286,6 +292,22 @@ func checkShape(root map[string]any) error {
 		}
 	}
 	return v.orNil()
+}
+
+// checkRemovedJournal refuses the journal section of an older file, naming
+// each key in it. The SQLite journal it configured is gone: since_changes
+// holds the changes (changes.retentionDays bounds them), and the only
+// journal left is the local copy, changes.localJournal.
+func checkRemovedJournal(v *ValidationError, j any) {
+	const why = "was removed with the old journal; remove it. since_changes holds the changes now (changes.retentionDays bounds them), and changes.localJournal places the local copy"
+	m, ok := j.(map[string]any)
+	if !ok || len(m) == 0 {
+		v.addf("journal: %s", why)
+		return
+	}
+	for _, k := range sortedKeys(m) {
+		v.addf("%s.%s: %s", "journal", k, why)
+	}
 }
 
 // checkChangesPresent rejects a changes key that is in the file with a

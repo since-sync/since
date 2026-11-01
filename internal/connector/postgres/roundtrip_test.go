@@ -99,7 +99,7 @@ func dropDatabase(su *sql.DB, name string) error {
 // nothing written, on the batched and the per-change path. A timestamptz
 // is also sent at a +05:30 offset, the same instant. A logical slot opened
 // before the pushes must then hold no change of the table: the feed has
-// nothing to journal.
+// nothing to write.
 func pushBackUnchanged(t *testing.T, d *config.Database, owner *sql.DB, cases []vectorCase, offset int) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)

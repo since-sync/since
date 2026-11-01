@@ -140,9 +140,9 @@ func TestCheckConfigOffline(t *testing.T) {
 	}
 }
 
-// check-config shows the push limits in pull-push mode, and refuses a local
-// journal that names the old journal's file.
-func TestCheckConfigPushLimitsAndJournalFiles(t *testing.T) {
+// check-config shows the push limits in pull-push mode, and refuses a file
+// that still has the removed journal section.
+func TestCheckConfigPushLimitsAndRemovedJournal(t *testing.T) {
 	push := strings.Replace(strings.Replace(baseConfig, `"mode": "pull"`, `"mode": "pull-push"`, 1), `"exclude": ["password_hash"]`, `"exclude": ["password_hash"], "conflictResolution": "client"`, 1)
 	cfg := writeConfig(t, fmt.Sprintf(push, `, "push": { "lockTimeoutSeconds": 2 }`))
 	out, errOut, code := since(t, dbEnv(), "check-config", "--offline", "--config", cfg)
@@ -153,11 +153,10 @@ func TestCheckConfigPushLimitsAndJournalFiles(t *testing.T) {
 		t.Errorf("a pull-only server shows push limits:\n%s", out)
 	}
 
-	same := filepath.Join(t.TempDir(), "since.db")
-	cfg = writeConfig(t, fmt.Sprintf(baseConfig, `, "journal": { "path": "`+same+`" }, "changes": { "localJournal": "`+same+`" }`))
+	cfg = writeConfig(t, fmt.Sprintf(baseConfig, `, "journal": { "path": "since.db" }`))
 	_, errOut, code = since(t, dbEnv(), "check-config", "--offline", "--config", cfg)
-	if code != 1 || !strings.Contains(errOut, "changes.localJournal") || !strings.Contains(errOut, "same file as journal.path") {
-		t.Errorf("the same file for both journals: exit %d\n%s", code, errOut)
+	if code != 1 || !strings.Contains(errOut, "journal"+".path: was removed") || !strings.Contains(errOut, "changes.localJournal") {
+		t.Errorf("the removed journal key: exit %d\n%s", code, errOut)
 	}
 }
 
@@ -209,7 +208,6 @@ func TestCheckConfigReportsEveryProblem(t *testing.T) {
 func TestAlertTestSendsASampleReport(t *testing.T) {
 	smtp := startSMTP(t)
 	cfg := writeConfig(t, fmt.Sprintf(baseConfig, `,
-  "journal": { "path": "`+filepath.Join(t.TempDir(), "since.db")+`" },
   "alerts": { "email": { "smtp": "smtp://`+smtp.addr+`", "from": "Since <since@example.com>", "to": ["ops@example.com"], "digestMinutes": 1440 } }`))
 	out, errOut, code := since(t, dbEnv(), "alert-test", "--config", cfg)
 	if code != 0 {
@@ -220,7 +218,7 @@ func TestAlertTestSendsASampleReport(t *testing.T) {
 	}
 	msgs := smtp.messages()
 	if len(msgs) != 1 || !strings.Contains(msgs[0], "/app] alert test") ||
-		!strings.Contains(msgs[0], "Every 1440 minutes") || !strings.Contains(msgs[0], "Journal: ") {
+		!strings.Contains(msgs[0], "Every 1440 minutes") {
 		t.Errorf("message = %v", msgs)
 	}
 
@@ -239,7 +237,7 @@ func TestServeLifecycle(t *testing.T) {
 	slot := fmt.Sprintf("since_bin_%d", rand.Int63())
 	dir := t.TempDir()
 	cfg := writeConfig(t, fmt.Sprintf(baseConfig, `,
-  "journal": { "path": "`+filepath.Join(dir, "data", "since.db")+`" },
+  "changes": { "localJournal": "`+filepath.Join(dir, "data", "local.db")+`" },
   "feed": { "slot": "`+slot+`" }`))
 	ln, _ := net.Listen("tcp", "127.0.0.1:0")
 	addr := ln.Addr().String()
@@ -263,7 +261,7 @@ func TestServeLifecycle(t *testing.T) {
 	for {
 		body := get(t, "http://"+addr+"/metrics")
 		if strings.Contains(body, "since_feed_up 1") {
-			if !strings.Contains(body, "since_journal_bytes") {
+			if !strings.Contains(body, "since_process_memory_bytes") && !strings.Contains(body, "since_disk_free_bytes") {
 				t.Errorf("stats gauges missing:\n%s", body)
 			}
 			// The feed also writes since_changes: this instance takes the
@@ -300,9 +298,9 @@ func TestServeLifecycle(t *testing.T) {
 	if resp.StatusCode != 401 || resp.Header.Get("Since-Version") == "" {
 		t.Errorf("unauthenticated check = %d, Since-Version %q", resp.StatusCode, resp.Header.Get("Since-Version"))
 	}
-	// Journal files are private.
-	if fi, err := os.Stat(filepath.Join(dir, "data", "since.db")); err != nil || fi.Mode().Perm() != 0o600 {
-		t.Errorf("journal mode = %v %v", fi.Mode(), err)
+	// The local journal's file is private.
+	if fi, err := os.Stat(filepath.Join(dir, "data", "local.db")); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Errorf("local journal mode = %v %v", fi, err)
 	}
 
 	// SIGTERM is a clean shutdown: exit 0.
@@ -955,17 +953,16 @@ func TestWirePageSource(t *testing.T) {
 	ch := func(local config.LocalJournal) config.Changes {
 		return config.Changes{LocalJournal: local, LocalPollMillis: 10, BatchRows: 10}
 	}
-	oldJournal := filepath.Join(dir, "since.db")
 
 	// No change store: nothing to select pages from.
-	if src, j := wirePageSource(context.Background(), nil, ch(config.LocalJournal{Path: filepath.Join(dir, "a.db")}), oldJournal, log); src != nil || j != nil {
+	if src, j := wirePageSource(context.Background(), nil, ch(config.LocalJournal{Path: filepath.Join(dir, "a.db")}), log); src != nil || j != nil {
 		t.Errorf("no store: %v %v", src, j)
 	}
 
 	// Off: the database source itself, found through the wrapper.
 	origin := &originStore{applied: 1}
 	wrapped := &observedStore{Store: origin}
-	if src, j := wirePageSource(context.Background(), wrapped, ch(config.LocalJournal{Off: true}), oldJournal, log); src != changes.PageSource(origin) || j != nil {
+	if src, j := wirePageSource(context.Background(), wrapped, ch(config.LocalJournal{Off: true}), log); src != changes.PageSource(origin) || j != nil {
 		t.Errorf("off: %T %v", src, j)
 	}
 
@@ -973,7 +970,7 @@ func TestWirePageSource(t *testing.T) {
 	// database (the origin's Page fails if it is asked).
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	src, j := wirePageSource(ctx, wrapped, ch(config.LocalJournal{Path: filepath.Join(dir, "local.db")}), oldJournal, log)
+	src, j := wirePageSource(ctx, wrapped, ch(config.LocalJournal{Path: filepath.Join(dir, "local.db")}), log)
 	if j == nil || src != changes.PageSource(j) {
 		t.Fatalf("on: %T %v", src, j)
 	}
@@ -990,14 +987,12 @@ func TestWirePageSource(t *testing.T) {
 	}
 
 	// A file that cannot be created: the database source, not a failed start.
-	bad := filepath.Join(dir, "missing", "x.db")
-	if src, j := wirePageSource(ctx, wrapped, ch(config.LocalJournal{Path: bad}), oldJournal, log); src != changes.PageSource(origin) || j != nil {
-		t.Errorf("unopenable: %T %v", src, j)
+	blocker := filepath.Join(dir, "blocker")
+	if err := os.WriteFile(blocker, nil, 0o600); err != nil {
+		t.Fatal(err)
 	}
-}
-
-func TestSamePath(t *testing.T) {
-	if !samePath("since.db", "./since.db") || samePath("since.db", "other.db") {
-		t.Error("samePath compares spelled paths wrongly")
+	bad := filepath.Join(blocker, "x.db")
+	if src, j := wirePageSource(ctx, wrapped, ch(config.LocalJournal{Path: bad}), log); src != changes.PageSource(origin) || j != nil {
+		t.Errorf("unopenable: %T %v", src, j)
 	}
 }

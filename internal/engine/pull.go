@@ -1244,7 +1244,7 @@ func (p *Puller) CheckScope(set scope.Set) (scope.Set, error) {
 					return nil, fmt.Errorf("token scope %s:%q is out of range for %s, a %d-bit integer", dim, v, dim, bits)
 				}
 				// As the database writes it, so site_id:007 matches the
-				// journal's site_id:7.
+				// the stored site_id:7.
 				v = n.String()
 			} else if _, ok := new(big.Rat).SetString(v); !ok {
 				return nil, fmt.Errorf("token scope %s:%q is not a number, the type of %s%s", dim, v, dim, hint)

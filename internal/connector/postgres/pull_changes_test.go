@@ -38,8 +38,6 @@ var crewSchema = []string{
 	`CREATE INDEX ON public.crew_members (crew_id)`,
 	`CREATE INDEX ON public.crew_members (employee_id)`,
 	`CREATE INDEX ON public.training_records (employee_id)`,
-	`ALTER TABLE public.crews REPLICA IDENTITY FULL`,
-	`ALTER TABLE public.crew_members REPLICA IDENTITY FULL`,
 	`GRANT SELECT, INSERT, UPDATE, DELETE ON public.crews, public.crew_members TO since_rw`,
 	inPublication("public.crews", "public.crew_members"),
 }

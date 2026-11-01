@@ -444,7 +444,7 @@ func TestDeletedRows(t *testing.T) {
 	h.src.drop("sites", "s1")
 	h.src.drop("employees", "e1")
 	h.src.drop("employees", "e4")
-	h.src.drop("sites", "s2") // e2 stays: an orphan now
+	h.src.drop("sites", "s2") // e2 stays, with no parent now
 	res := h.run("")
 	if res.Deleted != 4 {
 		t.Fatalf("deleted %d, want 4", res.Deleted)

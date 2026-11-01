@@ -47,8 +47,7 @@ func Parse(entries []string) (Set, error) {
 	return s, nil
 }
 
-// Entries renders the set back as sorted "dimension:value" strings, the
-// form stored on journal entries.
+// Entries renders the set back as sorted "dimension:value" strings.
 func (s Set) Entries() []string {
 	out := make([]string, 0, len(s))
 	for d, v := range s {
@@ -57,10 +56,6 @@ func (s Set) Entries() []string {
 	sort.Strings(out)
 	return out
 }
-
-// Key is the canonical single-string form of a set, used as a journal
-// index key. Two sets with the same dimensions and values have the same Key.
-func (s Set) Key() string { return strings.Join(s.Entries(), "\x1f") }
 
 // Row is the scope-relevant part of a row: its scope column values as
 // strings. A column that is NULL is absent from the map.
@@ -87,11 +82,11 @@ func Matches(t config.Table, set Set, row Row) bool {
 	return true
 }
 
-// EveryoneStamp is the journal stamp of an unscoped table's rows
+// EveryoneStamp is the stamp of an unscoped table's rows
 // ("scopes": false): every token covers it.
 const EveryoneStamp = "*"
 
-// Stamp returns the scope entries to record on a journal entry for the row,
+// Stamp returns the scope entries to record on a change entry for the row,
 // or false when the row has a NULL in a scope column and is therefore
 // never deliverable. The entries are the row's own values for the declared
 // columns, in canonical form.
@@ -113,58 +108,6 @@ func Stamp(t config.Table, row Row) ([]string, bool) {
 	}
 	sort.Strings(out)
 	return out, true
-}
-
-// Covers reports whether a set satisfies a journal entry's stamped scopes:
-// every stamped entry must appear in the set. Dimensions the entry does
-// not stamp are not constraints.
-func Covers(set Set, stamped []string) bool {
-	for _, e := range stamped {
-		if e == EveryoneStamp {
-			continue
-		}
-		dim, val, ok := strings.Cut(e, ":")
-		if !ok {
-			return false
-		}
-		if set[dim] != val {
-			return false
-		}
-	}
-	return len(stamped) > 0
-}
-
-// Resolver looks up a parent row's scope for scopeFk tables. Connectors
-// implement it with a cached point lookup.
-type Resolver interface {
-	// ParentScope returns the scope column values of the row in table whose
-	// primary key equals key, or false when no such row exists.
-	ParentScope(table string, key string) (Row, bool, error)
-}
-
-// StampVia resolves a scopeFk child's scopes through its parent: the
-// child's foreign-key value is looked up in the parent table, and the
-// parent's scope columns are stamped on the child. A child with a NULL
-// foreign key, or whose parent is missing, is never deliverable.
-func StampVia(cfg *config.Config, child config.Table, row Row, r Resolver) ([]string, bool, error) {
-	fkCol, parentName, ok := child.Fk()
-	if !ok {
-		return nil, false, errors.New("table declares no scopeFk")
-	}
-	fkVal, ok := row[fkCol]
-	if !ok {
-		return nil, false, nil
-	}
-	parent, ok := cfg.Tables[parentName]
-	if !ok {
-		return nil, false, fmt.Errorf("scopeFk target %q is not configured", parentName)
-	}
-	prow, found, err := r.ParentScope(parentName, fkVal)
-	if err != nil || !found {
-		return nil, false, err
-	}
-	stamped, ok := Stamp(parent, prow)
-	return stamped, ok, nil
 }
 
 // Filter builds the per-column equality a connector needs for a scoped

@@ -21,7 +21,6 @@ import (
 	"github.com/since-sync/since/internal/changes"
 	"github.com/since-sync/since/internal/changes/apply"
 	"github.com/since-sync/since/internal/config"
-	"github.com/since-sync/since/internal/journal"
 	"github.com/since-sync/since/internal/observe"
 )
 
@@ -33,12 +32,12 @@ func TestFullXID(t *testing.T) {
 		xmax uint64
 		want uint64
 	}{
-		{100, 200, 100},                              // epoch 0
-		{100, 5<<32 | 200, 5<<32 | 100},              // same epoch
-		{4294967200, 5<<32 | 50, 4<<32 | 4294967200}, // before the wrap: previous epoch
-		{50, 5<<32 | 50, 4<<32 | 50},                 // at xmax's low half: previous epoch
-		{4294967295, 4294967295, 4294967295},         // epoch 0 never goes negative
-		{7, 1 << 32, 7},                              // xmax at an epoch start
+		{100, 200, 100},                              // high half 0
+		{100, 5<<32 | 200, 5<<32 | 100},              // same high half
+		{4294967200, 5<<32 | 50, 4<<32 | 4294967200}, // before the wrap: previous high half
+		{50, 5<<32 | 50, 4<<32 | 50},                 // at xmax's low half: previous high half
+		{4294967295, 4294967295, 4294967295},         // high half 0 never goes negative
+		{7, 1 << 32, 7},                              // xmax at the start of a high half
 	} {
 		if got := fullXID(c.xid, c.xmax); got != c.want {
 			t.Errorf("fullXID(%d, %d) = %d, want %d", c.xid, c.xmax, got, c.want)
@@ -95,6 +94,8 @@ func (s *leaseStore) Renew(context.Context, string, time.Duration) (bool, error)
 	s.renews++
 	return s.renewOK, nil
 }
+
+func (s *leaseStore) Release(context.Context, string) error { return nil }
 
 func (s *leaseStore) count() (renews, extends int) {
 	s.mu.Lock()
@@ -551,7 +552,6 @@ type changesRun struct {
 	cat    *Catalog
 	pg     *Store
 	store  *faultStore
-	jstore *journal.SQLite
 	slot   string
 	cancel context.CancelFunc
 	done   chan error
@@ -579,7 +579,7 @@ func newChangesRunWith(t *testing.T, changesSection string) *changesRun {
 	}
 	t.Cleanup(func() { cat.Close() })
 	pg := cat.ChangeStore(cfg.Changes.Lease())
-	r := &changesRun{t: t, d: d, su: su, cfg: cfg, cat: cat, pg: pg, store: &faultStore{Store: pg}, jstore: openStore(t), slot: slot}
+	r := &changesRun{t: t, d: d, su: su, cfg: cfg, cat: cat, pg: pg, store: &faultStore{Store: pg}, slot: slot}
 	return r
 }
 
@@ -598,7 +598,7 @@ func (r *changesRun) begin(ctx context.Context) {
 	if log == nil {
 		log = quietLog()
 	}
-	f := NewFeed(r.cat, r.cfg, r.d, NewReader(r.cat, r.cfg), r.jstore, log)
+	f := NewFeed(r.cat, r.cfg, r.d, NewReader(r.cat, r.cfg), log)
 	f.StatusInterval = 200 * time.Millisecond
 	f.MinBackoff = 10 * time.Millisecond
 	f.MaxBackoff = 50 * time.Millisecond
@@ -1022,7 +1022,7 @@ func TestFeedChangesBatchCount(t *testing.T) {
 }
 
 // A slot lost under the feed: since_changes resumes from the new slot,
-// with no epoch of its own to rotate, after a rebuild that recovers what
+// with every cursor still valid, after a rebuild that recovers what
 // the lost slot never delivered.
 func TestFeedChangesSlotLostRebuilds(t *testing.T) {
 	r := newChangesRun(t, 5000)
@@ -1054,7 +1054,7 @@ func TestFeedChangesWaitsForTheLease(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	r.cancel, r.done = cancel, make(chan error, 1)
-	f := NewFeed(r.cat, r.cfg, r.d, NewReader(r.cat, r.cfg), r.jstore, quietLog())
+	f := NewFeed(r.cat, r.cfg, r.d, NewReader(r.cat, r.cfg), quietLog())
 	f.WriteChanges(r.store, "feed-test")
 	go func() { r.done <- f.Run(ctx) }()
 	t.Cleanup(r.stop)

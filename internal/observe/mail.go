@@ -90,14 +90,10 @@ func whatItMeans(k Kind) string {
 		return "Devices keep working from their local data and can still push, but they will not see changes made elsewhere until the feed reconnects. Postgres is holding WAL for the slot meanwhile."
 	case FeedStopped:
 		return "The server has stopped. Devices cannot sync until it is restarted and the cause above is fixed."
-	case EpochRotated:
-		return "Every device's cursor is now from the old epoch: on its next pull or push it gets 409 and downloads its whole scope again. Nothing is lost, but expect a burst of bootstrap traffic."
-	case JournalDamaged:
-		return "The damaged file was kept for inspection and a fresh journal started, which also rotates the epoch: every device bootstraps."
 	case DiskLow:
-		return "When the disk is full the journal cannot be written and the feed stops. Free space, or move the journal to a larger volume; the journal itself is bounded by retention, so check what else is on the disk."
+		return "When the disk is full the local journal cannot be written. Free space, or move the local journal to a larger volume."
 	case SlotAtRisk:
-		return "Postgres is keeping WAL for Since's replication slot beyond max_slot_wal_keep_size. If it invalidates the slot, the server recreates it and rotates the epoch, so every device downloads its scope again. Find out why the feed is behind (see feed-down) or raise the limit."
+		return "Postgres is keeping WAL for Since's replication slot beyond max_slot_wal_keep_size. If it invalidates the slot, the server recreates it and rebuilds since_changes; devices keep their cursors. Find out why the feed is behind (see feed-down) or raise the limit."
 	case SourceUnavailable:
 		return "Devices get 503 and retry, so nothing is lost, but nothing syncs until the cause above is fixed. A permission error (SQLSTATE 42501) means a grant was revoked: run since check-config. 25006 means the server is connected to a read-only database or replica."
 	case SchemaChanged:
@@ -170,13 +166,13 @@ func (m *Mailer) drain(ctx context.Context, log *slog.Logger, metrics *Metrics) 
 
 // SendTest sends a sample of the scheduled report with live stats, so an
 // operator sees both that mail arrives and what it will look like.
-func (m *Mailer) SendTest(ctx context.Context, journalPath string) error {
-	st := newStats(journalPath, nil, NewMetrics())
+func (m *Mailer) SendTest(ctx context.Context) error {
+	st := newStats(NewMetrics())
 	time.Sleep(time.Second) // one CPU interval to measure
 	st.sample()
 	body := "This is a test from since alert-test.\n\n" +
 		"Every " + itoa(int(m.cfg.Digest/time.Minute)) + " minutes this address gets a report like the one below, whether or not anything happened; if reports stop arriving, the server or its mail path is down. " +
-		"Immediate notices arrive when the feed is down, the journal epoch rotates, the journal is damaged, a table's schema changes, or the journal's disk is nearly full.\n\n" +
+		"Immediate notices arrive when the feed is down, the replication slot is at risk, a table's schema changes, or a watched disk is nearly full.\n\n" +
 		st.report(false) + "\nNo push problems: this is a test.\n"
 	return m.Send(ctx, "[since] alert test", body)
 }

@@ -6,7 +6,6 @@ import (
 	"context"
 	"log/slog"
 	"net"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -101,7 +100,6 @@ func TestNilObserverIsSafe(t *testing.T) {
 	o.Critical(FeedDown, "x")
 	o.Warning("x")
 	o.FeedState(true)
-	o.FeedEntries(3)
 	o.HTTP("/sync/pull", 200)
 	o.Start(context.Background())
 	o.Close(context.Background())
@@ -156,7 +154,7 @@ func TestReportEveryIntervalEvenWhenQuiet(t *testing.T) {
 	f := startSMTP(t)
 	m := mailer(f)
 	o := New(quiet(), m)
-	o.TrackStats(filepath.Join(t.TempDir(), "since.db"), func(context.Context) (int64, error) { return 1234, nil })
+	o.TrackStats()
 
 	// A quiet interval still sends a report: its arrival is the liveness
 	// signal, and it carries the server stats.
@@ -166,7 +164,7 @@ func TestReportEveryIntervalEvenWhenQuiet(t *testing.T) {
 	if len(msgs) != 1 {
 		t.Fatalf("one report per interval, got %d", len(msgs))
 	}
-	for _, want := range []string{"Subject: [since db.internal/app] report: all clear", "No push problems", "Journal: ", "1234 entries", "CPU: "} {
+	for _, want := range []string{"Subject: [since db.internal/app] report: all clear", "No push problems", "CPU: "} {
 		if !strings.Contains(msgs[0], want) {
 			t.Errorf("quiet report missing %q:\n%s", want, msgs[0])
 		}
@@ -211,9 +209,6 @@ func TestReportEveryIntervalEvenWhenQuiet(t *testing.T) {
 
 func TestStatsGaugesAndDiskLow(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "since.db")
-	os.WriteFile(path, make([]byte, 4096), 0o600)
-	os.WriteFile(path+"-wal", make([]byte, 1024), 0o600)
 
 	free, total := uint64(50<<30), uint64(100<<30)
 	diskSpaceOf = func(string) (uint64, uint64, bool) { return free, total, true }
@@ -221,17 +216,21 @@ func TestStatsGaugesAndDiskLow(t *testing.T) {
 
 	f := startSMTP(t)
 	o := New(quiet(), mailer(f))
-	o.TrackStats(path, nil)
+	o.TrackStats()
+	o.TrackDisks(nil, dir)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	o.Start(ctx) // samples once immediately
 
 	m := o.Metrics()
-	if m.Value("since_journal_bytes") != 5120 || m.Value("since_disk_free_bytes") != float64(50<<30) {
+	if m.Value("since_disk_free_bytes", "path", dir) != float64(50<<30) {
 		t.Errorf("gauges:\n%s", m.Render())
 	}
+	if strings.Contains(m.Render(), "since_journal_bytes") {
+		t.Errorf("the removed journal gauge is still reported:\n%s", m.Render())
+	}
 	report := o.stats.report(false)
-	for _, want := range []string{"Journal: 5.0 KiB", "Disk: 50.0 GiB free of 100.0 GiB (50% used)"} {
+	for _, want := range []string{"Disk " + dir + ": 50.0 GiB free of 100.0 GiB (50% used)"} {
 		if !strings.Contains(report, want) {
 			t.Errorf("stats section missing %q:\n%s", want, report)
 		}
@@ -272,24 +271,22 @@ func (o *Observer) digestLines(t *testing.T, want string) {
 	}
 }
 
-// The local journal's directory is watched like the journal's own; the
-// threshold is the smaller of the percent and the byte count.
+// The local journal's directory is watched; the threshold is the smaller
+// of the percent and the byte count.
 func TestDiskLowWatchesTheLocalJournalDirectory(t *testing.T) {
 	dir := t.TempDir()
 	local := filepath.Join(dir, "local")
 	space := map[string][2]uint64{} // path -> free, total
 	diskSpaceOf = func(p string) (uint64, uint64, bool) { v, ok := space[p]; return v[0], v[1], ok }
 	defer func() { diskSpaceOf = diskSpace }()
-	journal := filepath.Join(dir, "since.db")
-	space[journal] = [2]uint64{900 << 30, 1000 << 30}
 	space[local] = [2]uint64{3 << 30, 100 << 30}
 
 	f := startSMTP(t)
 	o := New(quiet(), mailer(f))
-	o.TrackStats(journal, nil)
-	o.TrackDisks(func(total uint64) uint64 { return min(total/100*5, 1<<30) }, dir, local, local)
+	o.TrackStats()
+	o.TrackDisks(func(total uint64) uint64 { return min(total/100*5, 1<<30) }, local, local)
 	if got := o.stats.extraDisks; len(got) != 1 || got[0] != local {
-		t.Fatalf("extra disks = %v (the journal's own directory and repeats are not watched twice)", got)
+		t.Fatalf("extra disks = %v (repeats are not watched twice)", got)
 	}
 	o.stats.sample()
 	if got := o.Metrics().Value("since_warnings_total"); got != 0 {
@@ -350,18 +347,18 @@ func TestCriticalMailsAtOnceAndRateLimits(t *testing.T) {
 	defer cancel()
 	o.Start(ctx)
 
-	o.Critical(EpochRotated, "journal epoch rotated", "why", "the replication slot was dropped")
+	o.Critical(SlotAtRisk, "the replication slot is unreserved", "slot", "since")
 	waitFor(t, func() bool { return len(f.messages()) == 1 })
 	first := f.messages()[0]
-	for _, want := range []string{"Subject: [since db.internal/app] epoch-rotated: journal epoch rotated", "why: the replication slot was dropped", "downloads its whole scope again"} {
+	for _, want := range []string{"Subject: [since db.internal/app] slot-at-risk: the replication slot is unreserved", "slot: since", "max_slot_wal_keep_size"} {
 		if !strings.Contains(first, want) {
 			t.Errorf("notice missing %q:\n%s", want, first)
 		}
 	}
 
 	// Repeats inside the window are counted, not mailed.
-	o.Critical(EpochRotated, "journal epoch rotated")
-	o.Critical(EpochRotated, "journal epoch rotated")
+	o.Critical(SlotAtRisk, "the replication slot is unreserved")
+	o.Critical(SlotAtRisk, "the replication slot is unreserved")
 	time.Sleep(200 * time.Millisecond)
 	if n := len(f.messages()); n != 1 {
 		t.Fatalf("rate limit: %d messages", n)
@@ -372,9 +369,9 @@ func TestCriticalMailsAtOnceAndRateLimits(t *testing.T) {
 
 	// After the window, the next notice says how many were suppressed.
 	m.mu.Lock()
-	m.lastSent[EpochRotated] = time.Now().Add(-time.Hour)
+	m.lastSent[SlotAtRisk] = time.Now().Add(-time.Hour)
 	m.mu.Unlock()
-	o.Critical(EpochRotated, "journal epoch rotated")
+	o.Critical(SlotAtRisk, "the replication slot is unreserved")
 	waitFor(t, func() bool { return len(f.messages()) == 3 })
 	if !strings.Contains(f.messages()[2], "This happened 2 more times") {
 		t.Errorf("suppressed count missing:\n%s", f.messages()[2])

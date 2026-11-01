@@ -69,9 +69,6 @@ func TestLoadExample(t *testing.T) {
 	if st := cfg.Tables["shift_types"]; st.IsWritable() {
 		t.Error("shift_types should not be writable")
 	}
-	if cfg.Journal.RetentionHours != 72 || cfg.Journal.Retention().Hours() != 72 {
-		t.Errorf("retention = %d", cfg.Journal.RetentionHours)
-	}
 	if cfg.Auth.ScopeClaim != "scope" {
 		t.Errorf("scopeClaim = %q", cfg.Auth.ScopeClaim)
 	}
@@ -84,9 +81,6 @@ func TestDefaults(t *testing.T) {
 	}
 	if cfg.Auth.ScopeClaim != DefaultScopeClaim {
 		t.Errorf("scopeClaim = %q", cfg.Auth.ScopeClaim)
-	}
-	if cfg.Journal.RetentionHours != DefaultRetentionHours {
-		t.Errorf("retentionHours = %d", cfg.Journal.RetentionHours)
 	}
 	emp := cfg.Tables["employees"]
 	// latest is the default strategy.
@@ -133,20 +127,20 @@ func TestUnknownFields(t *testing.T) {
   "modes": "pull",
   "auth": { "issuer": "https://a.example", "jwks": "https://a.example/j", "scope_claim": "scp" },
   "tables": { "t": { "scope_fk": { "x": "y" }, "Scopes": { "a": true } } },
-  "journal": { "retention": 1 }
+  "feed": { "slots": "s" }
 }`
 	wantError(t, src, Resolver{},
 		`unknown field "modes" (did you mean "mode"?)`,
 		`auth: unknown field "scope_claim" (did you mean "scopeClaim"?)`,
 		`tables.t: unknown field "Scopes" (did you mean "scopes"?)`,
 		`tables.t: unknown field "scope_fk" (did you mean "scopeFk"?)`,
-		`journal: unknown field "retention"`,
+		`feed: unknown field "slots"`,
 	)
 }
 
 func TestTypeMismatch(t *testing.T) {
-	src := strings.Replace(minimal, `"tables"`, `"journal": { "retentionHours": "72" }, "tables"`, 1)
-	wantError(t, src, Resolver{}, "journal.retentionHours", "expected int, got string")
+	src := strings.Replace(minimal, `"tables"`, `"pull": { "maxRows": "72" }, "tables"`, 1)
+	wantError(t, src, Resolver{}, "pull.maxRows", "expected int, got string")
 }
 
 func TestEnvReferences(t *testing.T) {
@@ -255,8 +249,6 @@ func TestValidation(t *testing.T) {
 			[]string{"auth.scopeCipher.key: must decode to 32 bytes"}},
 		{"cipher not base64", `{` + auth[:len(auth)-2] + `,"scopeCipher":{"alg":"aes-256-gcm","key":"***"}},"tables":{"t":{"scopes":{"a":true}}}}`,
 			[]string{"auth.scopeCipher.key: is not valid base64"}},
-		{"bad retention", `{` + auth + `,"tables":{"t":{"scopes":{"a":true}}},"journal":{"retentionHours":-1}}`,
-			[]string{"journal.retentionHours: must be a positive number of hours, got -1"}},
 		{"padded table name", `{` + auth + `,"tables":{" t":{"scopes":{"a":true}}}}`,
 			[]string{`table name " t" must not be empty or padded`}},
 	}

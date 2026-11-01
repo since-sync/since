@@ -9,18 +9,16 @@ import (
 	"time"
 )
 
-// Stats samples the server's own resource use and the journal's storage,
-// and reports both in every alert email and as gauges on /metrics.
+// Stats samples the server's own resource use and the disks Since keeps
+// files on, and reports both in every alert email and as gauges on
+// /metrics.
 type Stats struct {
-	journalPath string
-	// extraDisks are other directories Since keeps files in (the local
-	// journal's), checked for free space like the journal's own.
+	// extraDisks are the directories Since keeps files in (the local
+	// journal's), checked for free space.
 	extraDisks []string
 	// low is the free space under which a disk of the given total counts
 	// as nearly full.
-	low func(total uint64) uint64
-	// entries returns the journal's entry count; optional.
-	entries func(ctx context.Context) (int64, error)
+	low     func(total uint64) uint64
 	metrics *Metrics
 
 	mu      sync.Mutex
@@ -47,8 +45,8 @@ const diskWarnEvery = time.Hour
 // or 1 GiB, whichever is smaller (the configuration's disk defaults).
 func defaultLow(total uint64) uint64 { return min(total/100*5, 1<<30) }
 
-func newStats(journalPath string, entries func(context.Context) (int64, error), m *Metrics) *Stats {
-	s := &Stats{journalPath: journalPath, entries: entries, metrics: m, since: time.Now(), low: defaultLow, diskWarned: map[string]time.Time{}}
+func newStats(m *Metrics) *Stats {
+	s := &Stats{metrics: m, since: time.Now(), low: defaultLow, diskWarned: map[string]time.Time{}}
 	s.lastCPU, s.lastAt = processCPU(), time.Now()
 	return s
 }
@@ -91,12 +89,6 @@ func (s *Stats) sample() {
 		s.metrics.Set("since_process_memory_bytes", float64(mem))
 	}
 
-	s.metrics.Set("since_journal_bytes", float64(journalBytes(s.journalPath)))
-	if free, total, ok := diskSpaceOf(s.journalPath); ok && total > 0 {
-		s.metrics.Set("since_disk_free_bytes", float64(free))
-		s.metrics.Set("since_disk_total_bytes", float64(total))
-		s.checkDisk(now, s.journalPath, free, total)
-	}
 	for _, dir := range s.extraDisks {
 		if free, total, ok := diskSpaceOf(dir); ok && total > 0 {
 			s.metrics.Set("since_disk_free_bytes", float64(free), "path", dir)
@@ -130,8 +122,6 @@ func (s *Stats) report(reset bool) string {
 	if s == nil {
 		return ""
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
 	s.mu.Lock()
 	since, peak, n, sum, mem := s.since, s.cpuPeak, s.cpuN, s.cpuSum, s.memPeak
 	if reset {
@@ -149,17 +139,14 @@ func (s *Stats) report(reset bool) string {
 	if mem > 0 {
 		b = append(b, "  Memory: peak "+bytesText(mem))
 	}
-	jb := journalBytes(s.journalPath)
-	line := "  Journal: " + bytesText(uint64(jb))
-	if s.entries != nil {
-		if n, err := s.entries(ctx); err == nil {
-			line += fmt.Sprintf(", %d entries", n)
+	s.mu.Lock()
+	dirs := append([]string(nil), s.extraDisks...)
+	s.mu.Unlock()
+	for _, dir := range dirs {
+		if free, total, ok := diskSpaceOf(dir); ok && total > 0 {
+			used := 1 - float64(free)/float64(total)
+			b = append(b, fmt.Sprintf("  Disk %s: %s free of %s (%s used)", dir, bytesText(free), bytesText(total), pct(used)))
 		}
-	}
-	b = append(b, line+" ("+s.journalPath+")")
-	if free, total, ok := diskSpaceOf(s.journalPath); ok && total > 0 {
-		used := 1 - float64(free)/float64(total)
-		b = append(b, fmt.Sprintf("  Disk: %s free of %s (%s used)", bytesText(free), bytesText(total), pct(used)))
 	}
 	host, _ := os.Hostname()
 	out := "Server (" + host + ", " + runtime.GOOS + "/" + runtime.GOARCH + "):\n\n"
@@ -171,17 +158,6 @@ func (s *Stats) report(reset bool) string {
 
 // diskSpaceOf is diskSpace, replaceable in tests.
 var diskSpaceOf = diskSpace
-
-// journalBytes is the journal file plus its WAL and shared-memory files.
-func journalBytes(path string) int64 {
-	var n int64
-	for _, suffix := range []string{"", "-wal", "-shm"} {
-		if fi, err := os.Stat(path + suffix); err == nil {
-			n += fi.Size()
-		}
-	}
-	return n
-}
 
 func pct(f float64) string { return fmt.Sprintf("%.0f%%", f*100) }
 
