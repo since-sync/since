@@ -24,7 +24,6 @@
     "shift_types": { "scopes": { "tenant_id": true }, "writable": false }
   },
 
-  "journal": { "retentionHours": 72 },
 
   // Postgres only. Defaults shown; the slot is created on first start.
   "feed": { "publication": "since_pub", "slot": "since" }

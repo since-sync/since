@@ -10,6 +10,5 @@
     "employee_certificates": {},
     "trainings": {}
   },
-  "journal": { "path": "dev/supabase/since.db", "retentionHours": 72 },
   "feed": { "publication": "since_pub", "slot": "since_dev" }
 }
