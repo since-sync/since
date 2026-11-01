@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"math/rand"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/jackc/pglogrepl"
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/since-sync/since/internal/config"
@@ -248,4 +250,142 @@ func TestMaxBackoffFollowsConfig(t *testing.T) {
 	if got := maxBackoff(&config.Config{}); got != 30*time.Second {
 		t.Errorf("default maxBackoff = %v", got)
 	}
+}
+
+// whileApplying sends a status every interval while slow work runs, and
+// none once it has returned; a failed status is reported after the work.
+func TestWhileApplyingSendsStatus(t *testing.T) {
+	var mu sync.Mutex
+	sent, done := 0, false
+	status := func() error {
+		mu.Lock()
+		defer mu.Unlock()
+		if done {
+			t.Error("a status went out after the work returned")
+		}
+		sent++
+		return nil
+	}
+	err := whileApplying(20*time.Millisecond, status, func() error {
+		time.Sleep(150 * time.Millisecond)
+		return nil
+	})
+	mu.Lock()
+	done = true
+	n := sent
+	mu.Unlock()
+	if err != nil || n < 3 {
+		t.Fatalf("whileApplying: %v, %d statuses during 150ms at a 20ms interval", err, n)
+	}
+	time.Sleep(60 * time.Millisecond)
+
+	gone := errors.New("connection gone")
+	err = whileApplying(10*time.Millisecond, func() error { return gone }, func() error {
+		time.Sleep(50 * time.Millisecond)
+		return nil
+	})
+	if !errors.Is(err, gone) {
+		t.Errorf("a failed status: %v", err)
+	}
+	failed := errors.New("apply failed")
+	if err := whileApplying(10*time.Millisecond, func() error { return gone }, func() error {
+		time.Sleep(30 * time.Millisecond)
+		return failed
+	}); !errors.Is(err, failed) {
+		t.Errorf("the work's own error comes first: %v", err)
+	}
+}
+
+// A source transaction whose apply runs longer than wal_sender_timeout
+// keeps its walsender: the feed sends a status every StatusInterval while
+// it applies, and the status never reports the transaction in progress as
+// flushed, so the slot's confirmed position stays before it until
+// since_changes has committed it.
+func TestFeedSendsStatusDuringSlowApply(t *testing.T) {
+	f := newFeedRun(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	feed := NewFeed(f.cat, f.cfg, f.dbc, f.reader, quietLog())
+	feed.StatusInterval = 300 * time.Millisecond
+	feed.dial = func(ctx context.Context, dsn string) (*pgconn.PgConn, error) {
+		cfg, err := pgconn.ParseConfig(dsn)
+		if err != nil {
+			return nil, err
+		}
+		// Postgres ends a walsender that hears nothing for this long.
+		cfg.RuntimeParams["wal_sender_timeout"] = "2s"
+		return pgconn.ConnectConfig(ctx, cfg)
+	}
+	feed.WriteChanges(f.pg, "feed-status")
+	done := make(chan error, 1)
+	go func() { done <- feed.Run(ctx) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("feed returned %v", err)
+		}
+	}()
+	f.waitFirstSetup()
+	defer f.exec(`DELETE FROM assets WHERE id IN (u(960), u(961))`)
+	f.exec(`INSERT INTO assets (id, team, name) VALUES (u(960), '{"_id":"t1"}', 'before')`)
+	f.waitEntry("assets", uid(960))
+
+	walsender := func() (pid int, confirmed pglogrepl.LSN, replied time.Time) {
+		var lsn sql.NullString
+		var at sql.NullTime
+		f.su.QueryRow(`SELECT coalesce(s.active_pid, 0), s.confirmed_flush_lsn::text, r.reply_time
+			FROM pg_replication_slots s LEFT JOIN pg_stat_replication r ON r.pid = s.active_pid
+			WHERE s.slot_name = $1`, f.slot).Scan(&pid, &lsn, &at)
+		confirmed, _ = pglogrepl.ParseLSN(lsn.String)
+		return pid, confirmed, at.Time
+	}
+	pid, _, _ := walsender()
+	if pid == 0 {
+		t.Fatal("no walsender serves the slot")
+	}
+
+	// Hold since_changes so the next transaction's apply waits, for
+	// longer than wal_sender_timeout.
+	lock, err := f.su.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Rollback()
+	if _, err := lock.Exec(`LOCK TABLE since.since_changes IN EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	var beforeText string
+	f.su.QueryRow(`SELECT pg_current_wal_lsn()::text`).Scan(&beforeText)
+	before, _ := pglogrepl.ParseLSN(beforeText)
+	f.exec(`INSERT INTO assets (id, team, name) VALUES (u(961), '{"_id":"t1"}', 'slow')`)
+	lockedAt := time.Now()
+
+	var replied time.Time
+	for time.Since(lockedAt) < 5*time.Second {
+		p, confirmed, at := walsender()
+		if p != pid {
+			t.Fatalf("the walsender changed from %d to %d while the apply waited", pid, p)
+		}
+		if confirmed > before {
+			t.Fatalf("the slot was confirmed at %s, past %s, before the transaction was applied", confirmed, before)
+		}
+		if at.After(lockedAt) {
+			replied = at
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if replied.IsZero() || f.hasEntry("assets", uid(961)) {
+		t.Fatalf("while the apply waited: last reply %v, applied %v", replied, f.hasEntry("assets", uid(961)))
+	}
+	if err := lock.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	f.waitEntry("assets", uid(961))
+	f.waitFor(func() bool {
+		p, confirmed, _ := walsender()
+		if p != pid {
+			t.Fatalf("the walsender changed from %d to %d after the apply", pid, p)
+		}
+		return confirmed > before
+	})
 }

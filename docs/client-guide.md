@@ -65,6 +65,7 @@ Apply each page and store its cursor **in one local transaction**. If the app is
 - **`delete`** removes the row, and the local rows that reference it (its children) unless they have edits not yet sent. A row with an edit not yet sent is skipped: the next push decides it. A delete for a table the app does not have is ignored.
 - **A waiting page** (`changes: []`, `more: true`, with a `Retry-After` header) is not an error. Store nothing, wait that many seconds, and pull again with the same cursor.
 - **`bootstrap: true`** pages belong to a first sync. A device can show a progress state until a page arrives with `more: false`. A row changed during the first sync may arrive twice; applying it again is harmless. A first sync sends no deletes for rows deleted before it began. See [First sync](reference/api/pull.md#first-sync).
+- **Paging is not atomic.** Between pages, the device may hold a parent before all of its children have arrived. It never holds a child without its parent, and when the pull ends (`more: false`) it holds the parent with all of its children. Do not treat a parent with fewer children than expected as an error mid-pull.
 
 ## Create, edit, delete
 

@@ -346,6 +346,15 @@ func (s *Server) engineError(w http.ResponseWriter, err error) {
 		w.Header().Set("Retry-After", retryAfter)
 		w.WriteHeader(http.StatusServiceUnavailable)
 		json.NewEncoder(w).Encode(errorBody{Error: "unavailable", Detail: cont.Detail})
+	case errors.Is(err, connector.ErrBusy):
+		// Every read connection stayed in use past the wait for one: the
+		// database is up, so no source-unavailable alert; the device asks
+		// again, as it does after a busy push.
+		s.log.Warn("request turned away", "detail", engine.DetailBusy, "err", err.Error())
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		json.NewEncoder(w).Encode(errorBody{Error: "unavailable", Detail: engine.DetailBusy})
 	default:
 		if s.Observe != nil {
 			s.Observe.Critical(observe.SourceUnavailable, "requests fail: the source database refused or did not answer", "err", err.Error())

@@ -10,6 +10,7 @@ package connector
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	"github.com/since-sync/since/internal/changes"
@@ -75,6 +76,11 @@ type PolicyError struct {
 }
 
 func (e *PolicyError) Error() string { return "policy: " + e.Detail }
+
+// ErrBusy is a read the connector turned away because every connection of
+// its pool stayed in use for longer than it waits for one. Nothing was
+// read; the device asks again after Retry-After.
+var ErrBusy = errors.New("every read connection to the database is in use")
 
 // SkippedError is a write the database accepted but did not perform: a
 // BEFORE trigger returned NULL, or a policy hides the row from an update.

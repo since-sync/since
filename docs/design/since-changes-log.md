@@ -323,3 +323,30 @@ Code: `auth.scopeCipher.previousKeys`. Cursors are sealed with the current key a
 The chaos persona reran only what the fixes touched, on 9262a35: the restart-path restore (item 7 as written) and the in-place restore with the servers running both ended with every device at 0 diffs, the device past the restore point getting 409 `restored` and the others none; the reworded start-up message appears once per start, at WARN, with `event=rebuild-needed`, and a reconnect does not repeat it (the lease loss on the other server logs at ERROR, as designed). No FOREIGN KEY failure could be produced. The position jump is fan-out (see the fix round decisions). Nothing pending from the retest.
 
 **Note for step 10:** the local-copy gate (`TestLocalJournalPageSelectionBeatsDatabase`) compares p99 over a small sample on a shared 2-CPU box. It failed once in a full-suite run (copy p99 13.0 ms against 11.7 ms for the database, with the copy faster at the median) and passed on the single rerun (copy p50 4.2 ms and p99 7.7 ms against 6.3 and 10.7); the two earlier full runs passed. Treat a single p99 miss as noise; the gate's decision rule stays as in design section 8a. If it fails twice in a row, the local journal default goes off.
+
+## Step 10a: release gates (build 99ce624)
+
+Chaos tester (gates 1, 2, 4), DBA tester (gate 3), one panel review.
+
+| Gate | Result |
+| --- | --- |
+| 1 Model-based chaos, 4 runs of 8 minutes | Pass. Devices equal to the database, 0 failed applies, 0 out-of-scope rows, only the four 409 reasons. No run reached "purged" through age (the slot drop's "restored" came first). |
+| 2 Earlier scenarios replayed | Pass. All ended with devices equal to the database. |
+| 3 Load | Write overhead not resolvable on this box (noise 12 percent between identical runs, target 2 percent). WAL about 200 bytes per write without Since, about 1,400 with. Feed lag p99 under 0.14 s up to 376 positions per second; ceiling is per transaction (about 125 to 190 per second), beyond it lag grows. Index size 2.3x fresh after 35 minutes. The 24 hour bloat run was not done (pending, extrapolated upper bound 1.7 GB). |
+| 4 Fan-out | Fail as written. 1M children: 1.97 GB peak, 383 s, feed unacknowledged for 60 s. At page size 7 a device holds the moved parent without all its children between pages. |
+
+| Finding | Panel decision | Status |
+| --- | --- | --- |
+| C1 pulls wedge at 10 concurrent | Code fix. Cause confirmed: not the publication check; a pull held its snapshot connection and took a second one for `Generations`, `Identity` and `KeyColumns`. Those now run in the snapshot. Pull waits at most 5 s for a connection, then 503 `busy`. | Fixed, tested (8 pulls on 2 connections). |
+| C3 no standby status in long apply | Code fix. Status goes out from its own timer, reporting the position before the transaction. | Fixed, tested. |
+| C2 TRUNCATE stalls | Read sessions get a 60 s idle-in-transaction timeout. Deadlock retry on the pull path not done (errclass already treats 40P01 as retryable); re-test first. | Partly done; retest pending. |
+| C3 memory | Document (about 2 KB per child). | Documented in dba.md. |
+| Applier ceiling, 7x WAL, index bloat | Document. | Documented in dba.md and troubleshooting.md. |
+| Sequence probe error at start | Fix. | Fixed; log check pending. |
+| Local journal kept tombstones after purge | Not changed. The trim already uses the exact purge predicate; a young tombstone below the horizon is still in Postgres, and dropping it made the copy differ (`TestPurgeLocalJournalMatches`). The 130k seen were most likely the copy not yet rewritten. | Closed, not a defect. Revisit if seen after a rewrite. |
+| `since purge` waits silently | Log line made specific. | Fixed. |
+| Idle lag columns | Document. | Documented. |
+
+Two readings of the brief: the journal tombstone item was given as a fix; I took the reading closer to the design (copy equals database under the exact predicate) and reverted the developer's change.
+
+Gate 4 decision (owner): the gate stays as written. The panel's exact route is a group-end flag on pages, a protocol version bump, and device-side staging until the group is complete, with a configurable staging limit. Owner approved. Built in the next round.

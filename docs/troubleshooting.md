@@ -75,7 +75,7 @@ The key set URL is fetched when the first token arrives, not at startup. If it i
 | `replication slot ahead of recorded feed position, possibly a restore; starting a new generation and rebuilding from tables` | The slot is ahead of what `since_changes` recorded. Expected after a restore of the database. | None. Devices past the restore point get `409 restored` and download again. |
 | `dropped invalidated replication slot` | Postgres removed the slot's WAL (`max_slot_wal_keep_size`). Since recreates the slot and rebuilds. | Find out what held the slot back (a stopped Since, a long transaction); see [the slot](connectors/postgres.md#the-slot). |
 | `the writer lease was lost; the feed stops writing and acquires it again` | Another instance took the lease, or this one could not renew it in time. This instance keeps serving and acquires the lease again. | None. If it repeats, check the database's load and `changes.leaseSeconds`. |
-| `another instance holds the writer lease; waiting for it` | A standby instance. Expected during a rolling update. | None. |
+| `waiting for the writer lease, which another instance (such as a running serve) holds` | A standby instance. Expected during a rolling update. | None. |
 | `the replication slot is held by an earlier Since walsender; ending it, because this instance holds the writer lease` | A walsender of an earlier Since process outlived it (a stopped container, a dropped network) and held the slot. This instance holds the writer lease, so the stale one was ended with `pg_terminate_backend` and replication starts. | None. |
 | `the replication slot is held by a session that is not Since's; waiting for it to let go, not ending it` | Another tool (`application name` says which, with its `user` and `client`) is streaming from Since's slot. Since never ends a session that is not its own. | Stop the other tool, or give it its own slot; the feed retries until the slot is free. |
 | `table columns changed since startup; versions may differ from the reader until restart` | A synced table's columns changed while the server ran. | Restart the server. |
@@ -132,6 +132,34 @@ Decode the token with any JWT debugger to compare its claims with the config.
 | `503` `locked` on push | The push waited longer than `push.lockTimeoutSeconds` behind an office transaction on a row (or its parent), or ran past `push.transactionSeconds`. | Retry after `Retry-After`. If it is frequent, find the long office transaction. See [the DBA page](dba.md#the-share-lock-a-push-takes). |
 | `503` `contended` or `busy` on push | A deadlock or serialization failure twice in a row, or more than `push.maxConcurrent` pushes in flight. | Retry after `Retry-After`. |
 | A pull returns no rows, the same cursor, `more: true` and `Retry-After` | A change the next row depends on is still being recorded (the feed is catching up). | The device asks again after `Retry-After`. If it lasts, check `since_feed_up` and the feed log lines. |
+
+## Capacity and performance
+
+Numbers are from a 4-core test box. See [the DBA page](dba.md#throughput-ceiling) for the reasoning.
+
+### Feed lag keeps growing
+
+The applier handles about 125 to 190 source transactions per second (about 150 to 450 positions per second). Above that, `since_changes_feed_lag_seconds` grows without limit. A backlog drains at about 500 positions per second, and the replication slot retains WAL meanwhile (`since_feed_slot_retained_bytes`). Alert on those two, not on `pg_stat_replication` lag columns, which read 5 to 10 seconds when idle because Since acknowledges on a cadence.
+
+### More WAL than before
+
+About 200 bytes per write without Since, about 1,400 with it: about 1.2 KB extra per write (the change row, four indexes and bookkeeping rows). Plan disk, replicas and archive for it.
+
+### `since_changes` indexes keep growing
+
+After 35 minutes at 100 transactions per second with a purge each minute, indexes were 2.3 times a fresh build and still growing about 0.93 MB per minute on a mixed workload. Autovacuum keeps dead tuples flat but does not shrink indexes. When their total exceeds twice the fresh size, run `REINDEX INDEX CONCURRENTLY` on each `since_changes` index; the size query is in [the DBA page](dba.md#index-bloat). A 24-hour soak has not been run.
+
+### The server runs out of memory on one transaction
+
+The applier holds a whole source transaction in memory, about 2 KB per affected child row. Moving a parent with 1,000,000 children needs about 2 GB and takes about 6 minutes. Give the server memory for your largest parent move, or split the move into batches. Bounded streaming is planned for a later release.
+
+### Pulls hang around a `TRUNCATE`
+
+An application `TRUNCATE` on a synced table waits for in-flight pulls to finish, and pulls queue behind it. Avoid it during peak pull traffic.
+
+### A device sees a parent before its children
+
+Paging is not atomic. A page in between may hold a parent before all of its children arrive. A device never holds a child without its parent, and once its pull reaches `more: false` it holds the parent with all its children. This is expected; see [the client guide](client-guide.md#pull).
 
 ## Migrating to UUID keys
 

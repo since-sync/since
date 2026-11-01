@@ -198,7 +198,7 @@ On a Postgres that other applications or other Since servers share, give each Si
 | `read` | 1 to 500 | `10` | Connections shared by pulls, checks and lookups. |
 | `write` | 1 to 500 | `10` | Connections pushes write through, one per push in progress. |
 
-Each is a cap. A request that finds every connection busy waits for one, so a reconnect storm after a site outage cannot exhaust the database's `max_connections`. The replication connection is one more. Budget `read + write + 1` per Since server against `max_connections`.
+Each is a cap. A push that finds every connection busy waits for one, and a pull waits at most 5 seconds and is then answered 503 `busy` with `Retry-After`, so a reconnect storm after a site outage cannot exhaust the database's `max_connections`. The replication connection is one more. Budget `read + write + 1` per Since server against `max_connections`.
 
 ### `push`
 

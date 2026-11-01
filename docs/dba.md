@@ -38,7 +38,7 @@ Adding a table to the publication takes a brief `ShareUpdateExclusive` lock on t
 
 ## The writer lease and generations
 
-Any number of Since instances can serve devices. One at a time reads the change feed and writes `since_changes`: the one holding the writer lease, a bookkeeping row it renews every `changes.leaseRenewSeconds` (5) and that lapses after `changes.leaseSeconds` (15) without a renewal. Every write the feeder makes updates that row in the same transaction, so a stale instance cannot write after it lost the lease. The others log `another instance holds the writer lease; waiting for it` and take over when it lapses.
+Any number of Since instances can serve devices. One at a time reads the change feed and writes `since_changes`: the one holding the writer lease, a bookkeeping row it renews every `changes.leaseRenewSeconds` (5) and that lapses after `changes.leaseSeconds` (15) without a renewal. Every write the feeder makes updates that row in the same transaction, so a stale instance cannot write after it lost the lease. The others log `waiting for the writer lease, which another instance (such as a running serve) holds` and take over when it lapses.
 
 A log line `the writer lease was lost; the feed stops writing and acquires it again` means this instance's renewal failed or another instance took over. The instance stays up, serves devices, and tries to acquire the lease again. In a rolling update the new process waits for the old one to release it.
 
@@ -93,3 +93,49 @@ It needs free disk of about one index's size while it runs (it builds the new in
 | `since_local_journal_behind_positions` | How far this instance's local copy lags the table. |
 | Log events `rebuild-needed`, `feed disconnected; reconnecting` | See [Troubleshooting](troubleshooting.md#in-the-server-log). |
 | `pg_stat_activity` | Since's sessions: the feed's walsender, short write transactions, and push transactions. |
+
+## Throughput ceiling
+
+The feed applier handles about 125 to 190 source transactions per second, which is about 150 to 450 positions per second, measured on a 4-core test box. Beyond that, feed lag grows without limit. A backlog drains at about 500 positions per second, and the replication slot retains WAL the whole time, so a long backlog also costs disk.
+
+Alert on `since_changes_feed_lag_seconds` and on `since_feed_slot_retained_bytes`. Do not alert on the lag columns of `pg_stat_replication`: they read 5 to 10 seconds when the system is idle, because Since acknowledges WAL on a cadence rather than after every transaction.
+
+## WAL amplification
+
+A write produces about 200 bytes of WAL without Since and about 1,400 bytes with it, so about 1.2 KB extra per write. The extra is the change row, its four indexes and the bookkeeping rows. Size the disk, replicas and WAL archive for the larger figure. Purge adds to it; see [Purge](#purge).
+
+## Index bloat
+
+The `since_changes` indexes grow under churn. After 35 minutes at 100 transactions per second with a purge every minute, on a mixed workload, the indexes were 2.3 times the size of a fresh build and still growing about 0.93 MB per minute. Autovacuum keeps dead tuples flat, but it does not give index pages back. A 24-hour soak has not been run, so treat long-term growth as unmeasured.
+
+Check the sizes:
+
+```sql
+SELECT c.relname, pg_size_pretty(pg_relation_size(c.oid)) AS size
+FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid
+WHERE i.indrelid = 'since_changes'::regclass;
+```
+
+Add the sizes up. Then build a copy of the indexes in a scratch database (or compare with a freshly restored one) to learn the fresh size. When the total is more than twice the fresh size, rebuild each index without blocking writes:
+
+```sql
+REINDEX INDEX CONCURRENTLY <index name>;
+```
+
+Do it off-peak: the rebuild needs free disk about the size of the index and writes WAL.
+
+## Memory for a large fan-out
+
+The applier holds a whole source transaction in memory, about 2 KB per affected child row. Moving a parent that has 1,000,000 children to another scope needs about 2 GB and takes about 6 minutes. Size memory for your largest parent move, or split the move into smaller transactions (move the children in batches, then the parent). Bounded streaming is planned for a later release.
+
+## TRUNCATE
+
+An application `TRUNCATE` on a synced table waits for in-flight pulls to finish, and new pulls queue behind it until it completes. Avoid `TRUNCATE` on synced tables during peak pull traffic.
+
+## Known limits
+
+- The applier holds a whole source transaction in memory (about 2 KB per affected child row).
+- The applier ceiling is about 125 to 190 source transactions per second (about 150 to 450 positions per second) on a 4-core box.
+- Entries for a table that is removed under `removedTables: keep` and later added back are not re-emitted; devices do not receive them again.
+- A pull page is about 40 percent slower than it was with the old journal. The local copy offsets this.
+- Paging is not atomic; see [the client guide](client-guide.md#pull).
