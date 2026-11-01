@@ -249,3 +249,20 @@ Two testers (chaos, DBA) tested 8b2f4cb. Every step 5 fix held (takeover 7 of 7,
 **Decisions during the fix round**
 - Devices wait out feed lag: a row that keeps moving between scopes can hold a cursor until purge, then resync. A row that only has a newer version in the same scope is still sent and does not hold the cursor.
 - Stale docs to fix in step 9: docs/reference/api/push.md (response cursor, 503 rows), getting-started.md and deployment.md (local journal default, quick_check).
+
+## Step 7: housekeeping (purge) and restores
+
+**Built**
+- Purge, run by the lease holder when a session starts streaming and every `changes.purgeIntervalMinutes` (default 60), and on demand with `since purge`: deleted entries older than `retentionDays` are deleted in batches of `batchRows` by position, lowest first, never cutting a position in two, each batch one fenced transaction under `transactionSeconds` (a batch cut off by the time limit retries at half size, down to 100 rows); the `purge_horizon` row moves in the same transaction. Live entries and non-generation `~since` rows are never touched (so live entries of removed tables stay under keep); generation rows wholly below the horizon go as a prefix, the newest kept. Gauge `since_changes_purge_horizon`, counter `since_changes_purged_total`.
+- Restores: each lease renewal records the position counter as `end` in the current generation row (informational: Vouch keeps the generation-range rule, since `end` lags positions handed out since the last renewal). check-config prints the cluster identity, generation count, position counter and horizon.
+
+**Tests that gate it**
+- The horizon boundary (minus 1, at, plus 1) at store level and over HTTP with the feed running; generation prefix purge keeps the newest; the feed purges at session start.
+- Point-in-time restore with real pg_dump and psql into a second database of the same cluster, and a disk-snapshot restore: 409 `restored` only for cursors past the restore point; a restore that loses nothing and a failover that loses nothing answer no 409.
+- The local journal matches since_changes after a purge; a first sync still completes; a held cursor below the horizon is `purged`.
+- Load: 5M deleted and 0.5M live entries purged in 1,000 batches in 21 s under application writes; worst transaction 495 ms, no application lock wait, slowest application write 461 ms, `applied_through` kept moving, feed caught up within 1.3 s after.
+
+**Decisions during the build**
+- A young deleted entry below the horizon (position order disagreeing with changed_at order) is never purged; accepted as rare and harmless.
+- The load test's churn runs at 60 writes a second because the feed applies about 170 positions a second on the test server; the applier's throughput remains the item for step 10.
+- The Postgres package now takes about 8 minutes; the suite is run with `-timeout 30m`.

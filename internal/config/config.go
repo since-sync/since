@@ -167,6 +167,9 @@ type Changes struct {
 	// LocalPollMillis is how often the local journal looks for a move of
 	// applied_through to copy. Default 250.
 	LocalPollMillis int `json:"localPollMillis,omitempty"`
+	// PurgeIntervalMinutes is how often the writer lease holder purges
+	// deleted entries older than RetentionDays. Default 60.
+	PurgeIntervalMinutes int `json:"purgeIntervalMinutes,omitempty"`
 }
 
 // Defaults and bounds for the changes section.
@@ -179,6 +182,7 @@ const (
 	DefaultRetryAfterSeconds  = 2
 	DefaultProbeRows          = 1000
 	DefaultLocalPollMillis    = 250
+	DefaultPurgeIntervalMins  = 60
 
 	RemovedTablesDelete  = "delete"
 	RemovedTablesKeep    = "keep"
@@ -244,9 +248,19 @@ func (c Changes) Transaction() time.Duration {
 	return time.Duration(c.TransactionSeconds) * time.Second
 }
 
+// MaxRetentionDays is the longest retention that is turned into a duration
+// as given: about 292 years, where a time.Duration runs out. Retention is
+// a tunable with no maximum of its own; a longer one is read as this.
+const MaxRetentionDays = 100000
+
 // Retention returns how long deleted entries are kept.
 func (c Changes) Retention() time.Duration {
-	return time.Duration(c.RetentionDays) * 24 * time.Hour
+	return time.Duration(min(c.RetentionDays, MaxRetentionDays)) * 24 * time.Hour
+}
+
+// PurgeInterval returns how often the lease holder purges.
+func (c Changes) PurgeInterval() time.Duration {
+	return time.Duration(min(c.PurgeIntervalMinutes, 60*24*365*100)) * time.Minute
 }
 
 // RetryAfter returns the Retry-After for an empty pull page.
@@ -745,6 +759,7 @@ func (c *Changes) applyDefaults() {
 		{&c.TransactionSeconds, DefaultTransactionSeconds}, {&c.LeaseSeconds, DefaultLeaseSeconds},
 		{&c.LeaseRenewSeconds, DefaultLeaseRenewSeconds}, {&c.RetryAfterSeconds, DefaultRetryAfterSeconds},
 		{&c.ProbeRows, DefaultProbeRows}, {&c.LocalPollMillis, DefaultLocalPollMillis},
+		{&c.PurgeIntervalMinutes, DefaultPurgeIntervalMins},
 	} {
 		if *f.n == 0 {
 			*f.n = f.def

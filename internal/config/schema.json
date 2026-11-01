@@ -266,7 +266,7 @@
           "type": "integer",
           "minimum": 1,
           "default": 90,
-          "description": "How long deleted entries are kept before they are purged. A device offline longer than this must download again."
+          "description": "How long deleted entries are kept before they are purged. A device offline longer than this must download again. A tunable, not a limit: there is no maximum."
         },
         "batchRows": {
           "type": "integer",
@@ -313,6 +313,12 @@
           "enum": ["delete", "keep"],
           "default": "keep",
           "description": "What a rebuild does with the entries of a table that is no longer configured: delete marks its live entries deleted so devices drop the rows; keep leaves them alone."
+        },
+        "purgeIntervalMinutes": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 60,
+          "description": "How often, in minutes, the instance holding the writer lease purges deleted entries older than retentionDays."
         },
         "localPollMillis": {
           "type": "integer",

@@ -51,6 +51,23 @@ type changeSide struct {
 	mu      sync.Mutex
 	held    bool
 	session context.CancelCauseFunc
+	// lastPurge is when a purge pass last began in this process, so a
+	// session that reconnects does not purge again before the interval.
+	lastPurge time.Time
+}
+
+// lastPurged is when a purge pass last began; zero when none has.
+func (c *changeSide) lastPurged() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastPurge
+}
+
+// purged records that a purge pass begins at t.
+func (c *changeSide) purged(t time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.lastPurge = t
 }
 
 // hold makes sure this process holds the lease, acquiring it only when it

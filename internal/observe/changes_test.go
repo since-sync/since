@@ -22,7 +22,9 @@ func TestChangesGaugesAbsentUntilTracked(t *testing.T) {
 	nilObs.ChangesSessionFailed()
 	nilObs.ChangesFeed(nil)
 	nilObs.ChangesRebuild(true, time.Now(), 1)
+	nilObs.ChangesPurged(1, 1)
 	o.ChangesRebuild(true, time.Now(), 1)
+	o.ChangesPurged(1, 1)
 	if strings.Contains(o.Metrics().Render(), "since_changes_") {
 		t.Errorf("an untracked observer rendered the rebuild series")
 	}
@@ -160,5 +162,25 @@ func TestChangesLagDuringRebuild(t *testing.T) {
 	now = now.Add(30 * time.Second)
 	if m.Value(GaugeChangesFeedLag) != 120 {
 		t.Errorf("lag grows with the rebuild: %s", m.Render())
+	}
+}
+
+func TestChangesPurgeSeries(t *testing.T) {
+	o := New(quiet(), nil)
+	o.TrackChanges()
+	m := o.Metrics()
+	if m.Value(GaugeChangesPurgeHorizon) != 0 || m.Value(CounterChangesPurged) != 0 {
+		t.Fatalf("purge series do not start at zero:\n%s", m.Render())
+	}
+	o.ChangesPurged(5000, 5000)
+	o.ChangesPurged(300, 5300)
+	o.ChangesPurged(0, 5300) // a pass that purged nothing reports the horizon alone
+	if m.Value(GaugeChangesPurgeHorizon) != 5300 || m.Value(CounterChangesPurged) != 5300 {
+		t.Errorf("horizon %v, purged %v, want 5300 and 5300", m.Value(GaugeChangesPurgeHorizon), m.Value(CounterChangesPurged))
+	}
+	for _, want := range []string{"since_changes_purge_horizon 5300", "since_changes_purged_total 5300"} {
+		if !strings.Contains(m.Render(), want) {
+			t.Errorf("missing %q in\n%s", want, m.Render())
+		}
 	}
 }

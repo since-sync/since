@@ -50,6 +50,8 @@ func main() {
 		setup(os.Args[2:])
 	case "rebuild":
 		rebuildCmd(os.Args[2:])
+	case "purge":
+		purgeCmd(os.Args[2:])
 	case "schema":
 		os.Stdout.Write(config.Schema())
 	case "alert-test":
@@ -73,6 +75,7 @@ Commands:
   check-config   Validate configuration and database setup, then exit
   setup          Print the SQL that prepares the database (never connects)
   rebuild        Make since_changes equal to the synced tables now
+  purge          Purge old deleted entries from since_changes now
   schema         Print the JSON Schema for the config file
   alert-test     Send one test email through alerts.email
   version        Print version
@@ -571,7 +574,42 @@ func checkConfig(args []string) {
 			fmt.Println("  " + w.String())
 		}
 	}
+	printChangesState(cfg, db)
 	printConfigChanges(cfg, db)
+}
+
+// stateDescriber is a connector that can describe the state of
+// since_changes in one line. The Postgres connector is the only one today.
+type stateDescriber interface {
+	ChangesState(ctx context.Context) (string, error)
+}
+
+// printChangesState prints the identity of the database cluster, the
+// number of generations recorded and the purge horizon. It prints nothing
+// when since_changes is not set up, and never fails check-config.
+func printChangesState(cfg *config.Config, db *config.Database) {
+	if db == nil || !slices.Contains(connector.Types(), string(db.Type)) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	conn, err := connector.Open(ctx, db, cfg)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	sd, ok := conn.(stateDescriber)
+	if !ok {
+		return
+	}
+	line, err := sd.ChangesState(ctx)
+	if err != nil {
+		fmt.Printf("since_changes: could not read its state: %v\n", err)
+		return
+	}
+	if line != "" {
+		fmt.Println("since_changes state: " + line)
+	}
 }
 
 // configChanger is a connector that can say what the next start of serve

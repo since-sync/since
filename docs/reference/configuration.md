@@ -246,7 +246,8 @@ Tuning for `since.since_changes`, the table Since keeps in your database to reco
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `retentionDays` | positive integer | `90` | How long deleted entries are kept before they are purged. A device offline longer than this must download again. |
+| `retentionDays` | positive integer | `90` | How long deleted entries are kept before they are purged. A device offline longer than this must download again. A tunable, not a limit: there is no maximum, and `0` or a negative number is refused with the default named. Live entries are never purged. |
+| `purgeIntervalMinutes` | positive integer | `60` | How often the instance holding the writer lease purges. See [Housekeeping](#housekeeping-and-restores). |
 | `batchRows` | 1 to 1000000 | `5000` | The most rows one feed write transaction carries. A larger source transaction is applied in several batches. |
 | `transactionSeconds` | 1 to 3600 | `30` | The longest any Since transaction on the table may stay open. Not shorter than `leaseRenewSeconds`. |
 | `leaseSeconds` | 2 to 300 | `15` | How long the writer lease lasts without a renewal. Another instance takes over once it has expired. |
@@ -352,6 +353,14 @@ All problems from both layers are reported together, each with the path to the f
 | --- | --- | --- |
 | `since check-config` | yes | yes, including the cross-scope count; `--offline` skips it for CI without database access |
 | `since serve` at startup | yes | yes, without the cross-scope count; the server refuses to start on any failure |
+
+### Housekeeping and restores
+
+The instance holding the writer lease purges `since_changes` on its own, once when it starts feeding and then every `changes.purgeIntervalMinutes`, between feed transactions. A pass deletes the entries marked deleted whose change is older than `changes.retentionDays`, lowest position first, in batches of `changes.batchRows`; each batch is one short transaction (cut off at `changes.transactionSeconds`; a batch that is cut off is retried at half the size), and the purge horizon moves to the highest position purged in the same transaction. Live entries are never purged, so the entries of a removed table stay under `removedTables: keep`. The oldest generation rows whose whole range lies below the horizon are purged too, and the newest is always kept; Since's other bookkeeping rows are never touched. The log carries `purge starting` and `purge finished` (rows, horizon, duration), and `/metrics` carries `since_changes_purge_horizon` and `since_changes_purged_total`. The local journal drops the same entries when it next copies the horizon.
+
+A cursor below the horizon answers 409 `purged`. A cursor whose generation is unknown, or whose position lies beyond what its generation recorded, answers 409 `restored`: the database went back to an earlier point (a point-in-time restore or a disk snapshot). The lease holder records the position counter in its generation row on every renewal, and each new generation starts after the counter as the restored database holds it, so cursors from the lost stretch stay refused while the positions are handed out again. A failover that loses nothing keeps every generation and answers no 409. `since check-config` prints the cluster identity, the number of generations and the horizon.
+
+`since purge [-config FILE]` runs one pass on demand. Like `since rebuild`, it takes the writer lease (waiting while a running serve holds it), and releases it when the pass ends.
 
 ## Changing the configuration
 

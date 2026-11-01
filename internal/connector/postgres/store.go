@@ -286,7 +286,7 @@ func (s *Store) Acquire(ctx context.Context, owner string, ttl time.Duration) (c
 	}
 
 	if _, err := tx.ExecContext(ctx, `INSERT INTO `+qualifiedTable+` (source_table, doc_id, scope, data)
-		VALUES ($1, $2, '', jsonb_build_object('start', $3::bigint, 'owner', $4::text, 'at', `+rfc3339("clock_timestamp()")+`, 'id', $5::text))`,
+		VALUES ($1, $2, '', jsonb_build_object('start', $3::bigint, 'end', $3::bigint - 1, 'owner', $4::text, 'at', `+rfc3339("clock_timestamp()")+`, 'id', $5::text))`,
 		changes.Bookkeeping, changes.GenerationDoc(lease.Generation), pos.Int64+1, owner, id); err != nil {
 		return changes.Lease{}, false, storeErr(err)
 	}
@@ -302,11 +302,25 @@ func (s *Store) Acquire(ctx context.Context, owner string, ttl time.Duration) (c
 // lease itself (Extend, Commit). The feeder therefore skips Renew while it
 // holds a write transaction.
 func (s *Store) Renew(ctx context.Context, owner string, ttl time.Duration) (bool, error) {
-	res, err := s.lease.ExecContext(ctx, extendLease, owner, micros(ttl))
+	// One statement, so one transaction: the lease is extended and, only
+	// when it was, the current generation's row records the position
+	// counter as it stands ("end so far", see changes.Generation.End). The
+	// row is written only when the counter moved.
+	var renewed int
+	err := s.lease.QueryRowContext(ctx, `WITH l AS (
+			`+extendLease+` RETURNING (data->>'generation')::bigint AS gen),
+		u AS (
+			UPDATE `+qualifiedTable+` g SET data = jsonb_set(g.data, '{end}', to_jsonb((
+				SELECT (data->>'n')::bigint FROM `+qualifiedTable+` WHERE `+bk(pq.QuoteLiteral(changes.DocPosition))+`)))
+			 FROM l
+			 WHERE g.source_table = `+pq.QuoteLiteral(changes.Bookkeeping)+` AND g.scope = '' AND g.doc_id = `+pq.QuoteLiteral(changes.GenerationPrefix)+` || lpad(l.gen::text, `+strconv.Itoa(changes.GenerationDigits)+`, '0')
+			   AND (g.data->>'end')::bigint IS DISTINCT FROM (
+				SELECT (data->>'n')::bigint FROM `+qualifiedTable+` WHERE `+bk(pq.QuoteLiteral(changes.DocPosition))+`))
+		SELECT count(*) FROM l`, owner, micros(ttl)).Scan(&renewed)
 	if err != nil {
 		return false, storeErr(err)
 	}
-	if n, _ := res.RowsAffected(); n == 1 {
+	if renewed == 1 {
 		return true, nil
 	}
 	if ok, err := exists(ctx, s.lease, changes.DocLease); err != nil || !ok {
@@ -792,7 +806,7 @@ func (s *Store) PurgeHorizon(ctx context.Context) (int64, error) {
 // as the check that setup ran: a database without it has no generations
 // to speak of.
 func (s *Store) Generations(ctx context.Context) ([]changes.Generation, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT doc_id, (data->>'start')::bigint, coalesce(data->>'owner', ''), (data->>'at')::timestamptz, coalesce(data->>'id', '')
+	rows, err := s.db.QueryContext(ctx, `SELECT doc_id, (data->>'start')::bigint, coalesce(data->>'owner', ''), (data->>'at')::timestamptz, coalesce(data->>'id', ''), coalesce((data->>'end')::bigint, 0)
 		FROM `+qualifiedTable+`
 		WHERE source_table = $1 AND scope = '' AND (doc_id ~ '^generation:[0-9]{20}$' OR doc_id = $2)
 		ORDER BY doc_id COLLATE "C"`, changes.Bookkeeping, changes.DocLease)
@@ -811,8 +825,9 @@ func (s *Store) Generations(ctx context.Context) ([]changes.Generation, error) {
 			owner string
 			at    sql.NullTime
 			id    string
+			end   int64
 		)
-		if err := rows.Scan(&doc, &start, &owner, &at, &id); err != nil {
+		if err := rows.Scan(&doc, &start, &owner, &at, &id, &end); err != nil {
 			return nil, storeErr(err)
 		}
 		if doc == changes.DocLease {
@@ -823,7 +838,7 @@ func (s *Store) Generations(ctx context.Context) ([]changes.Generation, error) {
 		if !ok {
 			continue
 		}
-		out = append(out, changes.Generation{Number: n, ID: id, Start: start.Int64, Owner: owner, At: at.Time})
+		out = append(out, changes.Generation{Number: n, ID: id, Start: start.Int64, Owner: owner, At: at.Time, End: end})
 	}
 	if err := rows.Err(); err != nil {
 		return nil, storeErr(err)

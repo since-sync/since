@@ -356,6 +356,8 @@ func (f *Feed) session(ctx context.Context) (streamed bool, err error) {
 	streamed = true
 	f.log.Info("feed streaming", "slot", slot, "publication", pub, "from", start.String())
 	f.Observe.FeedState(true)
+	// Housekeeping runs for as long as this session holds the lease.
+	defer f.startHousekeeping(ctx)()
 
 	m := newMapper(f.cfg, f.cat.schema, f.cat.tables, f.reader, f.log)
 	m.History = f.store

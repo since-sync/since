@@ -39,6 +39,13 @@ const (
 	// over the life of the process: only rows that differed from the
 	// source are written, so a rebuild of a healthy table adds nothing.
 	CounterChangesRebuildRowsWritten = "since_changes_rebuild_rows_written_total"
+	// GaugeChangesPurgeHorizon is the purge horizon: deleted entries at
+	// or below this position may have been purged, and a cursor below it
+	// is answered purged.
+	GaugeChangesPurgeHorizon = "since_changes_purge_horizon"
+	// CounterChangesPurged counts deleted entries purged, over the life
+	// of the process.
+	CounterChangesPurged = "since_changes_purged_total"
 	// GaugeLocalJournalBehind is how many positions the local journal's
 	// copy lags applied_through. While it is above zero, pull may read
 	// those positions from the database instead of the copy.
@@ -103,6 +110,8 @@ func (o *Observer) TrackChanges() {
 	o.metrics.Add(CounterChangesFailedSessions, 0)
 	o.metrics.Set(GaugeChangesRebuildRunning, 0)
 	o.metrics.Add(CounterChangesRebuildRowsWritten, 0)
+	o.metrics.Set(GaugeChangesPurgeHorizon, 0)
+	o.metrics.Add(CounterChangesPurged, 0)
 	o.metrics.SetFunc(GaugeChangesCaughtUp, st.caughtUp)
 	o.metrics.SetFunc(GaugeChangesFeedLag, st.lag)
 	o.metrics.SetFunc(GaugeChangesLastKeepaliveAge, st.keepaliveAge)
@@ -188,6 +197,19 @@ func (o *Observer) ChangesLease(held bool) {
 		v = 1
 	}
 	o.metrics.Set(GaugeChangesLeaseHeld, v)
+}
+
+// ChangesPurged records that housekeeping purged rows deleted entries and
+// that the purge horizon is now horizon (a pass that purged nothing
+// reports the horizon alone).
+func (o *Observer) ChangesPurged(rows, horizon int64) {
+	if o == nil || o.changes == nil {
+		return
+	}
+	if rows > 0 {
+		o.metrics.Add(CounterChangesPurged, float64(rows))
+	}
+	o.metrics.Set(GaugeChangesPurgeHorizon, float64(horizon))
 }
 
 // ChangesSessionFailed counts a feed session that ended in an error.

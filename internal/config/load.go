@@ -189,7 +189,7 @@ var (
 	pullKeys     = []string{"maxRows"}
 	pushKeys     = []string{"lockTimeoutSeconds", "transactionSeconds", "maxConcurrent"}
 	diskKeys     = []string{"lowPercent", "lowBytes"}
-	changesKeys  = []string{"retentionDays", "batchRows", "transactionSeconds", "leaseSeconds", "leaseRenewSeconds", "retryAfterSeconds", "probeRows", "removedTables", "localJournal", "localPollMillis"}
+	changesKeys  = []string{"retentionDays", "batchRows", "transactionSeconds", "leaseSeconds", "leaseRenewSeconds", "retryAfterSeconds", "probeRows", "removedTables", "localJournal", "localPollMillis", "purgeIntervalMinutes"}
 	connKeys     = []string{"read", "write"}
 	alertsKeys   = []string{"email"}
 	emailKeys    = []string{"smtp", "from", "to", "digestMinutes"}
@@ -323,6 +323,7 @@ var changesDefaults = []struct{ key, def string }{
 	{"retryAfterSeconds", fmt.Sprint(DefaultRetryAfterSeconds)},
 	{"probeRows", fmt.Sprint(DefaultProbeRows)},
 	{"localPollMillis", fmt.Sprint(DefaultLocalPollMillis)},
+	{"purgeIntervalMinutes", fmt.Sprint(DefaultPurgeIntervalMins)},
 }
 
 func (v *ValidationError) unknownFields(path string, obj map[string]any, known []string) {

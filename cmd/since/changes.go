@@ -79,6 +79,33 @@ func (s *observedStore) Release(ctx context.Context, owner string) error {
 	return err
 }
 
+// PurgeBatch and PurgeGenerations pass housekeeping through to the store,
+// which is a changes.Purger when it is the Postgres one. The purge series
+// are reported by the feed's own loop (observe.ChangesPurged).
+func (s *observedStore) PurgeBatch(ctx context.Context, owner string, o changes.PurgeOptions) (changes.PurgeBatchResult, error) {
+	p, ok := s.Store.(changes.Purger)
+	if !ok {
+		return changes.PurgeBatchResult{}, errors.New("this store cannot purge")
+	}
+	r, err := p.PurgeBatch(ctx, owner, o)
+	if lostLease(err) {
+		s.obs.ChangesLease(false)
+	}
+	return r, err
+}
+
+func (s *observedStore) PurgeGenerations(ctx context.Context, owner string, limit time.Duration) (int, error) {
+	p, ok := s.Store.(changes.Purger)
+	if !ok {
+		return 0, errors.New("this store cannot purge")
+	}
+	n, err := p.PurgeGenerations(ctx, owner, limit)
+	if lostLease(err) {
+		s.obs.ChangesLease(false)
+	}
+	return n, err
+}
+
 // lostLease reports whether err says this instance no longer writes.
 func lostLease(err error) bool {
 	return errors.Is(err, changes.ErrLeaseLost) || errors.Is(err, changes.ErrRestored)
@@ -216,6 +243,10 @@ func trackAppliedThrough(ctx context.Context, store changes.Store, obs *observe.
 	read := func() {
 		if n, err := store.AppliedThrough(ctx); err == nil {
 			obs.ChangesApplied(n)
+		}
+		// The holder reports the horizon as it purges; a standby reads it.
+		if n, err := store.PurgeHorizon(ctx); err == nil {
+			obs.ChangesPurged(0, n)
 		}
 	}
 	read()

@@ -60,9 +60,12 @@ const (
 //     DocFeedPosition. progress is where a running rebuild got to (see
 //     package rebuild); it counts only for the reason and configuration
 //     hash it was recorded under, so a new reason starts the scan again.
-//   - GenerationDoc(n): {"start": int, "owner": string, "at": RFC 3339 timestamp,
-//     "id": 16 hex digits}. The id is random and is what cursors carry; the
-//     number only orders the generations, and a restore can make it repeat.
+//   - GenerationDoc(n): {"start": int, "end": int, "owner": string, "at":
+//     RFC 3339 timestamp, "id": 16 hex digits}. The id is random and is what
+//     cursors carry; the number only orders the generations, and a restore
+//     can make it repeat. end is the position counter as the holder last
+//     recorded it (at acquisition, then on every renewal): "end so far",
+//     which a restore to a point inside the generation leaves short.
 //
 // Purging (housekeeping, design section 11) never touches the other
 // Bookkeeping rows. It may purge generation rows older than retention,
@@ -100,6 +103,12 @@ const (
 	RebuildConfigChanged = "config-changed"
 	// RebuildOnDemand: an operator ran `since rebuild`.
 	RebuildOnDemand = "on-demand"
+)
+
+// Parts of a generation row's doc id, for the stores that match it in SQL.
+const (
+	GenerationPrefix = generationPrefix
+	GenerationDigits = generationDigits
 )
 
 // GenerationDoc returns the doc id of generation n. The number is zero
@@ -195,6 +204,12 @@ type Generation struct {
 	Owner string
 	// At is the acquisition time, by the database's clock.
 	At time.Time
+	// End is the position counter the holder last recorded in the
+	// generation's row: Start-1 at acquisition, raised on every renewal.
+	// It is "end so far", never a bound to refuse a cursor by (positions
+	// are handed out between two renewals); 0 for a row written without
+	// one.
+	End int64
 }
 
 // Store is the change table as the feeder and pull use it. All methods are

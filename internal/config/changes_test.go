@@ -130,6 +130,8 @@ func TestChangesPresentZeroIsRejected(t *testing.T) {
 		{`"localPollMillis": -1`, "changes.localPollMillis: -1 is not allowed; omit it for the default (250)"},
 		{`"probeRows": -5`, "changes.probeRows: -5 is not allowed; omit it for the default (1000)"},
 		{`"retentionDays": -3`, "changes.retentionDays: -3 is not allowed; omit it for the default (90)"},
+		{`"purgeIntervalMinutes": 0`, "changes.purgeIntervalMinutes: 0 is not allowed; omit it for the default (60)"},
+		{`"purgeIntervalMinutes": -5`, "changes.purgeIntervalMinutes: -5 is not allowed; omit it for the default (60)"},
 		{`"localJournal": ""`, `changes.localJournal: "" is not allowed; omit it for the default ("since-changes.db")`},
 		{`"localJournal": "  "`, "changes.localJournal:"},
 	} {
@@ -207,4 +209,36 @@ func TestChangesRemovedTables(t *testing.T) {
 	}
 	wantError(t, changesSrc(`, "changes": { "removedTables": "purge" }`), Resolver{}, `changes.removedTables: "purge" is not one of "delete" or "keep"`)
 	wantError(t, changesSrc(`, "changes": { "removedTables": "" }`), Resolver{}, "changes.removedTables:")
+}
+
+// Retention is a tunable, not a limit: zero or negative is refused with
+// the default named, and there is no maximum.
+func TestChangesRetentionHasNoMaximum(t *testing.T) {
+	wantError(t, changesSrc(`, "changes": { "retentionDays": 0 }`), Resolver{}, "changes.retentionDays: 0 is not allowed; omit it for the default (90)")
+	wantError(t, changesSrc(`, "changes": { "retentionDays": -1 }`), Resolver{}, "omit it for the default (90)")
+	for _, days := range []int{1, 90, 3650, 36500, 1000000, 2000000000} {
+		cfg := mustParse(t, changesSrc(fmt.Sprintf(`, "changes": { "retentionDays": %d }`, days)))
+		if cfg.Changes.RetentionDays != days {
+			t.Errorf("retention %d came back as %d", days, cfg.Changes.RetentionDays)
+		}
+		if r := cfg.Changes.Retention(); r <= 0 {
+			t.Errorf("retention of %d days is the duration %v", days, r)
+		}
+	}
+	if got := mustParse(t, changesSrc(`, "changes": { "retentionDays": 30 }`)).Changes.Retention(); got != 30*24*time.Hour {
+		t.Errorf("retention of 30 days = %v", got)
+	}
+}
+
+func TestChangesPurgeInterval(t *testing.T) {
+	if got := mustParse(t, minimal).Changes; got.PurgeIntervalMinutes != 60 || got.PurgeInterval() != time.Hour {
+		t.Errorf("default purge interval = %d (%v)", got.PurgeIntervalMinutes, got.PurgeInterval())
+	}
+	cfg := mustParse(t, changesSrc(`, "changes": { "purgeIntervalMinutes": 15 }`))
+	if cfg.Changes.PurgeInterval() != 15*time.Minute {
+		t.Errorf("purge interval = %v", cfg.Changes.PurgeInterval())
+	}
+	if d := mustParse(t, changesSrc(`, "changes": { "purgeIntervalMinutes": 2000000000 }`)).Changes.PurgeInterval(); d <= 0 {
+		t.Errorf("a huge interval overflowed to %v", d)
+	}
 }
