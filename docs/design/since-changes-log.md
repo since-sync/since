@@ -296,3 +296,13 @@ Two testers (DBA, chaos) tested build 99a6544 on a shared 2-CPU box with the loc
 - An entry that is young when the purge passes it stays in the table for good (the purge scans only above the horizon), while the copy trims it once it ages past the retention at the next verification. The copy can then hold fewer entries than the table; no cursor that can be vouched for needs such an entry, so this is accepted.
 - Item 1: the review's compare-and-set was dropped by the panel after the reproduction (see the table). Two readings of the brief were possible, to keep the compare-and-set anyway "as the detector" or to follow the evidence; the panel took the evidence.
 - Pending for step 10: after the in-place restore the position counter went from 36799 to about 112,300 in 30 s of 1,485 source statements. The rebuild wrote 19 rows, so it does not explain it; fan-out of positions per statement may. The tester's database is dropped; count the entries between the positions and the generation rows created in a new run. Gaps do not break correctness, but a loop of re-acquires would need fixing before release.
+
+### Step 9a: protocol docs
+
+`docs/reference/api/pull.md`, `push.md` and `docs/client-guide.md` rewritten for the built protocol: cursor v2 (opaque), check and pull, waiting pages, first sync, applying a page with foreign keys deferred to its commit, the four 409 reasons (`purged`, `restored`, `scope`, `malformed`) with one device procedure, push decided from the live row, and the 503 answers of push (`contended`, `locked`, `busy`, source unavailable) with their `Retry-After` values and the note that repeating a push is safe. The old 400 `bad-cursor`, epochs, journal cursors and the push response cursor are gone from the docs.
+
+**Decisions**
+- Where the spec, the log and the code disagreed, the code won, as the brief said. The docs give the `Retry-After` values the server sets (1 s for `contended` and `busy`, 5 s for `locked` and other 503s) and say only "in seconds" for waiting pages, because the server derives that value from the engine.
+- The client guide now follows the spec's mark-and-sweep for a full resync, not the older "clear synced rows" reaction.
+- For the owner, not changed here because it is a design document: `docs/design/spec-wire.md` says push never compares `version`, while the server accepts `version` on a change (the version the device last received) and answers 400 only for `base` and `prev`. The reference docs follow the code. Reconcile the spec before release.
+- The `set -o pipefail` note belongs to the piped setup command in getting-started; it is picked up in step 9b.
