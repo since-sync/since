@@ -66,6 +66,15 @@
               "type": "string",
               "description": "32-byte key, base64, usually via ${ENV} or file://.",
               "minLength": 1
+            },
+            "previousKeys": {
+              "type": "array",
+              "description": "Optional. Keys that were replaced, in the same form as key. Scope claims and cursors made with them are still opened; nothing is made with them. No empty strings, no duplicates, none equal to key.",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "uniqueItems": true
             }
           }
         },
@@ -314,7 +323,7 @@
             { "type": "string", "minLength": 1 },
             { "const": false }
           ],
-          "default": "since.db"
+          "default": "since-changes.db"
         }
       }
     },

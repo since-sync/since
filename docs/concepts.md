@@ -10,12 +10,12 @@ Your database ──change feed──▶ Since ──check / pull / push──�
       └──── pushed writes ───────┘
 ```
 
-Since sits beside your database. It follows the database's own change feed (logical replication on Postgres), records **which** rows changed in a small journal, and serves those rows to devices over HTTP. Devices send their edits back with push, and Since writes them to your database as ordinary SQL.
+Since sits beside your database. It follows the database's own change feed (logical replication on Postgres), records **which** rows changed in one table of its own, `since.since_changes`, and serves those rows to devices over HTTP. Devices send their edits back with push, and Since writes them to your database as ordinary SQL.
 
 Three things Since does not do:
 
-- **Store your data.** The journal holds table, key, scope, operation and a version hash. Row contents are always read live from your database. Delete the journal and Since rebuilds it; devices download their data again.
-- **Own your schema.** No extra columns, triggers, or tables in your database. Your web app, jobs and `psql` keep writing as they always have, and those writes reach devices like any other.
+- **Store your data.** `since_changes` holds table, key, scope, whether the row is deleted and a version hash. Row contents are always read live from your database. If the table is lost, Since rebuilds it from your tables.
+- **Own your schema.** Since adds exactly one table, `since.since_changes`, in a `since` schema, and nothing to your tables or documents: no extra columns and no triggers. Your web app, jobs and `psql` keep writing as they always have, and those writes reach devices like any other.
 - **Issue tokens.** Devices present the JWT your auth provider already issues. Since verifies it and reads one claim.
 
 ## Scopes
@@ -53,7 +53,7 @@ When a device loses access to a row, it is told to drop it, together with everyt
 
 "Beneath it" means the tables that declare `scopeFk` to it, the ones whose scope is the parent's. A child with scope columns of its own (its own `site_id`) is not moved with the parent: it is where its own columns say, and moving it is your application's update.
 
-The child entries are written in the same journal transaction as the parent's, so no device ever sees a parent move without its children. The cost grows with the number of children of the row that moved, which is why `check-config` warns when a `scopeFk` column has no index.
+The child entries are rescoped in the same pass as the parent's, so no device ever sees a parent move without its children. The cost grows with the number of children of the row that moved, which is why `check-config` warns when a `scopeFk` column has no index.
 
 We recommend encrypting the scope claim (`auth.scopeCipher`) so tenant and site ids are not readable in a token sitting on a device. See [configuration](reference/configuration.md#scope-claim-encryption).
 
@@ -66,7 +66,7 @@ A **cursor** is an opaque string that says "this device has everything up to her
 - After the bootstrap, pulls are **incremental**: only rows that changed since the cursor, ten updates to one row collapsed into one.
 - `check` answers "is anything waiting?" with one indexed lookup. Poll check; call pull when it says yes.
 
-A cursor can expire. The journal keeps entries for `journal.retentionHours` (168, seven days, by default), and a new journal (lost, replaced, or reset after the database's change feed broke) starts a new **epoch**. Either way the server answers `409 cursor-too-old`, and the device clears its cursor and bootstraps. It is never told something false; it downloads its scope again.
+A cursor can stop being valid. When Since cannot vouch for it, the server answers `409` with a `reason` in `detail`: `purged` (the device was offline longer than `changes.retentionDays`), `restored` (the database was restored to an earlier point), `scope` (the token's scope changed) or `malformed` (the cursor cannot be read). The device pushes its pending changes, downloads its scope again, and drops the rows it did not receive. It is never told something false. A device does not download again for any other reason: a lost replication slot, a restart or a failover that loses nothing are handled by Since without touching cursors.
 
 ## Versions
 
@@ -86,8 +86,8 @@ A device pushes rows: the key and the whole row as its local store holds it. It 
 
 | On the server | Result |
 | --- | --- |
-| Row does not exist, journal remembers the key as deleted | `gone`. The device drops its copy. |
-| Row does not exist | Inserted: `applied` |
+| Row does not exist, and Since has a deleted entry for it, or the device sent a version (the row existed once) | `gone`. The device drops its copy. |
+| Row does not exist and the device sent no version | Inserted: `applied` |
 | Row already holds these values | `applied`, nothing written. A retry is harmless. |
 | Row exists, differs | The table's strategy decides: written (`applied`) or kept (`conflict`, with the database's row in `current`) |
 
@@ -127,7 +127,7 @@ Whatever is kept, the device is told: a row not written comes back `conflict` wi
 
 Deletes travel one way: from the database to devices.
 
-- A row deleted in the database reaches devices as a `delete` on their next pull. A device that later pushes that row gets `gone` while the journal remembers the deleted key: `journal.deletedKeyDays`, a year by default.
+- A row deleted in the database reaches devices as a `delete` on their next pull. A device that later pushes that row gets `gone`: Since remembers the deleted entry, and a pushed `version` proves the row existed even after the entry is purged (`changes.retentionDays`, 90 by default).
 - A device never deletes through push. Removing a row from local storage is local eviction (clearing a cache, dropping a finished job) and is never sent.
 - A row that should disappear for everyone is soft-deleted: set an `is_deleted` or `deleted_at` column, which is an ordinary edit. Your server-side code can hard-delete soft-deleted rows later, and that delete reaches every device.
 
@@ -168,17 +168,15 @@ CREATE TRIGGER stamp_editor BEFORE INSERT OR UPDATE ON work_orders
 
 The settings last for the push's transaction only. Writes from anything else (your web app, `psql`) see them empty or NULL, so the trigger falls back to its own rule. Exclude such columns from sync, or protect them with a column-level grant, so a device cannot write them itself.
 
-## The journal
+## `since_changes`
 
-The journal is one SQLite file on the server, holding which rows changed and when. It is the only state Since keeps.
+`since.since_changes` is the one table Since adds to your database, in a `since` schema. It holds one row per document, updated in place, and a few bookkeeping rows. Since writes it, from the database's change feed, outside your application's transactions.
 
 - It contains no row data: no values, nothing a breach would expose beyond keys and scopes.
-- Losing it costs a download, never data. A new journal starts a new epoch: every device clears its cursor and downloads the rows in its scope again. No change is skipped, and edits a device was holding are pushed afterwards. What a new journal forgets is which keys were deleted.
-
-**Note: hard deletes and a lost journal.** Since does not expect rows to be hard-deleted: devices never delete, and rows meant to disappear are soft-deleted. If a row is hard-deleted in the database anyway and the journal is later lost or replaced, the new journal does not know the key was deleted. A device still holding that row offline may then push it, and it is inserted again.
-- It grows with your change rate times the retention window, not with your table sizes.
-- It belongs on persistent local or block storage. Network filesystems are refused. See [deployment](deployment.md#the-journal).
+- Deleted rows are kept for `changes.retentionDays` (90 by default) and then purged. Live rows are never purged. It grows with the number of documents plus the deletes inside the retention window.
+- If the change feed breaks (a lost replication slot, a restore), Since rebuilds the table from your tables, comparing each row with its entry and writing only the differences. Devices keep their cursors and receive only what changed.
+- Each server also keeps an optional local copy of the table in a SQLite file, for speed. It is never needed for correctness. See [deployment](deployment.md#the-local-journal) and, for the database side, [For the database administrator](dba.md).
 
 ## Writes reach everyone the same way
 
-A pushed write goes to your database. The database's change feed then reports it like any other change, the journal records it, and every device in scope receives it on its next pull, including the device that pushed it (with the same version push returned, so it can skip the row). A write from your web app takes the same path. There is one route for every change, so there is nothing to keep in step.
+A pushed write goes to your database. The database's change feed then reports it like any other change, `since_changes` records it, and every device in scope receives it on its next pull, including the device that pushed it (with the same version push returned, so it can skip the row). A write from your web app takes the same path. There is one route for every change, so there is nothing to keep in step.

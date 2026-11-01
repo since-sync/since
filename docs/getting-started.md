@@ -18,7 +18,7 @@ cd since
 make build
 ```
 
-The build needs Go 1.24 or later and a C compiler (`gcc` or `clang`): the journal's SQLite driver uses cgo, so `CGO_ENABLED=0` produces a binary that cannot open its journal. `check-config` says so if that happens.
+The build needs Go 1.24 or later and a C compiler (`gcc` or `clang`): the local journal's SQLite driver uses cgo, so a binary built with `CGO_ENABLED=0` runs with the local journal off. It still works; it is only slower.
 
 ## 2. Prepare the database
 
@@ -46,7 +46,6 @@ CREATE ROLE since LOGIN PASSWORD 'since' REPLICATION;
 GRANT USAGE ON SCHEMA public TO since;
 GRANT SELECT, INSERT, UPDATE ON tasks TO since;
 
-ALTER TABLE tasks REPLICA IDENTITY FULL;
 ```
 
 | Line | Why |
@@ -55,7 +54,6 @@ ALTER TABLE tasks REPLICA IDENTITY FULL;
 | `team_id` | The scope column. A token for team `red` sees only `red` rows. |
 | `REPLICATION`, `SELECT` | Since reads the change feed and fetches rows. On RDS and Aurora use `GRANT rds_replication TO since` instead of the attribute. |
 | `INSERT, UPDATE` | Only for tables devices write to. Since never deletes. |
-| `REPLICA IDENTITY FULL` | Lets Since know which team a deleted row belonged to. |
 
 ## 3. Configure
 
@@ -95,11 +93,14 @@ export SINCE_JWT_SECRET=$(openssl rand -hex 32)
 
 ## 4. Set up the database, then check it
 
-Since keeps its own table, `since.since_changes`, in the database, and reads changes through a publication that lists your synced tables. `since setup` prints the SQL that creates both. It never connects to anything: you read the SQL and apply it as a database administrator. It needs no secrets either, so it runs anywhere the config file is, even where `SINCE_JWT_SECRET` is not set.
+Since adds exactly one table to the database, `since.since_changes`, in a `since` schema, and nothing to your tables. It reads changes through a publication that lists your synced tables. `since setup` prints the SQL that creates both. It never connects to anything: you read the SQL and apply it as a database administrator. It needs no secrets either, so it runs anywhere the config file is, even where `SINCE_JWT_SECRET` is not set.
 
 ```sh
+set -o pipefail
 ./since setup --config examples/todo/since.json --role since | psql -v ON_ERROR_STOP=1 -d todo
 ```
+
+`set -o pipefail` makes the pipeline fail when `since setup` fails (an unreadable config, say), so `psql` is never left to run an empty script and report success.
 
 `--role` is the role Since connects as (it defaults to `SYNC_DB_USER`). On a database you do not administer, write the SQL to a file and give it to your DBA instead:
 
@@ -201,16 +202,15 @@ Now check the result:
 config examples/todo/since.json: ok
   mode: pull-push
   auth: issuer https://auth.example.com, scope claim "scope", any audience (set auth.audience if this issuer serves other applications)
-  journal: retention 168h, deleted keys 365d
   feed: publication since_pub, slot since
-  changes: table since.since_changes, retention 90d, batches of 5000 rows, lease 15s renewed every 5s, local journal since.db
+  changes: table since.since_changes, retention 90d, batches of 5000 rows, lease 15s renewed every 5s, local journal since-changes.db
   tables (1):
     tasks: scopes team_id (latest by updated_at)
 database: type=postgres host=localhost port=5432 name=todo user=since schema=public tls=false
 catalog: ok
 ```
 
-`check-config` reads the file, then connects and checks the database against it: the table exists, the key is a UUID, the role has its privileges, `since.since_changes` and its four bookkeeping rows are in place, the publication covers the table, replica identity is full. Anything wrong is reported with the statement that fixes it. Run it in CI with `--offline` to check the file alone.
+`check-config` reads the file, then connects and checks the database against it: the table exists, the key is a UUID, the role has its privileges, `since.since_changes` and its four bookkeeping rows are in place, the publication covers the table. Anything wrong is reported with the statement that fixes it. Run it in CI with `--offline` to check the file alone.
 
 ## 5. Start the server
 
@@ -220,12 +220,12 @@ catalog: ok
 
 ```
 {"level":"WARN","msg":"auth.audience is not set: tokens this issuer mints for other applications are accepted; ..."}
-{"level":"INFO","msg":"since listening","addr":":8080","mode":"pull-push","tables":1,"journal":"since.db",...}
+{"level":"INFO","msg":"since listening","addr":":8080","mode":"pull-push","tables":1,"db":"...","slot":"since","publication":"since_pub"}
 {"level":"INFO","msg":"created replication slot","slot":"since","at":"0/2751258"}
 {"level":"INFO","msg":"feed streaming","slot":"since","publication":"since_pub","from":"0/2751258"}
 ```
 
-It listens on port 8080; `--listen :9000` picks another. The server created a replication slot and is following the database's changes. It keeps one file, `since.db`, the journal of which rows changed. Leave it running and open a second terminal (with the same `SINCE_JWT_SECRET`).
+It listens on port 8080; `--listen :9000` picks another. The server created a replication slot and is following the database's changes. On this first start it also filled `since.since_changes` from the `tasks` table, so devices receive nothing until that finishes (a moment here). The only file it keeps is `since-changes.db`, a local copy of that table used to answer faster (`changes.localJournal`). It is checked when the server opens it (`quick_check`, over the whole file up to 128 MiB and over its header above that) and replaced if it is damaged. It is never needed for correctness, so you can delete it at any time. Leave the server running and open a second terminal (with the same `SINCE_JWT_SECRET`).
 
 ## 6. Get a token
 

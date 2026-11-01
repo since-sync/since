@@ -393,6 +393,11 @@ type ScopeCipher struct {
 	// Key is the 32-byte key, base64 (standard or URL encoding), usually via
 	// a ${ENV} or file:// reference.
 	Key string `json:"key"`
+	// PreviousKeys are older keys, in the same form as Key, that still
+	// open what they sealed or encrypted: scope claims and cursors. Nothing
+	// is ever sealed with one. Remove a key once what it protected has
+	// expired or is not worth keeping.
+	PreviousKeys []string `json:"previousKeys,omitempty"`
 }
 
 // Defaults is applied to every table before validation. A table that

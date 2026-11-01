@@ -73,7 +73,7 @@ type Verifier struct {
 	issuer     string
 	keys       KeySource
 	scopeClaim string
-	cipher     cipher.AEAD
+	ciphers    []cipher.AEAD // the current key first, then the previous ones
 	// DeviceClaim, when set, names the claim read into Claims.Device.
 	DeviceClaim string
 	// Audience, when set, must appear in the token's aud claim.
@@ -86,18 +86,24 @@ type Verifier struct {
 
 // New builds a Verifier. keys supplies verification keys by kid; cipherKey
 // is nil for plain scope claims or a 32-byte AES-256 key for scopeCipher.
-func New(issuer, scopeClaim string, keys KeySource, cipherKey []byte) (*Verifier, error) {
+// previous are older scopeCipher keys that still decrypt a claim; they are
+// ignored without a cipherKey.
+func New(issuer, scopeClaim string, keys KeySource, cipherKey []byte, previous ...[]byte) (*Verifier, error) {
 	v := &Verifier{issuer: issuer, keys: keys, scopeClaim: scopeClaim, Leeway: 60 * time.Second, Now: time.Now}
 	if cipherKey != nil {
-		if len(cipherKey) != 32 {
-			return nil, fmt.Errorf("scopeCipher key must be 32 bytes (AES-256), got %d", len(cipherKey))
-		}
-		block, err := aes.NewCipher(cipherKey)
-		if err != nil {
-			return nil, err
-		}
-		if v.cipher, err = cipher.NewGCM(block); err != nil {
-			return nil, err
+		for i, k := range append([][]byte{cipherKey}, previous...) {
+			if len(k) != 32 {
+				return nil, fmt.Errorf("scopeCipher key %d must be 32 bytes (AES-256), got %d", i+1, len(k))
+			}
+			block, err := aes.NewCipher(k)
+			if err != nil {
+				return nil, err
+			}
+			gcm, err := cipher.NewGCM(block)
+			if err != nil {
+				return nil, err
+			}
+			v.ciphers = append(v.ciphers, gcm)
 		}
 	}
 	return v, nil
@@ -201,7 +207,7 @@ func (v *Verifier) scopeEntries(value any) ([]string, error) {
 	if value == nil {
 		return nil, ErrScopeMissing
 	}
-	if v.cipher != nil {
+	if len(v.ciphers) > 0 {
 		s, ok := value.(string)
 		if !ok {
 			return nil, fmt.Errorf("%w: ciphered scope must be a string", ErrScopeInvalid)
@@ -213,12 +219,19 @@ func (v *Verifier) scopeEntries(value any) ([]string, error) {
 				return nil, ErrScopeCipher
 			}
 		}
-		ns := v.cipher.NonceSize()
-		if len(blob) < ns+v.cipher.Overhead() {
-			return nil, ErrScopeCipher
+		var plain []byte
+		opened := false
+		for _, c := range v.ciphers {
+			ns := c.NonceSize()
+			if len(blob) < ns+c.Overhead() {
+				continue
+			}
+			if plain, err = c.Open(nil, blob[:ns], blob[ns:], nil); err == nil {
+				opened = true
+				break
+			}
 		}
-		plain, err := v.cipher.Open(nil, blob[:ns], blob[ns:], nil)
-		if err != nil {
+		if !opened {
 			return nil, ErrScopeCipher
 		}
 		var decoded any

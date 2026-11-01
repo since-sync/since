@@ -9,13 +9,10 @@ Run every command from the repository root.
 
     docker exec -i supabase_db_lms-supabase psql -U postgres -d postgres < dev/supabase/setup.sql
 
-This sets `REPLICA IDENTITY FULL` on the three tables (so a delete and an
-update carry every column into the WAL, not just the primary key) and
-creates the `since_pub` publication. Both are safe to leave in place; they
-do not touch `supabase_realtime` or the `cainophile_*` slot Supabase's own
-realtime service owns. `REPLICA IDENTITY FULL` does increase WAL volume
-for every consumer of this database, including Supabase realtime, not
-just Since, since it is a property of the table, not of one subscriber.
+This creates the `since_pub` publication. It is safe to leave in place; it
+does not touch `supabase_realtime` or the `cainophile_*` slot Supabase's own
+realtime service owns. The tables keep their default replica identity: a
+delete needs only the key.
 
 ## Start
 
@@ -75,9 +72,8 @@ arrives as a `delete`. A token scoped to a different `team._id` never sees any o
 
 ## Clean up
 
-Routine cleanup after a run; always safe, and leaves the publication and
-`REPLICA IDENTITY FULL` in place so the kit can be run again without
-redoing the one-time setup:
+Routine cleanup after a run; always safe, and leaves the publication in
+place so the kit can be run again without redoing the one-time setup:
 
     docker exec supabase_db_lms-supabase psql -U postgres -d postgres -c "select pg_drop_replication_slot('since_dev')"
     rm -f dev/supabase/since.db*

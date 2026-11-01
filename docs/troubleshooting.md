@@ -38,23 +38,24 @@ Problems by where they show up: `check-config`, server startup, the server log, 
 | --- | --- |
 | `wal_level is "replica"; set wal_level = logical in postgresql.conf and restart the server` | Managed services: `rds.logical_replication = 1` (RDS, Aurora), `cloudsql.logical_decoding = on` (Cloud SQL), logical replication in Neon's project settings. All need a restart. |
 | `role "since" cannot open a replication connection` | `ALTER ROLE since REPLICATION;`. On RDS and Aurora: `GRANT rds_replication TO since;`. |
-| `publication "since_pub" does not exist` | `CREATE PUBLICATION since_pub FOR ALL TABLES;`, or `FOR TABLE` with your synced tables. |
-| `publication "since_pub" does not include ...` | `ALTER PUBLICATION since_pub ADD TABLE ...;` |
+| `publication "since_pub" does not exist` | Run `since setup`; it creates the publication over your synced tables. |
+| `publication "since_pub" does not include ...` | Run `since setup` again (it adds the missing tables), or `ALTER PUBLICATION since_pub ADD TABLE ...;` |
+| `publication ... is FOR ALL TABLES` | It would publish `since.since_changes` too. Stop Since, `DROP PUBLICATION`, and run `since setup` again. The replication slot is not affected. |
+| `since.since_changes` or its bookkeeping rows are missing, or the role lacks a grant on it | Run `since setup -role NAME` and apply the output as a database administrator. |
 | `publication ... must publish insert, update, delete and truncate` | Without truncate, a `TRUNCATE` never reaches devices and they keep rows the table no longer has. | Run the `ALTER PUBLICATION` statement in the message. |
 | `replication slot ... belongs to database ...` | Another database on the same server already has a slot of that name, often a second environment using the defaults. | Set `feed.slot` (and `feed.publication`) to names of their own. |
 | `the database role cannot use schema ...` / `cannot read this table` | Since's role lacks `USAGE` on the schema or `SELECT` on the table; every pull of it would fail. | Run the `GRANT` statement in the message. |
 | `publication ... filters rows of ...` / `does not publish every column of ...` | Since needs every row and column of a synced table. Remove the `WHERE` clause or column list. Use `exclude` to keep columns off devices. |
-| `deletes and scope changes can only be stamped from the old row, which needs REPLICA IDENTITY FULL` | `ALTER TABLE ... REPLICA IDENTITY FULL;` for each synced table. |
 | `partitioned table(s) ... are not supported by the feed yet` | Configure the partitions as tables, or wait for partitioned-table support. |
 
-### Journal
+### Local journal
+
+The local journal is an optional speed-up (`changes.localJournal`). Damage to it never costs correctness: pulls read the database meanwhile.
 
 | Message | Fix |
 | --- | --- |
-| `journal ... is accessible to group or others (mode 0644); run: chmod 600 ...` | Run the `chmod` shown. The journal holds keys and scopes and is private to the server. |
-| `... SQLite locking is unreliable there and corrupts silently; put the journal on local or block storage` | The journal is on NFS, SMB or a cluster filesystem. Move it to a local disk or a block volume (EBS, Persistent Disk, Azure Disk, a Docker volume). |
-| `journal is in use by another since server; waiting for it to stop` (warning) | Another server holds this journal. The lock covers the journal's whole directory, not just the file. Expected during a rolling update; otherwise stop the other process, or give each server its own journal **directory** and its own `feed.slot`. |
-| `journal is on the container's own filesystem and is lost on every redeploy` (warning) | Mount a volume at the journal's directory (`/var/lib/since` in the image). See [Deployment](deployment.md#docker). |
+| `journal: was removed with the old journal; remove it ...` (or `journal.<key>: ...`) | The config still has the `journal` section from an older version. Delete it. `changes.retentionDays` bounds how long deleted entries are kept, and `changes.localJournal` places the local copy. The old SQLite journal file can be deleted. |
+| `local journal: the file is not usable, rebuilding it` / `local journal: rebuilding the copy` (warning) | The file was missing, damaged or failed its integrity check, or the copy no longer matched the table. It is replaced and refilled from `since_changes`. Nothing to do unless it repeats; then check the disk. |
 
 ### Auth
 
@@ -69,15 +70,18 @@ The key set URL is fetched when the first token arrives, not at startup. If it i
 | Log line | Meaning | Action |
 | --- | --- | --- |
 | `requests fail: the source database refused or did not answer` (`source-unavailable`) | Pulls or pushes get 503. The `err` names the SQLSTATE: `08xxx` the database is unreachable, `42501` a grant was revoked, `25006` the database or role is read-only, `57014` a statement timeout. | Fix the cause; devices retry on their own. Run `since check-config` for grants and read-only settings. |
-| `feed disconnected; reconnecting` | The replication connection dropped, or the feed keeps failing on the same transaction (a revoked grant, for example). It reconnects with backoff; pulls keep working from the journal. | None unless it persists. After 2 minutes without progress, a `feed-down` alert fires, including when every reconnect starts streaming and fails again. |
-| `feed cannot resume exactly; journal epoch rotated, every client will bootstrap` | The slot and journal disagreed: the slot was dropped, the journal was replaced, or WAL was removed. `why` says which. Only a server that does not write `since_changes` logs this; otherwise the line is `journal epoch rotated; devices are not affected`. | Without `since_changes`, every device downloads its scope again. Find out why (a dropped slot, a restored journal, a redeploy without a volume) so it does not repeat. |
+| `feed disconnected; reconnecting` | The replication connection dropped, or the feed keeps failing on the same transaction (a revoked grant, for example). It reconnects with backoff up to `feed.maxBackoffSeconds`; pulls keep working from `since_changes`. | None unless it persists. After 2 minutes without progress, a `feed-down` alert fires, including when every reconnect starts streaming and fails again. |
+| `since_changes needs a rebuild: it is rebuilt now, before the feed resumes, and devices keep their cursors` (`rebuild-needed`) | The feed position was lost or cannot be trusted: a first start, a dropped or invalidated slot, a restore, or a changed sync configuration. `why` says which. | Nothing. Since compares every synced row with its entry and writes the differences; the next lines are `since_changes rebuild started` and `finished`. If it is interrupted, the next start or `since rebuild` finishes it. If it was not expected, find out why the slot or the database changed. |
+| `replication slot ahead of recorded feed position, possibly a restore; starting a new generation and rebuilding from tables` | The slot is ahead of what `since_changes` recorded. Expected after a restore of the database. | None. Devices past the restore point get `409 restored` and download again. |
+| `dropped invalidated replication slot` | Postgres removed the slot's WAL (`max_slot_wal_keep_size`). Since recreates the slot and rebuilds. | Find out what held the slot back (a stopped Since, a long transaction); see [the slot](connectors/postgres.md#the-slot). |
+| `the writer lease was lost; the feed stops writing and acquires it again` | Another instance took the lease, or this one could not renew it in time. This instance keeps serving and acquires the lease again. | None. If it repeats, check the database's load and `changes.leaseSeconds`. |
+| `another instance holds the writer lease; waiting for it` | A standby instance. Expected during a rolling update. | None. |
 | `the replication slot is held by an earlier Since walsender; ending it, because this instance holds the writer lease` | A walsender of an earlier Since process outlived it (a stopped container, a dropped network) and held the slot. This instance holds the writer lease, so the stale one was ended with `pg_terminate_backend` and replication starts. | None. |
 | `the replication slot is held by a session that is not Since's; waiting for it to let go, not ending it` | Another tool (`application name` says which, with its `user` and `client`) is streaming from Since's slot. Since never ends a session that is not its own. | Stop the other tool, or give it its own slot; the feed retries until the slot is free. |
-| `configured table truncated; every client will bootstrap` | Someone ran `TRUNCATE` on a synced table. | None; devices resync. |
 | `table columns changed since startup; versions may differ from the reader until restart` | A synced table's columns changed while the server ran. | Restart the server. |
-| `update carries no old row; set REPLICA IDENTITY FULL so a scope move can be stamped` | Replica identity was changed back after startup. | `ALTER TABLE ... REPLICA IDENTITY FULL;` |
-| `journal failed its integrity check and was moved aside` | The journal file was damaged. A fresh one started; the old file is kept as `since.db.corrupt-<time>`. | Check the disk. Devices bootstrap. |
-| `the change feed stopped with an error it cannot retry; the server is exiting` | Usually the journal could not be written: a full disk or a permissions change. | Fix the cause and restart. |
+| `purge stopped` / `a purge batch ran longer than changes.transactionSeconds; trying smaller batches` | A purge pass was cut off, or batches are slow. What was purged stands. | None for one-offs. For a large backlog run `since purge` off-peak; see [the DBA page](dba.md#purge). |
+| `local journal: ...` (warning) | The local copy is being rebuilt. | See [Local journal](#local-journal). |
+| `the change feed stopped with an error it cannot retry; the server is exiting` | Usually `since_changes` could not be written: a full disk or a revoked grant. | Fix the cause and restart. |
 | `token could not be verified` (error) | Since could not check tokens at all, usually because the `auth.jwks` URL cannot be fetched. Every device gets `401`. | `auth.jwks` must be the URL of the key set itself, usually ending in `/.well-known/jwks.json`, reachable from the server. `err` has the detail. |
 | `push rejected` / `push conflict` | One line per push change that was not applied, with table, key, reason, the token's `sub`, and the device. | See [the client guide](client-guide.md#every-push-result) for what each means for the app. |
 
@@ -109,7 +113,10 @@ Decode the token with any JWT debugger to compare its claims with the config.
 | --- | --- | --- |
 | A pull with no rows | The token's scope matches no rows, or the table's scope columns are NULL for those rows. | Compare the token's `scope` with the scope columns. A token for `team_id:red` sees only rows whose `team_id` is `red`. |
 | A table missing from pulls | The token lacks a dimension the table is scoped by. A table scoped by `tenant_id` and `site_id` needs both in the token. | Add the dimension to the token, or narrow the table's `scopes`. |
-| `409` `cursor-too-old` | The device was offline longer than `journal.retentionHours`, or the journal epoch changed. | Normal: the device bootstraps. If it happens often, raise retention above your longest offline period, or find out why epochs rotate (see the log). |
+| `409` with `detail` `purged` | The device was offline longer than `changes.retentionDays`: its cursor is below the purge horizon. | Normal: the device pushes, downloads again and drops what it did not receive. If it happens often, raise `changes.retentionDays` above your longest offline period. |
+| `409` `restored` | The device's cursor is from a generation Since does not know, or lies past what the generation recorded: the database was restored to an earlier point. Only devices past the restore point get it. | Normal after a restore. If no restore happened, check that the device is talking to the right server and database. |
+| `409` `scope` | The token's scope changed since the cursor was issued. | Normal: the device downloads its new scope. |
+| `409` `malformed` | The cursor cannot be read: it is from a version before `since_changes`, or was altered. | Normal once after an upgrade from the old design; the device downloads again. |
 | `415` `unsupported-encoding` on push | The body was compressed with something other than zstd or gzip. | Send `Content-Encoding: zstd`, `gzip`, or an uncompressed body. |
 | `403` `pull-only` on push | The server runs in `mode: "pull"`. | Set `"mode": "pull-push"`. |
 | Push `rejected`, reason `scope` | A new row without its scope columns, scope values outside the token, or a change to a scope column. | Include the scope columns in new rows; move rows between scopes on the server. |
@@ -122,6 +129,9 @@ Decode the token with any JWT debugger to compare its claims with the config.
 | Push `conflict` on a `create-only` table | The row already exists and differs; devices never change existing rows there. | Replace the local copy with `current`. |
 | A device's edit keeps losing (`conflict` under `latest`) | The row it sends carries an older timestamp than the database's: the app did not set the timestamp column on that local write, the device's clock is behind, or the row was sent back unedited at millisecond precision against a microsecond database value. | Set the timestamp on every local write, from one helper; check the device clock. See [Strategies](reference/api/push.md#strategies). |
 | `503` `unavailable` | Since cannot reach the database. | Retry after `Retry-After`; check the database. |
+| `503` `locked` on push | The push waited longer than `push.lockTimeoutSeconds` behind an office transaction on a row (or its parent), or ran past `push.transactionSeconds`. | Retry after `Retry-After`. If it is frequent, find the long office transaction. See [the DBA page](dba.md#the-share-lock-a-push-takes). |
+| `503` `contended` or `busy` on push | A deadlock or serialization failure twice in a row, or more than `push.maxConcurrent` pushes in flight. | Retry after `Retry-After`. |
+| A pull returns no rows, the same cursor, `more: true` and `Retry-After` | A change the next row depends on is still being recorded (the feed is catching up). | The device asks again after `Retry-After`. If it lasts, check `since_feed_up` and the feed log lines. |
 
 ## Migrating to UUID keys
 

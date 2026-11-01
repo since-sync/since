@@ -1,8 +1,12 @@
 package api
 
 import (
+	"bytes"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"github.com/since-sync/since/internal/changes"
+	"github.com/since-sync/since/internal/config"
 	"testing"
 
 	"github.com/since-sync/since/internal/auth"
@@ -23,5 +27,28 @@ func TestTokenReason(t *testing.T) {
 	got, ok = tokenReason(fmt.Errorf("jwks: fetching jwks: %w", errors.New("dial tcp: connection refused")))
 	if ok || got != "token could not be verified" {
 		t.Errorf("fetch failure = %q %v", got, ok)
+	}
+}
+
+func TestNewOpensCursorsOfPreviousKeys(t *testing.T) {
+	enc := func(b byte) string { return base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{b}, 32)) }
+	build := func(key string, previous ...string) *Server {
+		cfg := &config.Config{}
+		cfg.Auth.ScopeCipher = &config.ScopeCipher{Alg: "aes-256-gcm", Key: key, PreviousKeys: previous}
+		return New(cfg, nil, nil, nil, nil)
+	}
+	cur := changes.Cursor{Identity: "7", Generation: "0123456789abcdef", Pos: 5, Scope: "tenant:42", Fingerprint: "f"}
+	before := build(enc(1)).cursors.Encode(cur)
+
+	rotated := build(enc(2), enc(1))
+	if got, err := rotated.cursors.Decode(before); err != nil || got != cur {
+		t.Fatalf("cursor sealed before rotation: %+v %v", got, err)
+	}
+	after := rotated.cursors.Encode(cur)
+	if _, err := build(enc(1)).cursors.Decode(after); err == nil {
+		t.Error("a cursor sealed after rotation opened with only the old key")
+	}
+	if _, err := build(enc(2)).cursors.Decode(before); err == nil {
+		t.Error("a cursor sealed with a removed key still opened")
 	}
 }

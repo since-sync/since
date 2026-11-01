@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -216,10 +217,36 @@ func (c *Config) validateAuth(v *ValidationError) {
 		if sc.Alg != "aes-256-gcm" {
 			v.addf("auth.scopeCipher.alg: %q is not supported; use %q", sc.Alg, "aes-256-gcm")
 		}
+		var current []byte
 		if key, err := sc.KeyBytes(); err != nil {
 			v.addf("auth.scopeCipher.key: %v", err)
 		} else if len(key) != 32 {
 			v.addf("auth.scopeCipher.key: must decode to 32 bytes for AES-256, got %d", len(key))
+		} else {
+			current = key
+		}
+		seen := [][]byte{}
+		for i, raw := range sc.PreviousKeys {
+			key, err := decodeCipherKey(raw)
+			switch {
+			case err != nil:
+				v.addf("auth.scopeCipher.previousKeys[%d]: %v", i, err)
+				continue
+			case len(key) != 32:
+				v.addf("auth.scopeCipher.previousKeys[%d]: must decode to 32 bytes for AES-256, got %d", i, len(key))
+				continue
+			case current != nil && bytes.Equal(key, current):
+				v.addf("auth.scopeCipher.previousKeys[%d]: is the current key; list only keys that were replaced", i)
+				continue
+			}
+			dup := false
+			for _, s := range seen {
+				dup = dup || bytes.Equal(s, key)
+			}
+			if dup {
+				v.addf("auth.scopeCipher.previousKeys[%d]: is listed twice", i)
+			}
+			seen = append(seen, key)
 		}
 	}
 }
@@ -429,8 +456,23 @@ func columnsRemoved(path string) string {
 
 // KeyBytes decodes the base64 key. It accepts standard and URL encodings,
 // padded or not.
-func (sc *ScopeCipher) KeyBytes() ([]byte, error) {
-	k := strings.TrimSpace(sc.Key)
+func (sc *ScopeCipher) KeyBytes() ([]byte, error) { return decodeCipherKey(sc.Key) }
+
+// PreviousKeyBytes decodes every previous key, in order.
+func (sc *ScopeCipher) PreviousKeyBytes() ([][]byte, error) {
+	out := make([][]byte, 0, len(sc.PreviousKeys))
+	for i, raw := range sc.PreviousKeys {
+		b, err := decodeCipherKey(raw)
+		if err != nil {
+			return nil, fmt.Errorf("previousKeys[%d]: %w", i, err)
+		}
+		out = append(out, b)
+	}
+	return out, nil
+}
+
+func decodeCipherKey(raw string) ([]byte, error) {
+	k := strings.TrimSpace(raw)
 	if k == "" {
 		return nil, errors.New("required")
 	}

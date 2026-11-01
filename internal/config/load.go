@@ -195,7 +195,7 @@ var (
 	emailKeys    = []string{"smtp", "from", "to", "digestMinutes"}
 	defaultsKeys = []string{"scopes", "exclude", "conflictResolution", "writable"}
 	authKeys     = []string{"issuer", "jwks", "audience", "scopeClaim", "scopeCipher", "deviceClaim"}
-	cipherKeys   = []string{"alg", "key"}
+	cipherKeys   = []string{"alg", "key", "previousKeys"}
 	feedKeys     = []string{"publication", "slot", "maxBackoffSeconds"}
 	tableKeys    = []string{"scopes", "scopeFk", "exclude", "conflictResolution", "writable"}
 	conflictKeys = []string{"strategy", "timestamp", "columns"}

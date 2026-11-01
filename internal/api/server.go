@@ -50,8 +50,12 @@ func New(cfg *config.Config, v *auth.Verifier, puller *engine.Puller, pusher *en
 		// Validation has checked the key; a key that still fails leaves
 		// the cursors plain, which costs privacy and nothing else.
 		key, err := sc.KeyBytes()
+		var previous [][]byte
 		if err == nil {
-			err = s.CursorKeys(key)
+			previous, err = sc.PreviousKeyBytes()
+		}
+		if err == nil {
+			err = s.CursorKeys(append([][]byte{key}, previous...)...)
 		}
 		if err != nil {
 			log.Error("cursors stay plain: the scopeCipher key cannot seal them", "err", err)

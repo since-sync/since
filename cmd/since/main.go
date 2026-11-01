@@ -251,12 +251,16 @@ func run(log *slog.Logger, why *exitReason, cfg *config.Config, db *config.Datab
 		}
 	}
 	var cipherKey []byte
+	var previousKeys [][]byte
 	if cfg.Auth.ScopeCipher != nil {
 		if cipherKey, err = cfg.Auth.ScopeCipher.KeyBytes(); err != nil {
 			return err
 		}
+		if previousKeys, err = cfg.Auth.ScopeCipher.PreviousKeyBytes(); err != nil {
+			return err
+		}
 	}
-	verifier, err := auth.New(cfg.Auth.Issuer, cfg.Auth.ScopeClaim, keys, cipherKey)
+	verifier, err := auth.New(cfg.Auth.Issuer, cfg.Auth.ScopeClaim, keys, cipherKey, previousKeys...)
 	if err != nil {
 		return err
 	}
