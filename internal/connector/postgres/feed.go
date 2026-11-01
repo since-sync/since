@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pglogrepl"
@@ -509,18 +510,18 @@ func (f *Feed) changesStart(ctx context.Context, slot pglogrepl.LSN) (start pglo
 	switch {
 	case ok && lsn >= slot:
 		if mark != nil {
-			f.rebuildNeeded(mark.Reason, mark.From, mark.Reason != neverFedReason)
+			f.rebuildNeeded(mark.Reason, mark.From, mark.Reason != neverFedReason && !strings.HasPrefix(mark.Reason, slotAheadReason))
 		}
 	case !ok:
 		why = neverFedReason
 	default:
-		why = "the replication slot is past since_changes' feed position " + lsn.String() + "; the changes in between are lost"
+		why = fmt.Sprintf("%s (slot %s, recorded feed position %s)", slotAheadReason, slot, lsn)
 	}
 	if why != "" {
 		if err := f.side.setFeedPosition(ctx, slot, why); err != nil {
 			return 0, "", err
 		}
-		f.rebuildNeeded(why, slot.String(), ok)
+		f.rebuildNeeded(why, slot.String(), ok && !strings.HasPrefix(why, slotAheadReason))
 		mark, start = &rebuildMark{Reason: why, From: slot.String()}, slot
 	}
 	// With changes.removedTables set to delete, live entries of a table
@@ -634,6 +635,13 @@ func mergeTables(have, add []string, all bool) []string {
 // happen and what the operator does about it.
 const RebuildNeededMessage = "since_changes needs a rebuild: it is rebuilt now, before the feed resumes, and devices keep their cursors. " +
 	"Nothing needs doing; if it is interrupted, the next start (or `since rebuild`) finishes it"
+
+// slotAheadReason starts the rebuild mark of a start whose replication
+// slot is ahead of the feed position since_changes recorded. Nothing can
+// tell a restore from a lost tail without scanning, and a lost tail is
+// not expected unless the database was restored or edited by hand, so
+// the event is a warning either way; the rebuild checks every row.
+const slotAheadReason = "replication slot ahead of recorded feed position, possibly a restore; starting a new generation and rebuilding from tables"
 
 // neverFedReason is the rebuild mark of a first-ever start.
 const neverFedReason = changes.RebuildNeverFed

@@ -201,7 +201,7 @@ func TestRebuildSlotLostUnderLoad(t *testing.T) {
 	r.settle()
 
 	res := r.feed.lastRebuild()
-	if !strings.Contains(res.Reason, "slot is past") {
+	if !strings.Contains(res.Reason, "replication slot ahead of recorded feed position") {
 		t.Errorf("rebuild %+v, want the lost-slot reason", res)
 	}
 	r.checkEqualsSource()

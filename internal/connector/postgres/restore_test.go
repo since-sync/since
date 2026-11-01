@@ -304,10 +304,14 @@ func (r *changesRun) matchesSource() bool {
 // A restore under the running server: since_changes goes back to a
 // snapshot (bookkeeping and entries, the lease row live and still this
 // server's) while the feed keeps running, after a device took a cursor
-// past the snapshot. The server notices on its own, without a source
-// write to trip over it: it starts a new generation and rebuilds, so the
-// cursor past the snapshot answers restored, one at the snapshot stays
-// valid, and since_changes matches the source again.
+// past the snapshot. The store's counter guard (the highest position it
+// committed, checked at every write, the feed position's included) trips
+// on the next write, without a source write to trip over it: the lease is
+// lost, the next session acquires a new generation after the counter as it
+// now stands and rebuilds. The cursor past the snapshot then answers
+// restored, one at the snapshot stays valid, and since_changes matches the
+// source again. The lease renewal does not compare anything: this guard is
+// the detector (design decision in the step 7 and 8 fix round).
 func TestRestoreUnderRunningFeed(t *testing.T) {
 	r := newChangesRunWith(t, `"batchRows": 5000, "leaseSeconds": 4, "leaseRenewSeconds": 1`)
 	r.start()
@@ -331,7 +335,7 @@ func TestRestoreUnderRunningFeed(t *testing.T) {
 	past, _ := r.counters()
 	checkCursors(t, r.pg, cluster, []cursorCase{{g1.ID, atSnapshot, ""}, {g1.ID, past, ""}})
 	// Wait for a renewal to record the end so far past the snapshot, the
-	// state the finding describes.
+	// state the finding described; the guard must still catch the restore.
 	r.waitFor("a renewal past the snapshot", func() bool { return latestGeneration(t, r.pg).End >= past })
 
 	r.exec(`DELETE FROM since.since_changes; INSERT INTO since.since_changes SELECT * FROM public.snapshot`)
