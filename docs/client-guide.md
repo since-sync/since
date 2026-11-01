@@ -4,7 +4,7 @@ How to write the sync side of an app against Since's HTTP API: the loop that kee
 
 Tracking edits for you (watching local tables, keeping the outbox, applying pages) is the job of the client SDK on the [roadmap](../design/roadmap.md). Over plain HTTP it is the app's.
 
-A complete, runnable client is in [`examples/client`](../examples/client): [`since-client.ts`](../examples/client/since-client.ts) is a whole client in under 300 lines, keeping rows in memory, and [`demo.ts`](../examples/client/demo.ts) runs two devices that edit the same row against the server from [Getting started](getting-started.md). It is one way to meet the contract below, not a storage design to copy.
+A complete, runnable client is in [`examples/client`](../examples/client): [`since-client.ts`](../examples/client/since-client.ts) is a whole client in under 350 lines, keeping rows and staging in memory (`npm test` runs its staging tests), and [`demo.ts`](../examples/client/demo.ts) runs two devices that edit the same row against the server from [Getting started](getting-started.md). It is one way to meet the contract below, not a storage design to copy.
 
 ```sh
 cd examples/client
@@ -23,7 +23,7 @@ SINCE_JWT_SECRET=... node --experimental-strip-types demo.ts
 
 That is all. The device keeps no "before" values and no list of edited columns for Since. Store the `version` of each row exactly as received (an opaque string, never compared by the device), and send it back when you push that row; a row created on the device and not yet acknowledged has none.
 
-**Cursor storage.** Store the cursor exactly as the server gave it, per token scope, and send it back untouched. Never build, parse, compare or edit one: its form can change. Replace it only in the same local transaction that applies the page it came with, so a killed app never holds a cursor ahead of its rows. An empty string means "nothing yet" and starts a first sync.
+**Cursor storage.** Store the cursor exactly as the server gave it, per token scope, and send it back untouched. Never build, parse, compare or edit one: its form can change. Replace it only in the same local transaction that applies the page it came with (for a group spread over several pages, the page that closes it; see [Groups](#groups)), so a killed app never holds a cursor ahead of its rows. An empty string means "nothing yet" and starts a first sync.
 
 **Set the timestamp in one place.** Since compares the timestamp a row carries and never sets it, so every local write must set it, for example through one helper that every create and edit goes through. A write that forgets it pushes an old timestamp and loses. Back-office writes to the database that should win over devices must update it too.
 
@@ -42,30 +42,48 @@ Always push first, then pull: a pull never overwrites a row with an edit not yet
 
 ```ts
 async pullAll(): Promise<void> {
+  this.discardStaging(); // staging left by a crash or an interrupted pull; pullCursor = cursor
   if (this.cursor !== "") {
     const check = await this.request("GET", `/sync/check?cursor=${encodeURIComponent(this.cursor)}`);
     if (!check.hasChanges) return;
   }
   for (;;) {
-    const page = await this.request("GET", `/sync/pull?cursor=${encodeURIComponent(this.cursor)}&limit=500`);
+    const page = await this.request("GET", `/sync/pull?cursor=${encodeURIComponent(this.pullCursor)}&limit=500`);
     if (page.changes.length === 0 && page.more) {
       await sleep(page.retryAfterSeconds * 1000); // waiting page: from the Retry-After header
       continue;
     }
-    this.applyPage(page);
+    if (page.openGroup) {
+      this.stage(page.changes); // throws when staging would pass the limit
+      this.pullCursor = page.cursor;
+    } else {
+      this.applyPage(page); // staging, then the page, then the cursor, in one transaction
+    }
     if (!page.more) return;
   }
 }
 ```
 
-Apply each page and store its cursor **in one local transaction**. If the app is killed halfway, neither the rows nor the cursor moved, and the same page is pulled again. Applying a row twice is harmless.
+Apply each page and store its cursor **in one local transaction**. If the app is killed halfway, neither the rows nor the cursor moved, and the same page is pulled again. Applying a row twice is harmless. Send `Since-Protocol: 3` on every request.
 
 - **Defer foreign keys to the page's commit.** If your local schema enforces foreign keys, run the whole page with the checks deferred to the end of its transaction: in SQLite, `PRAGMA defer_foreign_keys = ON` at its start; in Room, `deferred = true` on each `@ForeignKey`. This is required: a page is complete as a whole, not row by row (a lookup row deleted in the same page as the rows that stopped referring to it, for example). See [Applying a page](reference/api/pull.md#applying-a-page).
 - **`upsert`** is the row as it stands now. Store the row and its `version`. If the user has an edit to that row not yet acknowledged, keep the local row: the push sends it and the table's strategy decides.
 - **`delete`** removes the row, and the local rows that reference it (its children) unless they have edits not yet sent. A row with an edit not yet sent is skipped: the next push decides it. A delete for a table the app does not have is ignored.
 - **A waiting page** (`changes: []`, `more: true`, with a `Retry-After` header) is not an error. Store nothing, wait that many seconds, and pull again with the same cursor.
 - **`bootstrap: true`** pages belong to a first sync. A device can show a progress state until a page arrives with `more: false`. A row changed during the first sync may arrive twice; applying it again is harmless. A first sync sends no deletes for rows deleted before it began. See [First sync](reference/api/pull.md#first-sync).
-- **Paging is not atomic.** Between pages, the device may hold a parent before all of its children have arrived. It never holds a child without its parent, and when the pull ends (`more: false`) it holds the parent with all of its children. Do not treat a parent with fewer children than expected as an error mid-pull.
+- **Groups are atomic at the device.** A group (one source transaction's changes in the token's scope, such as a parent moved with all its children) may span pages, but a client that stages as below never shows part of one: the app's tables only move from one complete group to the next. A client that applies every page as it comes (before protocol 3) may hold a parent before all of its children have arrived between pages; it never holds a child without its parent, and when the pull ends (`more: false`) it holds the parent with all of its children.
+
+### Groups
+
+A page with `openGroup: true` ends inside a group. Since protocol 3 (every response carries `Since-Protocol: 3`):
+
+- Put its changes in a staging table in the device database, not in the tables the app reads, and pull the next page with that page's cursor. Do not store that cursor.
+- When a page with `openGroup: false` arrives, in one local transaction with foreign keys deferred: apply the staged changes in order, then the page's, empty the staging table, and store the page's cursor. The stored cursor is therefore always at a group boundary, and nothing of a group is visible until all of it is.
+- When the app starts, and whenever a pull loop was interrupted, empty the staging table and pull from the stored cursor. The group is pulled again from its start.
+- Bound staging with a setting (the [example client](../examples/client/since-client.ts)'s `stagingLimit`, default 5,000,000 changes). A group past it fails the pull with an error that tells the app to raise the limit; nothing of it is applied and the stored cursor does not move, so the device stays where it was until the limit is raised.
+- A group that fits in one page arrives with `openGroup: false` and is applied exactly as before.
+
+Large groups cost round trips and disk while they are open. A parent with 1,000,000 children at `limit=7` is about 150,000 pages; at `limit=500`, about 2,000. Staging takes about 2 KB of disk per change, so about 2 GB for that group, freed when it closes. A server answers `openGroup` only from protocol 3; an older server never sends it, and the client then applies every page as it comes.
 
 ## Create, edit, delete
 
@@ -203,6 +221,7 @@ Send `Accept-Encoding: zstd, gzip` if your HTTP stack can decode zstd, and `gzip
 
 - [ ] Every table the app writes has a UUID primary key, minted on the device for new rows.
 - [ ] Pull pages and their cursor are applied in one local transaction, with foreign keys deferred to its commit.
+- [ ] Pages with `openGroup: true` go to staging; the page that closes the group applies staging with it; staging is emptied at start; the app sets a staging limit.
 - [ ] The cursor is stored as given, never parsed, and `version` is stored per row and sent back on push.
 - [ ] Sync pushes first, then pulls.
 - [ ] Every local write sets the timestamp column, from one helper, for `latest` tables.

@@ -20,6 +20,11 @@ import (
 	"github.com/since-sync/since/internal/observe"
 )
 
+// Protocol is the wire protocol version, sent as Since-Protocol on every
+// response. Clients send theirs in the same header; one that sends none
+// speaks protocol 2. Protocol 3 added openGroup to pull pages.
+const Protocol = 3
+
 // Server is the HTTP handler.
 type Server struct {
 	cfg      *config.Config
@@ -120,10 +125,12 @@ func (s *Server) Handler() http.Handler {
 		mux.Handle("GET /metrics", m)
 	}
 	// The protocol has no version in its paths; it only grows. Every
-	// response names the server build so a client, or a fix aimed at old
-	// clients, can tell who it is talking to.
+	// response names the server build and the protocol version so a
+	// client, or a fix aimed at old clients, can tell who it is talking
+	// to; pulls are counted by the client's protocol so old clients show.
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Since-Version", s.Version)
+		w.Header().Set("Since-Protocol", strconv.Itoa(Protocol))
 		rec := &statusRecorder{ResponseWriter: w, code: http.StatusOK}
 		mux.ServeHTTP(rec, r)
 		switch r.URL.Path {
@@ -214,6 +221,7 @@ func (s *Server) pull(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 		s.engineError(w, err)
 		return
 	}
+	s.Observe.PullProtocol(clientProtocol(r))
 	res, err := s.puller.Pull(r.Context(), c.Scope, cursor, limit)
 	if err != nil {
 		s.engineError(w, err)
@@ -226,6 +234,20 @@ func (s *Server) pull(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 		w.Header().Set("Retry-After", strconv.Itoa(int((res.RetryAfter+time.Second-1)/time.Second)))
 	}
 	okEncoded(w, r, res)
+}
+
+// clientProtocol is the protocol a request's client speaks, as a metric
+// label: its Since-Protocol header, "2" when absent or not a number, and
+// never above this server's.
+func clientProtocol(r *http.Request) string {
+	n, err := strconv.Atoi(strings.TrimSpace(r.Header.Get("Since-Protocol")))
+	switch {
+	case err != nil || n < 2:
+		n = 2
+	case n > Protocol:
+		n = Protocol
+	}
+	return strconv.Itoa(n)
 }
 
 type pushRequest struct {

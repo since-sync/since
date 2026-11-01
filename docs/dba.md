@@ -138,4 +138,4 @@ An application `TRUNCATE` on a synced table waits for in-flight pulls to finish,
 - The applier ceiling is about 125 to 190 source transactions per second (about 150 to 450 positions per second) on a 4-core box.
 - Entries for a table that is removed under `removedTables: keep` and later added back are not re-emitted; devices do not receive them again.
 - A pull page is about 40 percent slower than it was with the old journal. The local copy offsets this.
-- Paging is not atomic; see [the client guide](client-guide.md#pull).
+- Paging is not atomic on the wire, but groups are atomic at the device: a protocol 3 client stages a source transaction spread over several pages and shows it only once complete. A very large transaction (a parent with 1,000,000 children) then costs the device about 2 KB of disk per change while it is open; see [the client guide](client-guide.md#groups).

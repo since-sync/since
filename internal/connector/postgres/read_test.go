@@ -3,9 +3,12 @@ package postgres
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/lib/pq"
 
 	"github.com/since-sync/since/internal/connector"
 	"github.com/since-sync/since/internal/version"
@@ -228,5 +231,30 @@ func TestKeyLookupsUseIndexes(t *testing.T) {
 	}
 	if got := seqScans() - seqBefore; got != 0 {
 		t.Errorf("sequential scans = %d, want 0", got)
+	}
+}
+
+// A read chosen as a deadlock victim runs once more; a second deadlock,
+// or any other error, is returned as it is.
+func TestRetryDeadlock(t *testing.T) {
+	deadlock := &pq.Error{Code: "40P01"}
+	for _, c := range []struct {
+		fails []error
+		calls int
+		err   error
+	}{
+		{[]error{nil}, 1, nil},
+		{[]error{deadlock, nil}, 2, nil},
+		{[]error{deadlock, deadlock}, 2, deadlock},
+		{[]error{&pq.Error{Code: "40001"}}, 1, &pq.Error{Code: "40001"}},
+	} {
+		calls := 0
+		err := retryDeadlock(func() error {
+			calls++
+			return c.fails[calls-1]
+		})
+		if calls != c.calls || fmt.Sprint(err) != fmt.Sprint(c.err) {
+			t.Errorf("%v: %d calls, err %v; want %d, %v", c.fails, calls, err, c.calls, c.err)
+		}
 	}
 }

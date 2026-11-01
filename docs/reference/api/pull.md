@@ -8,7 +8,7 @@ Both take a bearer token whose scope claim decides what the caller can receive. 
 
 A cursor is an opaque string the server issues and the client stores. Clients never construct, parse or compare one. It carries the identity of the database cluster, a generation, the position the client has reached, and a fingerprint of the token's scope; to the client it is only a string to keep and send back. It begins with `v2.`, which is all a log reader needs to know.
 
-An empty cursor means "I have nothing": the next pull is a first sync. A client stores the cursor from every successful pull **after** it has applied that page's changes, in the same local transaction, and never advances it before.
+An empty cursor means "I have nothing": the next pull is a first sync. A client stores the cursor from every successful pull **after** it has applied that page's changes, in the same local transaction, and never advances it before. A page with `openGroup: true` is the exception: its changes go to staging and its cursor is only used for the next pull; the stored cursor moves with the page that closes the group (see [groups](#groups)).
 
 A cursor never passes a change that is still in flight in the source database. When the next rows depend on such a change, the page stops just before it (see [waiting pages](#waiting-pages)).
 
@@ -39,6 +39,7 @@ Authorization: Bearer …
   "cursor": "v2.…",
   "more": false,
   "bootstrap": false,
+  "openGroup": false,
   "changes": [
     { "table": "employees", "key": { "id": "9f2c41d0-6b1e-4a7c-9d3e-2b8f5a1c7e40" }, "op": "upsert",
       "version": "h:9b1e…", "row": { "id": "9f2c41d0-6b1e-4a7c-9d3e-2b8f5a1c7e40", "tenant_id": 42, "site_id": 7, "status": "open", "notes": "" } },
@@ -52,6 +53,7 @@ Authorization: Bearer …
 | `cursor` | Store this once the page is applied. |
 | `more` | True when another page is waiting; call again immediately. |
 | `bootstrap` | True while a first sync is still delivering its initial rows, so false on the last page of a first sync. For progress display only. |
+| `openGroup` | True when the page ends inside a group: the next change belongs to a source transaction this page already started. Keep the page in staging until a page with `openGroup: false` arrives. Since protocol 3. |
 | `changes[].op` | `upsert` (the row as it stands now) or `delete` (the row was deleted, or is no longer in this token's scope). |
 | `changes[].key` | The primary key column and its UUID, lowercase and dashed. |
 | `changes[].version` | The row's [version](version.md). Store it and send it back with the row on push. |
@@ -63,9 +65,21 @@ Changes come in position order. Applied in one local transaction with foreign ke
 
 A table removed from the server's configuration still has its deletes sent, so a device that has the table drops the rows; its other changes are not sent. A device ignores a delete for a table it does not have.
 
+### Groups
+
+A group is one source transaction's changes in the token's scope: a parent moved with all its children, an order and its lines. A page may end part way through one; it then carries `openGroup: true`. `limit` stays the client's choice and the server never exceeds it to finish a group.
+
+A protocol 3 client keeps the changes of every page with `openGroup: true` in a hidden staging area (a staging table in the device database), not in the tables the app reads. When a page with `openGroup: false` arrives, it applies staging and that page in one local transaction with foreign keys deferred, empties staging and stores that page's cursor. So the stored cursor is always at a group boundary, and nothing of a group is visible until all of it is. On a restart, or any pull loop that was interrupted, staging is emptied and the pull resumes from the stored cursor. A group that fits in one page arrives with `openGroup: false` and is applied exactly as before.
+
+Staging is bounded by a client setting (the example client's `stagingLimit`, default 5,000,000 changes). A group past it fails the pull with an error that tells the app to raise the limit; nothing of the group is applied. A large group costs round trips and disk: a parent with 1,000,000 children, pulled at `limit=7`, is about 150,000 pages, and staging takes about 2 KB of disk per change while the group is open.
+
+A client before protocol 3 ignores `openGroup` and applies every page as it comes, as it always did: each page is consistent under foreign keys, but a large group can be partly visible between pages.
+
+**Protocol version.** Every response carries `Since-Protocol: 3`. A client sends its own in a `Since-Protocol` request header; one that sends none is counted as protocol 2 in the `since_pull_protocol_total{protocol}` metric, so an operator can see which devices still run an older client.
+
 ### Waiting pages
 
-When the next rows depend on a change still in flight, the answer is `200` with `changes: []`, the same cursor, `more: true` and a `Retry-After` header (in seconds). It is not an error: store nothing, wait that long, pull again with the same cursor. If a cursor is held in this way until it falls behind the retention period, the next answer is 409 `purged`.
+When the next rows depend on a change still in flight, the answer is `200` with `changes: []`, the same cursor, `more: true` and a `Retry-After` header (in seconds). It is not an error: store nothing, wait that long, pull again with the same cursor. Its `openGroup` is the one the cursor already had, so staging stays as it is. If a cursor is held in this way until it falls behind the retention period, the next answer is 409 `purged`.
 
 ### Large rows
 
@@ -134,13 +148,16 @@ The device does the same for every reason: push what is pending, mark every sync
 ## Client loop
 
 ```
+empty staging
 cursor = stored cursor or ""
 loop:
   push pending rows
   if cursor != "" and not check(cursor).hasChanges: sleep; continue
   page = pull(cursor, limit)
   if page.changes is empty and page.more: wait Retry-After; continue
-  apply page.changes and store page.cursor in one local transaction
+  if page.openGroup: add page.changes to staging; cursor = page.cursor; continue
+  apply staging and page.changes, empty staging, store page.cursor, in one local transaction
+  cursor = page.cursor
   if page.more: continue immediately
   sleep
 ```

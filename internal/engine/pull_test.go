@@ -138,6 +138,9 @@ type world struct {
 	reader *memReader
 	p      *Puller
 	pos    int64
+	// txn, when set, is the Txn of the entries written: they belong to
+	// one source transaction starting there. 0 leaves Txn unset.
+	txn int64
 }
 
 func newWorld(t *testing.T) *world {
@@ -178,7 +181,7 @@ func emp(site int) version.Row {
 // same (table, doc, scope), as the feed does, and moves applied_through.
 func (w *world) entry(table, id, scopeKey string, deleted bool) int64 {
 	w.pos++
-	e := changes.Entry{SourceTable: table, DocID: id, Scope: scopeKey, Position: w.pos, Deleted: deleted}
+	e := changes.Entry{SourceTable: table, DocID: id, Scope: scopeKey, Position: w.pos, Txn: w.txn, Deleted: deleted}
 	w.store.entries = slices.DeleteFunc(w.store.entries, func(x changes.Entry) bool {
 		return x.SourceTable == table && x.DocID == id && x.Scope == scopeKey
 	})

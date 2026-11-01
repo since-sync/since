@@ -44,6 +44,7 @@ Devices learn what happened to their pushes from the response, but a response ca
 | `since_push_changes_total{table,status,reason}` | Every pushed change by outcome. |
 | `since_push_problem_devices` | Distinct devices with a push problem in the last hour. One series; which devices they are is in the log and the report. |
 | `since_http_requests_total{route,code}` | `check`, `pull`, `push` responses. |
+| `since_pull_protocol_total{protocol}` | Pulls by the protocol the client sends in `Since-Protocol` (`2` when it sends none), so devices on an older client show. |
 | `since_feed_up` | 1 while the change feed is streaming. |
 | `since_feed_slot_retained_bytes` | WAL the replication slot holds back on the database server, sampled every 30 seconds. It grows while the feed is down or behind. |
 | `since_critical_events_total{kind}` | Feed down or stopped, rebuilds needed (`rebuild-needed`), schema changes, disk low, slot at risk, and `source-unavailable`: requests failing with 503 because the source database refused or did not answer (unreachable, a revoked grant, a read-only database). |

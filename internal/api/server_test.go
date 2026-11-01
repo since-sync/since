@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"github.com/since-sync/since/internal/changes"
 	"github.com/since-sync/since/internal/config"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/since-sync/since/internal/auth"
@@ -50,5 +51,20 @@ func TestNewOpensCursorsOfPreviousKeys(t *testing.T) {
 	}
 	if _, err := build(enc(2)).cursors.Decode(before); err == nil {
 		t.Error("a cursor sealed with a removed key still opened")
+	}
+}
+
+// A pull is counted by the protocol its client sends: none, or anything
+// that is not a number, is protocol 2; a newer one counts as this
+// server's.
+func TestClientProtocol(t *testing.T) {
+	for header, want := range map[string]string{"": "2", "x": "2", "1": "2", "2": "2", "3": "3", " 3 ": "3", "9": "3"} {
+		r := httptest.NewRequest("GET", "/sync/pull", nil)
+		if header != "" {
+			r.Header.Set("Since-Protocol", header)
+		}
+		if got := clientProtocol(r); got != want {
+			t.Errorf("Since-Protocol %q: %s, want %s", header, got, want)
+		}
 	}
 }

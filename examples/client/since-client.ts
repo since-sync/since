@@ -18,8 +18,23 @@ export interface PullPage {
   cursor: string;
   more: boolean;
   bootstrap: boolean;
+  // True when the page ends inside a group (one source transaction's
+  // changes, such as a parent moved with all its children). Absent from
+  // servers before protocol 3.
+  openGroup?: boolean;
   changes: PulledChange[];
 }
+
+export interface Options {
+  // The most changes kept in staging while a group is open. A group past
+  // it fails the pull with StagingLimitError. Default 5,000,000.
+  stagingLimit?: number;
+}
+
+// The wire protocol this client speaks, sent as Since-Protocol.
+export const PROTOCOL = 3;
+
+export const DEFAULT_STAGING_LIMIT = 5_000_000;
 
 // A pushed change is the row whole, as the device holds it.
 export interface PushChange {
@@ -69,6 +84,17 @@ export interface Hooks {
   onRejected?(table: string, key: Key, reason: string, detail?: string): void;
 }
 
+// A group was larger than the staging limit. Nothing of it was applied;
+// raise Options.stagingLimit (and make room on disk) and pull again.
+export class StagingLimitError extends Error {
+  readonly limit: number;
+
+  constructor(limit: number) {
+    super(`since: a group of changes is larger than the staging limit of ${limit}; raise stagingLimit and pull again`);
+    this.limit = limit;
+  }
+}
+
 export class HttpError extends Error {
   readonly status: number;
   readonly code: string;
@@ -85,8 +111,15 @@ export class HttpError extends Error {
 const PUSH_LIMIT = 500;
 
 export class SinceClient {
+  // The cursor stored with the rows: always at a group boundary.
   private cursor = "";
   private rows = new Map<string, Entry>();
+  // Pages of a group not complete yet, and the cursor to pull the rest
+  // with. Never shown by list(). With SQLite, a staging table emptied
+  // when the app starts.
+  private staging: PulledChange[] = [];
+  private stagedCursor = "";
+  private readonly stagingLimit: number;
   private inflight?: InFlight;
   private readonly baseUrl: string;
   private readonly deviceId: string;
@@ -97,7 +130,8 @@ export class SinceClient {
   // It only labels this device in the server's logs and alerts.
   // timestamps: for each `latest` table, its timestamp column, which every
   // local write sets (see stamp).
-  constructor(baseUrl: string, deviceId: string, hooks: Hooks, timestamps: Record<string, string> = {}) {
+  constructor(baseUrl: string, deviceId: string, hooks: Hooks, timestamps: Record<string, string> = {}, options: Options = {}) {
+    this.stagingLimit = options.stagingLimit ?? DEFAULT_STAGING_LIMIT;
     this.baseUrl = baseUrl;
     this.deviceId = deviceId;
     this.hooks = hooks;
@@ -148,24 +182,43 @@ export class SinceClient {
 
   // ---- pull -----------------------------------------------------------------
 
-  async pullAll(): Promise<void> {
+  async pullAll(limit = 500): Promise<void> {
+    // Staging left by an interrupted pull is discarded, as at a restart:
+    // the group is pulled again from the stored cursor.
+    this.discardStaging();
     if (this.cursor !== "") {
       const check = await this.request<{ hasChanges: boolean }>("GET", `/sync/check?cursor=${encodeURIComponent(this.cursor)}`);
       if (!check.hasChanges) return;
     }
     for (;;) {
-      const page = await this.request<PullPage>("GET", `/sync/pull?cursor=${encodeURIComponent(this.cursor)}&limit=500`);
+      const page = await this.request<PullPage>("GET", `/sync/pull?cursor=${encodeURIComponent(this.stagedCursor)}&limit=${limit}`);
       this.applyPage(page);
       if (!page.more) return;
     }
   }
 
-  // Apply a page and store its cursor together. With SQLite this is one
-  // transaction: if the app dies halfway, neither the rows nor the cursor
-  // moved, and the same page is pulled again. A local edit not yet
+  private discardStaging(): void {
+    this.staging = [];
+    this.stagedCursor = this.cursor;
+  }
+
+  // A page that ends inside a group goes to staging. The page that closes
+  // the group is applied together with staging, and the cursor stored
+  // with them. With SQLite this is one transaction with foreign keys
+  // deferred: if the app dies halfway, neither the rows nor the cursor
+  // moved, and the group is pulled again. A local edit not yet
   // acknowledged stays; the push decides it.
   private applyPage(page: PullPage): void {
-    for (const c of page.changes) {
+    if (page.openGroup) {
+      if (this.staging.length + page.changes.length > this.stagingLimit) {
+        this.discardStaging();
+        throw new StagingLimitError(this.stagingLimit);
+      }
+      this.staging.push(...page.changes);
+      this.stagedCursor = page.cursor;
+      return;
+    }
+    for (const c of [...this.staging, ...page.changes]) {
       const id = rowId(c.table, c.key);
       if (c.op === "delete") {
         this.rows.delete(id);
@@ -177,6 +230,7 @@ export class SinceClient {
       this.rows.set(id, e);
     }
     this.cursor = page.cursor;
+    this.discardStaging();
   }
 
   // ---- push -----------------------------------------------------------------
@@ -246,6 +300,7 @@ export class SinceClient {
       headers: {
         Authorization: `Bearer ${await this.hooks.token()}`,
         "Since-Device": this.deviceId,
+        "Since-Protocol": String(PROTOCOL),
         ...(body ? { "Content-Type": "application/json" } : {}),
       },
       body: body ? JSON.stringify(body) : undefined,
@@ -258,6 +313,7 @@ export class SinceClient {
       // over: the next pull is a bootstrap. Rows with local edits keep
       // them, and are pushed after the bootstrap.
       this.cursor = "";
+      this.discardStaging();
       for (const [id, e] of this.rows) {
         if (!e.local) this.rows.delete(id);
       }

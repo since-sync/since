@@ -230,6 +230,9 @@ func TestE2EAuth(t *testing.T) {
 	if resp.Header.Get("Since-Version") == "" {
 		t.Error("Since-Version header missing")
 	}
+	if got := resp.Header.Get("Since-Protocol"); got != "3" {
+		t.Errorf("Since-Protocol = %q, want 3", got)
+	}
 	if resp, _ := http.Get(e.srv.URL + "/v1/sync/check"); resp != nil && resp.StatusCode != http.StatusNotFound {
 		t.Errorf("/v1 paths are gone, got %d", resp.StatusCode)
 	}

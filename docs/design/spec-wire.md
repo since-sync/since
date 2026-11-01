@@ -30,6 +30,7 @@ The scope fingerprint is a hash of the token's scope claims and of the scope rul
   "cursor": "v2.…",
   "more": true,
   "bootstrap": false,
+  "openGroup": false,
   "changes": [
     { "table": "work_orders", "key": { "id": "…" }, "op": "upsert",
       "version": "h:…", "row": { … } },
@@ -44,6 +45,7 @@ The scope fingerprint is a hash of the token's scope claims and of the scope rul
 - `bootstrap` is true while the cursor the page hands out is below the end of the first setup scan, so it is false on the last page of a first sync. It is for progress display only.
 - A first sync (from an empty cursor) sends no deletes for rows deleted before it began; a row deleted while it runs is sent as a delete. Its cursors are not refused as `purged` while the purge horizon is at or below where it began.
 - The deletes of a table removed from the configuration are sent, so a device that has the table drops the rows; its other changes are not.
+- `openGroup` (protocol 3) is true when the page ends inside a group: one source transaction's entries in the token's scopes, found from the entries' transaction positions (the next entry's transaction started at or before the cursor's position; the server reads one entry past `limit` to know). The cursor format does not change and `limit` is never exceeded to finish a group. A protocol 3 device stages such pages out of its live tables and applies the group, with the cursor of the page that closes it, in one local transaction; its stored cursor is only ever at a group boundary, and staging is discarded on restart. Gate reading: "no device may ever hold a moved parent without all of its children", where "hold" means visible in the device's live tables.
 - **Waiting page.** When the next rows depend on a change still in flight, the answer is `200` with `changes: []`, the same cursor, `more: true`, and a `Retry-After` header (default 2 seconds). The device waits that long before pulling again.
 
 ## 409: cursor Since cannot vouch for
@@ -98,5 +100,7 @@ These are counted in `since_push_contended_total{reason}` and are not the source
 Results keep today's shape (`applied`, `conflict` with `current`, `rejected` with `reason`, `gone`), and `applied` and `conflict` carry the stored row's `version`.
 
 ## Compatibility
+
+Protocol version 3 (this spec, with `openGroup`). Every response carries `Since-Protocol: 3`; a client sends its own in the same request header, and one that sends none is protocol 2, counted as such in `since_pull_protocol_total`. A protocol 2 client ignores `openGroup` and keeps applying every page as it comes.
 
 A cursor issued before this protocol answers 409 `malformed` once; the device re-downloads by the contract and continues. Devices that never send `version` keep working: their pushes of a row whose deleted entry was already purged insert it again, the one case `version` exists to prevent.

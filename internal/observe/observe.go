@@ -290,6 +290,14 @@ func (o *Observer) HTTP(route string, code int) {
 	o.metrics.Inc("since_http_requests_total", "route", route, "code", itoa(code))
 }
 
+// PullProtocol counts a pull by the protocol version its client speaks.
+func (o *Observer) PullProtocol(protocol string) {
+	if o == nil {
+		return
+	}
+	o.metrics.Inc("since_pull_protocol_total", "protocol", protocol)
+}
+
 // Start runs the stats sampler and the report timer until ctx ends.
 func (o *Observer) Start(ctx context.Context) {
 	if o == nil {
