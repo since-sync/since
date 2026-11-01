@@ -129,3 +129,7 @@ type dbError struct {
 }
 
 func (e *dbError) Error() string { return e.msg }
+
+// SQLState is the error's SQLSTATE, which the push engine reads to tell a
+// lost serialization race or a lock wait from a database that is down.
+func (e *dbError) SQLState() string { return e.code }

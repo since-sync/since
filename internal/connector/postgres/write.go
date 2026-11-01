@@ -24,6 +24,11 @@ func (r *Reader) Begin(ctx context.Context) (connector.Tx, error) {
 	if err != nil {
 		return nil, redact(err)
 	}
+	lock, transaction := r.pushLimits()
+	if _, err := tx.ExecContext(ctx, strings.TrimPrefix(pushBeginSQL(lock, transaction, 0), "BEGIN; ")); err != nil {
+		tx.Rollback()
+		return nil, redact(err)
+	}
 	if a, ok := connector.ActorFrom(ctx); ok {
 		if _, err := tx.ExecContext(ctx, actorSQL, a.Subject, a.Device, a.DeviceSource); err != nil {
 			tx.Rollback()

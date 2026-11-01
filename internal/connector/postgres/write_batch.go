@@ -32,7 +32,7 @@ func (r *Reader) BeginBatch(ctx context.Context) (connector.Batch, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := pc.Exec(ctx, "BEGIN").ReadAll(); err != nil {
+	if _, err := pc.Exec(ctx, r.beginSQL(pushServerMajor(pc))).ReadAll(); err != nil {
 		r.cat.releasePush(pc, false)
 		return nil, redact(err)
 	}
@@ -45,6 +45,57 @@ func (r *Reader) BeginBatch(ctx context.Context) (connector.Batch, error) {
 		}
 	}
 	return &pgBatch{r: r, pc: pc}, nil
+}
+
+// beginSQL opens the push transaction with its limits (push.lockTimeoutSeconds
+// as lock_timeout, push.transactionSeconds as statement_timeout, and, on
+// Postgres 17 and later, as transaction_timeout too). SET LOCAL: they end
+// with the transaction, and a connection returned to the pool carries
+// nothing over. One round trip.
+func (r *Reader) beginSQL(major int) string {
+	lock, transaction := r.pushLimits()
+	return pushBeginSQL(lock, transaction, major)
+}
+
+// pushLimits are the lock wait and the transaction time the push
+// transaction is held to.
+func (r *Reader) pushLimits() (lock, transaction time.Duration) {
+	p := config.Push{}
+	if r.cat != nil && r.cat.cfg != nil {
+		p = r.cat.cfg.Push
+	} else if r.cfg != nil {
+		p = r.cfg.Push
+	}
+	lock, transaction = p.LockTimeout(), p.Transaction()
+	if lock <= 0 {
+		lock = config.DefaultPushLockTimeoutSeconds * time.Second
+	}
+	if transaction <= 0 {
+		transaction = config.DefaultPushTransactionSeconds * time.Second
+	}
+	return lock, transaction
+}
+
+func pushBeginSQL(lock, transaction time.Duration, major int) string {
+	q := fmt.Sprintf("BEGIN; SET LOCAL lock_timeout = %d; SET LOCAL statement_timeout = %d", lock.Milliseconds(), transaction.Milliseconds())
+	if major >= 17 {
+		q += fmt.Sprintf("; SET LOCAL transaction_timeout = %d", transaction.Milliseconds())
+	}
+	return q
+}
+
+// pushServerMajor is the major version of the server a connection talks
+// to, 0 when it did not say.
+func pushServerMajor(pc *pgconn.PgConn) int {
+	v := pc.ParameterStatus("server_version")
+	n := 0
+	for _, c := range v {
+		if c < '0' || c > '9' {
+			break
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n
 }
 
 // actorSQL makes the push's actor visible to triggers for the rest of the
@@ -80,6 +131,17 @@ func (b *pgBatch) Rollback(ctx context.Context) error {
 	return redact(err)
 }
 
+// failed notes a statement error. A refusal the server answered as an ERROR
+// (a lock timeout, a deadlock, a cancelled statement) leaves the connection
+// healthy once the transaction is rolled back, so it goes back to the pool;
+// any other failure (the connection itself, a FATAL) closes it.
+func (b *pgBatch) failed(err error) {
+	var pe *pgconn.PgError
+	if !errors.As(err, &pe) || (pe.SeverityUnlocalized != "ERROR" && pe.Severity != "ERROR") {
+		b.bad = true
+	}
+}
+
 // Lock implements connector.Batch: one SELECT ... FOR UPDATE for every key
 // of the table, in key order.
 func (b *pgBatch) Lock(ctx context.Context, table string, keys []string) (map[string]connector.Row, error) {
@@ -112,7 +174,7 @@ func (b *pgBatch) read(ctx context.Context, table string, keys []string, lock st
 	arr := []byte("{" + strings.Join(quoted, ",") + "}")
 	res := b.pc.ExecParams(ctx, q, [][]byte{arr}, nil, nil, nil).Read()
 	if res.Err != nil {
-		b.bad = true
+		b.failed(res.Err)
 		return nil, redact(res.Err)
 	}
 	out := make(map[string]connector.Row, len(res.Rows))

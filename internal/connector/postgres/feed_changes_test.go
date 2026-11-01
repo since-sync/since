@@ -10,6 +10,7 @@ import (
 	"maps"
 	"math/rand"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -18,6 +19,7 @@ import (
 	"github.com/lib/pq"
 
 	"github.com/since-sync/since/internal/changes"
+	"github.com/since-sync/since/internal/changes/apply"
 	"github.com/since-sync/since/internal/config"
 	"github.com/since-sync/since/internal/journal"
 	"github.com/since-sync/since/internal/observe"
@@ -1282,4 +1284,280 @@ func (r *changesRun) storedHashes() map[string]string {
 		r.t.Fatal(err)
 	}
 	return hashes
+}
+
+// planRecorder keeps the plans auto_explain sends to the client as
+// notices: every statement the applier runs, as the server planned it.
+type planRecorder struct {
+	mu    sync.Mutex
+	plans []string
+}
+
+func (r *planRecorder) notice(e *pq.Error) {
+	if strings.Contains(e.Message, "Query Text:") {
+		r.mu.Lock()
+		r.plans = append(r.plans, e.Message)
+		r.mu.Unlock()
+	}
+}
+
+func (r *planRecorder) take() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	p := r.plans
+	r.plans = nil
+	return p
+}
+
+// applierPlanConfig is the configuration of the plan tests: two scoped
+// tables with a scopeFk child each.
+func applierPlanConfig() *config.Config {
+	both := map[string]bool{"tenant_id": true, "site_id": true}
+	return &config.Config{Tables: map[string]config.Table{
+		"employees":        {Scopes: both},
+		"training_records": {ScopeFk: map[string]string{"employee_id": "employees"}},
+		"kits":             {Scopes: map[string]bool{"tenant_id": true}},
+		"kit_parts":        {ScopeFk: map[string]string{"kit_id": "kits"}},
+	}}
+}
+
+// fillChanges writes n entries the way a busy since_changes holds them:
+// half employees over 200 sites, half training records under them, one
+// in ten deleted, positions 1..n; and a small kits table with parts. The
+// counters stand at n.
+func fillChanges(t *testing.T, su *sql.DB, n int) {
+	t.Helper()
+	half := n / 2
+	for _, q := range []string{
+		fmt.Sprintf(`INSERT INTO since.since_changes (source_table, doc_id, scope, version, edits, position, txn, deleted)
+		  SELECT 'employees', 'e' || g, 'site_id:' || (g %% 200) || ',tenant_id:42', 'h:0', 1, g, g, g %% 10 = 0
+		  FROM generate_series(1, %d) g`, half),
+		fmt.Sprintf(`INSERT INTO since.since_changes (source_table, doc_id, scope, version, edits, position, txn, parent, deleted)
+		  SELECT 'training_records', 't' || g, 'site_id:' || (g %% 200) || ',tenant_id:42', 'h:0', 1, %d + g, %d + g, 'e' || g, g %% 10 = 0
+		  FROM generate_series(1, %d) g`, half, half, n-half-60),
+		fmt.Sprintf(`INSERT INTO since.since_changes (source_table, doc_id, scope, version, edits, position, txn, deleted)
+		  SELECT 'kits', 'k' || g, 'tenant_id:42', 'h:0', 1, %d + g, %d + g, false FROM generate_series(1, 10) g`, n-60, n-60),
+		fmt.Sprintf(`INSERT INTO since.since_changes (source_table, doc_id, scope, version, edits, position, txn, parent, deleted)
+		  SELECT 'kit_parts', 'p' || g, 'tenant_id:42', 'h:0', 1, %d + g, %d + g, 'k' || (g %% 10 + 1), false FROM generate_series(1, 50) g`, n-50, n-50),
+		fmt.Sprintf(`UPDATE since.since_changes SET data = '{"n": %d}' WHERE source_table = '~since' AND doc_id IN ('position', 'applied_through')`, n),
+	} {
+		if _, err := su.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+}
+
+// applierWork is one round of the applier's work against the filled
+// table, each query kind at least once: moves (Children), children under
+// parents outside the transaction (Lookup of the parents), deletes, new
+// rows, then a truncate of a parent table (ScopedChildren and
+// MarkTableDeleted). from is the first employee number it touches.
+func applierWork(t *testing.T, a *apply.Applier, src apply.Source, from int, feed *int) {
+	t.Helper()
+	ctx := context.Background()
+	var list []apply.Change
+	for i := from; i < from+50; i++ {
+		e := fmt.Sprintf("e%d", i)
+		list = append(list,
+			apply.Change{Table: "employees", Op: apply.Update, OldKey: e, Key: e, Values: map[string]any{"id": e, "tenant_id": int64(42), "site_id": int64(900 + i%3)}},
+			apply.Change{Table: "training_records", Op: apply.Insert, Key: fmt.Sprintf("n%d", i), Values: map[string]any{"id": fmt.Sprintf("n%d", i), "employee_id": fmt.Sprintf("e%d", i+1000)}},
+			apply.Change{Table: "employees", Op: apply.Delete, OldKey: fmt.Sprintf("e%d", i+2000)},
+			apply.Change{Table: "employees", Op: apply.Insert, Key: fmt.Sprintf("x%d", i), Values: map[string]any{"id": fmt.Sprintf("x%d", i), "tenant_id": int64(42), "site_id": int64(7)}},
+		)
+	}
+	for _, txn := range []apply.Txn{{Changes: list}, {Changes: []apply.Change{{Table: "kits", Op: apply.Truncate}}}} {
+		*feed++
+		txn.CommitAt, txn.FeedPosition = at, fmt.Sprintf("0/%X", *feed)
+		if _, _, err := a.Apply(ctx, src, txn); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// checkPlans fails on any plan that reads since_changes without an index,
+// and returns one line per statement kind: its first words and the scans
+// its plan uses.
+func checkPlans(t *testing.T, what string, plans []string) []string {
+	t.Helper()
+	seen := map[string]string{}
+	var order []string
+	for _, p := range plans {
+		_, plan, _ := strings.Cut(p, "Query Text:")
+		text := strings.Join(strings.Fields(plan), " ")
+		if !strings.Contains(p, "since_changes") {
+			continue
+		}
+		if strings.Contains(plan, "Seq Scan on since_changes") {
+			t.Errorf("%s: a statement reads since_changes in full:\n%s", what, p)
+		}
+		var scans []string
+		for _, line := range strings.Split(plan, "\n") {
+			line = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(line), "->"))
+			if strings.Contains(line, "Scan") {
+				if i := strings.Index(line, "  ("); i > 0 {
+					line = line[:i]
+				}
+				scans = append(scans, strings.TrimSpace(line))
+			}
+		}
+		// The statement's head and its WHERE clause name it.
+		key := text[:min(len(text), 40)]
+		if i := strings.Index(text, " WHERE "); i > 0 {
+			key += " ..." + text[i:min(len(text), i+90)]
+		}
+		if _, ok := seen[key]; !ok {
+			order = append(order, key)
+		}
+		seen[key] = strings.Join(slices.Compact(scans), "; ")
+	}
+	out := make([]string, 0, len(order))
+	for _, k := range order {
+		out = append(out, k+" => "+seen[k])
+	}
+	return out
+}
+
+// The applier's per-batch queries (Lookup, Children, ScopedChildren,
+// CheckPlan, the bookkeeping and planning reads, the writes) each read
+// since_changes on an index, at 100k and 1M entries, with fresh
+// statistics and right after a churn burst the statistics have not seen
+// (autovacuum off, no ANALYZE: the worst case of autovacuum lagging).
+func TestApplierPlansUseIndexes(t *testing.T) {
+	for _, n := range []int{100_000, 1_000_000} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			d, su := storeDatabase(t, true)
+			if _, err := su.Exec(`ALTER TABLE since.since_changes SET (autovacuum_enabled = false)`); err != nil {
+				t.Fatal(err)
+			}
+			start := time.Now()
+			fillChanges(t, su, n)
+			if _, err := su.Exec(`ANALYZE since.since_changes`); err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("%d entries written and analyzed in %v", n, time.Since(start).Round(time.Millisecond))
+			for _, q := range []string{
+				`ALTER DATABASE ` + pq.QuoteIdentifier(d.Name) + ` SET session_preload_libraries = 'auto_explain'`,
+				`ALTER DATABASE ` + pq.QuoteIdentifier(d.Name) + ` SET auto_explain.log_min_duration = 0`,
+				`ALTER DATABASE ` + pq.QuoteIdentifier(d.Name) + ` SET auto_explain.log_level = 'notice'`,
+			} {
+				if _, err := su.Exec(q); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rec := &planRecorder{}
+			conn, err := pq.NewConnector(DSN(d))
+			if err != nil {
+				t.Fatal(err)
+			}
+			db := sql.OpenDB(pq.ConnectorWithNoticeHandler(conn, rec.notice))
+			t.Cleanup(func() { db.Close() })
+			s := NewStore(db, time.Minute)
+			mustAcquire(t, s, "w", time.Minute)
+			a := apply.New(applierPlanConfig(), nil, apply.Options{BatchRows: 100})
+			src := ownerSource{s, "w"}
+			feed := 0
+			rec.take()
+			applierWork(t, a, src, 100, &feed)
+			for _, l := range checkPlans(t, "fresh statistics", rec.take()) {
+				t.Logf("fresh: %s", l)
+			}
+
+			// A churn burst the statistics never saw: a fifth of the table
+			// again, in new scopes and under new parents, and a tenth of the
+			// existing rows moved to new positions.
+			burst := n / 5
+			for _, q := range []string{
+				fmt.Sprintf(`INSERT INTO since.since_changes (source_table, doc_id, scope, version, edits, position, txn, deleted)
+				  SELECT 'employees', 'b' || g, 'site_id:' || (5000 + g %% 50) || ',tenant_id:42', 'h:1', 1, %d + g, %d + g, false FROM generate_series(1, %d) g`, n, n, burst/2),
+				fmt.Sprintf(`INSERT INTO since.since_changes (source_table, doc_id, scope, version, edits, position, txn, parent, deleted)
+				  SELECT 'training_records', 'bt' || g, 'site_id:' || (5000 + g %% 50) || ',tenant_id:42', 'h:1', 1, %d + g, %d + g, 'b' || g, false FROM generate_series(1, %d) g`, n+burst/2, n+burst/2, burst/2),
+				fmt.Sprintf(`UPDATE since.since_changes SET position = position + %d WHERE source_table = 'employees' AND doc_id LIKE 'e%%' AND position %% 10 = 3`, n+burst),
+				fmt.Sprintf(`INSERT INTO since.since_changes (source_table, doc_id, scope, version, edits, position, txn, parent, deleted)
+				  SELECT 'kit_parts', 'bp' || g, 'tenant_id:42', 'h:1', 1, %d + g, %d + g, 'k1', false FROM generate_series(1, 20) g`, 2*n+2*burst, 2*n+2*burst),
+				fmt.Sprintf(`INSERT INTO since.since_changes (source_table, doc_id, scope, version, edits, position, txn, deleted)
+				  VALUES ('kits', 'k1', 'tenant_id:42', 'h:1', 1, %d, %d, false) ON CONFLICT (source_table, doc_id, scope) DO UPDATE SET deleted = false, position = EXCLUDED.position`, 2*n+2*burst+21, 2*n+2*burst+21),
+				fmt.Sprintf(`UPDATE since.since_changes SET data = '{"n": %d}' WHERE source_table = '~since' AND doc_id IN ('position', 'applied_through')`, 2*n+2*burst+21),
+			} {
+				if _, err := su.Exec(q); err != nil {
+					t.Fatalf("%s: %v", q, err)
+				}
+			}
+			rec.take()
+			var moves []apply.Change
+			for i := 1; i <= 50; i++ {
+				b := fmt.Sprintf("b%d", i)
+				moves = append(moves,
+					apply.Change{Table: "employees", Op: apply.Update, OldKey: b, Key: b, Values: map[string]any{"id": b, "tenant_id": int64(42), "site_id": int64(7)}},
+					apply.Change{Table: "training_records", Op: apply.Insert, Key: "bn" + b, Values: map[string]any{"id": "bn" + b, "employee_id": fmt.Sprintf("b%d", i+100)}})
+			}
+			feed++
+			if _, _, err := a.Apply(context.Background(), src, apply.Txn{Changes: moves, CommitAt: at, FeedPosition: fmt.Sprintf("0/%X", feed)}); err != nil {
+				t.Fatal(err)
+			}
+			applierWork(t, a, src, 3000, &feed)
+			for _, l := range checkPlans(t, "stale statistics", rec.take()) {
+				t.Logf("stale: %s", l)
+			}
+		})
+	}
+}
+
+// catchUpBudget bounds how long the feed takes to apply the backlog of a
+// 40 s churn burst (about 7,300 positions) against 100k entries, with
+// autovacuum kept off since_changes. Measured on a loaded two-core
+// machine: 29.6 s to 34.1 s over three runs, and 33.1 s with an ANALYZE
+// just before, so stale statistics cost nothing here; the time is the
+// per-transaction cost of the feed, not its plans. 60 s is 1.5 times the
+// burst itself: a feed slower than that could not keep up with this churn.
+const catchUpBudget = 60 * time.Second
+
+// The feed catches up after a 40 s churn burst it could not write (the
+// lease row held, as a long write transaction would), with 100k entries
+// in since_changes and no ANALYZE since they were written.
+func TestCatchUpAfterChurnBurst(t *testing.T) {
+	dbc, su := changesDatabase(t)
+	for _, q := range crewSchema {
+		if _, err := su.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	e := newE2EOn(t, dbc, su, crewCfg)
+	fill := time.Now()
+	for _, q := range []string{
+		`ALTER TABLE since.since_changes SET (autovacuum_enabled = false)`,
+		`INSERT INTO employees (id, tenant_id, site_id, first_name) SELECT u(5000000 + g), 42, 7 + g % 2, 'p' FROM generate_series(1, 50000) g`,
+		`INSERT INTO training_records (id, employee_id, course) SELECT u(6000000 + g), u(5000000 + g), 'c' FROM generate_series(1, 50000) g`,
+	} {
+		if _, err := su.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	e.settleWithin(180 * time.Second)
+	t.Logf("100k rows fed in %v", time.Since(fill).Round(time.Millisecond))
+	var n int
+	su.QueryRow(`SELECT count(*) FROM since.since_changes`).Scan(&n)
+	if n < 100_000 {
+		t.Fatalf("%d entries, want 100k", n)
+	}
+	thaw := freezeFeed(t, su)
+	defer thaw()
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() { defer close(done); churn(t, su, 21, stop) }()
+	time.Sleep(40 * time.Second)
+	close(stop)
+	<-done
+	applied := func() (v int64) {
+		su.QueryRow(`SELECT (data->>'n')::bigint FROM since.since_changes WHERE source_table = '~since' AND doc_id = 'applied_through'`).Scan(&v)
+		return v
+	}
+	before := applied()
+	thaw()
+	start := time.Now()
+	e.settleWithin(2 * catchUpBudget)
+	took := time.Since(start)
+	t.Logf("caught up on a 40 s burst (%d positions) over %d entries in %v (budget %v)", applied()-before, n, took.Round(time.Millisecond), catchUpBudget)
+	if took > catchUpBudget {
+		t.Errorf("catch-up took %v, over the %v budget", took, catchUpBudget)
+	}
 }

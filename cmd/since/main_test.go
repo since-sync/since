@@ -132,11 +132,32 @@ func TestCheckConfigOffline(t *testing.T) {
 	}
 	for _, want := range []string{"config " + cfg + ": ok", "employees: scopes site_id, tenant_id (excludes password_hash)",
 		"alerts: email to ops@example.com, digest every 60 minutes", "catalog checks skipped (--offline)",
-		"changes: table since.since_changes, retention 90d, batches of 5000 rows, lease 15s renewed every 5s, local journal since.db",
+		"changes: table since.since_changes, retention 90d, batches of 5000 rows, lease 15s renewed every 5s, local journal since-changes.db",
 		"any audience (set auth.audience"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output missing %q:\n%s", want, out)
 		}
+	}
+}
+
+// check-config shows the push limits in pull-push mode, and refuses a local
+// journal that names the old journal's file.
+func TestCheckConfigPushLimitsAndJournalFiles(t *testing.T) {
+	push := strings.Replace(strings.Replace(baseConfig, `"mode": "pull"`, `"mode": "pull-push"`, 1), `"exclude": ["password_hash"]`, `"exclude": ["password_hash"], "conflictResolution": "client"`, 1)
+	cfg := writeConfig(t, fmt.Sprintf(push, `, "push": { "lockTimeoutSeconds": 2 }`))
+	out, errOut, code := since(t, dbEnv(), "check-config", "--offline", "--config", cfg)
+	if code != 0 || !strings.Contains(out, "push: waits at most 2s for a locked row, 30s per transaction, 8 in flight at most") {
+		t.Errorf("push line: exit %d\n%s\n%s", code, out, errOut)
+	}
+	if out, _, _ := since(t, dbEnv(), "check-config", "--offline", "--config", writeConfig(t, fmt.Sprintf(baseConfig, ""))); strings.Contains(out, "  push:") {
+		t.Errorf("a pull-only server shows push limits:\n%s", out)
+	}
+
+	same := filepath.Join(t.TempDir(), "since.db")
+	cfg = writeConfig(t, fmt.Sprintf(baseConfig, `, "journal": { "path": "`+same+`" }, "changes": { "localJournal": "`+same+`" }`))
+	_, errOut, code = since(t, dbEnv(), "check-config", "--offline", "--config", cfg)
+	if code != 1 || !strings.Contains(errOut, "changes.localJournal") || !strings.Contains(errOut, "same file as journal.path") {
+		t.Errorf("the same file for both journals: exit %d\n%s", code, errOut)
 	}
 }
 

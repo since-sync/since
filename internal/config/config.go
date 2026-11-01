@@ -52,6 +52,10 @@ const (
 	DefaultRetentionHours = 168
 	DefaultDeletedKeyDays = 365
 	DefaultJournalPath    = "since.db"
+	// DefaultLocalJournalPath is the local journal's file. It is never the
+	// old journal's file: the two are separate databases and check-config
+	// refuses a file that names one path for both.
+	DefaultLocalJournalPath = "since-changes.db"
 )
 
 // Config is the content of the JSON config file after defaults are applied.
@@ -79,6 +83,9 @@ type Config struct {
 	Connections Connections `json:"connections"`
 	// Pull bounds pull's pages.
 	Pull Pull `json:"pull"`
+	// Push bounds how long and how many pushes may wait on the source
+	// database.
+	Push Push `json:"push"`
 	// Changes tunes the since_changes table: retention, batching, the
 	// writer lease and the local journal.
 	Changes Changes `json:"changes"`
@@ -155,7 +162,7 @@ type Changes struct {
 	// "keep".
 	RemovedTables string `json:"removedTables,omitempty"`
 	// LocalJournal is the path of the local copy of since_changes, or
-	// false to turn it off. Default "since.db".
+	// false to turn it off. Default "since-changes.db".
 	LocalJournal LocalJournal `json:"localJournal"`
 	// LocalPollMillis is how often the local journal looks for a move of
 	// applied_through to copy. Default 250.
@@ -262,6 +269,41 @@ func (p Pull) MaxRowsOr() int {
 	}
 	return DefaultPullMaxRows
 }
+
+// Push bounds what a push may cost the source database. Every field is
+// optional and takes its default when omitted.
+type Push struct {
+	// LockTimeoutSeconds is the longest a push waits for a row lock held
+	// by another transaction (the database's lock_timeout). Default 5.
+	LockTimeoutSeconds int `json:"lockTimeoutSeconds,omitempty"`
+	// TransactionSeconds is the longest one push transaction may run (the
+	// database's statement_timeout, and transaction_timeout where the
+	// database has it). Default 30.
+	TransactionSeconds int `json:"transactionSeconds,omitempty"`
+	// MaxConcurrent is the most pushes in flight at once; past it a push
+	// is answered 503 busy. Default: the write connection cap minus 2, at
+	// least 1.
+	MaxConcurrent int `json:"maxConcurrent,omitempty"`
+}
+
+// Defaults of the push section.
+const (
+	DefaultPushLockTimeoutSeconds = 5
+	DefaultPushTransactionSeconds = 30
+	MaxPushSeconds                = 3600
+	MaxPushConcurrent             = 500
+)
+
+// DefaultPushMaxConcurrent is the in-flight cap when the file sets none:
+// the write pool less two connections kept for the feed and the rest, and
+// never less than one.
+func DefaultPushMaxConcurrent(writeConnections int) int { return max(1, writeConnections-2) }
+
+// LockTimeout is how long a push waits for a lock.
+func (p Push) LockTimeout() time.Duration { return time.Duration(p.LockTimeoutSeconds) * time.Second }
+
+// Transaction is how long a push transaction may run.
+func (p Push) Transaction() time.Duration { return time.Duration(p.TransactionSeconds) * time.Second }
 
 // Connections bounds Since's connections to the source database. Each pool
 // is a cap: a request that finds every connection busy waits for one, so
@@ -614,6 +656,15 @@ func (c *Config) applyDefaults() {
 		c.Feed.MaxBackoffSeconds = DefaultMaxBackoffSeconds
 	}
 	c.Changes.applyDefaults()
+	if c.Push.LockTimeoutSeconds == 0 {
+		c.Push.LockTimeoutSeconds = DefaultPushLockTimeoutSeconds
+	}
+	if c.Push.TransactionSeconds == 0 {
+		c.Push.TransactionSeconds = DefaultPushTransactionSeconds
+	}
+	if c.Push.MaxConcurrent == 0 {
+		c.Push.MaxConcurrent = DefaultPushMaxConcurrent(c.Connections.WriteOr())
+	}
 	if c.Disk.LowPercent == 0 {
 		c.Disk.LowPercent = DefaultDiskLowPercent
 	}
@@ -703,6 +754,6 @@ func (c *Changes) applyDefaults() {
 		c.RemovedTables = DefaultRemovedTables
 	}
 	if !c.LocalJournal.Off && c.LocalJournal.Path == "" {
-		c.LocalJournal.Path = DefaultJournalPath
+		c.LocalJournal.Path = DefaultLocalJournalPath
 	}
 }

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/mail"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -95,6 +97,8 @@ func (c *Config) validate(skipSecrets bool) error {
 		v.addf("pull.maxRows: must be a positive number of rows, got %d; omit it for the default of %d", c.Pull.MaxRows, DefaultPullMaxRows)
 	}
 
+	c.validatePush(&v)
+
 	for _, f := range []struct{ name, val string }{{"publication", c.Feed.Publication}, {"slot", c.Feed.Slot}} {
 		if !pgIdentifier.MatchString(f.val) {
 			v.addf("feed.%s: %q is not a Postgres identifier; use lowercase letters, digits and underscores", f.name, f.val)
@@ -113,6 +117,20 @@ func (c *Config) validate(skipSecrets bool) error {
 	}
 
 	return v.orNil()
+}
+
+// validatePush checks the push section. Defaults are already applied.
+func (c *Config) validatePush(v *ValidationError) {
+	p := c.Push
+	if p.LockTimeoutSeconds < 1 || p.LockTimeoutSeconds > MaxPushSeconds {
+		v.addf("push.lockTimeoutSeconds: must be from 1 to %d seconds, got %d; omit it for the default of %d", MaxPushSeconds, p.LockTimeoutSeconds, DefaultPushLockTimeoutSeconds)
+	}
+	if p.TransactionSeconds < 1 || p.TransactionSeconds > MaxPushSeconds {
+		v.addf("push.transactionSeconds: must be from 1 to %d seconds, got %d; omit it for the default of %d", MaxPushSeconds, p.TransactionSeconds, DefaultPushTransactionSeconds)
+	}
+	if p.MaxConcurrent < 1 || p.MaxConcurrent > MaxPushConcurrent {
+		v.addf("push.maxConcurrent: must be from 1 to %d pushes, got %d; omit it for the default of %d", MaxPushConcurrent, p.MaxConcurrent, DefaultPushMaxConcurrent(c.Connections.WriteOr()))
+	}
 }
 
 // validateChanges checks the changes section. Defaults are already
@@ -163,6 +181,8 @@ func (c *Config) validateChanges(v *ValidationError) {
 	}
 	if p := ch.LocalJournal.Path; p != strings.TrimSpace(p) || (!ch.LocalJournal.Off && strings.TrimSpace(p) == "") {
 		v.add("changes.localJournal: must be a file path without surrounding spaces, or false")
+	} else if ch.LocalJournal.Enabled() && sameFile(ch.LocalJournal.Path, c.Journal.Path) {
+		v.addf("changes.localJournal: %q is the same file as journal.path; they are separate databases, so give the local journal its own path (the default is %q), or false to turn it off", ch.LocalJournal.Path, DefaultLocalJournalPath)
 	}
 }
 
@@ -455,4 +475,18 @@ func joinStrategies() string {
 		s[i] = string(k)
 	}
 	return strings.Join(s, ", ")
+}
+
+// sameFile reports whether two configured paths name one file: the same
+// absolute path once cleaned, or, when both exist, the same file on disk
+// (a link, or another spelling of the directory).
+func sameFile(a, b string) bool {
+	aa, err1 := filepath.Abs(a)
+	bb, err2 := filepath.Abs(b)
+	if err1 == nil && err2 == nil && aa == bb {
+		return true
+	}
+	fa, err1 := os.Stat(a)
+	fb, err2 := os.Stat(b)
+	return err1 == nil && err2 == nil && os.SameFile(fa, fb)
 }

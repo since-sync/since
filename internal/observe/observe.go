@@ -286,6 +286,17 @@ func (o *Observer) FeedEntries(n int) {
 	o.metrics.Add("since_feed_entries_total", float64(n))
 }
 
+// PushContended counts a push turned away for contention (a lost
+// serialization race, a lock wait past its limit, too many pushes in flight)
+// in since_push_contended_total, by reason (contended, locked, busy). It is
+// not a source-unavailable event: the database is up.
+func (o *Observer) PushContended(reason string) {
+	if o == nil {
+		return
+	}
+	o.metrics.Inc("since_push_contended_total", "reason", reason)
+}
+
 // HTTP counts one API response.
 func (o *Observer) HTTP(route string, code int) {
 	if o == nil {

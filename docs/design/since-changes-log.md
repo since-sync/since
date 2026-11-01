@@ -229,3 +229,23 @@ Two testers (DBA, chaos) tested 029932c in the lean round. Passed: plans (one in
 **Decisions during the build**
 - A missing row with a live entry (a hard delete the feed has not recorded yet) is `gone` even without `version`: any entry proves the row existed.
 - `gone` is decided before the scope check, so it never says whose scope the row was in.
+- An office UPDATE of a parent row waits at most one push (about 150 ms at 500 rows) because a push reads each parent it needs for scope with FOR SHARE until it commits; the office is never blocked longer than a push is allowed to run (`push.transactionSeconds`). (Note for the DBA page, step 9.)
+
+### Step 6 beta findings and fixes
+
+Two testers (chaos, DBA) tested 8b2f4cb. Every step 5 fix held (takeover 7 of 7, purge-horizon first sync, sealed cursors, removed and added tables); the push decision table matched the design in every case, with versions identical to pull's; push cost unchanged within noise. The panel reviewed the findings in one combined review.
+
+| Finding | Fix |
+| --- | --- |
+| High (chaos): in 1 of 6 handover runs a device kept rows the database no longer had | Cause found with the tester's seed: a site's deleted entry came up on a page while the row had moved back into the site and the feed had not recorded it; the page sent the row, the change was then lost with the slot, and the rebuild only deleted the other site's entry. A row whose recorded scope differs from where it stands, or with no live entry yet, is skipped as in flight; the cursor stops just before the first skipped entry (a page that cannot move at all waits); a held cursor that falls below the purge horizon is 409 `purged`. The handover test runs two seeds; unit tests for the sequence and for never jumping a skipped row |
+| Medium (chaos): removing or adding the last `scopes:false` table gave every device 409 `scope` | `*` is always in a device's key set and unscoped tables are left out of the fingerprint |
+| Medium (DBA): a deadlock between a push and an office transaction answered 503 "source unavailable" and fed the outage alert | 40001 and 40P01 retry the push once as a fresh transaction after a short random delay (decisions remade against the live rows); a second failure is 503 `contended` with `Retry-After`, counted in `since_push_contended_total{reason}`, never source-unavailable |
+| Medium (DBA): nothing bounded how long a push waited behind an office transaction (69 s), and waiting pushes exhausted the pool | `push.lockTimeoutSeconds` (5) as lock_timeout and `push.transactionSeconds` (30) as statement_timeout (and transaction_timeout on 17) on the push transaction: 55P03, 57014, 25P04 answer 503 `locked`; `push.maxConcurrent` (pool size minus 2) answers 503 `busy` beyond it; pulls and checks unaffected |
+| Low (DBA): an office UPDATE on a parent waits for a whole push | Kept: the share lock is what makes the scope check correct; at most one push (about 150 ms at 500 rows); for the DBA page |
+| Low (chaos): header or mid-file corruption of the local journal went unnoticed | `PRAGMA quick_check` (9.4 s cold on 1 GB) runs whole at open for files up to 128 MiB, header-only above, and whole after any read error; a failed check replaces the file |
+| Low (chaos): catch-up after a churn burst grew with the table | Plans captured for every applier query at 100k and 1M entries, before and after an unanalyzed burst: all through indexes, none flipped. Catch-up after a 40 s burst (7,300 positions) at 100k entries is 30 to 34 s: the cost is per transaction in the feed, not the plans. Budget test at 60 s. Applier throughput (about 250 positions per second here) is carried to step 10's load work |
+| Low: check-config accepted the old journal and the local journal on one path; the push response carried an empty `cursor` | Refused; the local journal default is `since-changes.db`; the field is gone |
+
+**Decisions during the fix round**
+- Devices wait out feed lag: a row that keeps moving between scopes can hold a cursor until purge, then resync. A row that only has a newer version in the same scope is still sent and does not hold the cursor.
+- Stale docs to fix in step 9: docs/reference/api/push.md (response cursor, 503 rows), getting-started.md and deployment.md (local journal default, quick_check).

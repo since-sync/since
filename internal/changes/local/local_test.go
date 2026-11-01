@@ -865,3 +865,161 @@ func TestFailingCyclesLogOncePerMinuteWithACount(t *testing.T) {
 		t.Fatalf("no recovery line:\n%s", out.String())
 	}
 }
+
+// ruinMiddle overwrites the second half of a closed journal file with
+// bytes that are not pages, leaving the header, the schema pages at the
+// front and the file's length alone.
+func ruinMiddle(t *testing.T, path string) {
+	t.Helper()
+	os.Remove(path + "-wal")
+	os.Remove(path + "-shm")
+	b, err := os.ReadFile(path)
+	if err != nil || len(b) < 64*1024 {
+		t.Fatalf("file: %v, %d bytes", err, len(b))
+	}
+	for i := len(b) / 2; i < len(b); i++ {
+		b[i] = 0xAB
+	}
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func fullJournalFile(t *testing.T, o *fakeOrigin) string {
+	t.Helper()
+	j, path := testJournal(t, o, Options{BatchRows: 500})
+	catchUp(t, j)
+	if j.CopiedThrough() != o.applied {
+		t.Fatalf("copied %d, applied %d", j.CopiedThrough(), o.applied)
+	}
+	j.Close()
+	return path
+}
+
+// A file small enough to check quickly is checked whole at open: bad pages
+// behind a good header are found and the file is replaced. A file past the
+// limit is checked by its header alone, which costs nothing at start-up
+// (PRAGMA quick_check measured 9.4 s on 1.09 GB with a cold cache), and
+// opens as it is.
+func TestOpenChecksSmallFilesWholeAndLargeFilesByHeader(t *testing.T) {
+	o := newOrigin()
+	populate(o, 3000)
+	path := fullJournalFile(t, o)
+	ruinMiddle(t, path)
+
+	open := func() *Journal {
+		j, err := Open(context.Background(), path, o, Options{OwnsFile: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { j.Close() })
+		return j
+	}
+
+	saved := fullCheckLimit
+	defer func() { fullCheckLimit = saved }()
+
+	fullCheckLimit = 1 // everything counts as large
+	if j := open(); j.CopiedThrough() != o.applied {
+		t.Fatalf("a large file was checked whole: copied_through = %d, want %d (kept)", j.CopiedThrough(), o.applied)
+	}
+
+	fullCheckLimit = saved // 128 MiB: this file is small
+	if j := open(); j.CopiedThrough() != 0 {
+		t.Fatalf("a small file with bad pages was kept: copied_through = %d", j.CopiedThrough())
+	}
+}
+
+// Whatever the size, a read that fails is followed by the whole check at
+// the next cycle, and a file that fails it is replaced like a missing one.
+func TestReadErrorRunsTheWholeCheckAndReplacesAFailingFile(t *testing.T) {
+	o := newOrigin()
+	populate(o, 3000)
+	path := fullJournalFile(t, o)
+	ruinMiddle(t, path)
+	saved := fullCheckLimit
+	defer func() { fullCheckLimit = saved }()
+	fullCheckLimit = 1
+
+	j, err := Open(context.Background(), path, o, Options{OwnsFile: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	if err := j.Cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !j.Ready() || j.Rebuilds() != 0 {
+		t.Fatalf("ready %v rebuilds %d: nothing has gone wrong yet", j.Ready(), j.Rebuilds())
+	}
+
+	// An error that is not plainly damage (the disk failing, say).
+	j.readFailed(errors.New("disk I/O error"))
+	if !j.suspect.Load() {
+		t.Fatal("a failed read did not mark the file for the whole check")
+	}
+	if err := j.Cycle(context.Background()); err != nil {
+		t.Fatalf("cycle: %v", err)
+	}
+	if j.Rebuilds() != 1 || j.suspect.Load() {
+		t.Fatalf("rebuilds %d suspect %v: the file that fails the check must be replaced", j.Rebuilds(), j.suspect.Load())
+	}
+	catchUp(t, j)
+	scopes := []string{"site_id:1", "site_id:2", "tenant_id:9", "*"}
+	if got, want := pullAll(t, j, scopes, 500, o.applied, false), pullAll(t, o, scopes, 500, o.applied, false); !reflect.DeepEqual(got, want) {
+		t.Fatal("pages after the replacement differ from the database's")
+	}
+
+	// A read error on a healthy file costs a check and nothing else.
+	j.readFailed(errors.New("disk I/O error"))
+	if err := j.Cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if j.Rebuilds() != 1 || !j.Ready() {
+		t.Errorf("healthy file after a read error: rebuilds %d ready %v", j.Rebuilds(), j.Ready())
+	}
+
+	// A reader that merely gave up (its request ended) says nothing about the file.
+	j.readFailed(context.Canceled)
+	if j.suspect.Load() {
+		t.Error("a cancelled read marked the file suspect")
+	}
+}
+
+// The header check refuses what is not a SQLite file, an impossible page
+// size, and a file shorter than its header says.
+func TestHeaderCheck(t *testing.T) {
+	o := newOrigin()
+	populate(o, 50)
+	path := fullJournalFile(t, o)
+	good, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(b []byte) string {
+		p := filepath.Join(t.TempDir(), "h.db")
+		if err := os.WriteFile(p, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	if err := checkHeader(write(good), int64(len(good))); err != nil {
+		t.Fatalf("a good file: %v", err)
+	}
+	truncated := good[:len(good)-4096]
+	if err := checkHeader(write(truncated), int64(len(truncated))); err == nil || !strings.Contains(err.Error(), "header says") {
+		t.Errorf("truncated: %v", err)
+	}
+	if err := checkHeader(write(good[:60]), 60); err == nil {
+		t.Error("shorter than a header was accepted")
+	}
+	junk := []byte(strings.Repeat("this is not a database ", 100))
+	if err := checkHeader(write(junk), int64(len(junk))); err == nil || !strings.Contains(err.Error(), "not a SQLite") {
+		t.Errorf("junk: %v", err)
+	}
+	odd := append([]byte(nil), good...)
+	odd[16], odd[17] = 0x03, 0x00 // 768 bytes
+	if err := checkHeader(write(odd), int64(len(odd))); err == nil || !strings.Contains(err.Error(), "page size") {
+		t.Errorf("odd page size: %v", err)
+	}
+}

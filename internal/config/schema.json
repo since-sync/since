@@ -197,6 +197,33 @@
         }
       }
     },
+    "push": {
+      "description": "Bounds on how long and how many pushes may wait on the source database.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "lockTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600,
+          "default": 5,
+          "description": "The longest a push waits for a row lock another transaction holds. Past it the push is answered 503 with detail locked."
+        },
+        "transactionSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600,
+          "default": 30,
+          "description": "The longest one push transaction may run (statement_timeout, and transaction_timeout on Postgres 17). Past it the push is answered 503 with detail locked."
+        },
+        "maxConcurrent": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500,
+          "description": "The most pushes in flight at once; beyond it a push is answered 503 with detail busy. Default: connections.write minus 2, at least 1."
+        }
+      }
+    },
     "pull": {
       "description": "Bounds on pull pages.",
       "type": "object",

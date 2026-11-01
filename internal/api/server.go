@@ -232,9 +232,11 @@ type pushRequest struct {
 	Changes []engine.PushChange `json:"changes"`
 }
 
+// pushResponse is the answer to a push: the result of every change, in the
+// order sent. There is no cursor: a push does not move the device's pull
+// position.
 type pushResponse struct {
 	Results []engine.Result `json:"results"`
-	Cursor  string          `json:"cursor"`
 }
 
 func (s *Server) push(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
@@ -318,14 +320,28 @@ func (s *Server) push(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 			s.Observe.Push(o)
 		}
 	}
-	okEncoded(w, r, pushResponse{Results: results, Cursor: req.Cursor})
+	okEncoded(w, r, pushResponse{Results: results})
 }
 
 func (s *Server) engineError(w http.ResponseWriter, err error) {
 	var ce *engine.CursorError
+	var cont *engine.ContentionError
 	switch {
 	case errors.As(err, &ce):
 		cursorTooOld(w, ce)
+	case errors.As(err, &cont):
+		// The database is up but busy with other work: counted on its own,
+		// never the source-unavailable event, and the device tries again.
+		s.Observe.PushContended(cont.Detail)
+		s.log.Warn("push turned away", "detail", cont.Detail, "err", cont.Error())
+		retryAfter := "1"
+		if cont.Detail == engine.DetailLocked {
+			retryAfter = "5"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", retryAfter)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		json.NewEncoder(w).Encode(errorBody{Error: "unavailable", Detail: cont.Detail})
 	default:
 		if s.Observe != nil {
 			s.Observe.Critical(observe.SourceUnavailable, "requests fail: the source database refused or did not answer", "err", err.Error())

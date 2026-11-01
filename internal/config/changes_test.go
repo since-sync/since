@@ -22,7 +22,7 @@ func TestChangesDefaults(t *testing.T) {
 		ch.LeaseSeconds != 15 || ch.LeaseRenewSeconds != 5 || ch.RetryAfterSeconds != 2 || ch.ProbeRows != 1000 || ch.RemovedTables != "keep" {
 		t.Errorf("defaults = %+v", ch)
 	}
-	if !ch.LocalJournal.Enabled() || ch.LocalJournal.Path != "since.db" {
+	if !ch.LocalJournal.Enabled() || ch.LocalJournal.Path != "since-changes.db" {
 		t.Errorf("local journal default = %+v", ch.LocalJournal)
 	}
 	if ch.Lease() != 15*time.Second || ch.LeaseRenew() != 5*time.Second || ch.Transaction() != 30*time.Second ||
@@ -130,7 +130,7 @@ func TestChangesPresentZeroIsRejected(t *testing.T) {
 		{`"localPollMillis": -1`, "changes.localPollMillis: -1 is not allowed; omit it for the default (250)"},
 		{`"probeRows": -5`, "changes.probeRows: -5 is not allowed; omit it for the default (1000)"},
 		{`"retentionDays": -3`, "changes.retentionDays: -3 is not allowed; omit it for the default (90)"},
-		{`"localJournal": ""`, `changes.localJournal: "" is not allowed; omit it for the default ("since.db")`},
+		{`"localJournal": ""`, `changes.localJournal: "" is not allowed; omit it for the default ("since-changes.db")`},
 		{`"localJournal": "  "`, "changes.localJournal:"},
 	} {
 		wantError(t, changesSrc(`, "changes": { `+tc.field+` }`), Resolver{}, tc.want)

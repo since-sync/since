@@ -176,7 +176,7 @@ On every table devices write that decides by `latest`, `check-config` verifies t
 | --- | --- | --- | --- |
 | `retentionHours` | positive integer | `168` | How long journal entries are kept. Set it above the longest time a device stays offline: a device whose cursor falls off retention downloads its whole scope again. Must also exceed the longest bootstrap. The journal holds keys and versions only, so a long window is cheap. |
 | `deletedKeyDays` | positive integer | `365` | How long the key of a deleted row is remembered after its entries are pruned, so a create a device retries for that row comes back `gone` rather than writing it again. About 60 bytes per deleted row. |
-| `path` | file path | `since.db` | Where the journal lives, relative to the working directory. Use local or block storage that survives a redeploy; network filesystems are refused. The file is created `0600` and a journal others can read is refused. See [deployment.md](../deployment.md#the-journal). |
+| `path` | file path | `since.db` | Where the journal lives (never the same file as `changes.localJournal`: `check-config` refuses that), relative to the working directory. Use local or block storage that survives a redeploy; network filesystems are refused. The file is created `0600` and a journal others can read is refused. See [deployment.md](../deployment.md#the-journal). |
 
 ### `feed`
 
@@ -196,6 +196,22 @@ On a Postgres that other applications or other Since servers share, give each Si
 | `write` | 1 to 500 | `10` | Connections pushes write through, one per push in progress. |
 
 Each is a cap. A request that finds every connection busy waits for one, so a reconnect storm after a site outage cannot exhaust the database's `max_connections`. The replication connection is one more. Budget `read + write + 1` per Since server against `max_connections`.
+
+### `push`
+
+How long a push may wait on your database, and how many may run at once. Every field is optional; `0` or a negative number is an error that names the key and its default.
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `lockTimeoutSeconds` | 1 to 3600 | `5` | The longest a push waits for a row another transaction holds (the office editing the same row, say). Set as `lock_timeout` on the push transaction. |
+| `transactionSeconds` | 1 to 3600 | `30` | The longest one push transaction may run. Set as `statement_timeout` on the push transaction, and also as `transaction_timeout` on Postgres 17 and later. |
+| `maxConcurrent` | 1 to 500 | `connections.write` minus 2, at least 1 | The most pushes in flight at once. A push that arrives when that many are running is not queued: it is answered `503` with `detail: busy` at once. |
+
+```jsonc
+"push": { "lockTimeoutSeconds": 3, "maxConcurrent": 6 }
+```
+
+A push that waits past `lockTimeoutSeconds`, or runs past `transactionSeconds`, is rolled back and answered `503` with `Retry-After` and `detail: locked`. A push that the database chooses to abort in a serialization failure or a deadlock (SQLSTATE `40001`, `40P01`) is run once more at once, as a new transaction that reads the rows again, after a short random delay; a second failure is answered `503` with `detail: contended`. In every case nothing of the push was written, the device sends the same request again after `Retry-After`, and none of them is the `source-unavailable` alert. They are counted in `since_push_contended_total` on `/metrics`, with a `reason` label (`contended`, `locked`, `busy`). Pulls and checks use their own connections and are not held up by a waiting push.
 
 ### `pull`
 
@@ -238,7 +254,7 @@ Tuning for `since.since_changes`, the table Since keeps in your database to reco
 | `retryAfterSeconds` | 1 to 60 | `2` | The `Retry-After` a pull sends with an empty page. |
 | `probeRows` | 1 to 100000 | `1000` | The keys one existence probe of a rebuild's delete phase asks the source about, in a single query. |
 | `removedTables` | `"delete"` or `"keep"` | `"keep"` | What a rebuild does with the entries of a table that is no longer configured. `delete` marks its live entries deleted, so devices drop the rows; `keep` leaves them alone and logs the table names and counts. |
-| `localJournal` | file path, or `false` | `"since.db"` | The local copy of the change table, or `false` to turn it off. The file is readable by its owner alone (mode `0600`) and holds every scope's entries. A file that is corrupt or is not a database is replaced like a missing one, at most once a second at first, then waiting twice as long after each replacement, up to five minutes, so a failing disk does not loop; meanwhile pulls read the database. Copy failures are logged once a minute with a count. `since_local_journal_behind_positions` on `/metrics` is how far the copy lags `applied_through`. |
+| `localJournal` | file path, or `false` | `"since-changes.db"` | The local copy of the change table, or `false` to turn it off. It is a file of its own: naming the same file as `journal.path` is an error. The file is readable by its owner alone (mode `0600`) and holds every scope's entries. A file up to 128 MiB is checked whole when the server starts (`PRAGMA quick_check`); a larger one is checked by its header alone, because the whole check reads the file (9.4 s for 1 GB with a cold cache, measured) and the server must start quickly. Every failed read of the file is followed by the whole check, whatever its size. A file that is corrupt, fails the check or is not a database is replaced like a missing one, at most once a second at first, then waiting twice as long after each replacement, up to five minutes, so a failing disk does not loop; meanwhile pulls read the database. Copy failures are logged once a minute with a count. `since_local_journal_behind_positions` on `/metrics` is how far the copy lags `applied_through`. |
 
 ```jsonc
 "changes": { "retentionDays": 30, "leaseSeconds": 20 }   // renew defaults to 10

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"sort"
 	"strings"
 	"time"
@@ -103,6 +104,13 @@ type Pusher struct {
 	// wire converts a pushed value to the form the connector reads the
 	// column in, so push compares like with like.
 	wire connector.WireDecoder
+	// inflight bounds the pushes in progress (push.maxConcurrent): a push
+	// that finds it full is answered busy at once rather than queued.
+	inflight chan struct{}
+	// RetryDelay is how long a push waits before its one retry after a
+	// serialization failure or a deadlock: a short random time, so two
+	// pushes that deadlocked do not collide again in step. Tests replace it.
+	RetryDelay func() time.Duration
 }
 
 // NewPusher builds a Pusher. tables is the catalog's view, for primary keys
@@ -111,7 +119,17 @@ type Pusher struct {
 // through w, in the push's own transaction; r is asked only for its
 // WireDecoder when w has none.
 func NewPusher(cfg *config.Config, tables map[string]config.TableInfo, w connector.Writer, r connector.Reader) *Pusher {
-	return &Pusher{cfg: cfg, tables: tables, writer: w, MaxChanges: 500, rank: cfg.FKRanks(tables), wire: wireDecoder(w, r)}
+	n := cfg.Push.MaxConcurrent
+	if n <= 0 {
+		n = config.DefaultPushMaxConcurrent(cfg.Connections.WriteOr())
+	}
+	return &Pusher{cfg: cfg, tables: tables, writer: w, MaxChanges: 500, rank: cfg.FKRanks(tables), wire: wireDecoder(w, r),
+		inflight: make(chan struct{}, n), RetryDelay: defaultRetryDelay}
+}
+
+// defaultRetryDelay is 20 to 100 ms.
+func defaultRetryDelay() time.Duration {
+	return 20*time.Millisecond + time.Duration(rand.Int64N(int64(80*time.Millisecond)))
 }
 
 // wireDecoder is the connector's WireDecoder, found on the writer or the
@@ -146,7 +164,8 @@ func (p *Pusher) order(changes []PushChange) []int {
 }
 
 // ErrUnavailable is a push the source database could not take: a lost
-// connection, a failed lock, a commit that may or may not have landed. It
+// connection, a commit that may or may not have landed. (A wait on a lock or
+// a lost race is a ContentionError instead.) It
 // is never a per-change result, because a device treats those as final;
 // the whole request fails and the device sends it again, which is safe.
 var ErrUnavailable = errors.New("source database unavailable")
@@ -162,6 +181,126 @@ func unavailable(err error) error {
 		return err
 	}
 	return unavailableError{err}
+}
+
+// The reasons a push is turned away for contention, which the API sends as
+// the detail of a 503 and counts apart from an unreachable database.
+const (
+	// DetailContended: the push lost a serialization or deadlock race twice.
+	DetailContended = "contended"
+	// DetailLocked: a row the push needs stayed locked past
+	// push.lockTimeoutSeconds, or the transaction ran past
+	// push.transactionSeconds.
+	DetailLocked = "locked"
+	// DetailBusy: push.maxConcurrent pushes are already in flight.
+	DetailBusy = "busy"
+)
+
+// ContentionError is a push the source database could not take because
+// other work held it up, not because it was unreachable. Nothing was
+// written (or the commit's outcome is unknown, as with ErrUnavailable): the
+// device sends the same request again after Retry-After, which is safe. It
+// is not ErrUnavailable: the database is up, and no source-unavailable alert
+// is raised for it.
+type ContentionError struct {
+	// Detail is DetailContended, DetailLocked or DetailBusy.
+	Detail string
+	// Cause is the database error behind it, nil for DetailBusy.
+	Cause error
+}
+
+func (e *ContentionError) Error() string {
+	if e.Cause == nil {
+		return "push " + e.Detail
+	}
+	return "push " + e.Detail + ": " + e.Cause.Error()
+}
+
+func (e *ContentionError) Unwrap() error { return e.Cause }
+
+// contention builds a ContentionError from a push's failure, keeping the
+// database error and dropping the "unavailable" wrapper the push put on it:
+// a contended push is not an unavailable source.
+func contention(detail string, err error) *ContentionError {
+	var u unavailableError
+	if errors.As(err, &u) {
+		err = u.err
+	}
+	return &ContentionError{Detail: detail, Cause: err}
+}
+
+// sqlState reads the SQLSTATE a connector's error carries, if it carries one.
+func sqlState(err error) string {
+	var s interface{ SQLState() string }
+	if errors.As(err, &s) {
+		return s.SQLState()
+	}
+	return ""
+}
+
+// serializationFailure reports a failure the database resolves by choosing
+// a loser: 40001 (serialization failure) and 40P01 (deadlock detected). The
+// transaction was rolled back whole, so running the push again as a fresh
+// transaction is safe.
+func serializationFailure(err error) bool {
+	switch sqlState(err) {
+	case "40001", "40P01":
+		return true
+	}
+	return false
+}
+
+// lockFailure reports a wait the push's own limits cut short: 55P03 (lock
+// timeout), 57014 (statement timeout, also a cancelled statement) and 25P04
+// (transaction timeout).
+func lockFailure(err error) bool {
+	switch sqlState(err) {
+	case "55P03", "57014", "25P04":
+		return true
+	}
+	return false
+}
+
+// withRetry runs one push transaction (all of it a fresh transaction each
+// time: it takes its locks, reads the live rows and decides every change
+// again) and runs it once more after RetryDelay when the database chose it
+// as the loser of a serialization failure or a deadlock. The first attempt
+// was rolled back whole before the second begins (nothing of it is kept), and
+// the second decides from the rows as they now stand, so a change the first
+// attempt would have written is written once, by whichever attempt commits.
+// A commit that failed with a serialization error did not commit. Failure
+// of the second attempt, or a wait past a limit, is a ContentionError.
+func withRetry[T any](ctx context.Context, p *Pusher, run func() (T, error)) (T, error) {
+	out, err := run()
+	if err == nil {
+		return out, nil
+	}
+	if serializationFailure(err) {
+		delay := p.RetryDelay
+		if delay == nil {
+			delay = defaultRetryDelay
+		}
+		t := time.NewTimer(delay())
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return out, err
+		case <-t.C:
+		}
+		out, err = run()
+		if err == nil {
+			return out, nil
+		}
+		if serializationFailure(err) {
+			return out, contention(DetailContended, err)
+		}
+	}
+	// A statement cancelled because the caller went away is also 57014; the
+	// caller is gone, so it is no wait of the push's own to report.
+	if lockFailure(err) && ctx.Err() == nil {
+		return out, contention(DetailLocked, err)
+	}
+	return out, err
 }
 
 // Push applies the changes in order and returns one Result per change. A
@@ -183,8 +322,16 @@ func unavailable(err error) error {
 // were committed. Either way the device sends the same request again and
 // gets the results it would have had.
 func (p *Pusher) Push(ctx context.Context, set scope.Set, changes []PushChange) ([]Result, error) {
+	if p.inflight != nil {
+		select {
+		case p.inflight <- struct{}{}:
+			defer func() { <-p.inflight }()
+		default:
+			return nil, &ContentionError{Detail: DetailBusy}
+		}
+	}
 	if bw, ok := p.writer.(connector.BatchWriter); ok {
-		return p.pushBatch(ctx, bw, set, changes)
+		return withRetry(ctx, p, func() ([]Result, error) { return p.pushBatch(ctx, bw, set, changes) })
 	}
 	out := make([]Result, len(changes))
 	for _, i := range p.order(changes) {
@@ -194,7 +341,7 @@ func (p *Pusher) Push(ctx context.Context, set scope.Set, changes []PushChange) 
 				Detail: fmt.Sprintf("over the limit of %d changes per request", p.MaxChanges)}
 			continue
 		}
-		r, err := p.one(ctx, set, c)
+		r, err := withRetry(ctx, p, func() (Result, error) { return p.one(ctx, set, c) })
 		if err != nil {
 			return nil, err
 		}

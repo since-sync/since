@@ -185,8 +185,9 @@ func typeError(err error) error {
 // Known field names per object. Unknown fields are reported with their path
 // and a suggestion, which encoding/json alone cannot do.
 var (
-	rootKeys     = []string{"mode", "schema", "auth", "defaults", "tables", "journal", "feed", "alerts", "connections", "pull", "changes", "disk"}
+	rootKeys     = []string{"mode", "schema", "auth", "defaults", "tables", "journal", "feed", "alerts", "connections", "pull", "push", "changes", "disk"}
 	pullKeys     = []string{"maxRows"}
+	pushKeys     = []string{"lockTimeoutSeconds", "transactionSeconds", "maxConcurrent"}
 	diskKeys     = []string{"lowPercent", "lowBytes"}
 	changesKeys  = []string{"retentionDays", "batchRows", "transactionSeconds", "leaseSeconds", "leaseRenewSeconds", "retryAfterSeconds", "probeRows", "removedTables", "localJournal", "localPollMillis"}
 	connKeys     = []string{"read", "write"}
@@ -231,6 +232,20 @@ func checkShape(root map[string]any) error {
 	}
 	if c, ok := root["pull"].(map[string]any); ok {
 		v.unknownFields("pull", c, pullKeys)
+	}
+	if c, ok := root["push"].(map[string]any); ok {
+		v.unknownFields("push", c, pushKeys)
+		for _, f := range []struct{ key, def string }{
+			{"lockTimeoutSeconds", fmt.Sprint(DefaultPushLockTimeoutSeconds)},
+			{"transactionSeconds", fmt.Sprint(DefaultPushTransactionSeconds)},
+			{"maxConcurrent", "the write connection cap minus 2, at least 1"},
+		} {
+			if n, ok := c[f.key].(json.Number); ok {
+				if i, err := n.Int64(); err == nil && i <= 0 {
+					v.addf("push.%s: %d is not allowed; omit it for the default (%s)", f.key, i, f.def)
+				}
+			}
+		}
 	}
 	if c, ok := root["disk"].(map[string]any); ok {
 		v.unknownFields("disk", c, diskKeys)
@@ -293,7 +308,7 @@ func checkChangesPresent(v *ValidationError, c map[string]any) {
 		v.addf("changes.removedTables: %q is not allowed; omit it for the default (%q), or use %q or %q", s, DefaultRemovedTables, RemovedTablesDelete, RemovedTablesKeep)
 	}
 	if s, ok := c["localJournal"].(string); ok && strings.TrimSpace(s) == "" {
-		v.addf("changes.localJournal: %q is not allowed; omit it for the default (%q), or use false to turn the local journal off", s, DefaultJournalPath)
+		v.addf("changes.localJournal: %q is not allowed; omit it for the default (%q), or use false to turn the local journal off", s, DefaultLocalJournalPath)
 	}
 }
 

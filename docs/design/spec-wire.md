@@ -11,7 +11,7 @@ v2.<base64url payload>                    without auth.scopeCipher
 v2.<key id>.<base64url sealed payload>    with auth.scopeCipher
 ```
 
-The payload holds the generation, the position, the token's scope fingerprint, and the tiebreak (scope key and document id of the last row sent at that position), so rows sharing a position are never split across pages. An empty cursor means "nothing yet": a first sync. The cursors of a first sync also hold where it began (applied_through when its first page was read), until the position passes it.
+The payload holds the generation, the position, the token's scope fingerprint, and the tiebreak (scope key and document id of the last row sent at that position), so rows sharing a position are never split across pages. An empty cursor means "nothing yet": a first sync. The cursors of a first sync also hold where it began (applied_through when its first page was read), until the position passes it. A cursor never passes an entry that a page left without its operation because its change was still in flight: it stops just before the earliest such entry (stopped where it started, the page waits), and if it is held there until the purge horizon passes it, it answers 409 `purged`.
 
 When `auth.scopeCipher` is set, the payload is sealed with AES-256-GCM under a key derived from the scopeCipher key, so a cursor shows nothing of the scope or the rows; the key id stays in the clear so a server that still holds a replaced key opens the cursors it sealed. A plain cursor is still read, and answered with a sealed one. Without scopeCipher the payload is plain base64url. Either way devices treat the cursor as opaque.
 
@@ -74,7 +74,7 @@ The device reacts the same way to every reason ([device contract](spec-device.md
 
 - `version` is the version the device last received for that row, from a pull or a push result. Omit it for a row the device created and has not had acknowledged. It is never compared; it only proves the row existed.
 - `base` and `prev` still answer 400 with a hint.
-- A top-level `cursor` is accepted and ignored. The per-row `missed` list is removed.
+- A top-level `cursor` in the request is accepted and ignored, and the response carries none: a push does not move the device's pull position. The per-row `missed` list is removed.
 
 Decision per row:
 
@@ -84,6 +84,16 @@ Decision per row:
 | missing | yes | any | `gone` |
 | missing | no | present | `gone` |
 | missing | no | absent | inserted, after the scope check |
+
+Contention. A push never waits for ever on the customer's database. Its transaction runs under `lock_timeout` (`push.lockTimeoutSeconds`, default 5) and `statement_timeout` (`push.transactionSeconds`, default 30; also `transaction_timeout` on Postgres 17 and later), and at most `push.maxConcurrent` pushes run at once. Each answer is `503` with `Retry-After`, no results, and nothing written (the device sends the same request again):
+
+| `detail` | Cause |
+| --- | --- |
+| `contended` | The database aborted the push in a serialization failure or a deadlock (SQLSTATE `40001`, `40P01`) twice. The first failure is retried once by the server after a short random delay, as a fresh transaction: every row is locked and read again and every change decided again against the live row, so a change is written by the attempt that commits and by no other. |
+| `locked` | A row stayed locked past the lock timeout, or the transaction ran past its time (`55P03`, `57014`, `25P04`). Not retried. |
+| `busy` | `push.maxConcurrent` pushes were already running. Answered at once. |
+
+These are counted in `since_push_contended_total{reason}` and are not the source-unavailable event, which stays for a database that cannot be reached. A pull is never held up by a waiting push.
 
 Results keep today's shape (`applied`, `conflict` with `current`, `rejected` with `reason`, `gone`), and `applied` and `conflict` carry the stored row's `version`.
 

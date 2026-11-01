@@ -512,6 +512,9 @@ func checkConfig(args []string) {
 	fmt.Printf("  journal: retention %dh, deleted keys %dd\n", cfg.Journal.RetentionHours, cfg.Journal.DeletedKeyDays)
 	fmt.Printf("  feed: publication %s, slot %s\n", cfg.Feed.Publication, cfg.Feed.Slot)
 	fmt.Printf("  changes: %s\n", describeChanges(cfg.Changes))
+	if cfg.PushEnabled() {
+		fmt.Printf("  push: %s\n", describePush(cfg.Push))
+	}
 	if e := cfg.Alerts.Email; e != nil {
 		fmt.Printf("  alerts: email to %s, digest every %d minutes (send a test with since alert-test)\n", strings.Join(e.To, ", "), e.DigestMinutes)
 	}
@@ -669,6 +672,12 @@ func describeChanges(c config.Changes) string {
 	}
 	return fmt.Sprintf("table %s.%s, retention %dd, batches of %d rows, lease %ds renewed every %ds, %s",
 		changes.Schema, changes.Table, c.RetentionDays, c.BatchRows, c.LeaseSeconds, c.LeaseRenewSeconds, journal)
+}
+
+// describePush renders the push limits on one line for check-config output.
+func describePush(p config.Push) string {
+	return fmt.Sprintf("waits at most %ds for a locked row, %ds per transaction, %d in flight at most (more are answered 503 busy)",
+		p.LockTimeoutSeconds, p.TransactionSeconds, p.MaxConcurrent)
 }
 
 // describeResolution renders a strategy on one line for check-config

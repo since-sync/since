@@ -236,19 +236,27 @@ func TestPullMoveBetweenHeldScopesKeepsRow(t *testing.T) {
 				t.Fatalf("no end: %q %+v %+v", got, c, res)
 			}
 			cursor = res.Cursor
-			if !res.More {
+			if !res.More || res.RetryAfter > 0 {
 				break
 			}
 		}
 		want := []string{"u:e:e1", "u:e:e1", ""}
 		if rowSite == 9 {
-			// The old scope's delete is dropped; the live entry's page sends
-			// nothing either: the row has left the held scopes, and that
-			// change, still on its way, brings the delete.
-			want = []string{"", "", ""}
+			// The old scope's delete is dropped; the live entry's page
+			// waits: the row has left the held scopes, and that change,
+			// still on its way, brings the delete. The cursor stays before
+			// the live entry until it does.
+			want = []string{"", ""}
 		}
 		if !slices.Equal(got, want) {
 			t.Errorf("row in site %d: pages %q, want %q", rowSite, got, want)
+		}
+		if rowSite == 9 {
+			w.entry("employees", "e1", k7, true)
+			w.entry("employees", "e1", k9, false)
+			if got, _ := w.pullAll(keys, cursor, 1); strings.Join(got, " ") != "d:e:e1" {
+				t.Errorf("once the feed caught up: %q, want the delete", got)
+			}
 		}
 	}
 }
@@ -257,9 +265,10 @@ func TestPullMoveBetweenHeldScopesKeepsRow(t *testing.T) {
 func TestPullOneOperationPerDocument(t *testing.T) {
 	w := newWorld(t)
 	keys := []string{k7, k8}
-	w.row("employees", "e1", emp(7))
+	w.row("employees", "e1", emp(8))
 	w.entry("employees", "e1", k8, false)
 	start := w.pull(keys, "", 0)
+	w.row("employees", "e1", emp(7))
 	w.entry("employees", "e1", k8, true)
 	w.entry("employees", "e1", k7, false)
 	if got := ops(w.pull(keys, start.Cursor, 0)); got != "u:e:e1" {
@@ -274,7 +283,8 @@ func TestPullOneOperationPerDocument(t *testing.T) {
 }
 
 // A first page sends no deletes: deleted entries are skipped, and a live
-// entry whose row is gone is dropped.
+// entry whose row is gone goes without an operation, the cursor stopping
+// before it until the feed writes the delete.
 func TestPullFirstPageSendsNoDeletes(t *testing.T) {
 	w := newWorld(t)
 	w.row("employees", "e1", emp(7))
@@ -282,8 +292,15 @@ func TestPullFirstPageSendsNoDeletes(t *testing.T) {
 	w.entry("employees", "e2", k7, true)
 	w.entry("employees", "e3", k7, false) // its row is already gone
 	res := w.pull([]string{k7}, "", 0)
-	if ops(res) != "u:e:e1" || res.More {
-		t.Errorf("first page = %q more %v", ops(res), res.More)
+	c, _ := changes.DecodeCursor(res.Cursor)
+	if ops(res) != "u:e:e1" || !res.More || c.Pos != 1 {
+		t.Errorf("first page = %q more %v at %d, want e1, stopping before e3", ops(res), res.More, c.Pos)
+	}
+	// e3's delete lies after A0, so it is sent (harmless to a device that
+	// never held the row).
+	w.entry("employees", "e3", k7, true)
+	if got, last := w.pullAll([]string{k7}, res.Cursor, 0); strings.Join(got, " ") != "d:e:e3" || last.More {
+		t.Errorf("after the feed wrote e3's delete: %q", got)
 	}
 }
 
@@ -501,8 +518,9 @@ func TestPullCursorReachesAppliedThrough(t *testing.T) {
 }
 
 // A row that depends on a change in flight and has changed itself since
-// its entry was written is skipped, not waited for: its own change brings
-// it later, and the cursor moves on.
+// its entry was written is skipped, not sent: its own change brings it
+// later. The cursor never passes its entry: skipped first, the page waits;
+// once the feed writes the change, everything goes.
 func TestPullSkipsRowWhoseOwnChangeIsOnItsWay(t *testing.T) {
 	w := newWorld(t)
 	keys := []string{k7}
@@ -520,9 +538,95 @@ func TestPullSkipsRowWhoseOwnChangeIsOnItsWay(t *testing.T) {
 	w.row("employees", "e3", emp(7))
 	w.entry("employees", "e3", k7, false)
 	res := w.pull(keys, start.Cursor, 0)
-	if ops(res) != "u:e:e3" || res.More || res.RetryAfter != 0 {
-		t.Errorf("page = %q more %v retry %v", ops(res), res.More, res.RetryAfter)
+	if len(res.Changes) != 0 || !res.More || res.RetryAfter <= 0 || res.Cursor != start.Cursor {
+		t.Errorf("page = %q more %v retry %v, want a waiting page", ops(res), res.More, res.RetryAfter)
 	}
+	w.entry("employees", "e2", k7, false)
+	w.entry("badges", "b1", k7, false)
+	if got, _ := w.pullAll(keys, start.Cursor, 0); strings.Join(got, " ") != "u:e:e3 u:e:e2 u:b:b1" {
+		t.Errorf("once the feed caught up: %q", got)
+	}
+}
+
+// The cursor never jumps over a skipped row: it stops just before the
+// earliest entry that went without its operation, whatever the page sent
+// after it, at any page size.
+func TestPullCursorNeverPassesSkippedEntry(t *testing.T) {
+	for _, limit := range []int{1, 2, 0} {
+		w := newWorld(t)
+		keys := []string{k7}
+		for _, id := range []string{"e1", "e2", "e3"} {
+			w.row("employees", id, emp(7))
+			w.entry("employees", id, k7, false)
+		}
+		start := w.pull(keys, "", 0)
+		w.row("employees", "e4", emp(7))
+		p4 := w.entry("employees", "e4", k7, false)
+		w.row("employees", "e5", emp(8)) // moved to site 8; the feed has not seen it
+		p5 := w.entry("employees", "e5", k7, false)
+		w.row("employees", "e6", emp(7))
+		w.entry("employees", "e6", k7, false)
+		// e6 changed again by a transaction not applied in full yet.
+		at := w.entry("employees", "e6", k7, false)
+		w.store.docs[changes.DocAppliedThrough] = `{"n": ` + strconv.FormatInt(at-1, 10) + `}`
+		cursor := start.Cursor
+		for i := 0; i < 10; i++ {
+			res := w.pull(keys, cursor, limit)
+			c, _ := changes.DecodeCursor(res.Cursor)
+			if c.Pos >= p5 {
+				t.Fatalf("limit %d: the cursor reached %d, past the skipped entry at %d", limit, c.Pos, p5)
+			}
+			cursor = res.Cursor
+			if res.RetryAfter > 0 {
+				break
+			}
+		}
+		if c, _ := changes.DecodeCursor(cursor); c.Pos != p4 {
+			t.Errorf("limit %d: held at %d, want %d, just before the skipped entry", limit, c.Pos, p4)
+		}
+		// The feed catches up: e5's move and e6's change.
+		w.entry("employees", "e5", k7, true)
+		w.entry("employees", "e5", k8, false)
+		w.store.docs[changes.DocAppliedThrough] = `{"n": ` + strconv.FormatInt(w.pos, 10) + `}`
+		got, last := w.pullAll(keys, cursor, limit)
+		if all := strings.Join(got, " "); all != "u:e:e6 d:e:e5" {
+			t.Errorf("limit %d: after the feed: %q", limit, all)
+		}
+		if c, _ := changes.DecodeCursor(last.Cursor); c.Place() != changes.Through(w.pos) {
+			t.Errorf("limit %d: ends at %+v", limit, c.Place())
+		}
+	}
+}
+
+// A cursor held back before a skipped entry that falls below the purge
+// horizon meanwhile is purged: the device resyncs.
+func TestPullHeldCursorBelowHorizonIsPurged(t *testing.T) {
+	w := newWorld(t)
+	keys := []string{k7}
+	w.row("employees", "e1", emp(7))
+	w.entry("employees", "e1", k7, false)
+	start := w.pull(keys, "", 0)
+	w.row("employees", "e1", emp(8))
+	w.entry("employees", "e1", k7, false) // its move is in flight
+	res := w.pull(keys, start.Cursor, 0)
+	if res.Cursor != start.Cursor || res.RetryAfter <= 0 {
+		t.Fatalf("not held: %+v", res)
+	}
+	w.store.horizon = w.pos + 1
+	var ce *CursorError
+	if _, err := w.p.pull(context.Background(), keys, fingerprint(keys), res.Cursor, 0); !errors.As(err, &ce) || ce.Reason != changes.ReasonPurged {
+		t.Errorf("a held cursor below the horizon: %v, want purged", err)
+	}
+}
+
+// place is the place a page's cursor holds.
+func (r *PullResult) place(t *testing.T) changes.Position {
+	t.Helper()
+	c, err := changes.DecodeCursor(r.Cursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c.Place()
 }
 
 // fixedPages is a page source that answers one selection whatever it is
@@ -556,8 +660,8 @@ func TestPullSelectionAgainstSnapshot(t *testing.T) {
 		w.p.pages = &fixedPages{[]changes.Entry{at("e1", 2)}} // a selection that has not seen it
 		res := w.pull(keys, start.Cursor, 0)
 		c, _ := changes.DecodeCursor(res.Cursor)
-		if ops(res) != "" || res.More || c.Place() != changes.Through(4) {
-			t.Errorf("page %q more %v at %+v; want nothing, the row comes with its entry at 5", ops(res), res.More, c.Place())
+		if ops(res) != "" || !res.More || res.RetryAfter <= 0 || c.Place() != start.place(t) {
+			t.Errorf("page %q more %v at %+v; want a waiting page, the row comes with its entry at 5", ops(res), res.More, c.Place())
 		}
 	})
 	t.Run("live entry older than the selection", func(t *testing.T) {
@@ -831,5 +935,97 @@ func TestPullHeldReferenceThatChangedGoesWithIt(t *testing.T) {
 	w.row("employees", "e1", emp(7))
 	if got := ops(w.pull(keys, start.Cursor, 0)); got != "u:b:b1" {
 		t.Errorf("page = %q, want the badge alone", got)
+	}
+}
+
+// "*" is in every device's key set whether or not a scopes:false table is
+// configured, and the scope rules leave it out: removing the last such
+// table and adding it back keeps every cursor, and the device gets the
+// table's rows on the cursor it holds.
+func TestUnscopedTableKeepsCursors(t *testing.T) {
+	w := newWorld(t)
+	set := scope.Set{"tenant_id": "42", "site_id": "7"}
+	with := func(src string) *Puller {
+		cfg, err := config.Parse([]byte(src), config.Resolver{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tables := map[string]config.TableInfo{"statuses": {PrimaryKey: []string{"id"}}}
+		for k, v := range w.p.tables {
+			tables[k] = v
+		}
+		return NewPuller(cfg, tables, w.reader, w.store, nil)
+	}
+	withStatuses := with(strings.Replace(memCfg, `"badges":`, `"statuses": { "scopes": false }, "badges":`, 1))
+	without := w.p
+	if !slices.Contains(without.ScopeKeys(set), changes.ScopeEveryone) {
+		t.Errorf("scope keys %q without an unscoped table lack %q", without.ScopeKeys(set), changes.ScopeEveryone)
+	}
+	if withStatuses.Fingerprint(set) != without.Fingerprint(set) {
+		t.Error("adding a scopes:false table changes the fingerprint")
+	}
+	w.row("employees", "e1", emp(7))
+	w.entry("employees", "e1", k7, false)
+	w.row("statuses", "s1", version.Row{"name": "open"})
+	w.entry("statuses", "s1", changes.ScopeEveryone, false)
+	res, err := withStatuses.Pull(context.Background(), set, "", 0)
+	if err != nil || ops(res) != "u:e:e1 u:s:s1" {
+		t.Fatalf("first sync with statuses: %q %v", ops(res), err)
+	}
+	// The last scopes:false table removed: its rows' deletes reach the
+	// device on the cursor it holds.
+	w.gone("statuses", "s1")
+	w.entry("statuses", "s1", changes.ScopeEveryone, true)
+	without.keyCols.Store("statuses", []string{"id"})
+	res, err = without.Pull(context.Background(), set, res.Cursor, 0)
+	if err != nil || ops(res) != "d:s:s1" {
+		t.Fatalf("after removing statuses: %q %v", ops(res), err)
+	}
+	// Added back: the same cursor holds, and a new row reaches the device.
+	w.row("statuses", "s2", version.Row{"name": "closed"})
+	w.entry("statuses", "s2", changes.ScopeEveryone, false)
+	res, err = withStatuses.Pull(context.Background(), set, res.Cursor, 0)
+	if err != nil || ops(res) != "u:s:s2" {
+		t.Fatalf("after adding statuses back: %q %v", ops(res), err)
+	}
+	if _, _, err := withStatuses.Check(context.Background(), set, res.Cursor); err != nil {
+		t.Errorf("check after adding statuses back: %v", err)
+	}
+}
+
+// The chaos seed 21 row: an employee moved from site 7 to 8 and the feed
+// wrote that; it moved back to 7, and that change is in flight when the
+// device pulls past site 7's deleted entry. The row is not sent (its entry
+// says site 8) and the cursor stops before the entry. The move back is
+// then lost with the slot and the row deleted; the rebuild marks the site
+// 8 entry deleted. The device, still before site 7's deleted entry, gets
+// the delete.
+func TestPullRowAheadOfItsEntryIsHeld(t *testing.T) {
+	w := newWorld(t)
+	keys := []string{k7}
+	w.row("employees", "e0", emp(7))
+	w.entry("employees", "e0", k7, false)
+	w.row("employees", "e1", emp(7))
+	w.entry("employees", "e1", k7, false)
+	start := w.pull(keys, "", 0)
+	if ops(start) != "u:e:e0 u:e:e1" {
+		t.Fatalf("first sync %q", ops(start))
+	}
+	// Moved to site 8, written by the feed.
+	w.entry("employees", "e1", k7, true)
+	w.entry("employees", "e1", k8, false)
+	// Moved back to 7, not written yet.
+	w.row("employees", "e1", emp(7))
+	res := w.pull(keys, start.Cursor, 0)
+	if len(res.Changes) != 0 || res.RetryAfter <= 0 || res.Cursor != start.Cursor {
+		t.Fatalf("page %q retry %v: the row ahead of its entry went out or the cursor moved", ops(res), res.RetryAfter)
+	}
+	// The move back is lost; the row is deleted; the rebuild marks the
+	// site 8 entry deleted.
+	w.gone("employees", "e1")
+	w.entry("employees", "e1", k8, true)
+	got, _ := w.pullAll(keys, res.Cursor, 0)
+	if strings.Join(got, " ") != "d:e:e1" {
+		t.Errorf("after the rebuild: %q, want the delete", got)
 	}
 }

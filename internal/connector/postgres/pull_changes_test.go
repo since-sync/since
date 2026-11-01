@@ -246,9 +246,14 @@ func (d *sqliteDevice) pullAll(e *e2e, tok string, limit int) {
 	if d.history == nil {
 		d.history = map[string][]string{}
 	}
+	// A waiting page lasts until the feed writes the change it waits for:
+	// as long as the feed's lag, which under the heaviest churn here
+	// reached 12.9 s (settleWithin). The cursor never passes a row in
+	// flight, so a device waits that long too.
 	waiting := 0
+	var waitedSince time.Time
 	for i := 0; ; i++ {
-		if i > 20000 || waiting > 250 {
+		if i > 20000 || waiting > 0 && time.Since(waitedSince) > settleWithin {
 			c, _ := changes.DecodeCursor(d.cursor)
 			rows, _ := e.su.Query(`SELECT source_table, doc_id, scope, position, deleted FROM since.since_changes
 				WHERE source_table <> '~since' AND position > $1 ORDER BY position LIMIT 20`, c.Pos-2)
@@ -285,6 +290,9 @@ func (d *sqliteDevice) pullAll(e *e2e, tok string, limit int) {
 		}
 		if len(page["changes"].([]any)) == 0 && page["more"] == true && page["cursor"] == d.cursor {
 			d.waits++
+			if waiting == 0 {
+				waitedSince = time.Now()
+			}
 			waiting++
 			time.Sleep(20 * time.Millisecond)
 			continue
@@ -467,6 +475,9 @@ func TestPullPagesApplyUnderForeignKeys(t *testing.T) {
 	// Devices sync while the source changes, a first sync and then
 	// incremental pages.
 	deadline := time.Now().Add(4 * time.Second)
+	// The churn stops at the deadline even while a device waits on a row
+	// in flight: that wait lasts until the feed catches up.
+	time.AfterFunc(4*time.Second, halt)
 	var dwg sync.WaitGroup
 	for i, d := range devices {
 		dwg.Add(1)
@@ -617,7 +628,7 @@ func TestPullIncrementalPageCost(t *testing.T) {
 	ctx := context.Background()
 	p := engine.NewPuller(e.cfg, e.cat.tables, e.reader, e.pg, nil)
 	set := scope.Set{"tenant_id": "42", "site_id": "7", "team._id": "t1"}
-	if n := len(p.ScopeKeys(set)); n != 3 {
+	if n := len(p.ScopeKeys(set)); n != 4 { // three, and "*", which every device reads
 		t.Fatalf("%d scope keys", n)
 	}
 	cur := ""
@@ -648,7 +659,7 @@ func TestPullIncrementalPageCost(t *testing.T) {
 		}
 	}
 	sort.Slice(ds, func(a, b int) bool { return ds[a] < ds[b] })
-	t.Logf("incremental page of 2000 rows, 3 scope keys: min %v median %v max %v", ds[0], ds[len(ds)/2], ds[len(ds)-1])
+	t.Logf("incremental page of 2000 rows, 4 scope keys: min %v median %v max %v", ds[0], ds[len(ds)/2], ds[len(ds)-1])
 }
 
 // Rows are read in the pull's snapshot: under a read transaction, Fetch

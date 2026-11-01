@@ -137,9 +137,12 @@ func NewPuller(cfg *config.Config, tables map[string]config.TableInfo, r connect
 }
 
 // scopeRules is the digest of what the scopes mean: each table's rule
-// (its scope columns, "*" for an unscoped table, or its scopeFk column
-// and its parent's rule), with no table named, so the set of tables does
-// not enter it (changes.ScopeRules).
+// (its scope columns, or its scopeFk column and its parent's rule), with
+// no table named, so the set of tables does not enter it
+// (changes.ScopeRules). An unscoped table's rule, and that of a scopeFk
+// child of one, is left out: their rows are in the scope "*", which is in
+// every device's key set whatever is configured, so adding or removing a
+// scopes:false table never changes a fingerprint.
 func scopeRules(cfg *config.Config) string {
 	own := func(t config.Table) string {
 		if t.Unscoped {
@@ -150,10 +153,14 @@ func scopeRules(cfg *config.Config) string {
 	var rules []string
 	for _, t := range cfg.Tables {
 		if col, parent, ok := t.Fk(); ok {
-			rules = append(rules, "fk:"+col+">"+own(cfg.Tables[parent]))
+			if r := own(cfg.Tables[parent]); r != changes.ScopeEveryone {
+				rules = append(rules, "fk:"+col+">"+r)
+			}
 			continue
 		}
-		rules = append(rules, own(t))
+		if r := own(t); r != changes.ScopeEveryone {
+			rules = append(rules, r)
+		}
 	}
 	return changes.ScopeRules(rules)
 }
@@ -223,16 +230,17 @@ func indexOf(s []string, v string) int {
 
 // ScopeKeys returns the scope keys a token's scope can read, sorted: for
 // every table, the key its rows (or its scopeFk parent's rows) carry when
-// they are in that scope, and "*" when a table is unscoped.
+// they are in that scope, and always "*", the scope of unscoped tables,
+// whether one is configured now or not (a removed one's deletes and an
+// added one's rows reach every device on the cursor it holds).
 func (p *Puller) ScopeKeys(set scope.Set) []string {
-	seen := map[string]bool{}
+	seen := map[string]bool{changes.ScopeEveryone: true}
 	for _, name := range p.cfg.TableNames() {
 		t := p.cfg.Tables[name]
 		if _, parent, ok := t.Fk(); ok {
 			t = p.cfg.Tables[parent]
 		}
 		if t.Unscoped {
-			seen[changes.ScopeEveryone] = true
 			continue
 		}
 		cols, vals, ok := scope.Filter(t, set)
@@ -393,7 +401,16 @@ func (p *Puller) pull(ctx context.Context, keys []string, fingerprint, cursor st
 	}
 	res := &PullResult{Changes: page.changes}
 	place := after
+	// The cursor never passes an entry that went without its operation
+	// because its change is in flight: it stops just before the earliest
+	// such entry, so the next pull reads it again. Stopped where it
+	// started, the page waits.
+	held := page.held >= 0
+	if held && page.held == 0 {
+		page.waiting = true
+	}
 	if page.waiting {
+		res.Changes = []Change{}
 		res.Cursor, res.More, res.RetryAfter = cursor, true, p.RetryAfter
 		res.Bootstrap = !setupDone || place.Pos < setupEnd
 		return res, nil
@@ -405,10 +422,15 @@ func (p *Puller) pull(ctx context.Context, keys []string, fingerprint, cursor st
 	case full:
 		place = entries[len(entries)-1].At()
 	}
+	if held {
+		if before := entries[page.held-1].At(); changes.ComparePositions(before, place) < 0 {
+			place = before
+		}
+	}
 	if changes.ComparePositions(place, after) < 0 {
 		place = after
 	}
-	res.More = page.early || full
+	res.More = page.early || full || held
 	res.Bootstrap = !setupDone || place.Pos < setupEnd
 
 	next := changes.Cursor{Identity: cur.Identity, Generation: cur.Generation, Fingerprint: fingerprint,
@@ -567,6 +589,10 @@ type built struct {
 	// early: the page ends before its last entry, at end.
 	early bool
 	end   changes.Position
+	// held is the index of the earliest entry, before the page's end, of a
+	// document that went without its operation because its change is in
+	// flight (skipped); -1 when there is none. The cursor stops before it.
+	held int
 }
 
 func (b *builder) build(ctx context.Context, entries []changes.Entry, limit int) (built, error) {
@@ -630,6 +656,17 @@ func (b *builder) build(ctx context.Context, entries []changes.Entry, limit int)
 			continue
 		}
 		d.upsert = b.visible(d.dk)
+		if d.upsert && (l == nil || l.Scope != b.scopes[d.dk]) {
+			// The row stands in one of the device's scopes, but
+			// since_changes does not record it there yet: its change is in
+			// flight. Sent now, the device would hold a row whose entry is
+			// elsewhere, and if that change never lands as it stands (a
+			// lost slot, a rebuild after the row changed again) nothing
+			// would ever take it back. It goes without an operation, and
+			// the cursor stops before it until its entry catches up.
+			d.upsert, d.skip = false, true
+			continue
+		}
 		if !d.upsert && hasLive {
 			// Its entry says the device may hold it, and the row is gone
 			// or out of the device's scopes: that change is on its way and
@@ -671,11 +708,20 @@ func (b *builder) build(ctx context.Context, entries []changes.Entry, limit int)
 		cut = c
 	}
 	if cut == 0 && len(entries) > 0 {
-		return built{waiting: true, changes: []Change{}}, nil
+		return built{waiting: true, changes: []Change{}, held: -1}, nil
 	}
-	out := built{changes: []Change{}, early: cut < len(entries), end: b.after}
+	out := built{changes: []Change{}, early: cut < len(entries), end: b.after, held: -1}
 	if cut > 0 {
 		out.end = entries[cut-1].At()
+	}
+	for _, d := range docs {
+		if d.idx[0] >= cut {
+			break
+		}
+		if d.skip {
+			out.held = d.idx[0]
+			break
+		}
 	}
 
 	sent := map[docKey]bool{}

@@ -231,7 +231,18 @@ func (d *sqliteDevice) applyErr(page map[string]any) error {
 // (a rebuild follows), and the lease passes again. Every page applies
 // under foreign keys, no device gets a 409, and once the churn stops each
 // device holds exactly what its token can see.
+//
+// Seed 21 is the chaos run (item 12) that left a stale row: a row that
+// moved back into the device's site while the feed was behind went out
+// ahead of its entry, the move was lost with the slot, and nothing took
+// the row back.
 func TestHandoverAndSlotLossKeepDevicesExact(t *testing.T) {
+	for _, seed := range []int64{3, 21} {
+		t.Run(fmt.Sprint("seed", seed), func(t *testing.T) { handoverAndSlotLoss(t, seed) })
+	}
+}
+
+func handoverAndSlotLoss(t *testing.T, seed int64) {
 	dbc, su := changesDatabase(t)
 	for _, q := range crewSchema {
 		if _, err := su.Exec(q); err != nil {
@@ -272,7 +283,7 @@ func TestHandoverAndSlotLossKeepDevicesExact(t *testing.T) {
 	stopChurn := make(chan struct{})
 	var churned sync.WaitGroup
 	churned.Add(1)
-	go func() { defer churned.Done(); churn(t, su, 3, stopChurn) }()
+	go func() { defer churned.Done(); churn(t, su, seed, stopChurn) }()
 	haltChurn := sync.OnceFunc(func() { close(stopChurn); churned.Wait() })
 	defer haltChurn()
 
@@ -402,8 +413,9 @@ func (d *sqliteDevice) pullPage(e *e2e, tok string, limit int) map[string]any {
 // The chaos item 13 page: a training record whose employee the device
 // lacks. The employee is new to the device; it leaves the device's site
 // and comes back while the feed is behind, so its entry, behind the
-// device's cursor, still matches its scope. The page with the record
-// must bring the employee too.
+// device's cursor, still matches its scope. While it is away its page
+// waits (the cursor never passes a row in flight); the page with the
+// record must bring the employee too, as it changed since its entry.
 func TestPullParentBackInScopeBeforeTheFeed(t *testing.T) {
 	e := newCrewE2E(t)
 	tok := e.token("tenant_id:42", "site_id:7")
@@ -415,13 +427,16 @@ func TestPullParentBackInScopeBeforeTheFeed(t *testing.T) {
 	thaw := freezeFeed(t, e.su)
 	defer thaw()
 	e.su.Exec(`UPDATE employees SET site_id = 8, notes = 'away' WHERE id = u(700)`)
-	page := d.pullPage(e, tok, 1) // the employee's entry, its row at site 8
-	for _, c := range page["changes"].([]any) {
-		if ch := c.(map[string]any); ch["op"] != "delete" || ch["table"] != "employees" {
-			t.Errorf("the employee's page sends %v", ch)
-		}
+	before := d.cursor
+	page := d.pullPage(e, tok, 1) // the employee's entry, its row at site 8: in flight
+	if len(page["changes"].([]any)) != 0 || page["cursor"] != before {
+		t.Errorf("the employee's page sends %v, or its cursor moves; want a waiting page", page["changes"])
 	}
 	e.su.Exec(`UPDATE employees SET site_id = 7, notes = 'back' WHERE id = u(700)`)
+	page = d.pullPage(e, tok, 1) // the employee's entry again, its row back in site 7
+	if ch := page["changes"].([]any); len(ch) != 1 || ch[0].(map[string]any)["table"] != "employees" {
+		t.Errorf("the employee's page holds %v, want the employee", ch)
+	}
 	page = d.pullPage(e, tok, 1) // the record's entry: applies under foreign keys
 	var tables []string
 	for _, c := range page["changes"].([]any) {

@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"os"
@@ -123,6 +124,11 @@ type Journal struct {
 	// damaged is set by a reader that met a corrupt file; the next cycle
 	// replaces it.
 	damaged atomic.Bool
+	// suspect is set by a read of the copy that failed for a reason that is
+	// not plainly damage (an I/O error, say): the next cycle runs the whole
+	// integrity check, whatever the file's size, and replaces the file if it
+	// fails.
+	suspect atomic.Bool
 
 	lastVerify time.Time
 
@@ -195,7 +201,7 @@ func Open(ctx context.Context, path string, origin Origin, opt Options) (*Journa
 func (j *Journal) openFile(ctx context.Context) (*sql.DB, error) {
 	db, err := openDB(ctx, j.path)
 	if err == nil {
-		if err = checkFile(ctx, db); err == nil {
+		if err = checkFile(ctx, db, j.path); err == nil {
 			j.loadCopied(ctx, db)
 			return db, nil
 		}
@@ -295,8 +301,40 @@ func damage(err error) bool {
 	return false
 }
 
-// checkFile is the integrity gate of an existing file.
-func checkFile(ctx context.Context, db *sql.DB) error {
+// fullCheckLimit is the largest file whose whole is checked at open
+// (PRAGMA quick_check reads every page). Measured on a 1.09 GB journal
+// (2.45 million entries, the layout above): 9.4 s with a cold page cache, 0.83
+// s warm, that is about 115 MB/s cold on the test machine. Two seconds of
+// start-up is the budget, so files up to 128 MiB (about 1.1 s cold) are
+// checked whole and larger ones are checked by their header alone; a bad
+// page in a large file is found when a read meets it (see readFailed). A
+// variable so a test can lower it.
+var fullCheckLimit int64 = 128 << 20
+
+// checkFile is the integrity gate of an existing file: the whole file when it
+// is small enough to check quickly, its header otherwise.
+func checkFile(ctx context.Context, db *sql.DB, path string) error {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if fi.Size() <= fullCheckLimit {
+		if err := quickCheck(ctx, db); err != nil {
+			return err
+		}
+	} else if err := checkHeader(path, fi.Size()); err != nil {
+		return err
+	}
+	if v, ok, err := getMeta(ctx, db, "format"); err != nil {
+		return err
+	} else if ok && v != formatVersion {
+		return fmt.Errorf("format %q is not %q", v, formatVersion)
+	}
+	return nil
+}
+
+// quickCheck runs PRAGMA quick_check, which reads the whole file.
+func quickCheck(ctx context.Context, db *sql.DB) error {
 	var res string
 	if err := db.QueryRowContext(ctx, `PRAGMA quick_check(1)`).Scan(&res); err != nil {
 		return err
@@ -304,10 +342,42 @@ func checkFile(ctx context.Context, db *sql.DB) error {
 	if res != "ok" {
 		return fmt.Errorf("integrity check: %s", res)
 	}
-	if v, ok, err := getMeta(ctx, db, "format"); err != nil {
+	return nil
+}
+
+// sqliteMagic starts every SQLite database file.
+const sqliteMagic = "SQLite format 3\x00"
+
+// checkHeader reads the 100-byte header and refuses a file that is not a
+// SQLite database, has an impossible page size, or is shorter than the
+// header says it was (a truncated copy). It reads nothing else.
+func checkHeader(path string, size int64) error {
+	f, err := os.Open(path)
+	if err != nil {
 		return err
-	} else if ok && v != formatVersion {
-		return fmt.Errorf("format %q is not %q", v, formatVersion)
+	}
+	defer f.Close()
+	h := make([]byte, 100)
+	if _, err := io.ReadFull(f, h); err != nil {
+		return fmt.Errorf("header check: the file is %d bytes, shorter than a database header", size)
+	}
+	if string(h[:16]) != sqliteMagic {
+		return errors.New("header check: not a SQLite database")
+	}
+	pageSize := int64(binary.BigEndian.Uint16(h[16:18]))
+	if pageSize == 1 {
+		pageSize = 65536
+	}
+	if pageSize < 512 || pageSize&(pageSize-1) != 0 {
+		return fmt.Errorf("header check: page size %d is not valid", pageSize)
+	}
+	// The page count in the header counts only when it was written by the
+	// last change (the change counter and "version valid for" agree);
+	// otherwise SQLite itself works the size out from the file.
+	counter, validFor := binary.BigEndian.Uint32(h[24:28]), binary.BigEndian.Uint32(h[92:96])
+	pages := int64(binary.BigEndian.Uint32(h[28:32]))
+	if pages > 0 && counter == validFor && size < pages*pageSize {
+		return fmt.Errorf("header check: the file is %d bytes but its header says %d pages of %d", size, pages, pageSize)
 	}
 	return nil
 }
@@ -429,6 +499,7 @@ func (j *Journal) Behind() int64 {
 // corrupt file, or one that is not a database, is replaced like a missing
 // one (see replaceFile for how often).
 func (j *Journal) Cycle(ctx context.Context) error {
+	j.checkSuspect(ctx)
 	err := j.cycle(ctx)
 	if err == nil && !j.damaged.Load() {
 		return nil
@@ -440,6 +511,34 @@ func (j *Journal) Cycle(ctx context.Context) error {
 		return errors.Join(err, rerr)
 	}
 	return nil
+}
+
+// checkSuspect runs the whole integrity check after a read of the copy
+// failed. A file that fails it is flagged, and replaced like a missing one;
+// a check that cannot run leaves the copy as it is (it is tried again at the
+// next failure). The check reads the file, so it runs here, on the tailer's
+// goroutine, and not in the reader that met the error.
+func (j *Journal) checkSuspect(ctx context.Context) {
+	if !j.suspect.CompareAndSwap(true, false) {
+		return
+	}
+	j.mu.RLock()
+	db := j.db
+	var err error
+	if db != nil {
+		err = quickCheck(ctx, db)
+	}
+	j.mu.RUnlock()
+	switch {
+	case err == nil:
+		return
+	case damage(err) || strings.HasPrefix(err.Error(), "integrity check"):
+		j.ready.Store(false)
+		j.damaged.Store(true)
+		j.opt.Log.Warn("local journal: the integrity check found the file damaged", "err", err)
+	default:
+		j.opt.Log.Warn("local journal: the integrity check could not run", "err", err)
+	}
 }
 
 func (j *Journal) cycle(ctx context.Context) error {
@@ -876,13 +975,20 @@ func compareEntries(a, b changes.Entry) int {
 // database instead. A corrupt file is flagged so the next cycle replaces
 // it; other failures are only logged.
 func (j *Journal) readFailed(err error) {
-	if damage(err) {
+	if damage(err) || errors.Is(err, errMeta) {
 		j.ready.Store(false)
 		j.damaged.Store(true)
 		j.opt.Log.Warn("local journal: the file is damaged, using the database until it is rebuilt", "err", err)
 		return
 	}
-	j.opt.Log.Warn("local journal: read failed, using the database", "err", err)
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		// A reader that gave up says nothing about the file.
+		return
+	}
+	// Any other failed read: the database answers this one, and the next
+	// cycle checks the whole file (a failing disk shows up here first).
+	j.suspect.Store(true)
+	j.opt.Log.Warn("local journal: read failed, using the database; the file is checked at the next cycle", "err", err)
 }
 
 type queryer interface {
