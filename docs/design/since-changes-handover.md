@@ -24,3 +24,19 @@ Beta numbers for the log entry (build 99a6544, shared 2-CPU box, local journal o
 - Known limits to decide on or document before release: the applier holds a whole source transaction in memory; entries for a table removed under `removedTables: keep` and added back are not re-emitted; a pull page is about 40 percent slower than the old journal (offset by the local copy).
 - After release: MongoDB connector, then SQL Server (CDC).
 - When `feature/core-packages` merges to main: delete the stale branches contract/push, feature/push-contract, feature/config-definition, feature/postgres-catalog.
+
+## How each step is run (process in force since step 4)
+
+Build, beta test, panel, fix, retest, then the next step. One orchestrator writes tight briefs that name the exact files to read and launches the developers; nobody else reads whole packages.
+
+**Developers.** One brief per work package, under a page, pointing at specific files and the design sections that apply. Rules in every brief: never commit or push, never switch branches, no em-dashes, full suite green before reporting, report under 400 words (files, what was built, tests, suite result, decisions the brief did not cover). Two developers may run in parallel only on disjoint files.
+
+**Beta testers, two personas, each on its own database and slot, dropped when done.**
+- The DBA (Postgres operator at a customer): cost, locks, WAL, bloat, autovacuum, restores, check-config output, config refusals, migration from the old design; measures with pg_stat_activity, pg_locks, pg_stat_statements; produces the cost snapshot numbers for release notes.
+- The chaos tester (hostile operator): kills Since by pid mid-operation, drops the slot, restores dumps while devices sync, runs churn with four to fifty simulated devices at random page sizes, long open transactions, key changes, scope and parent moves, TRUNCATE, large rows; every run ends by comparing each device to the source (0 stale rows, 0 unexpected 409s); runs the full suite in its clone.
+- A startup developer persona (mobile client, first-run experience) tested through step 4 and is retired; it returns for the step 10 beta retest.
+- Tester briefs list the exact items to run (numbered, four to five per persona), the build commit, the environment, and the harness scripts to reuse (in the handover tarball under testers/). Testers never fix code; reports under 500 words, numbers first, findings ranked by severity with exact log lines and reproduction steps, and a closing line saying what is pending and whether a reply is needed.
+
+**Advisory panel, one combined review per round.** Seats: distributed systems, Postgres DBA, field operations, mobile client, developer platform. It answers from the brief alone (no repository reading, no commands), at most 450 words, per finding either agree or change with two sentences of reasoning; the brief carries each finding with its proposed fix, and the panel may replace a fix with a simpler or stronger one (it did so for the restore finding in this round). Major design decisions go to the project owner before implementation; findings go through the panel first, never straight to a fix.
+
+**Log.** Every round appends to since-changes-log.md: a table of finding and fix, then Decisions lines. Known limits that are deferred are named there with the step that picks them up.
