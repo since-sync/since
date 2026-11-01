@@ -295,6 +295,12 @@
           "default": 60,
           "description": "How often, in minutes, the instance holding the writer lease purges deleted entries older than retentionDays."
         },
+        "purgeBatchPauseMillis": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "How long, in milliseconds, a purge pass sleeps between two batches (outside any transaction). 0 means no pause. Spreads the WAL a large purge writes."
+        },
         "localPollMillis": {
           "type": "integer",
           "minimum": 1,

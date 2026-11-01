@@ -81,3 +81,30 @@ func TestRunPurgeStopsOnErrorAndCancel(t *testing.T) {
 		t.Error("a batch of no rows was accepted")
 	}
 }
+
+// The pause sits between batches: three batches with a 50 ms pause take at
+// least 100 ms longer than the same pass with none, and a cancelled
+// context ends the sleep at once.
+func TestRunPurgePausesBetweenBatches(t *testing.T) {
+	run := func(pause time.Duration) time.Duration {
+		f := &fakePurger{left: 300}
+		began := time.Now()
+		res, err := RunPurge(context.Background(), f, "w", PurgeOptions{BatchRows: 100, BatchPause: pause}, nil, nil)
+		if err != nil || res.Batches != 3 {
+			t.Fatalf("result = %+v %v", res, err)
+		}
+		return time.Since(began)
+	}
+	fast, slow := run(0), run(50*time.Millisecond)
+	if slow-fast < 100*time.Millisecond {
+		t.Errorf("with a 50 ms pause the pass took %v, without %v; want at least 100 ms more", slow, fast)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(20*time.Millisecond, cancel)
+	began := time.Now()
+	_, err := RunPurge(ctx, &fakePurger{left: 300}, "w", PurgeOptions{BatchRows: 100, BatchPause: time.Hour}, nil, nil)
+	if !errors.Is(err, context.Canceled) || time.Since(began) > 5*time.Second {
+		t.Errorf("a pause did not end with its context: %v after %v", err, time.Since(began))
+	}
+}

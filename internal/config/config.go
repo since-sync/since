@@ -163,6 +163,10 @@ type Changes struct {
 	// PurgeIntervalMinutes is how often the writer lease holder purges
 	// deleted entries older than RetentionDays. Default 60.
 	PurgeIntervalMinutes int `json:"purgeIntervalMinutes,omitempty"`
+	// PurgeBatchPauseMillis is how long a purge pass sleeps between two
+	// batches, outside any transaction, to spread the WAL a large purge
+	// writes. Default 0 (no pause).
+	PurgeBatchPauseMillis int `json:"purgeBatchPauseMillis,omitempty"`
 }
 
 // Defaults and bounds for the changes section.
@@ -176,6 +180,9 @@ const (
 	DefaultProbeRows          = 1000
 	DefaultLocalPollMillis    = 250
 	DefaultPurgeIntervalMins  = 60
+
+	// DefaultPurgeBatchPauseMillis: no pause between purge batches.
+	DefaultPurgeBatchPauseMillis = 0
 
 	RemovedTablesDelete  = "delete"
 	RemovedTablesKeep    = "keep"
@@ -254,6 +261,15 @@ func (c Changes) Retention() time.Duration {
 // PurgeInterval returns how often the lease holder purges.
 func (c Changes) PurgeInterval() time.Duration {
 	return time.Duration(min(c.PurgeIntervalMinutes, 60*24*365*100)) * time.Minute
+}
+
+// MaxPurgeBatchPauseMillis is the longest pause that is turned into a
+// duration as given (one day); a longer one is read as this.
+const MaxPurgeBatchPauseMillis = 24 * 60 * 60 * 1000
+
+// PurgeBatchPause returns how long a purge pass sleeps between batches.
+func (c Changes) PurgeBatchPause() time.Duration {
+	return time.Duration(min(max(c.PurgeBatchPauseMillis, 0), MaxPurgeBatchPauseMillis)) * time.Millisecond
 }
 
 // RetryAfter returns the Retry-After for an empty pull page.

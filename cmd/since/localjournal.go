@@ -60,6 +60,7 @@ func wirePageSource(ctx context.Context, store changes.Store, ch config.Changes,
 	j, err := local.Open(ctx, path, origin, local.Options{
 		Poll:      ch.LocalPoll(),
 		BatchRows: ch.BatchRows,
+		Retention: ch.Retention(),
 		OwnsFile:  true,
 		Log:       log,
 	})

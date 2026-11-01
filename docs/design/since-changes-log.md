@@ -276,3 +276,19 @@ Two testers (chaos, DBA) tested 8b2f4cb. Every step 5 fix held (takeover 7 of 7,
 **Tests:** those covering only deleted behaviour went with it; surviving behaviours were rewritten against since_changes (decoder, drift, truncate, keepalive, failure and reconnect, e2e and first sync, many-children ordering over HTTP). Suite green; both gate greps return nothing.
 
 **Decisions:** the server creates the local journal's directory at start and falls back to the database with a warning if it cannot; a binary built without cgo runs with the local journal off. `docs/reference/api/pull.md` and `push.md` still describe the old protocol until step 9.
+
+### Step 7 and 8 beta findings and fixes
+
+| Finding | Fix |
+| --- | --- |
+| F1 (high): a database restored from a dump while the server keeps running kept its generation, re-applied post-dump writes at reused positions, and the next lease renewal wrote an `end` past them, so a device whose cursor passed the restore point never got 409 `restored` | The renewal writes `end` as a compare-and-set on the generation and the last `end` this process wrote; no match, a missing generation row, or a position counter below that `end` means the database went backwards. The session stops feeding, logs at critical, starts a new generation through the normal acquire and rebuilds. The restored generation row keeps its dump-time `end`, so cursors past it answer `restored` |
+| F2 (low): the local copy trimmed every deleted entry at or below the horizon, so a young deleted entry vanished from the copy but not from the table | The copy trims with the purge predicate: deleted, `changed_at` older than `changes.retentionDays`, position at or below the horizon. The copy stores `changed_at` per entry (format version 3, so an older file is replaced) and takes the retention from the configuration |
+| F3 (low): the start-up log for a slot ahead of the recorded feed position did not say a restore was possible | Worded "replication slot ahead of recorded feed position, possibly a restore; starting a new generation and rebuilding from tables", at warn; the new generation is made by the acquire at session start |
+| F4 (low): a large purge wrote its WAL as fast as the batches ran | `changes.purgeBatchPauseMillis` (default 0, negative refused naming the default), slept between batches outside any transaction; three batches with a 50 ms pause take at least 100 ms longer than with none |
+
+**Decisions during the fix round**
+- DBA page: run a large first purge with `since purge` off-peak, not on the hourly timer.
+- DBA page: after a large purge run `VACUUM (ANALYZE) since.since_changes` by hand; autovacuum frees the space for reuse but a manual pass refreshes the statistics at once.
+- DBA page: the indexes keep about five times their size until `REINDEX CONCURRENTLY`, which needs free disk of about one index's size and cannot run inside a transaction.
+- DBA page: the WAL volume is the cost of deleting; batching and `purgeBatchPauseMillis` only spread it over time, they do not shrink it.
+- A young deleted entry below the horizon stays in the table (the purge scans only above the horizon), and the copy keeps it only until it passes the retention, then trims it at the next verification; the copy can then hold fewer entries than the table for such an entry. No cursor that can be vouched for needs it, so this is harmless.

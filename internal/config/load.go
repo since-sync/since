@@ -189,7 +189,7 @@ var (
 	pullKeys     = []string{"maxRows"}
 	pushKeys     = []string{"lockTimeoutSeconds", "transactionSeconds", "maxConcurrent"}
 	diskKeys     = []string{"lowPercent", "lowBytes"}
-	changesKeys  = []string{"retentionDays", "batchRows", "transactionSeconds", "leaseSeconds", "leaseRenewSeconds", "retryAfterSeconds", "probeRows", "removedTables", "localJournal", "localPollMillis", "purgeIntervalMinutes"}
+	changesKeys  = []string{"retentionDays", "batchRows", "transactionSeconds", "leaseSeconds", "leaseRenewSeconds", "retryAfterSeconds", "probeRows", "removedTables", "localJournal", "localPollMillis", "purgeIntervalMinutes", "purgeBatchPauseMillis"}
 	connKeys     = []string{"read", "write"}
 	alertsKeys   = []string{"email"}
 	emailKeys    = []string{"smtp", "from", "to", "digestMinutes"}

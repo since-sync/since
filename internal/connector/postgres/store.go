@@ -55,10 +55,41 @@ type Store struct {
 	// ids alone.
 	mu   sync.Mutex
 	high int64
+	// mine is the generation this store last acquired and the end it
+	// last wrote to that generation's row, guarded by mu; ok is false
+	// until an Acquire. Renew writes the end as a compare-and-set against
+	// it, which is how a running writer notices that since_changes went
+	// back under it even when nothing is written (see Renew).
+	mine ownGeneration
+	// renewMu serializes Acquire and Renew, so the compare-and-set always
+	// compares with the end the last of them wrote.
+	renewMu sync.Mutex
 
 	// schema is the synced tables' schema, where KeyColumns looks; empty
 	// for a store made with NewStore, which then knows no key columns.
 	schema string
+}
+
+// ownGeneration is the generation a store acquired, as it last wrote it.
+type ownGeneration struct {
+	number int64
+	id     string
+	end    int64
+	ok     bool
+}
+
+// own returns the generation this store acquired.
+func (s *Store) own() ownGeneration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.mine
+}
+
+// setOwn records the generation this store acquired, or the end it wrote.
+func (s *Store) setOwn(g ownGeneration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mine = g
 }
 
 // highest returns the counter regression guard's value.
@@ -212,6 +243,8 @@ func counter(ctx context.Context, q querier, doc string) (int64, error) {
 
 // Acquire implements changes.Store.
 func (s *Store) Acquire(ctx context.Context, owner string, ttl time.Duration) (changes.Lease, bool, error) {
+	s.renewMu.Lock()
+	defer s.renewMu.Unlock()
 	// The id is random, not derived from anything in the database, so a
 	// database restored to an earlier point can never hand it out again
 	// even when it hands out the same generation number.
@@ -294,6 +327,7 @@ func (s *Store) Acquire(ctx context.Context, owner string, ttl time.Duration) (c
 		return changes.Lease{}, false, storeErr(err)
 	}
 	s.reset(pos.Int64)
+	s.setOwn(ownGeneration{number: lease.Generation, id: id, end: pos.Int64, ok: true})
 	return lease, true, nil
 }
 
@@ -301,11 +335,103 @@ func (s *Store) Acquire(ctx context.Context, owner string, ttl time.Duration) (c
 // transaction, if any, rather than failing: that transaction extends the
 // lease itself (Extend, Commit). The feeder therefore skips Renew while it
 // holds a write transaction.
+//
+// After an Acquire on this store, the renewal also records the position
+// counter as the generation's end so far (changes.Generation.End), and
+// that write is a compare-and-set: it matches the generation's row only
+// when the row still holds the id this store acquired and the end it
+// last wrote. A database that went back under the running writer (a
+// restore from a dump or a disk snapshot while the server keeps running)
+// shows here even when nothing is written: the row is missing, holds
+// another id or an older end, the lease row names another generation, or
+// the counter is below the last end written or the highest position
+// committed. Renew then writes nothing and returns changes.ErrRestored;
+// the caller stops writing and acquires again, which starts a new
+// generation after the counter as it now stands, so the restored
+// generation's range ends at the restore point and Vouch answers
+// restored for cursors past it.
 func (s *Store) Renew(ctx context.Context, owner string, ttl time.Duration) (bool, error) {
+	s.renewMu.Lock()
+	defer s.renewMu.Unlock()
+	mine := s.own()
+	if !mine.ok {
+		return s.renewUnowned(ctx, owner, ttl)
+	}
+	tx, err := s.lease.BeginTx(ctx, nil)
+	if err != nil {
+		return false, storeErr(err)
+	}
+	defer tx.Rollback()
+	// The lease row's lock, taken here, is what every position mover
+	// takes first: from now until the commit the counter cannot move, and
+	// each later statement (READ COMMITTED) sees every commit before it.
+	var gen sql.NullInt64
+	err = tx.QueryRowContext(ctx, extendLease+` RETURNING (data->>'generation')::bigint`, owner, micros(ttl)).Scan(&gen)
+	if errors.Is(err, sql.ErrNoRows) {
+		ok, err := exists(ctx, tx, changes.DocLease)
+		return false, notSetUpUnless(ok, err)
+	}
+	if err != nil {
+		return false, storeErr(err)
+	}
+	doc := changes.GenerationDoc(mine.number)
+	var (
+		n, end sql.NullInt64
+		id     sql.NullString
+	)
+	err = tx.QueryRowContext(ctx, `SELECT (SELECT (data->>'n')::bigint FROM `+qualifiedTable+` WHERE `+bk(pq.QuoteLiteral(changes.DocPosition))+`),
+		(SELECT data->>'id' FROM `+qualifiedTable+` WHERE `+bk("$1")+`),
+		(SELECT (data->>'end')::bigint FROM `+qualifiedTable+` WHERE `+bk("$1")+`)`, doc).Scan(&n, &id, &end)
+	if err != nil {
+		return false, storeErr(err)
+	}
+	if !n.Valid {
+		return false, changes.ErrNotSetUp
+	}
+	floor := max(mine.end, s.highest())
+	switch {
+	case !gen.Valid || gen.Int64 != mine.number:
+		return false, wentBack("the lease row records generation %d, this process holds generation %d", gen.Int64, mine.number)
+	case !id.Valid || id.String != mine.id:
+		return false, wentBack("the row of generation %d (id %s) is missing or holds another id", mine.number, mine.id)
+	case !end.Valid || end.Int64 != mine.end:
+		return false, wentBack("generation %d records end %d, this process last wrote %d", mine.number, end.Int64, mine.end)
+	case n.Int64 < floor:
+		return false, wentBack("the position counter is %d, below %d, which this process wrote or committed", n.Int64, floor)
+	}
+	if n.Int64 != mine.end {
+		res, err := tx.ExecContext(ctx, `UPDATE `+qualifiedTable+` SET data = jsonb_set(data, '{end}', to_jsonb($2::bigint))
+			WHERE `+bk("$1")+` AND data->>'id' = $3 AND (data->>'end')::bigint = $4`, doc, n.Int64, mine.id, mine.end)
+		if err != nil {
+			return false, storeErr(err)
+		}
+		if k, _ := res.RowsAffected(); k != 1 {
+			return false, wentBack("generation %d no longer records end %d", mine.number, mine.end)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, storeErr(err)
+	}
+	mine.end = n.Int64
+	s.setOwn(mine)
+	return true, nil
+}
+
+// wentBack is the error Renew returns when since_changes went back under
+// the running writer.
+func wentBack(format string, args ...any) error {
+	return fmt.Errorf("%w (%s)", changes.ErrRestored, fmt.Sprintf(format, args...))
+}
+
+// renewUnowned is Renew for a store that has not acquired a generation
+// itself (an owner renewing a lease another store of the same process
+// acquired): it extends the lease and records the counter as the lease
+// row's generation's end so far, with nothing to compare against.
+func (s *Store) renewUnowned(ctx context.Context, owner string, ttl time.Duration) (bool, error) {
 	// One statement, so one transaction: the lease is extended and, only
 	// when it was, the current generation's row records the position
-	// counter as it stands ("end so far", see changes.Generation.End). The
-	// row is written only when the counter moved.
+	// counter as it stands. The row is written only when the counter
+	// moved.
 	var renewed int
 	err := s.lease.QueryRowContext(ctx, `WITH l AS (
 			`+extendLease+` RETURNING (data->>'generation')::bigint AS gen),

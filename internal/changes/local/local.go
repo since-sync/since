@@ -67,9 +67,16 @@ type Options struct {
 	// failing copy cycles; the cycles in between are counted, and the next
 	// line says how many. Default one minute.
 	FailureLogEvery time.Duration
+	// Retention is changes.retentionDays as a duration. The copy trims
+	// with the purge's predicate: a deleted entry at or below the purge
+	// horizon whose change is older than this. Default 90 days.
+	Retention time.Duration
 	// Now is the clock; nil means time.Now. Tests set it.
 	Now func() time.Time
 }
+
+// defaultRetention is changes.retentionDays' default.
+const defaultRetention = 90 * 24 * time.Hour
 
 func (o Options) withDefaults() Options {
 	if o.Poll <= 0 {
@@ -83,6 +90,9 @@ func (o Options) withDefaults() Options {
 	}
 	if o.FailureLogEvery <= 0 {
 		o.FailureLogEvery = time.Minute
+	}
+	if o.Retention <= 0 {
+		o.Retention = defaultRetention
 	}
 	if o.Now == nil {
 		o.Now = time.Now
@@ -157,6 +167,7 @@ CREATE TABLE IF NOT EXISTS lj_entries (
   scope        TEXT    NOT NULL,
   position     INTEGER NOT NULL,
   deleted      INTEGER NOT NULL,
+  changed_at   INTEGER NOT NULL,
   meta         BLOB    NOT NULL,
   PRIMARY KEY (source_table, doc_id, scope)
 ) WITHOUT ROWID;
@@ -175,7 +186,7 @@ CREATE TABLE IF NOT EXISTS lj_generations (
 
 // formatVersion changes whenever the layout above does; a file of another
 // format is replaced.
-const formatVersion = "2"
+const formatVersion = "3"
 
 // Open opens the copy at path, creating it when it does not exist. A file
 // that is damaged or belongs to another database is replaced, never
@@ -800,12 +811,34 @@ func (j *Journal) writeVerified(ctx context.Context, identity string, gens []cha
 			return err
 		}
 	}
-	// A deleted entry at or below the horizon may be gone from the
-	// database; no cursor that can be vouched for needs it.
-	if _, err := tx.ExecContext(ctx, `DELETE FROM lj_entries WHERE deleted = 1 AND position <= ?`, horizon); err != nil {
+	// The purge's own predicate: deleted, changed longer ago than the
+	// retention, at or below the horizon. A younger deleted entry below
+	// the horizon is still in the database (the purge never revisits it),
+	// so it stays in the copy.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM lj_entries WHERE deleted = 1 AND position <= ? AND changed_at < ?`, horizon, j.trimBefore()); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// trimBefore is the changed_at (Unix nanoseconds) below which a deleted
+// entry is old enough to purge. A retention too long for the clock's range
+// trims nothing.
+func (j *Journal) trimBefore() int64 {
+	t := j.opt.Now().Add(-j.opt.Retention)
+	if t.Year() < 1700 {
+		return math.MinInt64
+	}
+	return t.UnixNano()
+}
+
+// changedAtNanos is the value stored in changed_at; an entry without a
+// time is stored as 0, which is older than any retention.
+func changedAtNanos(e *changes.Entry) int64 {
+	if e.ChangedAt.IsZero() {
+		return 0
+	}
+	return e.ChangedAt.UnixNano()
 }
 
 // copyBatch copies one batch of entries after copied_through, up to upTo,
@@ -846,8 +879,8 @@ func (j *Journal) copyBatch(ctx context.Context, upTo int64) error {
 	}
 	defer tx.Rollback()
 	stmt, err := tx.PrepareContext(ctx, `INSERT OR REPLACE INTO lj_entries
-		(source_table, doc_id, scope, position, deleted, meta)
-		VALUES (?, ?, ?, ?, ?, ?)`)
+		(source_table, doc_id, scope, position, deleted, changed_at, meta)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
@@ -856,7 +889,7 @@ func (j *Journal) copyBatch(ctx context.Context, upTo int64) error {
 	for i := range batch {
 		e := &batch[i]
 		meta = appendMeta(meta[:0], e)
-		if _, err := stmt.ExecContext(ctx, e.SourceTable, e.DocID, e.Scope, e.Position, boolInt(e.Deleted), meta); err != nil {
+		if _, err := stmt.ExecContext(ctx, e.SourceTable, e.DocID, e.Scope, e.Position, boolInt(e.Deleted), changedAtNanos(e), meta); err != nil {
 			return err
 		}
 	}

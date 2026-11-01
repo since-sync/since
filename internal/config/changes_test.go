@@ -31,6 +31,19 @@ func TestChangesDefaults(t *testing.T) {
 	}
 }
 
+func TestPurgeBatchPause(t *testing.T) {
+	if got := mustParse(t, minimal).Changes.PurgeBatchPause(); got != 0 {
+		t.Errorf("default pause = %v, want 0", got)
+	}
+	cfg := mustParse(t, changesSrc(`, "changes": { "purgeBatchPauseMillis": 50 }`))
+	if cfg.Changes.PurgeBatchPause() != 50*time.Millisecond {
+		t.Errorf("pause = %v, want 50ms", cfg.Changes.PurgeBatchPause())
+	}
+	if got := mustParse(t, changesSrc(`, "changes": { "purgeBatchPauseMillis": 0 }`)).Changes.PurgeBatchPause(); got != 0 {
+		t.Errorf("an explicit 0 gave %v", got)
+	}
+}
+
 func TestChangesOverrides(t *testing.T) {
 	cfg := mustParse(t, changesSrc(`, "changes": {
   "retentionDays": 30, "batchRows": 100, "transactionSeconds": 10,
@@ -81,6 +94,7 @@ func TestChangesValidationBounds(t *testing.T) {
 		{`"leaseRenewSeconds": 20`, "changes.leaseRenewSeconds: 20 must be less than leaseSeconds (15)"},
 		{`"transactionSeconds": 4`, "changes.transactionSeconds: 4 is shorter than leaseRenewSeconds (5)"},
 		{`"leaseSeconds": 100, "leaseRenewSeconds": 40, "transactionSeconds": 30`, "changes.transactionSeconds: 30 is shorter than leaseRenewSeconds (40)"},
+		{`"purgeBatchPauseMillis": -1`, "changes.purgeBatchPauseMillis: -1 is not allowed; omit it for the default (0)"},
 		{`"retryAfterSeconds": 61`, "changes.retryAfterSeconds: must be from 1 to 60 seconds"},
 	} {
 		wantError(t, changesSrc(`, "changes": { `+tc.field+` }`), Resolver{}, tc.want)

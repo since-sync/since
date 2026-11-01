@@ -148,6 +148,9 @@ func (c *Config) validateChanges(v *ValidationError) {
 			v.addf("changes.%s: must be from 1 to %d %s, got %d", f.name, f.max, f.unit, f.n)
 		}
 	}
+	if ch.PurgeBatchPauseMillis < 0 {
+		v.addf("changes.purgeBatchPauseMillis: %d is not allowed; omit it for the default (%d)", ch.PurgeBatchPauseMillis, DefaultPurgeBatchPauseMillis)
+	}
 	if ch.RemovedTables != RemovedTablesDelete && ch.RemovedTables != RemovedTablesKeep {
 		v.addf("changes.removedTables: %q is not one of %q or %q", ch.RemovedTables, RemovedTablesDelete, RemovedTablesKeep)
 	}

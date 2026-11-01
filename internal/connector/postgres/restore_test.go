@@ -260,3 +260,103 @@ func TestFailoverLosingNothing(t *testing.T) {
 		})
 	}
 }
+
+// latestGeneration is the newest generation recorded.
+func latestGeneration(t *testing.T, s *Store) changes.Generation {
+	t.Helper()
+	gens := generations(t, s)
+	if len(gens) == 0 {
+		t.Fatal("no generation recorded")
+	}
+	return gens[len(gens)-1]
+}
+
+// matchesSource reports whether every row of shift_types has a live entry
+// with the version a pull would send, and no live entry lacks its row:
+// what a device that downloads everything again would end up with.
+func (r *changesRun) matchesSource() bool {
+	r.t.Helper()
+	rows, err := r.su.Query(`SELECT id::text FROM shift_types`)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	var keys []string
+	for rows.Next() {
+		var k string
+		rows.Scan(&k)
+		keys = append(keys, k)
+	}
+	rows.Close()
+	var live int
+	r.su.QueryRow(`SELECT count(*) FROM since.since_changes WHERE source_table = 'shift_types' AND NOT deleted`).Scan(&live)
+	if live != len(keys) {
+		return false
+	}
+	for _, k := range keys {
+		e, ok := r.entry("shift_types", k)
+		if !ok || e.version != r.readerVersion("shift_types", k) {
+			return false
+		}
+	}
+	return true
+}
+
+// A restore under the running server: since_changes goes back to a
+// snapshot (bookkeeping and entries, the lease row live and still this
+// server's) while the feed keeps running, after a device took a cursor
+// past the snapshot. The server notices on its own, without a source
+// write to trip over it: it starts a new generation and rebuilds, so the
+// cursor past the snapshot answers restored, one at the snapshot stays
+// valid, and since_changes matches the source again.
+func TestRestoreUnderRunningFeed(t *testing.T) {
+	r := newChangesRunWith(t, `"batchRows": 5000, "leaseSeconds": 4, "leaseRenewSeconds": 1`)
+	r.start()
+	r.settle()
+	ctx := context.Background()
+	cluster, err := r.pg.Identity(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g1 := latestGeneration(t, r.pg)
+	r.exec(`CREATE TABLE public.snapshot AS SELECT * FROM since.since_changes`)
+	atSnapshot, _ := r.counters()
+
+	r.exec(`INSERT INTO shift_types VALUES (u(500), 42, 'After'), (u(501), 42, 'After too')`)
+	r.exec(`UPDATE shift_types SET name = 'Renamed' WHERE id = u(1)`)
+	r.waitFor("the writes after the snapshot", func() bool {
+		e, ok := r.entry("shift_types", uid(1))
+		_, ok2 := r.entry("shift_types", uid(501))
+		return ok && ok2 && e.version == r.readerVersion("shift_types", uid(1))
+	})
+	past, _ := r.counters()
+	checkCursors(t, r.pg, cluster, []cursorCase{{g1.ID, atSnapshot, ""}, {g1.ID, past, ""}})
+	// Wait for a renewal to record the end so far past the snapshot, the
+	// state the finding describes.
+	r.waitFor("a renewal past the snapshot", func() bool { return latestGeneration(t, r.pg).End >= past })
+
+	r.exec(`DELETE FROM since.since_changes; INSERT INTO since.since_changes SELECT * FROM public.snapshot`)
+	r.waitFor("a new generation after the restore", func() bool {
+		gens := generations(t, r.pg)
+		return len(gens) == 2 && gens[1].ID != g1.ID
+	})
+	g2 := latestGeneration(t, r.pg)
+	if g2.Start != atSnapshot+1 {
+		t.Errorf("the new generation starts at %d, want %d (after the restored counter)", g2.Start, atSnapshot+1)
+	}
+	r.waitFor("the rebuild after the restore", func() bool {
+		_, why, _ := r.feedState()
+		return why == "" && r.matchesSource()
+	})
+	checkCursors(t, r.pg, cluster, []cursorCase{
+		{g1.ID, 1, ""}, {g1.ID, atSnapshot, ""},
+		{g1.ID, atSnapshot + 1, changes.ReasonRestored}, {g1.ID, past, changes.ReasonRestored},
+	})
+	// The feed carries on in the new generation.
+	r.settle()
+	now, _ := r.counters()
+	checkCursors(t, r.pg, cluster, []cursorCase{{g2.ID, now, ""}, {g1.ID, past, changes.ReasonRestored}})
+	if !r.matchesSource() {
+		t.Error("since_changes does not match the source after the feed carried on")
+	}
+	r.checkInvariants()
+}
