@@ -66,6 +66,7 @@ jobs:
         run: |
           docker run -d --name mongo -p 27017:27017 mongo:8 mongod --replSet rs0 --bind_ip_all
           for i in $(seq 1 30); do docker exec mongo mongosh --quiet --eval 'db.adminCommand("ping").ok' && break; sleep 1; done
+          docker ps -a --filter name=mongo; docker logs mongo 2>&1 | tail -40
           docker run --rm --network host -e MONGO_HOST=localhost:27017 -v $PWD/dev/mongo/init.js:/init.js:ro mongo:8 mongosh --host localhost --quiet /init.js
       - name: Fetch the driver and build with it
         run: |
