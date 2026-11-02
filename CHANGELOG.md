@@ -31,6 +31,7 @@ All notable changes to Since are listed here. The format follows Keep a Changelo
 - If Since is stopped, its replication slot keeps WAL and can fill the disk; set `max_slot_wal_keep_size`. An invalidated slot is dropped and recreated, and `since_changes` is rebuilt.
 - A device offline longer than the retention period gets 409 `purged` and downloads again.
 - The reference client is an example: it does not wait on `Retry-After`, and there is no Go device library.
+- The example client turns large integers inside `json` or `jsonb` column values into strings when it reads them, so pushing an unrelated edit of that row writes them back as strings. Production clients should keep exact numbers.
 - The applier holds one whole source transaction in memory, about 2 KB per affected child.
 - About 7 times the WAL per write (about 200 bytes without Since, about 1,400 with).
 - A throughput ceiling per transaction: about 125 to 190 source transactions per second on the 4-core test box.

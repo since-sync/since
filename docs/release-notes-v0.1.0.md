@@ -89,6 +89,7 @@ A table removed under `removedTables: keep` and configured again is rescanned, a
 - Replication slot retention: if Since is stopped, Postgres keeps WAL for its slot and the disk can fill. Set `max_slot_wal_keep_size`. If Postgres invalidates the slot, Since drops it, creates a new one and rebuilds `since_changes` from your tables; devices keep their cursors.
 - A device offline longer than the retention period (90 days by default) gets 409 `purged` and downloads again.
 - The reference client (TypeScript) is an example, not a production library. It does not wait on `Retry-After` for waiting pages, and there is no Go device library.
+- The example client turns large integers inside `json` or `jsonb` column values into strings when it reads them, so pushing an unrelated edit of that row writes them back as strings. Production clients should keep exact numbers.
 - The applier holds one whole source transaction in memory, about 2 KB per affected child. Size memory for your largest parent move, or split it into batches.
 - About 7 times the WAL per write (200 to 1,400 bytes). Size disk, replicas and archive for it.
 - The throughput ceiling is per transaction, about 125 to 190 per second on the 4-core test box.

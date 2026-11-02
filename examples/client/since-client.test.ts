@@ -338,3 +338,24 @@ test("a pass from a stored cursor takes no total from a later page", async () =>
   await c.pullAll(4);
   assert.ok(seen.filter((p) => p !== undefined).every((p) => p!.pagesTotal === undefined));
 });
+
+test("a push sends the version last received for an existing row, and none for a new one", async () => {
+  const { s, c } = setup(50);
+  s.write([upsert("employees", "e1", "h:7")]);
+  await c.pullAll(50);
+  let body: { changes: { key: Record<string, string>; version?: string }[] } | undefined;
+  const pull = globalThis.fetch;
+  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    if (new URL(String(url)).pathname === "/sync/push") {
+      body = JSON.parse(String(init?.body));
+      return Response.json({ results: body!.changes.map((ch) => ({ status: "applied", version: "h:9", row: { id: ch.key.id } })) });
+    }
+    return pull(url, init);
+  }) as typeof fetch;
+  c.edit("employees", { id: "e1" }, { name: "changed" });
+  const created = c.create("employees", "id", { name: "created" });
+  await c.pushAll();
+  const byId = new Map(body!.changes.map((ch) => [ch.key.id, ch]));
+  assert.equal(byId.get("e1")!.version, "h:7");
+  assert.equal("version" in byId.get(created)!, false);
+});

@@ -333,7 +333,15 @@ export class SinceClient {
     const outbox = [...this.rows.values()].filter((e) => e.local);
     for (let i = 0; i < outbox.length; i += PUSH_LIMIT) {
       const batch = outbox.slice(i, i + PUSH_LIMIT);
-      const changes = batch.map((e) => ({ table: e.table, key: e.key, values: e.local! }));
+      // Send the version the device last received, so a row the server
+      // deleted long ago answers gone instead of being inserted again. A
+      // row the device created and has not had acknowledged has none.
+      const changes = batch.map((e) => ({
+        table: e.table,
+        key: e.key,
+        values: e.local!,
+        ...(e.version ? { version: e.version } : {}),
+      }));
       await this.send({ batch, body: { cursor: this.cursor, changes } });
       pushed = true;
     }
