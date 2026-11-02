@@ -132,10 +132,12 @@ The applier holds a whole source transaction in memory, about 2 KB per affected 
 
 An application `TRUNCATE` on a synced table waits for in-flight pulls to finish, and new pulls queue behind it until it completes. Avoid `TRUNCATE` on synced tables during peak pull traffic.
 
+A `TRUNCATE` of several synced tables in one statement (or with `CASCADE`) takes their locks one by one and can deadlock against a pull reading the same tables. Postgres then aborts one side, and it can be the application's `TRUNCATE` (SQLSTATE `40P01`); a pull that loses is retried once. Truncate one table per statement, retry the `TRUNCATE` on `40P01`, or run it while devices are not pulling.
+
 ## Known limits
 
 - The applier holds a whole source transaction in memory (about 2 KB per affected child row).
 - The applier ceiling is about 125 to 190 source transactions per second (about 150 to 450 positions per second) on a 4-core box.
 - Entries for a table that is removed under `removedTables: keep` and later added back are not re-emitted; devices do not receive them again.
 - A pull page is about 40 percent slower than it was with the old journal. The local copy offsets this.
-- Paging is not atomic on the wire, but groups are atomic at the device: a protocol 3 client stages a source transaction spread over several pages and shows it only once complete. A very large transaction (a parent with 1,000,000 children) then costs the device about 2 KB of disk per change while it is open; see [the client guide](client-guide.md#groups).
+- Paging is not atomic on the wire, and `since_changes` keeps one entry per row, so a later transaction that rewrites some children of a moved parent takes them out of the parent's group. A protocol 3 client therefore stages a whole pull pass and applies it only when caught up (the last page, `more: false`): whenever it reports caught up it holds every moved parent with all of its children, and never a child without its parent. Staging is bounded per pass (default 5,000,000 changes, about 2 KB of disk per change, so a device entering a large scope stages its whole first sync); past the limit the client applies at each group close, may briefly hold a parent with some of its children, and converges by the head. See [the client guide](client-guide.md#groups).

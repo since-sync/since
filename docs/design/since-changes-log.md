@@ -350,3 +350,15 @@ Chaos tester (gates 1, 2, 4), DBA tester (gate 3), one panel review.
 Two readings of the brief: the journal tombstone item was given as a fix; I took the reading closer to the design (copy equals database under the exact predicate) and reverted the developer's change.
 
 Gate 4 decision (owner): the gate stays as written. The panel's exact route is a group-end flag on pages, a protocol version bump, and device-side staging until the group is complete, with a configurable staging limit. Owner approved. Built in the next round.
+
+## Step 10c and 10d: group staging and the split-group finding
+
+**Built (10c).** Protocol 3: pull pages carry `openGroup`, true when the page ends inside a source transaction's entries in the token's scopes, found from the entries' transaction positions with one entry read past `limit`. No cursor format change, `limit` never exceeded. The reference device stages pages with `openGroup: true` out of its live tables and applies the group with the page that closes it, in one local transaction with foreign keys deferred, bounded by `stagingLimit`.
+
+**Chaos retest.** 1,000,000 children moved: 0 violations in about 600,000 checks, 1.9 GB peak, the move took 363 s and convergence 1,348 s. The pool repros (C1) pass. The TRUNCATE stall is under 0.3 s. Model run: 0 diffs.
+
+**Split-group finding.** `since_changes` keeps one entry per (table, doc, scope), moved to the latest transaction that touched it. A later transaction T2 that rewrites some children of a parent moved by T1 takes those entries into T2's group, so T1's group closes with the parent and only the untouched children, and a device that applies at each group close holds a parent with a subset of its children (a state the source never had) until T2's group arrives. Repros: page size 1, a parent with 200 children, T2 rewrites 100 while the device is mid-group; and a 150,000-child move with an 80 percent rewrite right behind it.
+
+**Owner decision (10d, fallback reading).** The gate now reads: "A device never holds a child without its parent. Whenever it reports caught up, it never holds a moved parent without all of its children. While catching up past the staging limit it may briefly hold a parent with a subset of its children, and it converges by the head." No server or wire change. The reference device stages the whole pull pass across group closes and applies only at a caught-up point (`openGroup: false` and `more: false`), storing the cursor only where it has applied. `stagingLimit` bounds the pass; past it the device does not fail but applies at each group close, reports `synced` false until caught up, and counts the fallback (`stagingOverflows`). Documented in spec-wire.md (gate, limitation, overflow), client-guide.md, reference/api/pull.md and dba.md, with a note that a multi-table `TRUNCATE ... CASCADE` can deadlock against pulls and the app's `TRUNCATE` can be the victim (pulls retry once).
+
+**Pending.** The 24 hour soak and the 2 percent write overhead gate (kit in `dev/soak`).

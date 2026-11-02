@@ -8,7 +8,7 @@ Both take a bearer token whose scope claim decides what the caller can receive. 
 
 A cursor is an opaque string the server issues and the client stores. Clients never construct, parse or compare one. It carries the identity of the database cluster, a generation, the position the client has reached, and a fingerprint of the token's scope; to the client it is only a string to keep and send back. It begins with `v2.`, which is all a log reader needs to know.
 
-An empty cursor means "I have nothing": the next pull is a first sync. A client stores the cursor from every successful pull **after** it has applied that page's changes, in the same local transaction, and never advances it before. A page with `openGroup: true` is the exception: its changes go to staging and its cursor is only used for the next pull; the stored cursor moves with the page that closes the group (see [groups](#groups)).
+An empty cursor means "I have nothing": the next pull is a first sync. A client stores the cursor from every successful pull **after** it has applied that page's changes, in the same local transaction, and never advances it before. A protocol 3 client is the exception while a pass is under way: pages go to staging and their cursors are only used for the next pull; the stored cursor moves with the page that catches the pass up (see [groups](#groups)).
 
 A cursor never passes a change that is still in flight in the source database. When the next rows depend on such a change, the page stops just before it (see [waiting pages](#waiting-pages)).
 
@@ -53,7 +53,7 @@ Authorization: Bearer …
 | `cursor` | Store this once the page is applied. |
 | `more` | True when another page is waiting; call again immediately. |
 | `bootstrap` | True while a first sync is still delivering its initial rows, so false on the last page of a first sync. For progress display only. |
-| `openGroup` | True when the page ends inside a group: the next change belongs to a source transaction this page already started. Keep the page in staging until a page with `openGroup: false` arrives. Since protocol 3. |
+| `openGroup` | True when the page ends inside a group: the next change belongs to a source transaction this page already started. A protocol 3 client keeps pages in staging until one arrives with `openGroup: false` and `more: false`. Since protocol 3. |
 | `changes[].op` | `upsert` (the row as it stands now) or `delete` (the row was deleted, or is no longer in this token's scope). |
 | `changes[].key` | The primary key column and its UUID, lowercase and dashed. |
 | `changes[].version` | The row's [version](version.md). Store it and send it back with the row on push. |
@@ -69,9 +69,11 @@ A table removed from the server's configuration still has its deletes sent, so a
 
 A group is one source transaction's changes in the token's scope: a parent moved with all its children, an order and its lines. A page may end part way through one; it then carries `openGroup: true`. `limit` stays the client's choice and the server never exceeds it to finish a group.
 
-A protocol 3 client keeps the changes of every page with `openGroup: true` in a hidden staging area (a staging table in the device database), not in the tables the app reads. When a page with `openGroup: false` arrives, it applies staging and that page in one local transaction with foreign keys deferred, empties staging and stores that page's cursor. So the stored cursor is always at a group boundary, and nothing of a group is visible until all of it is. On a restart, or any pull loop that was interrupted, staging is emptied and the pull resumes from the stored cursor. A group that fits in one page arrives with `openGroup: false` and is applied exactly as before.
+A protocol 3 client keeps the changes of every page of a pull pass in a hidden staging area (a staging table in the device database), not in the tables the app reads, across group closes. When a page arrives that closes its group and has `more: false` (the pass is caught up: the end of the feed as the server reported it), it applies staging and that page in one local transaction with foreign keys deferred, empties staging and stores that page's cursor. So the stored cursor only sits where the device has applied, and the app's tables only move to states the source held. On a restart, or any pull loop that was interrupted, staging is emptied and the pull resumes from the stored cursor. A pass that fits in one page is applied exactly as before.
 
-Staging is bounded by a client setting (the example client's `stagingLimit`, default 5,000,000 changes). A group past it fails the pull with an error that tells the app to raise the limit; nothing of the group is applied. A large group costs round trips and disk: a parent with 1,000,000 children, pulled at `limit=7`, is about 150,000 pages, and staging takes about 2 KB of disk per change while the group is open.
+Why the head and not each group close: the server keeps one entry per row, at the latest transaction that touched it. A later transaction that rewrites some children of a moved parent takes those children out of the earlier group, so that group can close with the parent and only some of its children. The full set is only certain at a caught-up point.
+
+Staging is bounded by a client setting (the example client's `stagingLimit`, default 5,000,000 changes), and the limit bounds a whole pass, not one group. A device entering a scope stages its whole first sync, up to the limit, before the app sees any of it: about 2 KB of disk per change, so about 2 GB for 1,000,000 changes. When staging would pass the limit the client does not fail: for the rest of the pass it applies staging each time a group closes (a group larger than the limit page by page, each page consistent under deferred foreign keys), reports that it is catching up, and counts the fallback (the example client's `synced` flag, `onSyncState` hook and `stagingOverflows` counter). It never holds a child without its parent; it may briefly hold a parent with some of its children, and converges by the head, where `synced` is true again. A large group costs round trips too: a parent with 1,000,000 children, pulled at `limit=7`, is about 150,000 pages.
 
 A client before protocol 3 ignores `openGroup` and applies every page as it comes, as it always did: each page is consistent under foreign keys, but a large group can be partly visible between pages.
 
@@ -155,8 +157,12 @@ loop:
   if cursor != "" and not check(cursor).hasChanges: sleep; continue
   page = pull(cursor, limit)
   if page.changes is empty and page.more: wait Retry-After; continue
-  if page.openGroup: add page.changes to staging; cursor = page.cursor; continue
+  caughtUp = not page.openGroup and not page.more
+  if not caughtUp and not fallback and staging + page.changes > stagingLimit: fallback = true; synced = false
+  if not caughtUp and (not fallback or (page.openGroup and staging + page.changes <= stagingLimit)):
+    add page.changes to staging; cursor = page.cursor; synced = false; continue
   apply staging and page.changes, empty staging, store page.cursor, in one local transaction
+  if caughtUp: synced = true; fallback = false
   cursor = page.cursor
   if page.more: continue immediately
   sleep
