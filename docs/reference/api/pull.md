@@ -42,6 +42,7 @@ Both parameters are optional. `cursor` is empty or absent on a first sync. `limi
   "more": false,
   "bootstrap": false,
   "openGroup": false,
+  "totalPages": 3,
   "changes": [
     { "table": "employees", "key": { "id": "9f2c41d0-6b1e-4a7c-9d3e-2b8f5a1c7e40" }, "op": "upsert",
       "version": "h:9b1e…", "row": { "id": "9f2c41d0-6b1e-4a7c-9d3e-2b8f5a1c7e40", "tenant_id": 42, "site_id": 7, "status": "open", "notes": "" } },
@@ -54,7 +55,9 @@ Both parameters are optional. `cursor` is empty or absent on a first sync. `limi
 | --- | --- |
 | `cursor` | Store this once the page is applied. |
 | `more` | True when another page is waiting; call again immediately. |
-| `bootstrap` | True only while the page's cursor is still inside the server's own initial fill of `since.since_changes` (the first `serve` after setup), and so false on the last page and on every page of a first sync pulled from a server that has been running. It does not say that this device is on a first sync: the device knows that, because it sent an empty cursor. Do not build a first-sync progress state on it; use `synced` (see the [client guide](../../client-guide.md#groups)). |
+| `bootstrap` | True only while the page's cursor is still inside the server's own initial fill of `since.since_changes` (the first `serve` after setup), and so false on the last page and on every page of a first sync pulled from a server that has been running. It does not say that this device is on a first sync: the device knows that, because it sent an empty cursor. Do not build a first-sync progress state on it; use `synced` (see the [client guide](../../client-guide.md#groups)) and, for a progress bar, `totalPages`. |
+| `totalPages` | Optional integer, on the first page of a first sync only (a request with an empty cursor); never on a later page. An estimate of how many pages the whole pull takes: the live entries in the token's scope, counted once, divided by the page size actually used (after the cap), rounded up, at least 1. Absent when the server could not count in time, and from servers before this field. It is an estimate: never use it to decide completion. Only `more: false` means the pull is done. Additive; clients that do not know it ignore it. |
+| `totalPagesCapped` | Present and `true` only with `totalPages`, when the count stopped at 1,000,000 entries: `totalPages` then means "at least". Absent otherwise. |
 | `openGroup` | True when the page ends inside a group: the next change belongs to a source transaction this page already started. A protocol 3 client keeps pages in staging until one arrives with `openGroup: false` and `more: false`. Since protocol 3. |
 | `changes[].op` | `upsert` (the row as it stands now) or `delete` (the row was deleted, or is no longer in this token's scope). |
 | `changes[].key` | The primary key column and its UUID, lowercase and dashed. |

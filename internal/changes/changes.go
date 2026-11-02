@@ -413,6 +413,15 @@ type ReadTx interface {
 	Rollback(ctx context.Context) error
 }
 
+// EntryCounter is what a ReadTx may also answer: how many live entries lie
+// within scopes up to upTo, counted at most to limit+1, in the
+// transaction's own snapshot and on its own connection, under a statement
+// timeout. It is read-only; a failure (the timeout included) leaves the
+// transaction usable. Pull's first-sync estimate asks for it.
+type EntryCounter interface {
+	CountLive(ctx context.Context, scopes []string, upTo int64, limit int, timeout time.Duration) (int64, error)
+}
+
 type readTxKey struct{}
 
 // WithReadTx returns ctx carrying tx. A connector that reads source rows

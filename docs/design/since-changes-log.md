@@ -369,6 +369,10 @@ Gate 4 decision (owner): the gate stays as written. The panel's exact route is a
 
 **Startup developer retest.** A developer new to Since went from a cold start to a working sync in about 10 minutes. Findings S1 to S6 are fixed in this round.
 
+## Step 11: first-sync progress (totalPages)
+
+**Built.** The first page of a first sync (empty cursor) carries `totalPages`, an estimate of the pages the whole pull takes: live entries in the token's scope up to `applied_through`, counted once with an indexed `count(*)` in the pull's own read snapshot and connection (never a second pool connection), divided by the effective page size, rounded up, at least 1. The count is capped at 1,000,000 entries (`totalPagesCapped: true` means "at least"), runs last under a 2 s statement timeout confined by a savepoint, and on any failure the fields are left out. Later pages never carry them. No change to the cursor, protocol version, pages, ordering or apply behaviour (a full pass is byte-identical without the estimate). Owner-approved additive change; the `bootstrap` note now points to `totalPages` for progress. The example client exposes `progress` and `onProgress` and counts pages itself, treating the total as an estimate. Backlog row 4 (server-side progress field) is done and removed.
+
 ## Open items at the merge of wip/fix8
 
 Tracked here so none is lost at the merge. Each is either a measurement still to take, a decision for the owner, or a limit that is documented rather than removed.
@@ -378,7 +382,6 @@ Tracked here so none is lost at the merge. Each is either a measurement still to
 | 1 | 24 hour bloat soak of `since_changes` and its indexes | Not run. Needs a quiet host. | Kit in `dev/soak`. |
 | 2 | 2 percent write-overhead gate | Not measured. Same kit, same quiet host. | `dev/soak`. |
 | 3 | `TRUNCATE ... CASCADE` can deadlock against pulls; an application `TRUNCATE` can be the victim | Documented; not fixed. | [troubleshooting](../troubleshooting.md), [DBA page](../dba.md). |
-| 4 | A server-side sync progress field (so a client can show progress without counting itself) | Backlog. | None yet. |
 | 5 | Applier per-transaction ceiling (a whole source transaction held in memory) and about 7x WAL | Documented limits; not changed. | [DBA page](../dba.md), [troubleshooting](../troubleshooting.md). |
 | 6 | `removedTables`: entries kept and then the table configured again are not re-emitted to devices | Open. | [configuration](../reference/configuration.md) (`removedTables`). |
 | 7 | A pull page is about 40 percent slower than with the old journal | Open; measured, not tuned. | None yet. |

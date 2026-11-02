@@ -31,6 +31,7 @@ The scope fingerprint is a hash of the token's scope claims and of the scope rul
   "more": true,
   "bootstrap": false,
   "openGroup": false,
+  "totalPages": 3,
   "changes": [
     { "table": "work_orders", "key": { "id": "…" }, "op": "upsert",
       "version": "h:…", "row": { … } },
@@ -42,7 +43,8 @@ The scope fingerprint is a hash of the token's scope claims and of the scope rul
 - Changes are in position order. Applied in one transaction with foreign keys deferred, every page leaves the device consistent.
 - A page may exceed `limit` by the rows its last entry refers to (sent with it so the page applies), and never exceeds `limit` plus `pull.maxRows`; the first entry's rows always go whole.
 - `op` is `upsert` (the row as it stands, with its `version`) or `delete` (deleted, or no longer in this token's scope).
-- `bootstrap` is true while the cursor the page hands out is below the end of the first setup scan, so it is false on the last page of a first sync. It is for progress display only.
+- `bootstrap` is true while the cursor the page hands out is below the end of the first setup scan, so it is false on the last page of a first sync. It says where the server's own initial fill stands, not how far a device's pull has got; use `totalPages` for that.
+- `totalPages` (optional, additive; owner-approved, no protocol change) is an integer estimate of the pages the whole first sync takes, on the first page only (empty cursor) and never later: the live entries in the token's scope up to `applied_through`, counted once in the pull's own read snapshot, divided by the effective page size, rounded up, at least 1. `totalPagesCapped: true` accompanies it when the count stopped at 1,000,000 entries ("at least"). The count has a short statement timeout; if it fails or times out the fields are omitted and the pull is otherwise unchanged. It is never a completion signal: only `more: false` ends a pull. The cursor format and pages are unaffected.
 - A first sync (from an empty cursor) sends no deletes for rows deleted before it began; a row deleted while it runs is sent as a delete. Its cursors are not refused as `purged` while the purge horizon is at or below where it began.
 - The deletes of a table removed from the configuration are sent, so a device that has the table drops the rows; its other changes are not.
 - `openGroup` (protocol 3) is true when the page ends inside a group: one source transaction's entries in the token's scopes, found from the entries' transaction positions (the next entry's transaction started at or before the cursor's position; the server reads one entry past `limit` to know). The cursor format does not change and `limit` is never exceeded to finish a group.

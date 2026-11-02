@@ -22,7 +22,26 @@ export interface PullPage {
   // changes, such as a parent moved with all its children). Absent from
   // servers before protocol 3.
   openGroup?: boolean;
+  // On the first page of a first sync only: an estimate of how many pages
+  // the whole pull takes, and whether it is a lower bound ("at least").
+  // Absent from older servers, from later pages and when the server could
+  // not count in time. Never decides completion: only more=false does.
+  totalPages?: number;
+  totalPagesCapped?: boolean;
   changes: PulledChange[];
+}
+
+// How far the current pull pass has got, for a progress bar. The client
+// counts the pages itself; only the total comes from the server's first
+// page, and it is an estimate.
+export interface Progress {
+  // Pages received in this pass.
+  pagesDone: number;
+  // The estimated pages in the pass; undefined when unknown (not a first
+  // sync, an older server, or no estimate). Never below pagesDone.
+  pagesTotal: number | undefined;
+  // True when pagesTotal is "at least" (the server stopped counting).
+  capped: boolean;
 }
 
 export interface Options {
@@ -85,6 +104,9 @@ export interface Hooks {
   onRejected?(table: string, key: Key, reason: string, detail?: string): void;
   // `synced` changed (see SinceClient.synced).
   onSyncState?(synced: boolean): void;
+  // A page of a pull pass arrived (see SinceClient.progress). Called with
+  // undefined when the pass ends or restarts.
+  onProgress?(progress: Progress | undefined): void;
 }
 
 export class HttpError extends Error {
@@ -114,6 +136,15 @@ export class SinceClient {
   get stagingOverflows(): number {
     return this.overflows;
   }
+  // Progress of the pass under way; undefined when there is none (synced,
+  // or between passes). Counts pages received, which an apply does not
+  // change.
+  get progress(): Progress | undefined {
+    if (!this.pass) return undefined;
+    const { done, total, capped } = this.pass;
+    return { pagesDone: done, pagesTotal: total === undefined ? undefined : Math.max(total, done), capped };
+  }
+  private pass?: { done: number; total?: number; capped: boolean };
   private isSynced = false;
   private overflows = 0;
   // The cursor stored with the rows: only where the device has applied.
@@ -198,15 +229,36 @@ export class SinceClient {
       const check = await this.request<{ hasChanges: boolean }>("GET", `/sync/check?cursor=${encodeURIComponent(this.cursor)}`);
       if (!check.hasChanges) {
         // Everything up to the head is applied.
+        this.setProgress(undefined);
         this.setSynced(true);
         return;
       }
     }
+    // A new pass: the count starts again, and the total is unknown until
+    // the first page of a first sync says (a pass from a stored cursor
+    // never learns one).
+    this.setProgress({ done: 0, capped: false });
     for (;;) {
+      const first = this.stagedCursor === "";
       const page = await this.request<PullPage>("GET", `/sync/pull?cursor=${encodeURIComponent(this.stagedCursor)}&limit=${limit}`);
+      const p = this.pass ?? { done: 0, capped: false };
+      p.done++;
+      if (first && p.done === 1 && typeof page.totalPages === "number" && page.totalPages >= 1) {
+        p.total = page.totalPages;
+        p.capped = page.totalPagesCapped === true;
+      }
+      this.setProgress(p);
       this.applyPage(page);
-      if (!page.more) return;
+      if (!page.more) {
+        this.setProgress(undefined);
+        return;
+      }
     }
+  }
+
+  private setProgress(p: { done: number; total?: number; capped: boolean } | undefined): void {
+    this.pass = p;
+    this.hooks.onProgress?.(this.progress);
   }
 
   private discardStaging(): void {
@@ -348,6 +400,8 @@ export class SinceClient {
       // them, and are pushed after the bootstrap.
       this.cursor = "";
       this.discardStaging();
+      this.pass = undefined;
+      this.hooks.onProgress?.(undefined);
       this.setSynced(false);
       for (const [id, e] of this.rows) {
         if (!e.local) this.rows.delete(id);

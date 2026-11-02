@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -786,6 +787,10 @@ func TestPullsOutnumberReadConnections(t *testing.T) {
 					errs <- err
 					return
 				}
+				if (cur == "") != (pg.TotalPages != nil) {
+					errs <- fmt.Errorf("totalPages %v on the page with cursor %q", pg.TotalPages, cur)
+					return
+				}
 				n++
 				cur = pg.Cursor
 				if !pg.More {
@@ -862,5 +867,70 @@ func TestPullBusyWhenEveryReadConnectionIsHeld(t *testing.T) {
 	release()
 	if _, err := p.Pull(ctx, scope.Set{"tenant_id": "42", "site_id": "7", "team._id": "t1"}, "", 10); err != nil {
 		t.Fatalf("pull after the connections were released: %v", err)
+	}
+}
+
+// The first-sync estimate counts the live entries of the scope in the
+// pull's snapshot, and a pass with a cursor on the same data is unchanged.
+func TestPullFirstSyncEstimate(t *testing.T) {
+	src := strings.Replace(pushCfg, `"mode": "pull-push",`, `"mode": "pull-push", "connections": { "read": 2 },`, 1)
+	e := newE2EWith(t, src)
+	p := engine.NewPuller(e.cfg, e.cat.tables, e.reader, e.pg, nil)
+	set := scope.Set{"tenant_id": "42", "site_id": "7", "team._id": "t1"}
+	ctx := context.Background()
+	pass := func() (first *engine.PullResult, pages []string) {
+		cur := ""
+		for i := 0; i < 1000; i++ {
+			pg, err := p.Pull(ctx, set, cur, 2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cur == "" {
+				first = pg
+			}
+			c := *pg
+			c.TotalPages, c.TotalPagesCapped = nil, false
+			b, _ := json.Marshal(c)
+			pages = append(pages, string(b))
+			cur = pg.Cursor
+			if !pg.More {
+				return
+			}
+		}
+		t.Fatal("no end")
+		return
+	}
+	first, a := pass()
+	_, b := pass()
+	if !slices.Equal(a, b) {
+		t.Fatal("two passes over the same data differ")
+	}
+	if first.TotalPages == nil || *first.TotalPages < 1 {
+		t.Fatalf("no estimate: %+v", first)
+	}
+	if len(a) < *first.TotalPages {
+		t.Fatalf("estimate %d is above the %d pages taken", *first.TotalPages, len(a))
+	}
+	// The count itself: bounded by limit+1, and the transaction is still
+	// usable after it, also when the statement is cut short.
+	tx, err := e.pg.BeginRead(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	ec := tx.(changes.EntryCounter)
+	keys := p.ScopeKeys(set)
+	all, err := ec.CountLive(ctx, keys, 1<<40, 1_000_000, 2*time.Second)
+	if err != nil || all < 1 {
+		t.Fatalf("count %d: %v", all, err)
+	}
+	if n, err := ec.CountLive(ctx, keys, 1<<40, 0, 2*time.Second); err != nil || n != 1 {
+		t.Fatalf("count with limit 0: %d, %v", n, err)
+	}
+	if _, err := ec.CountLive(ctx, keys, 1<<40, 1_000_000, time.Nanosecond); err != nil {
+		t.Logf("a cut-short count fails: %v", err)
+	}
+	if n, err := ec.CountLive(ctx, keys, 1<<40, 1_000_000, 2*time.Second); err != nil || n != all {
+		t.Fatalf("count after a cut-short count: %d, %v", n, err)
 	}
 }

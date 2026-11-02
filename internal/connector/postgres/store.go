@@ -1611,6 +1611,40 @@ func (r *readTx) guarded(ctx context.Context, q string, args []any, read func(*s
 	return nil
 }
 
+var _ changes.EntryCounter = (*readTx)(nil)
+
+// CountLive implements changes.EntryCounter in the snapshot, on the
+// connection the transaction holds. A savepoint confines the statement
+// timeout (SET LOCAL) and any failure to this one count: the savepoint is
+// always rolled back, which also restores the timeout.
+func (r *readTx) CountLive(ctx context.Context, scopes []string, upTo int64, limit int, timeout time.Duration) (n int64, err error) {
+	if r.done {
+		return 0, errTxDone
+	}
+	keys := pageKeys(scopes)
+	if len(keys) == 0 || limit < 0 {
+		return 0, nil
+	}
+	if _, err := r.tx.ExecContext(ctx, `SAVEPOINT since_count`); err != nil {
+		return 0, r.fail(err)
+	}
+	cerr := func() error {
+		if _, err := r.tx.ExecContext(ctx, fmt.Sprintf("SET LOCAL statement_timeout = %d", max(timeout.Milliseconds(), 1))); err != nil {
+			return err
+		}
+		return r.tx.QueryRowContext(ctx, `SELECT count(*) FROM (SELECT 1 FROM `+qualifiedTable+`
+			WHERE scope = ANY($1) AND position <= $2 AND NOT deleted AND `+notBookkeeping+` LIMIT $3) AS c`,
+			pq.Array(keys), upTo, limit+1).Scan(&n)
+	}()
+	if _, err := r.tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT since_count`); err != nil {
+		return 0, r.fail(err)
+	}
+	if _, err := r.tx.ExecContext(ctx, `RELEASE SAVEPOINT since_count`); err != nil {
+		return 0, r.fail(err)
+	}
+	return n, cerr
+}
+
 // EntriesAfter returns at most limit entries with a position in (after,
 // upTo], in position order, of every scope and deleted ones too: the
 // stream a local copy of since_changes tails. It reads the position index.

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/since-sync/since/internal/changes"
 	"github.com/since-sync/since/internal/config"
@@ -30,7 +31,9 @@ type memStore struct {
 	reads         int    // read transactions begun
 	horizon       int64  // the purge horizon: a position below it is purged
 	// keyCols are the key columns of tables not configured.
-	keyCols map[string][]string
+	keyCols  map[string][]string
+	countErr error // CountLive fails with it
+	noCount  bool  // CountLive fails: the estimate is off
 }
 
 func (s *memStore) PurgeHorizon(context.Context) (int64, error) { return s.horizon, nil }
@@ -1030,5 +1033,115 @@ func TestPullRowAheadOfItsEntryIsHeld(t *testing.T) {
 	got, _ := w.pullAll(keys, res.Cursor, 0)
 	if strings.Join(got, " ") != "d:e:e1" {
 		t.Errorf("after the rebuild: %q, want the delete", got)
+	}
+}
+
+// CountLive is the first-sync estimate's count against the in-memory
+// entries; countErr makes it fail.
+func (t *memTx) CountLive(_ context.Context, scopes []string, upTo int64, limit int, _ time.Duration) (int64, error) {
+	if t.s.countErr != nil {
+		return 0, t.s.countErr
+	}
+	if t.s.noCount {
+		return 0, errors.New("unused")
+	}
+	var n int64
+	for _, e := range t.s.entries {
+		if slices.Contains(scopes, e.Scope) && e.Position <= upTo && !e.Deleted {
+			n++
+		}
+	}
+	return min(n, int64(limit)+1), nil
+}
+
+func worldOf(t *testing.T, n int) *world {
+	w := newWorld(t)
+	for i := range n {
+		id := fmt.Sprintf("e%03d", i)
+		w.row("employees", id, emp(7))
+		w.entry("employees", id, k7, false)
+	}
+	w.entry("employees", "gone", k7, true) // deleted: not counted
+	return w
+}
+
+func TestTotalPagesFirstPageOnly(t *testing.T) {
+	for _, tc := range []struct{ rows, limit, want int }{{25, 10, 3}, {25, 5, 5}, {30, 10, 3}, {0, 10, 1}, {3, 10, 1}} {
+		w := worldOf(t, tc.rows)
+		first := w.pull([]string{k7}, "", tc.limit)
+		if first.TotalPages == nil || *first.TotalPages != tc.want || first.TotalPagesCapped {
+			t.Fatalf("rows %d limit %d: totalPages %v capped %v, want %d", tc.rows, tc.limit, first.TotalPages, first.TotalPagesCapped, tc.want)
+		}
+		cursor := first.Cursor
+		for i := 0; first.More && i < 100; i++ {
+			next := w.pull([]string{k7}, cursor, tc.limit)
+			if next.TotalPages != nil || next.TotalPagesCapped {
+				t.Fatal("a page with a cursor carries totalPages")
+			}
+			cursor = next.Cursor
+			first.More = next.More
+		}
+	}
+}
+
+func TestTotalPagesUsesEffectiveLimit(t *testing.T) {
+	w := worldOf(t, 25)
+	w.p.MaxRows = 5
+	if r := w.pull([]string{k7}, "", 1000); r.TotalPages == nil || *r.TotalPages != 5 {
+		t.Fatalf("limit capped to MaxRows: %v", r.TotalPages)
+	}
+}
+
+func TestTotalPagesCapped(t *testing.T) {
+	old := TotalPagesCap
+	TotalPagesCap = 20
+	defer func() { TotalPagesCap = old }()
+	w := worldOf(t, 25)
+	r := w.pull([]string{k7}, "", 10)
+	if r.TotalPages == nil || *r.TotalPages != 2 || !r.TotalPagesCapped {
+		t.Fatalf("capped: %v %v", r.TotalPages, r.TotalPagesCapped)
+	}
+	TotalPagesCap = 25 // exactly the cap: not capped
+	if r = w.pull([]string{k7}, "", 10); r.TotalPages == nil || *r.TotalPages != 3 || r.TotalPagesCapped {
+		t.Fatalf("at the cap: %v %v", r.TotalPages, r.TotalPagesCapped)
+	}
+}
+
+func TestTotalPagesOmittedOnFailure(t *testing.T) {
+	w := worldOf(t, 25)
+	w.store.countErr = errors.New("canceling statement due to statement timeout")
+	r := w.pull([]string{k7}, "", 10)
+	if r.TotalPages != nil || r.TotalPagesCapped || len(r.Changes) != 10 || !r.More {
+		t.Fatalf("a failed count changed the pull: %+v", r)
+	}
+	b, _ := json.Marshal(r)
+	if strings.Contains(string(b), "totalPages") {
+		t.Fatal(string(b))
+	}
+}
+
+// The estimate changes nothing else: a full pass yields identical pages and
+// cursors with and without it.
+func TestTotalPagesChangesNothingElse(t *testing.T) {
+	pass := func(noCount bool) []string {
+		w := worldOf(t, 37)
+		w.store.noCount = noCount
+		var out []string
+		cursor := ""
+		for range 100 {
+			r := w.pull([]string{k7}, cursor, 4)
+			r.TotalPages, r.TotalPagesCapped = nil, false
+			b, _ := json.Marshal(r)
+			out = append(out, string(b))
+			cursor = r.Cursor
+			if !r.More {
+				return out
+			}
+		}
+		t.Fatal("no end")
+		return nil
+	}
+	if a, b := pass(false), pass(true); !slices.Equal(a, b) {
+		t.Fatal("pages differ with the estimate")
 	}
 }
