@@ -122,7 +122,7 @@ func (f *Feed) rebuilder() *rebuild.Rebuilder {
 		ProbeRows:     f.cfg.Changes.ProbeRows,
 		RemovedTables: f.cfg.Changes.RemovedTables,
 		Log:           f.log,
-		Written:       f.progress.rebuildWrote,
+		Written:       f.progress.RebuildWrote,
 	})
 }
 
@@ -130,27 +130,21 @@ func (f *Feed) rebuilder() *rebuild.Rebuilder {
 // reason when no rebuild is marked. While it runs, the feed's progress
 // says so (OldestUnapplied is its start).
 func (f *Feed) runRebuild(ctx context.Context, reason string) (rebuild.Result, error) {
-	f.progress.rebuildStarted(time.Now())
+	f.progress.RebuildStarted(time.Now())
 	res, err := f.rebuilder().Run(ctx, f.side, reason, f.cfg.Hash(f.cat.tables))
-	f.progress.rebuildEnded(res)
+	f.progress.RebuildEnded(res)
 	return res, err
 }
 
 // lastRebuild is what the last rebuild of this process did.
-func (f *Feed) lastRebuild() rebuild.Result {
-	f.progress.mu.Lock()
-	defer f.progress.mu.Unlock()
-	return f.progress.lastRebuild
-}
+func (f *Feed) lastRebuild() rebuild.Result { return f.progress.LastRebuild() }
 
 // Rebuild reports the rebuild of since_changes: running is true while one
 // runs, startedAt is when it started (zero when none runs), and written
 // counts the entries every rebuild of this process has written, so it
 // only grows. The metrics read it.
 func (f *Feed) Rebuild() (running bool, startedAt time.Time, written int64) {
-	f.progress.mu.Lock()
-	defer f.progress.mu.Unlock()
-	return !f.progress.rebuildFrom.IsZero(), f.progress.rebuildFrom, f.progress.rebuildWritten
+	return f.progress.Rebuild()
 }
 
 // RebuildNow is `since rebuild`: it takes the writer lease (waiting, with
@@ -168,20 +162,20 @@ func (f *Feed) RebuildNow(ctx context.Context) (rebuild.Result, error) {
 	}
 	ctx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
-	if err := f.side.hold(ctx); err != nil {
+	if err := f.side.Hold(ctx); err != nil {
 		if ctx.Err() != nil {
 			return rebuild.Result{}, rebuild.ErrInterruptedWaitingForLease
 		}
 		return rebuild.Result{}, err
 	}
-	defer f.side.release()
+	defer f.side.Release()
 	// The renewal ends before the release, so it never finds the lease it
 	// just gave up and reports it lost.
 	kctx, stopKeep := context.WithCancel(ctx)
 	defer stopKeep()
-	f.side.attach(stop)
-	defer f.side.attach(nil)
-	go f.side.keep(kctx)
+	f.side.Attach(stop)
+	defer f.side.Attach(nil)
+	go f.side.Keep(kctx)
 	res, err := f.runRebuild(ctx, changes.RebuildOnDemand)
 	if cause := context.Cause(ctx); errors.Is(cause, changes.ErrLeaseLost) {
 		err = cause
@@ -195,16 +189,6 @@ func (c *Connector) RebuildChanges(ctx context.Context, store changes.Store, own
 	f := NewFeed(c.Catalog, c.cfg, c.db, c.Reader, log)
 	f.WriteChanges(store, owner)
 	return f.RebuildNow(ctx)
-}
-
-// rebuildReason is the rebuild a session must run before it streams: the
-// mark's reason, empty when none is marked. A configuration change has
-// marked its own rebuild by the time this is asked (changesStart).
-func rebuildReason(mark *rebuildMark) string {
-	if mark != nil {
-		return mark.Reason
-	}
-	return ""
 }
 
 // ConfigChanges says, in plain lines, what the next start of serve will

@@ -817,11 +817,14 @@ func TestInstanceID(t *testing.T) {
 	}
 }
 
+// The Postgres connector keeps since_changes: serve finds its store.
+var _ changeStorer = (*postgres.Connector)(nil)
+
 // fakeConn and fakeFeed stand in for the Postgres connector and feed:
 // the progress the gauges read is set by hand under a mutex.
 type fakeConn struct{}
 
-func (fakeConn) ChangeStore(time.Duration) *postgres.Store { return nil }
+func (fakeConn) ChangeStore(time.Duration) changes.Store { return nil }
 
 type fakeFeed struct {
 	mu      sync.Mutex
