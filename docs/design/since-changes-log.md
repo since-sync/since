@@ -304,7 +304,7 @@ Two testers (DBA, chaos) tested build 99a6544 on a shared 2-CPU box with the loc
 **Decisions**
 - Where the spec, the log and the code disagreed, the code won, as the brief said. The docs give the `Retry-After` values the server sets (1 s for `contended` and `busy`, 5 s for `locked` and other 503s) and say only "in seconds" for waiting pages, because the server derives that value from the engine.
 - The client guide now follows the spec's mark-and-sweep for a full resync, not the older "clear synced rows" reaction.
-- For the owner, not changed here because it is a design document: `docs/design/spec-wire.md` says push never compares `version`, while the server accepts `version` on a change (the version the device last received) and answers 400 only for `base` and `prev`. The reference docs follow the code. Reconcile the spec before release.
+- Checked again at the merge: `spec-wire.md`, `spec-version.md`, `spec-device.md` and the server agree that `version` is sent on push only to prove the row existed and is never compared. The earlier note that they disagreed was wrong and is withdrawn.
 - The `set -o pipefail` note belongs to the piped setup command in getting-started; it is picked up in step 9b.
 
 ### Step 9b: operations docs, key rotation
@@ -377,10 +377,9 @@ Tracked here so none is lost at the merge. Each is either a measurement still to
 | --- | --- | --- | --- |
 | 1 | 24 hour bloat soak of `since_changes` and its indexes | Not run. Needs a quiet host. | Kit in `dev/soak`. |
 | 2 | 2 percent write-overhead gate | Not measured. Same kit, same quiet host. | `dev/soak`. |
-| 3 | `spec-wire.md` and the server disagree on whether push compares `version` | Owner to reconcile: change the spec or the server. | `spec-wire.md`, [push](../reference/api/push.md). |
-| 4 | `TRUNCATE ... CASCADE` can deadlock against pulls; an application `TRUNCATE` can be the victim | Documented; not fixed. | [troubleshooting](../troubleshooting.md), [DBA page](../dba.md). |
-| 5 | A server-side sync progress field (so a client can show progress without counting itself) | Backlog. | None yet. |
-| 6 | Applier per-transaction ceiling (a whole source transaction held in memory) and about 7x WAL | Documented limits; not changed. | [DBA page](../dba.md), [troubleshooting](../troubleshooting.md). |
-| 7 | `removedTables`: entries kept and then the table configured again are not re-emitted to devices | Open. | [configuration](../reference/configuration.md) (`removedTables`). |
-| 8 | A pull page is about 40 percent slower than with the old journal | Open; measured, not tuned. | None yet. |
-| 9 | The fallback reading of the fan-out gate (past the staging limit a device may briefly hold a parent with some of its children) was chosen by the owner | Decision recorded (step 10d); listed so it is revisited with real usage. | Step 10c and 10d, [client guide](../client-guide.md#a-long-sync-in-the-app). |
+| 3 | `TRUNCATE ... CASCADE` can deadlock against pulls; an application `TRUNCATE` can be the victim | Documented; not fixed. | [troubleshooting](../troubleshooting.md), [DBA page](../dba.md). |
+| 4 | A server-side sync progress field (so a client can show progress without counting itself) | Backlog. | None yet. |
+| 5 | Applier per-transaction ceiling (a whole source transaction held in memory) and about 7x WAL | Documented limits; not changed. | [DBA page](../dba.md), [troubleshooting](../troubleshooting.md). |
+| 6 | `removedTables`: entries kept and then the table configured again are not re-emitted to devices | Open. | [configuration](../reference/configuration.md) (`removedTables`). |
+| 7 | A pull page is about 40 percent slower than with the old journal | Open; measured, not tuned. | None yet. |
+| 8 | The fallback reading of the fan-out gate (past the staging limit a device may briefly hold a parent with some of its children) was chosen by the owner | Decision recorded (step 10d); listed so it is revisited with real usage. | Step 10c and 10d, [client guide](../client-guide.md#a-long-sync-in-the-app). |
