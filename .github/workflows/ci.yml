@@ -82,13 +82,8 @@ jobs:
           out=$(docker exec mongo mongosh --quiet --eval 'const h = db.hello(); print(h.setName + " " + h.isWritablePrimary)')
           echo "hello: $out"
           [ "$out" = "rs0 true" ] || { echo "mongod is standalone or not primary" >&2; exit 1; }
-      # TODO(task 2): the driver is not in go.mod yet. When task 2 adds it, delete
-      # this step (go get ...@latest and go mod tidy) and keep only the build.
-      - name: Fetch the driver and build with it
-        run: |
-          go get go.mongodb.org/mongo-driver/v2@latest
-          go mod tidy
-          go build -tags mongo ./...
+      - name: Build with the driver
+        run: go build -tags mongo ./...
       - run: go test -tags mongo -timeout 30m ./internal/connector/mongodb/...
         env: { SINCE_TEST_MONGO: "localhost:27017" }
 
@@ -123,12 +118,7 @@ jobs:
           out=$(docker exec mongo mongosh --quiet --eval 'const h = db.hello(); print(h.setName + " " + h.isWritablePrimary)')
           echo "hello: $out"
           [ "$out" = "rs0 true" ] || { echo "mongod is standalone or not primary" >&2; exit 1; }
-      # TODO(task 2): the driver is not in go.mod yet. When task 2 adds it, delete
-      # this step (go get ...@latest and go mod tidy) and keep only the build.
-      - name: Fetch the driver and build with it
-        run: |
-          go get go.mongodb.org/mongo-driver/v2@latest
-          go mod tidy
-          go build -tags mongo ./...
+      - name: Build with the driver
+        run: go build -tags mongo ./...
       - run: go test -tags mongo -timeout 30m ./internal/connector/mongodb/...
         env: { SINCE_TEST_MONGO: "localhost:27017" }
