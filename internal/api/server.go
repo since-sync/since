@@ -20,6 +20,11 @@ import (
 	"github.com/since-sync/since/internal/observe"
 )
 
+// Protocol is the wire protocol version, sent as Since-Protocol on every
+// response. Clients send theirs in the same header; one that sends none
+// speaks protocol 2. Protocol 3 added openGroup to pull pages.
+const Protocol = 3
+
 // Server is the HTTP handler.
 type Server struct {
 	cfg      *config.Config
@@ -50,8 +55,12 @@ func New(cfg *config.Config, v *auth.Verifier, puller *engine.Puller, pusher *en
 		// Validation has checked the key; a key that still fails leaves
 		// the cursors plain, which costs privacy and nothing else.
 		key, err := sc.KeyBytes()
+		var previous [][]byte
 		if err == nil {
-			err = s.CursorKeys(key)
+			previous, err = sc.PreviousKeyBytes()
+		}
+		if err == nil {
+			err = s.CursorKeys(append([][]byte{key}, previous...)...)
 		}
 		if err != nil {
 			log.Error("cursors stay plain: the scopeCipher key cannot seal them", "err", err)
@@ -116,10 +125,12 @@ func (s *Server) Handler() http.Handler {
 		mux.Handle("GET /metrics", m)
 	}
 	// The protocol has no version in its paths; it only grows. Every
-	// response names the server build so a client, or a fix aimed at old
-	// clients, can tell who it is talking to.
+	// response names the server build and the protocol version so a
+	// client, or a fix aimed at old clients, can tell who it is talking
+	// to; pulls are counted by the client's protocol so old clients show.
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Since-Version", s.Version)
+		w.Header().Set("Since-Protocol", strconv.Itoa(Protocol))
 		rec := &statusRecorder{ResponseWriter: w, code: http.StatusOK}
 		mux.ServeHTTP(rec, r)
 		switch r.URL.Path {
@@ -210,6 +221,7 @@ func (s *Server) pull(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 		s.engineError(w, err)
 		return
 	}
+	s.Observe.PullProtocol(clientProtocol(r))
 	res, err := s.puller.Pull(r.Context(), c.Scope, cursor, limit)
 	if err != nil {
 		s.engineError(w, err)
@@ -222,6 +234,20 @@ func (s *Server) pull(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 		w.Header().Set("Retry-After", strconv.Itoa(int((res.RetryAfter+time.Second-1)/time.Second)))
 	}
 	okEncoded(w, r, res)
+}
+
+// clientProtocol is the protocol a request's client speaks, as a metric
+// label: its Since-Protocol header, "2" when absent or not a number, and
+// never above this server's.
+func clientProtocol(r *http.Request) string {
+	n, err := strconv.Atoi(strings.TrimSpace(r.Header.Get("Since-Protocol")))
+	switch {
+	case err != nil || n < 2:
+		n = 2
+	case n > Protocol:
+		n = Protocol
+	}
+	return strconv.Itoa(n)
 }
 
 type pushRequest struct {
@@ -342,6 +368,15 @@ func (s *Server) engineError(w http.ResponseWriter, err error) {
 		w.Header().Set("Retry-After", retryAfter)
 		w.WriteHeader(http.StatusServiceUnavailable)
 		json.NewEncoder(w).Encode(errorBody{Error: "unavailable", Detail: cont.Detail})
+	case errors.Is(err, connector.ErrBusy):
+		// Every read connection stayed in use past the wait for one: the
+		// database is up, so no source-unavailable alert; the device asks
+		// again, as it does after a busy push.
+		s.log.Warn("request turned away", "detail", engine.DetailBusy, "err", err.Error())
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		json.NewEncoder(w).Encode(errorBody{Error: "unavailable", Detail: engine.DetailBusy})
 	default:
 		if s.Observe != nil {
 			s.Observe.Critical(observe.SourceUnavailable, "requests fail: the source database refused or did not answer", "err", err.Error())

@@ -353,12 +353,14 @@ func TestPurgeLocalJournalMatches(t *testing.T) {
 		switch {
 		case p%10 == 0:
 			return "l"
-		case p > 250:
+		case p > 250 || p == 101:
+			// 101 is young and below the horizon: the table keeps
+			// it, so the copy must too.
 			return "y"
 		}
 		return "d"
 	})
-	j, err := local.Open(ctx, filepath.Join(t.TempDir(), "local.db"), s, local.Options{BatchRows: 50, VerifyEvery: time.Nanosecond})
+	j, err := local.Open(ctx, filepath.Join(t.TempDir(), "local.db"), s, local.Options{BatchRows: 50, VerifyEvery: time.Nanosecond, Retention: 90 * 24 * time.Hour})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -379,8 +381,8 @@ func TestPurgeLocalJournalMatches(t *testing.T) {
 	}
 
 	res, err := changes.RunPurge(ctx, s, "w", purgeOpts(40), nil, nil)
-	if err != nil || res.Rows != 225 {
-		t.Fatalf("purge = %+v %v, want 225 rows (250 minus the live ones)", res, err)
+	if err != nil || res.Rows != 224 {
+		t.Fatalf("purge = %+v %v, want 224 rows (250 minus the live ones and the young one)", res, err)
 	}
 	if res.Horizon != 249 {
 		t.Fatalf("horizon = %d, want 249", res.Horizon)
@@ -390,6 +392,13 @@ func TestPurgeLocalJournalMatches(t *testing.T) {
 		t.Fatal(err)
 	}
 	want, got := all(s, 0), all(j, 0)
+	young := false
+	for _, e := range want {
+		young = young || e.DocID == "doc-101"
+	}
+	if !young {
+		t.Fatal("the young deleted entry below the horizon is not in since_changes")
+	}
 	if len(got) != len(want) {
 		t.Fatalf("the copy holds %d entries, since_changes %d", len(got), len(want))
 	}

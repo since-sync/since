@@ -1,8 +1,11 @@
 package config
 
 import (
+	"bytes"
+	"encoding/base64"
 	"errors"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -370,4 +373,38 @@ func TestAlertsEmail(t *testing.T) {
 	for _, c := range cases {
 		wantError(t, strings.Replace(base, "%s", c.email, 1), Resolver{}, c.want)
 	}
+}
+
+func TestScopeCipherPreviousKeys(t *testing.T) {
+	enc := func(b byte) string { return base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{b}, 32)) }
+	a, b, c := enc(1), enc(2), enc(3)
+	src := func(extra string) string {
+		return `{"auth":{"issuer":"https://auth.example.com","jwks":"https://auth.example.com/jwks.json","scopeCipher":{"alg":"aes-256-gcm","key":"` + a + `"` + extra + `}},"tables":{"t":{"scopes":{"a":true}}}}`
+	}
+	cfg := mustParse(t, src(`,"previousKeys":["`+b+`","`+c+`"]`))
+	prev, err := cfg.Auth.ScopeCipher.PreviousKeyBytes()
+	if err != nil || len(prev) != 2 || !bytes.Equal(prev[0], bytes.Repeat([]byte{2}, 32)) {
+		t.Fatalf("previous keys = %v %v", prev, err)
+	}
+	if got := mustParse(t, src(``)).Auth.ScopeCipher.PreviousKeys; len(got) != 0 {
+		t.Errorf("previousKeys defaults to none, got %v", got)
+	}
+	// ${ENV} references work as they do for the current key.
+	env := Resolver{LookupEnv: func(k string) (string, bool) { return b, k == "OLD_KEY" }}
+	cfg = mustParseWith(t, src(`,"previousKeys":["${OLD_KEY}"]`), env)
+	if cfg.Auth.ScopeCipher.PreviousKeys[0] != b {
+		t.Errorf("env reference not resolved: %v", cfg.Auth.ScopeCipher.PreviousKeys)
+	}
+	// previousKeys does not change the hash of any table.
+	h1, h2 := mustParse(t, src(``)).Hash(nil), mustParse(t, src(`,"previousKeys":["`+b+`"]`)).Hash(nil)
+	if !reflect.DeepEqual(h1, h2) {
+		t.Errorf("previousKeys changed the hash: %v vs %v", h1, h2)
+	}
+
+	wantError(t, src(`,"previousKeys":[""]`), Resolver{}, "auth.scopeCipher.previousKeys[0]: required")
+	wantError(t, src(`,"previousKeys":["`+a+`"]`), Resolver{}, "auth.scopeCipher.previousKeys[0]: is the current key")
+	wantError(t, src(`,"previousKeys":["`+b+`","`+b+`"]`), Resolver{}, "auth.scopeCipher.previousKeys[1]: is listed twice")
+	wantError(t, src(`,"previousKeys":["c2hvcnQ="]`), Resolver{}, "auth.scopeCipher.previousKeys[0]: must decode to 32 bytes")
+	wantError(t, src(`,"previousKeys":["***"]`), Resolver{}, "auth.scopeCipher.previousKeys[0]: is not valid base64")
+	wantError(t, src(`,"previousKeys":"x"`), Resolver{}, "previousKeys")
 }

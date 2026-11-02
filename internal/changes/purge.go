@@ -23,6 +23,10 @@ type PurgeOptions struct {
 	// TxLimit is the longest one purge transaction may run
 	// (changes.transactionSeconds).
 	TxLimit time.Duration
+	// BatchPause is how long the pass sleeps after a batch that removed
+	// rows, before the next one, outside any transaction
+	// (changes.purgeBatchPauseMillis). Zero means no pause.
+	BatchPause time.Duration
 }
 
 // PurgeBatchResult is what one purge transaction did.
@@ -120,6 +124,15 @@ func RunPurge(ctx context.Context, p Purger, owner string, o PurgeOptions, log *
 		res.Batches++
 		if report != nil {
 			report(b.Rows, b.Horizon)
+		}
+		if o.BatchPause > 0 {
+			t := time.NewTimer(o.BatchPause)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return finish(ctx.Err())
+			case <-t.C:
+			}
 		}
 	}
 	n, err := p.PurgeGenerations(ctx, owner, o.TxLimit)

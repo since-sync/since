@@ -10,7 +10,7 @@ Three endpoints, all taking `Authorization: Bearer <token>`:
 
 Plus two for operators, without a token: `GET /healthz` (204 while the server runs) and `GET /metrics` (Prometheus text; see [Monitoring](../../deployment.md#monitoring)).
 
-Every response carries a `Since-Version` header with the server build. Paths are not versioned: the protocol only adds fields and never changes the meaning of existing ones, so a client ignores fields it does not know.
+Every response carries a `Since-Version` header with the server build and a `Since-Protocol` header with the protocol version (3); a client sends its own `Since-Protocol` so operators can see old clients. Paths are not versioned: the protocol only adds fields and never changes the meaning of existing ones, so a client ignores fields it does not know.
 
 Pull and push responses are compressed with zstd or gzip when the request's `Accept-Encoding` allows it; see [Compression](pull.md#compression).
 

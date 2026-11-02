@@ -4,7 +4,8 @@
   "type": "module",
   "scripts": {
     "check": "tsc -p .",
-    "demo": "node --experimental-strip-types demo.ts"
+    "demo": "node --experimental-strip-types demo.ts",
+    "test": "node --experimental-strip-types --test since-client.test.ts"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

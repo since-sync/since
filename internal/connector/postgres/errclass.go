@@ -1,8 +1,16 @@
 package postgres
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
 	"regexp"
 	"strings"
+	"syscall"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/lib/pq"
 
 	"github.com/since-sync/since/internal/connector"
 )
@@ -133,3 +141,57 @@ func (e *dbError) Error() string { return e.msg }
 // SQLState is the error's SQLSTATE, which the push engine reads to tell a
 // lost serialization race or a lock wait from a database that is down.
 func (e *dbError) SQLState() string { return e.code }
+
+// connectHint says what to fix for the three ways a first connection
+// commonly fails: a wrong user or password (28P01, 28000), a database that
+// does not exist (3D000), and a host that cannot be reached (a refused or
+// timed out dial, an unresolvable name). It returns "" for anything else.
+// It never quotes the error's text, so it cannot echo a password or DSN.
+func connectHint(err error) string {
+	if err == nil {
+		return ""
+	}
+	var code string
+	var pqe *pq.Error
+	var pge *pgconn.PgError
+	var de *dbError
+	switch {
+	case errors.As(err, &pqe):
+		code = string(pqe.Code)
+	case errors.As(err, &pge):
+		code = pge.Code
+	case errors.As(err, &de):
+		code = de.code
+	}
+	switch code {
+	case "28P01", "28000":
+		return "check the database user and password in connections.dsn"
+	case "3D000":
+		return "the database named in connections.dsn does not exist; create it or fix the name"
+	}
+	var ne net.Error
+	var dns *net.DNSError
+	var op *net.OpError
+	if errors.As(err, &dns) || errors.As(err, &op) ||
+		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, syscall.ECONNREFUSED) ||
+		(errors.As(err, &ne) && ne.Timeout()) {
+		return "cannot reach the database host and port in connections.dsn; check it is running and reachable"
+	}
+	return ""
+}
+
+// connectError redacts a connection error and appends connectHint's advice,
+// computed from the original error (redaction loses the error's type). The
+// SQLSTATE a dbError carries is kept.
+func connectError(err error) error {
+	red := redact(err)
+	h := connectHint(err)
+	if h == "" {
+		return red
+	}
+	var de *dbError
+	if errors.As(red, &de) {
+		return &dbError{code: de.code, msg: de.msg + "; " + h}
+	}
+	return fmt.Errorf("%w; %s", red, h)
+}

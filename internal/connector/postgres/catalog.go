@@ -159,7 +159,7 @@ func checkConnSession(ctx context.Context, pc *pgconn.PgConn) error {
 // Open connects with the given connection and loads the catalog for the
 // configured schema. Only the tables named in cfg are introspected.
 func Open(ctx context.Context, d *config.Database, cfg *config.Config) (*Catalog, error) {
-	db, err := sql.Open("postgres", DSN(d))
+	db, err := sql.Open("postgres", readDSN(d))
 	if err != nil {
 		return nil, err
 	}
@@ -169,7 +169,7 @@ func Open(ctx context.Context, d *config.Database, cfg *config.Config) (*Catalog
 	defer cancel()
 	if err := db.PingContext(ctx); err != nil {
 		db.Close()
-		return nil, redact(err)
+		return nil, connectError(err)
 	}
 	if err := checkSQLSession(ctx, db); err != nil {
 		db.Close()
@@ -184,6 +184,25 @@ func Open(ctx context.Context, d *config.Database, cfg *config.Config) (*Catalog
 		return nil, err
 	}
 	return c, nil
+}
+
+// readIdleTxTimeout ends a read session that sits idle inside a
+// transaction (a stuck client, a lost network), so it cannot hold back
+// vacuum or a lock for long.
+const readIdleTxTimeout = "60000"
+
+// readDSN is DSN with idle_in_transaction_session_timeout set to 60 seconds.
+// Only the read pool uses it; the push, feed and replication connections
+// keep their own settings.
+func readDSN(d *config.Database) string {
+	u, err := url.Parse(DSN(d))
+	if err != nil {
+		return DSN(d)
+	}
+	q := u.Query()
+	q.Set("options", strings.TrimSpace(q.Get("options")+" -c idle_in_transaction_session_timeout="+readIdleTxTimeout))
+	u.RawQuery = q.Encode()
+	return u.String()
 }
 
 // Schema returns the namespace every configured table lives in.
@@ -424,10 +443,10 @@ func (c *Catalog) WriteProblems(table string, mustInsert []string) []string {
 	// A serial column's sequence needs USAGE, or every insert fails.
 	rows, err = c.db.Query(`
 	    SELECT s.oid::regclass::text FROM pg_depend d
-	    JOIN pg_class s ON s.oid = d.objid AND s.relkind = 'S'
+	    JOIN pg_class s ON s.oid = d.objid AND d.classid = 'pg_class'::regclass
 	    JOIN pg_class cl ON cl.oid = d.refobjid JOIN pg_namespace n ON n.oid = cl.relnamespace
 	    WHERE n.nspname = $1 AND cl.relname = $2 AND d.deptype = 'a'
-	      AND NOT has_sequence_privilege($3, s.oid, 'USAGE')`, c.schema, table, c.role)
+	      AND CASE WHEN s.relkind = 'S' THEN NOT has_sequence_privilege($3, s.oid, 'USAGE') ELSE false END`, c.schema, table, c.role)
 	if err == nil {
 		for rows.Next() {
 			var seq string

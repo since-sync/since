@@ -165,16 +165,17 @@ func (r *Reader) Fetch(ctx context.Context, table string, keys []string) ([]conn
 			got, err = r.scanRows(rows, table, cols, info, len(chunk))
 			return err
 		}
-		var err error
-		if snap != nil {
-			err = snap.guarded(ctx, q, args, read)
-		} else {
+		err := retryDeadlock(func() (err error) {
+			if snap != nil {
+				return snap.guarded(ctx, q, args, read)
+			}
 			var rows *sql.Rows
 			if rows, err = r.db.QueryContext(ctx, q, args...); err == nil {
 				err = read(rows)
 				rows.Close()
 			}
-		}
+			return err
+		})
 		if keyCannotMatch(err) && len(chunk) == 1 {
 			continue
 		}
@@ -355,6 +356,23 @@ func (r *Reader) liveColumns(table string) ([]string, error) {
 		out = append(out, n)
 	}
 	return out, rows.Err()
+}
+
+// retryDeadlock runs a read, and runs it once more when Postgres chose it
+// as a deadlock victim (40P01; a pull's read against a TRUNCATE, say). In
+// a pull's snapshot the read runs under a savepoint, so the transaction
+// survives the first failure. A second failure is returned.
+func retryDeadlock(read func() error) error {
+	err := read()
+	if deadlockVictim(err) {
+		err = read()
+	}
+	return err
+}
+
+func deadlockVictim(err error) bool {
+	var pe *pq.Error
+	return errors.As(err, &pe) && pe.Code == "40P01"
 }
 
 // keyCannotMatch reports a lookup whose key does not fit the key column's

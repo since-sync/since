@@ -4,8 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	mathrand "math/rand"
+	"net/http"
 	"net/url"
 	"path/filepath"
 	"sort"
@@ -17,6 +19,7 @@ import (
 	_ "github.com/mattn/go-sqlite3"
 
 	"github.com/since-sync/since/internal/changes"
+	"github.com/since-sync/since/internal/connector"
 	"github.com/since-sync/since/internal/engine"
 	"github.com/since-sync/since/internal/scope"
 )
@@ -749,5 +752,115 @@ func TestStorePageOrder(t *testing.T) {
 	tail, err := e.pg.EntriesAfter(ctx, 899, 901, 10)
 	if err != nil || len(tail) != 4 || tail[0].DocID != "B" || tail[3].DocID != "Z" {
 		t.Errorf("EntriesAfter = %v %v", tail, err)
+	}
+}
+
+// More concurrent pulls than read connections all finish: a pull reads
+// everything (rows, generations, identity) on the connection its snapshot
+// holds and never waits for a second one while holding it. With two
+// connections, two pulls each holding one and waiting for another would
+// wait for ever.
+func TestPullsOutnumberReadConnections(t *testing.T) {
+	src := strings.Replace(pushCfg, `"mode": "pull-push",`, `"mode": "pull-push", "connections": { "read": 2 },`, 1)
+	e := newE2EWith(t, src)
+	if got := e.cat.db.Stats().MaxOpenConnections; got != 2 {
+		t.Fatalf("the pool allows %d connections, want 2", got)
+	}
+	p := engine.NewPuller(e.cfg, e.cat.tables, e.reader, e.pg, nil)
+	set := scope.Set{"tenant_id": "42", "site_id": "7", "team._id": "t1"}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	const pulls = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, pulls)
+	pages := make(chan int, pulls)
+	for i := 0; i < pulls; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cur, n := "", 0
+			for {
+				pg, err := p.Pull(ctx, set, cur, 2)
+				if err != nil {
+					errs <- err
+					return
+				}
+				n++
+				cur = pg.Cursor
+				if !pg.More {
+					pages <- n
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	close(pages)
+	for err := range errs {
+		t.Errorf("pull failed: %v", err)
+	}
+	for n := range pages {
+		if n < 2 {
+			t.Errorf("a first sync took %d pages; the test needs several so pulls overlap", n)
+		}
+	}
+}
+
+// A pull that finds every read connection in use past the wait for one is
+// turned away at once with the busy answer, 503 and Retry-After, not left
+// queueing, and raises no source-unavailable alert.
+func TestPullBusyWhenEveryReadConnectionIsHeld(t *testing.T) {
+	src := strings.Replace(pushCfg, `"mode": "pull-push",`, `"mode": "pull-push", "connections": { "read": 2 },`, 1)
+	e := newE2EWith(t, src)
+	e.pg.AcquireWait = 200 * time.Millisecond
+	ctx := context.Background()
+	var held []changes.ReadTx
+	for i := 0; i < 2; i++ {
+		tx, err := e.pg.BeginRead(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, tx)
+	}
+	release := func() {
+		for _, tx := range held {
+			tx.Rollback(ctx)
+		}
+		held = nil
+	}
+	defer release()
+
+	p := engine.NewPuller(e.cfg, e.cat.tables, e.reader, e.pg, nil)
+	start := time.Now()
+	_, err := p.Pull(ctx, scope.Set{"tenant_id": "42", "site_id": "7", "team._id": "t1"}, "", 10)
+	if !errors.Is(err, connector.ErrBusy) {
+		t.Fatalf("pull with every connection held: %v, want connector.ErrBusy", err)
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Errorf("the busy answer took %v", took)
+	}
+
+	req, _ := http.NewRequest("GET", e.srv.URL+"/sync/pull", nil)
+	req.Header.Set("Authorization", "Bearer "+e.token("tenant_id:42", "site_id:7"))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body map[string]any
+	json.NewDecoder(resp.Body).Decode(&body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") == "" || body["detail"] != engine.DetailBusy {
+		t.Errorf("busy pull answered %d, Retry-After %q, %v", resp.StatusCode, resp.Header.Get("Retry-After"), body)
+	}
+	if n := e.obs.Metrics().Value("since_critical_events_total", "kind", "source-unavailable"); n != 0 {
+		t.Errorf("a busy pool raised %v source-unavailable alerts", n)
+	}
+
+	// Once a connection is free again, the pull is served.
+	release()
+	if _, err := p.Pull(ctx, scope.Set{"tenant_id": "42", "site_id": "7", "team._id": "t1"}, "", 10); err != nil {
+		t.Fatalf("pull after the connections were released: %v", err)
 	}
 }

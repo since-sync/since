@@ -189,13 +189,13 @@ var (
 	pullKeys     = []string{"maxRows"}
 	pushKeys     = []string{"lockTimeoutSeconds", "transactionSeconds", "maxConcurrent"}
 	diskKeys     = []string{"lowPercent", "lowBytes"}
-	changesKeys  = []string{"retentionDays", "batchRows", "transactionSeconds", "leaseSeconds", "leaseRenewSeconds", "retryAfterSeconds", "probeRows", "removedTables", "localJournal", "localPollMillis", "purgeIntervalMinutes"}
+	changesKeys  = []string{"retentionDays", "batchRows", "transactionSeconds", "leaseSeconds", "leaseRenewSeconds", "retryAfterSeconds", "probeRows", "removedTables", "localJournal", "localPollMillis", "purgeIntervalMinutes", "purgeBatchPauseMillis"}
 	connKeys     = []string{"read", "write"}
 	alertsKeys   = []string{"email"}
 	emailKeys    = []string{"smtp", "from", "to", "digestMinutes"}
 	defaultsKeys = []string{"scopes", "exclude", "conflictResolution", "writable"}
 	authKeys     = []string{"issuer", "jwks", "audience", "scopeClaim", "scopeCipher", "deviceClaim"}
-	cipherKeys   = []string{"alg", "key"}
+	cipherKeys   = []string{"alg", "key", "previousKeys"}
 	feedKeys     = []string{"publication", "slot", "maxBackoffSeconds"}
 	tableKeys    = []string{"scopes", "scopeFk", "exclude", "conflictResolution", "writable"}
 	conflictKeys = []string{"strategy", "timestamp", "columns"}

@@ -150,7 +150,8 @@ func (c *changeSide) acquire(ctx context.Context) (changes.Lease, error) {
 			return lease, nil
 		}
 		if !logged {
-			c.log.Info("another instance holds the writer lease; waiting for it", "owner", c.owner)
+			c.log.Info("waiting for the writer lease, which another instance (such as a running serve) holds; it is taken when that instance stops or its lease lapses, with no overall timeout",
+				"owner", c.owner, "lease", c.lease.String(), "recheck every", c.renew.String())
 			logged = true
 		}
 		select {
@@ -224,8 +225,13 @@ func (c *changeSide) release() {
 }
 
 // BeginRead opens the applier's plan transaction: a read on the pool,
-// outside the fence, which the renewal does not wait for.
+// outside the fence, which the renewal does not wait for. The feed waits
+// for a pool connection as long as it takes: the bound on BeginRead's wait
+// is for pulls, which a device simply repeats.
 func (c *changeSide) BeginRead(ctx context.Context) (changes.ReadTx, error) {
+	if s, ok := c.store.(*Store); ok {
+		return s.beginRead(ctx, 0)
+	}
 	return c.store.BeginRead(ctx)
 }
 

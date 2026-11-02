@@ -200,7 +200,7 @@ func (s *Store) PurgeGenerations(ctx context.Context, owner string, limit time.D
 
 // purgeOptions are the purge settings of the configuration.
 func purgeOptions(c config.Changes) changes.PurgeOptions {
-	return changes.PurgeOptions{Retention: c.Retention(), BatchRows: c.BatchRows, TxLimit: c.Transaction()}
+	return changes.PurgeOptions{Retention: c.Retention(), BatchRows: c.BatchRows, TxLimit: c.Transaction(), BatchPause: c.PurgeBatchPause()}
 }
 
 // purgeReport feeds the purge series: the rows a batch removed and the

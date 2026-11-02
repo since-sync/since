@@ -1032,7 +1032,7 @@ func TestFeedChangesSlotLostRebuilds(t *testing.T) {
 	r.exec(`SELECT pg_drop_replication_slot($1)`, r.slot)
 	r.exec(`INSERT INTO shift_types VALUES (u(400), 42, 'Lost')`)
 	r.start()
-	if res := r.feed.lastRebuild(); !strings.Contains(res.Reason, "slot is past") || res.FirstSetup {
+	if res := r.feed.lastRebuild(); !strings.Contains(res.Reason, "replication slot ahead of recorded feed position") || res.FirstSetup {
 		t.Errorf("rebuild %+v, want the lost-slot reason", res)
 	}
 	if _, why, _ := r.feedState(); why != "" {

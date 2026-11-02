@@ -31,6 +31,7 @@ import (
 	"github.com/lib/pq"
 
 	"github.com/since-sync/since/internal/changes"
+	"github.com/since-sync/since/internal/connector"
 )
 
 var _ changes.Store = (*Store)(nil)
@@ -59,6 +60,26 @@ type Store struct {
 	// schema is the synced tables' schema, where KeyColumns looks; empty
 	// for a store made with NewStore, which then knows no key columns.
 	schema string
+
+	// AcquireWait bounds how long BeginRead waits for a pool connection;
+	// zero means readAcquireWait.
+	AcquireWait time.Duration
+}
+
+// reads is where a store read runs: in the snapshot of the read
+// transaction ctx carries when it is on this store's pool, so a pull
+// reads everything on the connection it already holds, and on the pool
+// otherwise. done returns the snapshot's verdict on the read's error.
+func (s *Store) reads(ctx context.Context) (q txQuerier, done func(error) error) {
+	if rt := snapshotTx(ctx, s.db); rt != nil {
+		return rt.tx, func(err error) error {
+			if err != nil {
+				return rt.fail(err)
+			}
+			return nil
+		}
+	}
+	return s.db, storeErr
 }
 
 // highest returns the counter regression guard's value.
@@ -407,17 +428,59 @@ func (s *Store) Begin(ctx context.Context, owner string) (changes.WriteTx, error
 // which is on the primary (the feeder checks pg_is_in_recovery() on it at
 // start): a plan read on a standby could miss what the writer committed.
 // It takes no lock on the lease row, so the renewal runs meanwhile.
+//
+// It waits at most AcquireWait (readAcquireWait when zero) for a pool
+// connection and then answers connector.ErrBusy, so a pull that finds
+// every connection held is turned away instead of queueing without end.
+// Everything a pull reads after this, the rows and the generations
+// included, runs on this one connection: a pull never holds its snapshot
+// while it waits for a second connection, which with as many pulls as
+// connections would wait for ever.
 func (s *Store) BeginRead(ctx context.Context) (changes.ReadTx, error) {
-	tx, err := s.db.BeginTx(context.WithoutCancel(ctx), &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	wait := s.AcquireWait
+	if wait <= 0 {
+		wait = readAcquireWait
+	}
+	return s.beginRead(ctx, wait)
+}
+
+// readAcquireWait is how long BeginRead waits for a pool connection by
+// default.
+const readAcquireWait = 5 * time.Second
+
+// beginRead opens the read transaction, waiting at most wait for a pool
+// connection; zero waits as long as ctx allows. The connection is taken
+// under a context of its own: database/sql rolls a transaction back when
+// the context it began under ends, and the snapshot must outlive the
+// wait's deadline.
+func (s *Store) beginRead(ctx context.Context, wait time.Duration) (changes.ReadTx, error) {
+	actx, cancel := ctx, context.CancelFunc(func() {})
+	if wait > 0 {
+		actx, cancel = context.WithTimeout(ctx, wait)
+	}
+	conn, err := s.db.Conn(actx)
+	timedOut := actx.Err() != nil && ctx.Err() == nil
+	cancel()
 	if err != nil {
+		if timedOut {
+			return nil, connector.ErrBusy
+		}
 		return nil, storeErr(err)
 	}
-	return &readTx{tx: tx, db: s.db}, nil
+	tx, err := conn.BeginTx(context.WithoutCancel(ctx), &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		conn.Close()
+		return nil, storeErr(err)
+	}
+	return &readTx{tx: tx, conn: conn, db: s.db}, nil
 }
 
 // readTx is the Postgres changes.ReadTx.
 type readTx struct {
 	tx *sql.Tx
+	// conn is the pool connection the transaction runs on, returned to
+	// the pool when the transaction ends.
+	conn *sql.Conn
 	// db is the pool the transaction came from: a Reader on the same pool
 	// reads its rows in this snapshot (snapshotTx).
 	db   *sql.DB
@@ -427,8 +490,17 @@ type readTx struct {
 // fail ends the read transaction after a failed statement.
 func (r *readTx) fail(err error) error {
 	r.tx.Rollback()
-	r.done = true
+	r.release()
 	return storeErr(err)
+}
+
+// release marks the transaction ended and returns its connection.
+func (r *readTx) release() {
+	r.done = true
+	if r.conn != nil {
+		r.conn.Close()
+		r.conn = nil
+	}
 }
 
 // Get implements changes.Reader.
@@ -508,8 +580,9 @@ func (r *readTx) Rollback(context.Context) error {
 	if r.done {
 		return nil
 	}
-	r.done = true
-	if err := r.tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+	err := r.tx.Rollback()
+	r.release()
+	if err != nil && !errors.Is(err, sql.ErrTxDone) {
 		return redact(err)
 	}
 	return nil
@@ -806,12 +879,26 @@ func (s *Store) PurgeHorizon(ctx context.Context) (int64, error) {
 // as the check that setup ran: a database without it has no generations
 // to speak of.
 func (s *Store) Generations(ctx context.Context) ([]changes.Generation, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT doc_id, (data->>'start')::bigint, coalesce(data->>'owner', ''), (data->>'at')::timestamptz, coalesce(data->>'id', ''), coalesce((data->>'end')::bigint, 0)
+	q, done := s.reads(ctx)
+	out, err := readGenerations(ctx, q)
+	if errors.Is(err, changes.ErrNotSetUp) {
+		return nil, err
+	}
+	if err != nil {
+		return nil, done(err)
+	}
+	return out, nil
+}
+
+// readGenerations reads the generation rows on q. The rows are closed when
+// it returns, so a failed read can end a transaction q belongs to.
+func readGenerations(ctx context.Context, q txQuerier) ([]changes.Generation, error) {
+	rows, err := q.QueryContext(ctx, `SELECT doc_id, (data->>'start')::bigint, coalesce(data->>'owner', ''), (data->>'at')::timestamptz, coalesce(data->>'id', ''), coalesce((data->>'end')::bigint, 0)
 		FROM `+qualifiedTable+`
 		WHERE source_table = $1 AND scope = '' AND (doc_id ~ '^generation:[0-9]{20}$' OR doc_id = $2)
 		ORDER BY doc_id COLLATE "C"`, changes.Bookkeeping, changes.DocLease)
 	if err != nil {
-		return nil, storeErr(err)
+		return nil, err
 	}
 	defer rows.Close()
 	var (
@@ -828,7 +915,7 @@ func (s *Store) Generations(ctx context.Context) ([]changes.Generation, error) {
 			end   int64
 		)
 		if err := rows.Scan(&doc, &start, &owner, &at, &id, &end); err != nil {
-			return nil, storeErr(err)
+			return nil, err
 		}
 		if doc == changes.DocLease {
 			seeded = true
@@ -841,7 +928,7 @@ func (s *Store) Generations(ctx context.Context) ([]changes.Generation, error) {
 		out = append(out, changes.Generation{Number: n, ID: id, Start: start.Int64, Owner: owner, At: at.Time, End: end})
 	}
 	if err := rows.Err(); err != nil {
-		return nil, storeErr(err)
+		return nil, err
 	}
 	if !seeded {
 		return nil, changes.ErrNotSetUp
@@ -853,8 +940,9 @@ func (s *Store) Generations(ctx context.Context) ([]changes.Generation, error) {
 // role, so the role Since connects as needs no grant for it.
 func (s *Store) Identity(ctx context.Context) (string, error) {
 	var id string
-	if err := s.db.QueryRowContext(ctx, systemIdentifier).Scan(&id); err != nil {
-		return "", storeErr(err)
+	q, done := s.reads(ctx)
+	if err := q.QueryRowContext(ctx, systemIdentifier).Scan(&id); err != nil {
+		return "", done(err)
 	}
 	return id, nil
 }
@@ -1545,28 +1633,37 @@ func (s *Store) KeyColumns(ctx context.Context, table string) ([]string, bool, e
 	if s.schema == "" {
 		return nil, false, nil
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT a.attname
+	q, done := s.reads(ctx)
+	cols, err := keyColumns(ctx, q, s.schema, table)
+	if err != nil {
+		return nil, false, done(err)
+	}
+	return cols, len(cols) > 0, nil
+}
+
+// keyColumns reads a table's primary key columns on q, in key order. The
+// rows are closed when it returns, so a failed read can end a transaction
+// q belongs to.
+func keyColumns(ctx context.Context, q txQuerier, schema, table string) ([]string, error) {
+	rows, err := q.QueryContext(ctx, `SELECT a.attname
 		FROM pg_index i
 		JOIN pg_class c ON c.oid = i.indrelid
 		JOIN pg_namespace n ON n.oid = c.relnamespace
 		JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) ON true
 		JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum
 		WHERE i.indisprimary AND n.nspname = $1 AND c.relname = $2
-		ORDER BY k.ord`, s.schema, table)
+		ORDER BY k.ord`, schema, table)
 	if err != nil {
-		return nil, false, storeErr(err)
+		return nil, err
 	}
 	defer rows.Close()
 	var cols []string
 	for rows.Next() {
 		var c string
 		if err := rows.Scan(&c); err != nil {
-			return nil, false, storeErr(err)
+			return nil, err
 		}
 		cols = append(cols, c)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, false, storeErr(err)
-	}
-	return cols, len(cols) > 0, nil
+	return cols, rows.Err()
 }

@@ -11,5 +11,5 @@
     "verbatimModuleSyntax": true,
     "erasableSyntaxOnly": true
   },
-  "files": ["since-client.ts", "demo.ts"]
+  "files": ["since-client.ts", "since-client.test.ts", "demo.ts"]
 }

@@ -31,7 +31,7 @@ Since never logs a password or a raw connection URL.
 | `since setup` | `--config`, `--role` | Print the SQL that prepares a Postgres database for Since, then exit. It never connects. See [`since setup`](#since-setup). |
 | `since alert-test` | `--config` | Send one sample report through `alerts.email`. |
 | `since schema` | | Print the config file's JSON Schema. |
-| `since version` | | Print the build version. |
+| `since version` | | Print the build version. `since --version` prints the same. |
 
 ## The config file
 
@@ -96,7 +96,7 @@ This works with Kubernetes secrets, Vault Agent, Infisical, and AWS Secrets Mana
 | `jwks` | http(s) URL, JSON, or `secret:…` | required | Where to fetch the issuer's signing keys. A value that starts with `{` is taken as the key set itself, which is how a `file://` reference to a JWKS document is used. `secret:<at least 32 bytes>` verifies HS256 tokens with a shared secret, for internal issuers; use a `${ENV}` reference for the value. |
 | `audience` | string | none | When set, the token's `aud` claim (a string or an array) must contain it. Set it whenever your issuer also issues tokens for other applications, so theirs are refused here. Left unset, `check-config` says "any audience" and the server logs a warning at startup. |
 | `scopeClaim` | string | `"scope"` | The claim carrying the scope array, for example `["tenant:42", "site:7"]`. At most one value per dimension. A single string is accepted as a one-entry array. OIDC providers put their own space-separated `scope` string (`"openid profile"`) in a claim of that name; if yours does, name a different claim, such as `since_scope`. |
-| `scopeCipher` | object | none | Optional. `{ "alg": "aes-256-gcm", "key": "${SCOPE_KEY}" }`. When set, the scope claim is ciphertext and is decrypted with this key; see [Scope claim encryption](#scope-claim-encryption). |
+| `scopeCipher` | object | none | Optional. `{ "alg": "aes-256-gcm", "key": "${SCOPE_KEY}", "previousKeys": ["${SCOPE_KEY_OLD}"] }`. When set, the scope claim is ciphertext and is decrypted with this key (then each of `previousKeys`); see [Scope claim encryption](#scope-claim-encryption). |
 | `deviceClaim` | claim name | none | Optional. A claim that identifies the device, such as `"did"`, so logs and alert reports can name the culprit. When the token carries it, it is used and the `Since-Device` header is ignored; otherwise the header is used, and logs mark which (`device_source`). It labels events only and never affects what a token may read or write. Device ids are cleaned to 64 characters of letters, digits and `- _ . :`. |
 
 ### Scope claim encryption
@@ -111,6 +111,19 @@ The JWT is yours: Since reads only the claims it is told to and never issues tok
   "scopeCipher": { "alg": "aes-256-gcm", "key": "${SCOPE_KEY}" }   // optional
 }
 ```
+
+#### Rotating the key
+
+`previousKeys` is an optional list of keys in the same form as `key` (base64, 32 bytes, `${ENV}` and `file://` references work). Each is validated like `key`; an empty string, a key equal to the current key, or a key listed twice is refused. Old keys are only ever used to open things: a token's scope claim is decrypted with `key` first and then each previous key, and a cursor is opened the same way. New cursors are always sealed with `key`, never with a previous key. `previousKeys` does not affect the configuration hash.
+
+To rotate:
+
+1. Generate the new key and give it to your issuer.
+2. In the configuration, set `key` to the new key and move the old one into `previousKeys`. Restart Since.
+3. Tokens and cursors sealed with the old key keep working. Cursors are sealed again with the new key the next time a device's cursor moves.
+4. Remove the old key from `previousKeys` once every token sealed with it has expired and any cursor still held under it is not worth keeping. A device whose cursor cannot be opened gets the 409 for a cursor that does not open, and downloads again. A token whose scope claim cannot be decrypted is refused like a bad signature.
+
+Without `previousKeys`, rotating the key costs every device a new download.
 
 `jwks` accepts three forms: an `https://` URL (fetched, cached for an hour, refreshed once on an unknown `kid`), an inline key set (typically `file://jwks.json`), or `secret:<value>` for HS256 tokens with a shared secret of at least 32 bytes. Shared secrets never verify RS/ES tokens and public keys never verify HS tokens.
 
@@ -185,7 +198,7 @@ On a Postgres that other applications or other Since servers share, give each Si
 | `read` | 1 to 500 | `10` | Connections shared by pulls, checks and lookups. |
 | `write` | 1 to 500 | `10` | Connections pushes write through, one per push in progress. |
 
-Each is a cap. A request that finds every connection busy waits for one, so a reconnect storm after a site outage cannot exhaust the database's `max_connections`. The replication connection is one more. Budget `read + write + 1` per Since server against `max_connections`.
+Each is a cap. A push that finds every connection busy waits for one, and a pull waits at most 5 seconds and is then answered 503 `busy` with `Retry-After`, so a reconnect storm after a site outage cannot exhaust the database's `max_connections`. The replication connection is one more. Budget `read + write + 1` per Since server against `max_connections`.
 
 ### `push`
 
@@ -238,6 +251,7 @@ Tuning for `since.since_changes`, the table Since keeps in your database to reco
 | --- | --- | --- | --- |
 | `retentionDays` | positive integer | `90` | How long deleted entries are kept before they are purged. A device offline longer than this must download again. A tunable, not a limit: there is no maximum, and `0` or a negative number is refused with the default named. Live entries are never purged. |
 | `purgeIntervalMinutes` | positive integer | `60` | How often the instance holding the writer lease purges. See [Housekeeping](#housekeeping-and-restores). |
+| `purgeBatchPauseMillis` | non-negative integer | `0` | How long a purge pass sleeps between two batches, outside any transaction. `0` is no pause. A pause spreads the write-ahead log a large purge produces over more time; it does not reduce it. A negative number is refused with the default named. |
 | `batchRows` | 1 to 1000000 | `5000` | The most rows one feed write transaction carries. A larger source transaction is applied in several batches. |
 | `transactionSeconds` | 1 to 3600 | `30` | The longest any Since transaction on the table may stay open. Not shorter than `leaseRenewSeconds`. |
 | `leaseSeconds` | 2 to 300 | `15` | How long the writer lease lasts without a renewal. Another instance takes over once it has expired. |
@@ -245,13 +259,16 @@ Tuning for `since.since_changes`, the table Since keeps in your database to reco
 | `retryAfterSeconds` | 1 to 60 | `2` | The `Retry-After` a pull sends with an empty page. |
 | `probeRows` | 1 to 100000 | `1000` | The keys one existence probe of a rebuild's delete phase asks the source about, in a single query. |
 | `removedTables` | `"delete"` or `"keep"` | `"keep"` | What a rebuild does with the entries of a table that is no longer configured. `delete` marks its live entries deleted, so devices drop the rows; `keep` leaves them alone and logs the table names and counts. |
-| `localJournal` | file path, or `false` | `"since-changes.db"` | The local copy of the change table, or `false` to turn it off. The file is readable by its owner alone (mode `0600`) and holds every scope's entries. A file up to 128 MiB is checked whole when the server starts (`PRAGMA quick_check`); a larger one is checked by its header alone, because the whole check reads the file (9.4 s for 1 GB with a cold cache, measured) and the server must start quickly. Every failed read of the file is followed by the whole check, whatever its size. A file that is corrupt, fails the check or is not a database is replaced like a missing one, at most once a second at first, then waiting twice as long after each replacement, up to five minutes, so a failing disk does not loop; meanwhile pulls read the database. Copy failures are logged once a minute with a count. `since_local_journal_behind_positions` on `/metrics` is how far the copy lags `applied_through`. |
+| `localJournal` | file path, or `false` | `"since-changes.db"` | The local copy of the change table, or `false` to turn it off. The file is readable by its owner alone (mode `0600`) and holds every scope's entries. The file is opened with an integrity check: a file up to 128 MiB is checked whole when the server starts (`PRAGMA quick_check`); a larger one is checked by its header alone, because the whole check reads the file (9.4 s for 1 GB with a cold cache, measured) and the server must start quickly. Every failed read of the file is followed by the whole check, whatever its size. A file that is corrupt, fails the check or is not a database is replaced like a missing one, at most once a second at first, then waiting twice as long after each replacement, up to five minutes, so a failing disk does not loop; meanwhile pulls read the database. Copy failures are logged once a minute with a count. `since_local_journal_behind_positions` on `/metrics` is how far the copy lags `applied_through`. |
+| `localPollMillis` | 1 to 60000 | `250` | How often, in milliseconds, the local journal looks for `applied_through` having moved, to copy the new entries from `since_changes` into the local file. It is a poll interval for the copy only: it bounds how stale the local copy can be (`since_local_journal_behind_positions` on `/metrics` shows the lag), never what pulls return, because pulls read the database for anything the copy has not reached. Lower it for a fresher copy at the cost of more polling; raise it to poll less. Has no effect when `localJournal` is `false`. |
 
 ```jsonc
 "changes": { "retentionDays": 30, "leaseSeconds": 20 }   // renew defaults to 10
 ```
 
 The table itself is created by `since setup`, not by the server.
+
+**The `journal` section was removed.** A file that still has a `journal` section is refused at start and by `check-config`, with one error per key, for example `journal.path: was removed with the old journal; remove it`. Delete the section: `changes.retentionDays` bounds how long deleted entries are kept, and `changes.localJournal` places the local copy. The old journal file can be deleted.
 
 ### `alerts`
 
@@ -344,7 +361,7 @@ All problems from both layers are reported together, each with the path to the f
 
 ### Housekeeping and restores
 
-The instance holding the writer lease purges `since_changes` on its own, once when it starts feeding and then every `changes.purgeIntervalMinutes`, between feed transactions. A pass deletes the entries marked deleted whose change is older than `changes.retentionDays`, lowest position first, in batches of `changes.batchRows`; each batch is one short transaction (cut off at `changes.transactionSeconds`; a batch that is cut off is retried at half the size), and the purge horizon moves to the highest position purged in the same transaction. Live entries are never purged, so the entries of a removed table stay under `removedTables: keep`. The oldest generation rows whose whole range lies below the horizon are purged too, and the newest is always kept; Since's other bookkeeping rows are never touched. The log carries `purge starting` and `purge finished` (rows, horizon, duration), and `/metrics` carries `since_changes_purge_horizon` and `since_changes_purged_total`. The local journal drops the same entries when it next copies the horizon.
+The instance holding the writer lease purges `since_changes` on its own, once when it starts feeding and then every `changes.purgeIntervalMinutes`, between feed transactions. A pass deletes the entries marked deleted whose change is older than `changes.retentionDays`, lowest position first, in batches of `changes.batchRows`; each batch is one short transaction (cut off at `changes.transactionSeconds`; a batch that is cut off is retried at half the size), and the purge horizon moves to the highest position purged in the same transaction. Live entries are never purged, so the entries of a removed table stay under `removedTables: keep`. The oldest generation rows whose whole range lies below the horizon are purged too, and the newest is always kept; Since's other bookkeeping rows are never touched. The log carries `purge starting` and `purge finished` (rows, horizon, duration), and `/metrics` carries `since_changes_purge_horizon` and `since_changes_purged_total`. The local journal trims with the same rule: it drops a deleted entry only when it is at or below the horizon and its change is older than `changes.retentionDays`, so a young deleted entry below the horizon stays in the copy as it stays in the table.
 
 A cursor below the horizon answers 409 `purged`. A cursor whose generation is unknown, or whose position lies beyond what its generation recorded, answers 409 `restored`: the database went back to an earlier point (a point-in-time restore or a disk snapshot). The lease holder records the position counter in its generation row on every renewal, and each new generation starts after the counter as the restored database holds it, so cursors from the lost stretch stay refused while the positions are handed out again. A failover that loses nothing keeps every generation and answers no 409. `since check-config` prints the cluster identity, the number of generations and the horizon.
 

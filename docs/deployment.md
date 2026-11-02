@@ -1,22 +1,36 @@
 # Deployment
 
-Since is one process with one journal file. The database connection comes from the environment ([configuration.md](reference/configuration.md#database-connection-environment)), the behavior from the config file, and the journal is the only state the server keeps.
+Since is a server process. The database connection comes from the environment ([configuration.md](reference/configuration.md#database-connection-environment)) and the behavior from the config file. Its state lives in your database, in one table, `since.since_changes`, which `since setup` creates (see [For the database administrator](dba.md)). The only file the server keeps is an optional local copy of that table.
 
-## The journal
+## Setting up the database
 
-The journal records which rows changed, never what they contain: table, primary key, operation, scope values, and the row's version hash. Push relies on it to tell a new row from one the server deleted, so it is guarded before the server starts:
+`since setup` prints the SQL that creates the `since` schema, the table, its grants and the publication. It never connects. Apply it as a database administrator, with `pipefail` so that a failure in `since setup` stops the pipe into `psql`:
+
+```sh
+set -o pipefail
+since setup -config since.json -role since | psql -v ON_ERROR_STOP=1 -U postgres -d mydb
+```
+
+Without `pipefail`, a failed `since setup` leaves `psql` an empty script, and the pipeline's exit status is `psql`'s. To have a DBA review it first, write it to a file: `since setup -config since.json -role since > since-setup.sql`. Running it again is safe; it only adds.
+
+## The local journal
+
+Each server keeps a local copy of `since_changes` in a SQLite file, `changes.localJournal` (default `since-changes.db`, relative to the working directory; `false` turns it off). It speeds up checks and page selection. It is never needed for correctness: it is filled only by reading `since_changes`, a pull reads the database whenever the copy is behind, and the copy never causes a device to download again.
 
 | Check | What happens |
 | --- | --- |
-| Permissions | The file is created `0600` in a `0700` directory. A journal that group or others can read is refused, with the `chmod` that fixes it. |
-| Integrity | SQLite's `quick_check` runs on start. A damaged journal is moved aside as `since.db.corrupt-<time>` for inspection and a fresh one starts. |
-| One writer | The server takes an exclusive lock on the journal's directory (a `since.lock` file beside the journal) and holds it while it runs. Two servers need two directories, not just two file names. A second server pointed at the same journal waits, serving nothing and opening no database connections, until the first stops. |
-| Network filesystems | NFS, SMB, CIFS, and cluster filesystems are refused: SQLite's locking is not reliable there and corruption is silent. Use local or block storage. |
-| Containers | When the server runs in a container and the journal is on the container's own filesystem, it logs a warning on every start naming the volume to mount. |
+| Permissions | The file is readable by its owner alone (mode `0600`). |
+| Integrity | On open, SQLite's `PRAGMA quick_check` runs over the whole file when it is up to 128 MiB, and over its header only above that, so the server starts quickly. A failed read later is followed by the whole check. |
+| Damage | A damaged, unreadable or mismatched file is replaced and refilled from `since_changes`; the log says `local journal: ... rebuilding it`. Meanwhile pulls read the database. |
+| Missing directory | The server creates it. If it cannot, the server warns and runs without the copy. |
+| No cgo | A binary built without cgo (`CGO_ENABLED=0`) runs with the local journal off. |
+| Containers | The file can live on the container's own filesystem: losing it costs speed for a moment, nothing else. |
 
-**Losing the journal is safe and costs a re-sync.** A new or replaced journal starts a new epoch. Every client cursor belongs to the old one, so the next pull returns `409 cursor-too-old` and the client bootstraps. Its pending pushes are decided as usual meanwhile; push never answers 409. No change is skipped. What it costs is every device downloading its whole scope again, and the memory of deleted keys. Since does not expect hard deletes (rows meant to disappear are soft-deleted), but if a row was hard-deleted before the loss, a device still holding it offline may push it and it is inserted again. That is why the journal belongs on storage that survives a redeploy.
+**Do not back it up.** It is rebuilt from the database. Back up the config, the secrets and the database (which includes `since.since_changes`).
 
-**Do not back it up, and never restore it.** A restored journal is older than the replication slot it was paired with. The server notices that on start (the slot's position is ahead of the journal's) and starts a new epoch anyway, so a restore buys nothing over losing the file. Back up the config and the secrets; let the journal be recreated.
+**The `journal` config section is gone.** A config that still has it is refused at start, naming each key (`journal.path: was removed with the old journal; remove it ...`). Delete the section. `changes.retentionDays` now bounds how long deleted entries are kept, and `changes.localJournal` places the copy.
+
+**Upgrading from the old design.** The old SQLite journal file (`since.db`, its `since.lock`, and any `since.db.corrupt-*`) is no longer read and can be deleted. Run `since setup` to create `since.since_changes`, then start the new version. The first start fills `since_changes` from your synced tables, and devices receive no changes until the fill finishes. Cursors from the old design cannot be read, so each device's first sync after the upgrade answers `409` with `detail` `malformed`, and the device pushes its pending changes and downloads its scope again. Use `since check-config` first; it says what the first start will do and the approximate row count.
 
 ## Monitoring
 
@@ -30,14 +44,18 @@ Devices learn what happened to their pushes from the response, but a response ca
 | `since_push_changes_total{table,status,reason}` | Every pushed change by outcome. |
 | `since_push_problem_devices` | Distinct devices with a push problem in the last hour. One series; which devices they are is in the log and the report. |
 | `since_http_requests_total{route,code}` | `check`, `pull`, `push` responses. |
+| `since_pull_protocol_total{protocol}` | Pulls by the protocol the client sends in `Since-Protocol` (`2` when it sends none), so devices on an older client show. |
 | `since_feed_up` | 1 while the change feed is streaming. |
 | `since_feed_slot_retained_bytes` | WAL the replication slot holds back on the database server, sampled every 30 seconds. It grows while the feed is down or behind. |
-| `since_critical_events_total{kind}` | Feed down or stopped, epoch rotations, damaged journal, schema changes, disk low, slot at risk, and `source-unavailable`: requests failing with 503 because the source database refused or did not answer (unreachable, a revoked grant, a read-only database). |
+| `since_critical_events_total{kind}` | Feed down or stopped, rebuilds needed (`rebuild-needed`), schema changes, disk low, slot at risk, and `source-unavailable`: requests failing with 503 because the source database refused or did not answer (unreachable, a revoked grant, a read-only database). |
 | `since_warnings_total` | Warnings such as missing indexes. |
 | `since_alert_emails_total{result}` | Alert emails sent and failed. |
 | `since_process_cpu_ratio` | CPU over the last 15 seconds, as a share of the cores available. |
 | `since_process_memory_bytes` | Resident memory. |
-| `since_disk_free_bytes`, `since_disk_total_bytes` | Space on the journal's disk. |
+| `since_disk_free_bytes`, `since_disk_total_bytes` | Space on the local journal's disk. |
+| `since_changes_purge_horizon`, `since_changes_purged_total` | The purge horizon and the entries purged. |
+| `since_local_journal_behind_positions` | How far the local copy lags `since_changes`. |
+| `since_push_contended_total{reason}` | Pushes answered 503 `contended`, `locked` or `busy`. |
 
   Device ids are never metric labels: a label per device would turn thousands of devices into thousands of series and burden whatever scrapes them. Counts live on `/metrics`; names live in the log and the email report.
 
@@ -60,13 +78,13 @@ Plan for about one core per 100 MB/s of ordinary pull traffic, which is more tha
 
 ## Docker
 
-The image runs as an unprivileged user (uid 65532) and keeps the journal in `/var/lib/since`, which is a declared volume. No image is published yet; build it from the repository:
+The image runs as an unprivileged user (uid 65532) and keeps the local journal in `/var/lib/since`, which is a declared volume. No image is published yet; build it from the repository:
 
 ```sh
 docker build -t since --build-arg VERSION=$(git describe --tags --always) .
 ```
 
-Then run it with a named volume on the journal directory:
+Then run it with a named volume on that directory (optional: the local journal is rebuilt if it is lost):
 
 ```sh
 docker volume create since-data
@@ -79,7 +97,7 @@ docker run -d --name since \
   since
 ```
 
-Leave `journal.path` unset in the config (it defaults to `since.db`, relative to `/var/lib/since`) or give it an absolute path inside the volume.
+Leave `changes.localJournal` unset in the config (it defaults to `since-changes.db`, relative to `/var/lib/since`) or give it an absolute path inside the volume.
 
 A named volume gets the right owner automatically. A bind mount (`-v /srv/since:/var/lib/since`) needs the host directory owned by uid 65532 with mode `0700`: `sudo install -d -m 0700 -o 65532 -g 65532 /srv/since`.
 
@@ -110,7 +128,7 @@ volumes:
 
 ## Kubernetes
 
-One replica with a persistent volume. A StatefulSet is the natural fit:
+One replica is enough; a StatefulSet with a small volume keeps the local journal across restarts:
 
 ```yaml
 apiVersion: apps/v1
@@ -155,14 +173,14 @@ spec:
         resources: { requests: { storage: 1Gi } }
 ```
 
-- **Storage class:** block storage (EBS, Persistent Disk, Azure Disk). Not EFS, Filestore, or Azure Files; those are network filesystems and the server refuses them.
-- **Size:** the journal grows with change rate times retention, never with table size. Each entry takes about 230 bytes with its indexes, so 1 GiB holds about four and a half million entries: a week of retention at seven changes a second.
-- **More replicas do not help yet.** One journal has one writer. A second pod on the same volume waits; a second pod with its own volume would be a second server with its own epoch. Horizontal scaling (a shared journal in Postgres and one elected feed consumer) is planned.
-- **Rolling updates** work with a Deployment too, as long as the volume can attach to the new pod: the new pod waits for the lock, is not ready while it waits, and takes over when the old pod stops. With `ReadWriteOnce` volumes on most clouds, use `strategy: Recreate` on a Deployment, or the StatefulSet above.
+- **Storage class:** any local or block storage will do for the local journal. Avoid network filesystems (EFS, Filestore, Azure Files) for a SQLite file; if it is slow or damaged it is replaced from the database.
+- **Size:** the local journal is a copy of `since_changes`, so it grows with the number of synced documents plus the deleted entries kept for `changes.retentionDays`. The table itself is in your database; size that disk for it (see [the DBA page](dba.md#purge)).
+- **More replicas.** Every instance serves pulls and pushes; one at a time, the holder of the writer lease, reads the change feed. Each instance needs its own local journal path, not a shared one. A second pod takes over the lease within `changes.leaseSeconds` of the first stopping.
+- **Rolling updates** work with a Deployment: the new pod serves immediately and takes the writer lease once the old pod has released it or the lease has lapsed.
 
 ## Without containers
 
-Run the binary under a service manager as a dedicated user, with the journal under that user's state directory:
+Run the binary under a service manager as a dedicated user, with the local journal under that user's state directory:
 
 ```ini
 # /etc/systemd/system/since.service

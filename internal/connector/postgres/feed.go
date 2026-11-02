@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pglogrepl"
@@ -425,9 +426,21 @@ func (f *Feed) session(ctx context.Context) (streamed bool, err error) {
 				if act != actCommit {
 					continue
 				}
-				if err := f.commit(ctx, txn, pos, &fPos); err != nil {
+				// Applying a large transaction can take minutes, and the loop
+				// reads nothing meanwhile; without a status Postgres ends the
+				// walsender after wal_sender_timeout. A status goes out every
+				// interval while it runs, reporting acked, which stays where
+				// it is until the transaction is committed: the one in
+				// progress is never reported flushed.
+				held := acked
+				err = whileApplying(f.StatusInterval, func() error {
+					return pglogrepl.SendStandbyStatusUpdate(ctx, conn, pglogrepl.StandbyStatusUpdate{
+						WALWritePosition: held, WALFlushPosition: held, WALApplyPosition: held})
+				}, func() error { return f.commit(ctx, txn, pos, &fPos) })
+				if err != nil {
 					return streamed, err
 				}
+				nextStatus = time.Now().Add(f.StatusInterval)
 				f.progress.applied()
 				advanced()
 				if err := ack(false); err != nil {
@@ -436,6 +449,48 @@ func (f *Feed) session(ctx context.Context) (streamed bool, err error) {
 			}
 		}
 	}
+}
+
+// whileApplying runs work on the calling goroutine and, while it runs,
+// calls status every interval from a goroutine of its own. The session
+// loop neither receives nor sends on the replication connection while
+// work runs, so status is its only user then, and it has stopped before
+// whileApplying returns: the connection is never used from two goroutines
+// at once. Postgres counts any status toward wal_sender_timeout, so the
+// keepalives it asks a reply to meanwhile need no answer of their own;
+// they wait in the stream and are answered once the loop reads again.
+//
+// A status that fails ends the sending (the connection is gone) and is
+// returned once work has finished, unless work itself failed.
+func whileApplying(interval time.Duration, status func() error, work func() error) error {
+	if interval <= 0 {
+		return work()
+	}
+	stop := make(chan struct{})
+	sent := make(chan error, 1)
+	go func() {
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-stop:
+				sent <- nil
+				return
+			case <-t.C:
+				if err := status(); err != nil {
+					sent <- err
+					return
+				}
+			}
+		}
+	}()
+	err := work()
+	close(stop)
+	serr := <-sent
+	if err != nil {
+		return err
+	}
+	return serr
 }
 
 // commit writes one committed source transaction to since_changes through
@@ -509,18 +564,18 @@ func (f *Feed) changesStart(ctx context.Context, slot pglogrepl.LSN) (start pglo
 	switch {
 	case ok && lsn >= slot:
 		if mark != nil {
-			f.rebuildNeeded(mark.Reason, mark.From, mark.Reason != neverFedReason)
+			f.rebuildNeeded(mark.Reason, mark.From, mark.Reason != neverFedReason && !strings.HasPrefix(mark.Reason, slotAheadReason))
 		}
 	case !ok:
 		why = neverFedReason
 	default:
-		why = "the replication slot is past since_changes' feed position " + lsn.String() + "; the changes in between are lost"
+		why = fmt.Sprintf("%s (slot %s, recorded feed position %s)", slotAheadReason, slot, lsn)
 	}
 	if why != "" {
 		if err := f.side.setFeedPosition(ctx, slot, why); err != nil {
 			return 0, "", err
 		}
-		f.rebuildNeeded(why, slot.String(), ok)
+		f.rebuildNeeded(why, slot.String(), ok && !strings.HasPrefix(why, slotAheadReason))
 		mark, start = &rebuildMark{Reason: why, From: slot.String()}, slot
 	}
 	// With changes.removedTables set to delete, live entries of a table
@@ -634,6 +689,13 @@ func mergeTables(have, add []string, all bool) []string {
 // happen and what the operator does about it.
 const RebuildNeededMessage = "since_changes needs a rebuild: it is rebuilt now, before the feed resumes, and devices keep their cursors. " +
 	"Nothing needs doing; if it is interrupted, the next start (or `since rebuild`) finishes it"
+
+// slotAheadReason starts the rebuild mark of a start whose replication
+// slot is ahead of the feed position since_changes recorded. Nothing can
+// tell a restore from a lost tail without scanning, and a lost tail is
+// not expected unless the database was restored or edited by hand, so
+// the event is a warning either way; the rebuild checks every row.
+const slotAheadReason = "replication slot ahead of recorded feed position, possibly a restore; starting a new generation and rebuilding from tables"
 
 // neverFedReason is the rebuild mark of a first-ever start.
 const neverFedReason = changes.RebuildNeverFed

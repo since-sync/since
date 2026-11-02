@@ -4,23 +4,27 @@ How to write the sync side of an app against Since's HTTP API: the loop that kee
 
 Tracking edits for you (watching local tables, keeping the outbox, applying pages) is the job of the client SDK on the [roadmap](../design/roadmap.md). Over plain HTTP it is the app's.
 
-A complete, runnable client is in [`examples/client`](../examples/client): [`since-client.ts`](../examples/client/since-client.ts) is a whole client in under 300 lines, keeping rows in memory, and [`demo.ts`](../examples/client/demo.ts) runs two devices that edit the same row against the server from [Getting started](getting-started.md). It is one way to meet the contract below, not a storage design to copy.
+A complete, runnable client is in [`examples/client`](../examples/client): [`since-client.ts`](../examples/client/since-client.ts) is a whole client in under 400 lines, keeping rows and staging in memory (`npm test` runs its staging tests), and [`demo.ts`](../examples/client/demo.ts) runs two devices that edit the same row against the server from [Getting started](getting-started.md). It is one way to meet the contract below, not a storage design to copy.
 
 ```sh
 cd examples/client
-npm install
-SINCE_JWT_SECRET=... node --experimental-strip-types demo.ts
+SINCE_URL=http://localhost:8080 SINCE_JWT_SECRET=... node --experimental-strip-types demo.ts
 ```
+
+It needs Node 22.6 or later and no `npm install`: the demo and the tests import nothing outside Node (`npm install` is only for `npm run check`, which type-checks with `tsc`). `SINCE_URL` is the server's address (it defaults to `http://localhost:8080`), and `SINCE_JWT_SECRET` is the secret the server was started with.
 
 ## What Since needs from the client
 
 | | What | Comes from | Sent as |
 | --- | --- | --- | --- |
-| **cursor** | One string for the whole database | every pull | the next pull, and every push |
+| **cursor** | One opaque string for the whole database, kept per token scope | every pull | the next check and pull |
+| **version** | Per synced row, as last received | every pull and push result | the row's push, as `version` |
 | **rows** | Each row the user created or changed, whole, as the local store holds it | the app | `values` |
 | **timestamp** | For a `latest` table, its timestamp column (`updated_at`), set by the app on every local write | the app | inside `values` |
 
-That is all. The device keeps no versions, no "before" values and no list of edited columns for Since. Pull also delivers a `version` per row; a device may store it or ignore it, push never takes it.
+That is all. The device keeps no "before" values and no list of edited columns for Since. Store the `version` of each row exactly as received (an opaque string, never compared by the device), and send it back when you push that row; a row created on the device and not yet acknowledged has none.
+
+**Cursor storage.** Store the cursor exactly as the server gave it, per token scope, and send it back untouched. Never build, parse, compare or edit one: its form can change. Replace it only in the same local transaction that applies the page it came with (for a pull pass spread over several pages, the page that catches it up; see [Groups](#groups)), so a killed app never holds a cursor ahead of its rows. An empty string means "nothing yet" and starts a first sync.
 
 **Set the timestamp in one place.** Since compares the timestamp a row carries and never sets it, so every local write must set it, for example through one helper that every create and edit goes through. A write that forgets it pushes an old timestamp and loses. Back-office writes to the database that should win over devices must update it too.
 
@@ -28,35 +32,70 @@ That is all. The device keeps no versions, no "before" values and no list of edi
 
 ```ts
 async sync(): Promise<void> {
+  await this.pushAll();
   await this.pullAll();
-  if (await this.pushAll()) await this.pullAll();
 }
 ```
 
-Pull first, so the device pushes against the newest rows it can know about. Push, then pull again to collect the changes the push produced. Run `sync()` when the app starts, when it regains connectivity, after the user edits something (debounced), and on a timer while it is in the foreground. `check` is cheap, so polling every 15 to 60 seconds is fine.
+Always push first, then pull: a pull never overwrites a row with an edit not yet sent, and the pull collects the changes the push produced. Run `sync()` when the app starts, when it regains connectivity, after the user edits something (debounced), and on a timer while it is in the foreground. `check` is cheap, so polling every 15 to 60 seconds is fine.
 
 ## Pull
 
 ```ts
 async pullAll(): Promise<void> {
+  this.discardStaging(); // staging left by a crash or an interrupted pull; pullCursor = cursor
   if (this.cursor !== "") {
     const check = await this.request("GET", `/sync/check?cursor=${encodeURIComponent(this.cursor)}`);
     if (!check.hasChanges) return;
   }
   for (;;) {
-    const page = await this.request("GET", `/sync/pull?cursor=${encodeURIComponent(this.cursor)}&limit=500`);
+    const { body: page, headers } = await this.requestWithHeaders("GET", `/sync/pull?cursor=${encodeURIComponent(this.pullCursor)}&limit=500`);
+    if (page.changes.length === 0 && page.more) {
+      // Waiting page. Retry-After is a response header, not a field of the body.
+      const seconds = Number(headers.get("Retry-After")) || 2;
+      await sleep(seconds * 1000);
+      continue;
+    }
+    // Staged until caught up (openGroup false and more false); then staging,
+    // the page and the cursor in one transaction. Past stagingLimit, applied
+    // at each group close instead, with synced false until caught up.
     this.applyPage(page);
     if (!page.more) return;
   }
 }
 ```
 
-Apply each page and store its cursor **in one local transaction**. If the app is killed halfway, neither the rows nor the cursor moved, and the same page is pulled again. Applying a row twice is harmless.
+Apply what you pulled and store its cursor **in one local transaction** (staged pages with the page that catches the pass up; see [Groups](#groups)). If the app is killed halfway, neither the rows nor the cursor moved, and the same pages are pulled again. Applying a row twice is harmless. Send `Since-Protocol: 3` on every request. `limit` is optional: left out it defaults to the server's `pull.maxRows` (2000), a value from 1 to that is honoured, a larger one is capped without an error, and `0`, a negative or a non-integer value is `400`.
 
-- **`upsert`** is the row as it stands now. Store it. If the user has an edit to that row not yet acknowledged, keep the local row: the push sends it and the table's strategy decides.
-- **`delete`** removes the row, and any edit to it not yet sent. The row is gone on the server, and a push of it would come back `gone` anyway.
-- If your local schema enforces foreign keys, defer the checks to the end of each page's transaction: in SQLite, run `PRAGMA defer_foreign_keys = ON` at its start; in Room, set `deferred = true` on each `@ForeignKey`. This is required: a page is complete as a whole, not row by row (a lookup row deleted in the same page as the rows that stopped referring to it, for example). See [Apply order](reference/api/pull.md#apply-order). If a page still fails a foreign-key check (rare: the server's change feed was running behind during a first sync), roll it back, keep the cursor, and pull the same cursor again after a few seconds; the page is rebuilt with what arrived meanwhile.
-- **`bootstrap: true`** pages are a snapshot. A device can show a progress state until a page arrives with `more: false`. A row changed during the first sync may arrive twice; applying it again is harmless. See [Bootstrap](reference/api/pull.md#bootstrap).
+- **Defer foreign keys to the page's commit.** If your local schema enforces foreign keys, run the whole page with the checks deferred to the end of its transaction: in SQLite, `PRAGMA defer_foreign_keys = ON` at its start; in Room, `deferred = true` on each `@ForeignKey`. This is required: a page is complete as a whole, not row by row (a lookup row deleted in the same page as the rows that stopped referring to it, for example). See [Applying a page](reference/api/pull.md#applying-a-page).
+- **`upsert`** is the row as it stands now. Store the row and its `version`. If the user has an edit to that row not yet acknowledged, keep the local row: the push sends it and the table's strategy decides.
+- **`delete`** removes the row, and the local rows that reference it (its children) unless they have edits not yet sent. A row with an edit not yet sent is skipped: the next push decides it. A delete for a table the app does not have is ignored.
+- **A waiting page** (`changes: []`, `more: true`, with a `Retry-After` response header) is not an error. Store nothing, wait that many seconds (read the header, not the body), and pull again with the same cursor. It can occur transiently, and empty, on a first sync too: an empty page with `more: true` is never "no data".
+- **First sync.** A pull with an empty cursor is a first sync, and it ends with the page that has `more: false`. Do not use `bootstrap` for a progress state: the server sets it only while its own initial fill of `since_changes` is under way, so it is normally false throughout; use `synced` (see [Groups](#groups)). A row changed during the first sync may arrive twice; applying it again is harmless. A first sync sends no deletes for rows deleted before it began. See [First sync](reference/api/pull.md#first-sync).
+- **Groups are whole at caught-up points.** A group (one source transaction's changes in the token's scope, such as a parent moved with all its children) may span pages. A client that stages as below never holds a child without its parent, and whenever it reports caught up (`synced`) it never holds a moved parent without all of its children. Only after the staging limit is passed may it briefly hold a parent with some of its children, and it converges by the head. A client that applies every page as it comes (before protocol 3) may hold a parent before all of its children have arrived between pages; it never holds a child without its parent, and when the pull ends (`more: false`) it holds the parent with all of its children.
+
+### Groups
+
+A page with `openGroup: true` ends inside a group. A page with `openGroup: true` and `more: false` is not caught up: keep pulling and do not apply (the same can be true of a waiting page, which repeats its cursor's `openGroup`). Since protocol 3 (every response carries `Since-Protocol: 3`), apply at caught-up points only:
+
+- Put each page's changes in a staging table in the device database, not in the tables the app reads, and pull the next page with that page's cursor. Do not store that cursor. Keep staging across group closes.
+- When a page arrives with `openGroup: false` and `more: false` (the pass is caught up: the end of the feed as the server reported it), in one local transaction with foreign keys deferred: apply the staged changes in order, then the page's, empty the staging table, and store the page's cursor. The stored cursor therefore only sits where the device has applied, and the app's tables only move to states the source held.
+- Why not at each group close: the server keeps one entry per row, at the latest transaction that touched it. A later transaction that rewrites some children of a moved parent takes those children out of the earlier group, so the earlier group can close with the parent and only the untouched children. The whole set is only certain at the head.
+- When the app starts, and whenever a pull loop was interrupted, empty the staging table and pull from the stored cursor. The pass is pulled again from there.
+- Bound staging with a setting, `stagingLimit`, default 5,000,000 entries. It bounds a whole pass, not one group. This is part of the contract for any client that stages, not a feature of the example client. When staging would pass it, do not fail: for the rest of the pass apply staging each time a page closes its group (a group larger than the limit page by page; every page is consistent under deferred foreign keys), and store each cursor with its rows. The device may then briefly hold a parent with some of its children; it converges by the head. Lowering the limit gives up consistency, so do not lower the default to save disk (see [A long sync in the app](#a-long-sync-in-the-app)).
+- Expose the state, because the app needs it. Any client must provide, under whatever names: **`synced`** (true only after an apply at a caught-up point; false while a pass is past its first page, and after a fallback until it catches up), a way to be told when it changes (the example client's `onSyncState` hook), and **`stagingOverflows`** (a counter of passes that outgrew `stagingLimit`, to read or report). Show a "syncing" state while `synced` is false, and make room on disk (or raise `stagingLimit`) if the counter grows.
+- A pass that fits in one page arrives with `openGroup: false` and `more: false` and is applied exactly as before.
+
+Staging costs disk and delays what the app sees. Since the limit bounds a whole pass, a device entering a scope stages its whole first sync, up to the limit, before any of it appears. How much disk that is depends on the size of the rows: about 280 MB was measured for about 1,000,000 entries of small rows, and wide rows cost proportionally more, so size it from your own rows. The disk is freed when the pass applies. A large group also costs round trips: a parent with 1,000,000 children at `limit=7` is about 150,000 pages; at `limit=500`, about 2,000. A server answers `openGroup` only from protocol 3; an older server never sends it, and the client then applies every page as it comes.
+
+### A long sync in the app
+
+A first sync, or a move of a large parent, can take a while, and for all of it the app's tables still show the old state (or nothing). Build the screen around that:
+
+- Show a "syncing" state while `synced` is false. A device that has never synced has nothing to show yet: say it is syncing, with whatever progress you track yourself (pages or entries received).
+- Keep showing the last applied state. The tables only move when a pass applies, so what the app reads is always a state the source held; do not blank it while the next pass runs.
+- Never treat an empty first sync as "no data". An empty result before `synced` is true means nothing has been applied yet (a waiting page can arrive empty and the pass can be many pages long). Only after an apply at a caught-up point, with `synced` true, does an empty table mean the user has no rows.
+- Do not lower `stagingLimit` to save disk. Past the limit the client applies at each group close instead of at the head, so the app can briefly show partial, mixed-version data (a parent with some of its children), which is the consistency staging exists to prevent. Leave the 5,000,000 default, and give the device the disk it needs for its own row sizes.
 
 ## Create, edit, delete
 
@@ -76,7 +115,7 @@ Each created or edited row becomes one change, the row whole:
               "notes": "", "updated_at": "2026-10-20T14:30:00.123Z" } }
 ```
 
-There is no `base`, `prev` or `version`; sending one gets `400`. A key the database does not hold is a new row; one it holds is decided by the table's strategy (see [Strategies](reference/api/push.md#strategies)).
+Add `"version": "h:..."` when the device has one for the row, the value it last received from a pull or a push result; omit it for a row created on the device and not yet acknowledged. It is never compared, it only proves the row existed, so a row deleted on the server comes back `gone` instead of being inserted again. `base` and `prev` get `400`. A key the database does not hold is a new row; one it holds is decided by the table's strategy (see [Strategies](reference/api/push.md#strategies)).
 
 Send values in the form pull delivered them. A row pulled and pushed back unchanged writes nothing: push converts what you send to the value the database would hold and compares it with the stored row, column by column, so an untouched value always matches.
 
@@ -132,10 +171,10 @@ Order within a request does not matter: the server writes parent rows before the
 
 | Status | What happened | What the device does |
 | --- | --- | --- |
-| `applied` | The row holds the device's values: inserted, updated, or already there. | Store `row`, the row as it now stands. The edit is done. |
-| `conflict` | Nothing written: the strategy kept the database's row (`latest` found it later, or `create-only` found the row already there). | Replace the local copy with `current`. The app may show the user what they had. |
+| `applied` | The row holds the device's values: inserted, updated, or already there. | Store `row`, the row as it now stands, and its `version`. The edit is done. |
+| `conflict` | Nothing written: the strategy kept the database's row (`latest` found it later, or `create-only` found the row already there). | Replace the local copy with `current` and its `version`. The app may show the user what they had. |
 | `rejected` | The change can never apply as sent. `reason` says why. | Drop the edit and report it. See below. |
-| `gone` | The row was deleted on the server. | Delete it locally. |
+| `gone` | The row was deleted on the server. | Delete it locally, clear its pending mark, and tell the app. |
 
 If the user edited the row again while the push was in flight, keep that newer local row and push it next time.
 
@@ -156,10 +195,29 @@ Most rejections are permanent for the change as sent, but `constraint` can also 
 | Status | Meaning | What the device does |
 | --- | --- | --- |
 | `401` | Token missing, expired, or invalid. `detail` says which, including a scope claim the server's tables cannot match. | Refresh the token and retry. A scope problem is the issuer's to fix. |
-| `409` `cursor-too-old` | On pull or check: the cursor expired, the server's journal was replaced, or the token's scope is not the one the cursor was issued for. Push never answers it: a push with an old cursor is decided as usual. | Clear the cursor and the local synced rows, keeping rows not yet sent, and pull: the next pull is a bootstrap. A bootstrap sends no deletes, so a synced row kept from before would stay even if it was deleted or left the scope meanwhile. Push the unsent rows as usual; a row deleted meanwhile comes back `gone` while the journal remembers its key. |
+| `409` `cursor-too-old` | On pull or check: the server cannot vouch for the cursor. `reason` is `purged`, `restored`, `scope` or `malformed`. Push never answers it. | Resync as described [below](#on-409). |
 | `413` | Push body over 4 MB after decompression (`too-large`), or over 500 changes (`too-many`). Nothing was decided. | Send fewer changes per request. |
-| `503` | The database is unreachable, or failed for a reason unrelated to the changes. No results; nothing in the request is final. | Keep the edits and send the same request again after `Retry-After` seconds. |
+| `503` on push | The push was not decided; nothing was written and no result is final. `detail` is `contended` (the database aborted the push twice in a row), `locked` (a row stayed locked past the time limit), `busy` (the server is running as many pushes as it allows), or a message that the source database is unavailable. | Keep the edits and send the same request again after `Retry-After` seconds, with growing delays if it repeats. The same push is safe to repeat. See [push](reference/api/push.md#503). |
+| `503` on pull or check | The database is unreachable. | Retry after `Retry-After` seconds, with backoff. |
 | network error | No response. | Retry later with backoff, with the same request. |
+
+### On 409
+
+Whatever the `reason`, the device does the same; the reason is for logs and support:
+
+1. Push every pending row, as in the loop above.
+2. Mark every synced row (a column or a side table).
+3. Pull from an empty cursor until `more` is false. Store each row received and unmark it; leave rows with edits not yet sent alone.
+4. Delete every row still marked.
+
+The app's data stays usable throughout. If the download is interrupted, the device resumes it with the cursor it has stored, and the sweep happens only once it completes. A first sync sends no deletes, which is why the sweep is needed.
+
+| `reason` | Why it happens | Note for the device |
+| --- | --- | --- |
+| `purged` | The device was offline longer than the retention period (90 days by default). | Expected for a long-idle device. Rows with unsent edits survive and are pushed first. |
+| `restored` | The server's database was restored to a point before the cursor. | Rows the restore lost are swept in step 4. Edits not yet sent are pushed as usual. |
+| `scope` | The token's scope differs from the cursor's, or the server's scope rules changed. | After a team or site switch, the old scope's rows are swept in step 4. Keep one cursor per scope. |
+| `malformed` | The cursor cannot be read (damaged, or issued before this protocol). | Same procedure; it happens once after an upgrade. |
 
 ## Compression
 
@@ -168,17 +226,21 @@ Send `Accept-Encoding: zstd, gzip` if your HTTP stack can decode zstd, and `gzip
 ## Tokens and device id
 
 - Use the JWT your app already gets from its auth provider. Since needs the issuer to put the scope claim in it, for example `"scope": ["team_id:red"]`. Ask for a fresh token before it expires; any request with an expired one gets `401`.
-- **When the token's scope changes** (the user switches site or team), clear the cursor and the local synced data, and sync: the next pull is a bootstrap of the new scope. A cursor carries a fingerprint of the scope it was issued for, so one kept across the switch gets `409 cursor-too-old` rather than silently missing the new scope's rows.
+- **When the token's scope changes** (the user switches site or team), start with an empty cursor for the new scope. A cursor carries a fingerprint of the scope it was issued for, so one kept across the switch gets `409` with reason `scope` rather than silently missing the new scope's rows; the [409 procedure](#on-409) then resyncs.
 - Send a `Since-Device` header with a random id the app generates on first launch and keeps. It only appears in the server's logs and operator reports, so a misbehaving device can be found. Do not use hardware ids. If your issuer can put a device claim in the token, configure `auth.deviceClaim` and the header is not needed.
 
 ## Checklist
 
 - [ ] Every table the app writes has a UUID primary key, minted on the device for new rows.
-- [ ] Pull pages and their cursor are applied in one local transaction.
+- [ ] Pull pages and their cursor are applied in one local transaction, with foreign keys deferred to its commit.
+- [ ] Pages go to staging until a page with `openGroup: false` and `more: false` applies the pass; staging is emptied at start; the client has a staging limit (default 5,000,000, not lowered), falls back past it, and exposes `synced` and `stagingOverflows`; the app shows a syncing state while `synced` is false and never reads an empty first sync as "no data".
+- [ ] The cursor is stored as given, never parsed, and `version` is stored per row and sent back on push.
+- [ ] Sync pushes first, then pulls.
 - [ ] Every local write sets the timestamp column, from one helper, for `latest` tables.
 - [ ] A push sends each row whole; a pull never overwrites a local row not yet acknowledged.
 - [ ] A retry resends the same request; edits made meanwhile wait for the next push.
 - [ ] Every push result status is handled: `applied`, `conflict` (replace the local copy with `current`), `rejected` and `gone`.
-- [ ] `409` bootstraps without losing edits not yet sent.
+- [ ] `409` (any reason) runs the push, mark, pull, sweep procedure without losing edits not yet sent.
+- [ ] `503` on push is retried with the same request after `Retry-After`.
 - [ ] Deletes the user means are soft deletes; local removals are never pushed.
 - [ ] The app sends `Since-Device`.

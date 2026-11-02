@@ -8,6 +8,38 @@
     "auth",
     "tables"
   ],
+  "if": {
+    "required": [
+      "defaults"
+    ],
+    "properties": {
+      "defaults": {
+        "required": [
+          "scopes"
+        ]
+      }
+    }
+  },
+  "else": {
+    "properties": {
+      "tables": {
+        "additionalProperties": {
+          "anyOf": [
+            {
+              "required": [
+                "scopes"
+              ]
+            },
+            {
+              "required": [
+                "scopeFk"
+              ]
+            }
+          ]
+        }
+      }
+    }
+  },
   "properties": {
     "mode": {
       "description": "Which direction changes flow. \"pull\" delivers changes and rejects every push; \"pull-push\" also accepts client writes on writable tables.",
@@ -66,6 +98,15 @@
               "type": "string",
               "description": "32-byte key, base64, usually via ${ENV} or file://.",
               "minLength": 1
+            },
+            "previousKeys": {
+              "type": "array",
+              "description": "Optional. Keys that were replaced, in the same form as key. Scope claims and cursors made with them are still opened; nothing is made with them. No empty strings, no duplicates, none equal to key.",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "uniqueItems": true
             }
           }
         },
@@ -135,11 +176,13 @@
         "publication": {
           "type": "string",
           "pattern": "^[a-z_][a-z0-9_]{0,62}$",
+          "default": "since_pub",
           "description": "Publication to read. Default since_pub."
         },
         "slot": {
           "type": "string",
           "pattern": "^[a-z_][a-z0-9_]{0,62}$",
+          "default": "since",
           "description": "Replication slot Since owns. Default since."
         },
         "maxBackoffSeconds": {
@@ -295,6 +338,12 @@
           "default": 60,
           "description": "How often, in minutes, the instance holding the writer lease purges deleted entries older than retentionDays."
         },
+        "purgeBatchPauseMillis": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "How long, in milliseconds, a purge pass sleeps between two batches (outside any transaction). 0 means no pause. Spreads the WAL a large purge writes."
+        },
         "localPollMillis": {
           "type": "integer",
           "minimum": 1,
@@ -308,7 +357,7 @@
             { "type": "string", "minLength": 1 },
             { "const": false }
           ],
-          "default": "since.db"
+          "default": "since-changes.db"
         }
       }
     },
@@ -358,18 +407,12 @@
     "table": {
       "type": "object",
       "additionalProperties": false,
-      "oneOf": [
-        {
-          "required": [
-            "scopes"
-          ]
-        },
-        {
-          "required": [
-            "scopeFk"
-          ]
-        }
-      ],
+      "not": {
+        "required": [
+          "scopes",
+          "scopeFk"
+        ]
+      },
       "properties": {
         "scopes": {
           "description": "Columns that count as scope for this table. A row is delivered only when every listed column matches the token. false delivers the whole table to every token and makes it read-only.",

@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -372,5 +373,36 @@ func TestAudience(t *testing.T) {
 		if _, err := v.Verify(with(bad)); !errors.Is(err, ErrAudience) {
 			t.Errorf("aud %v: got %v, want ErrAudience", bad, err)
 		}
+	}
+}
+
+func TestScopeCipherRotation(t *testing.T) {
+	i := newIssuer(t)
+	keys, _ := ParseJWKS(i.jwks())
+	keyA, keyB := bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32)
+	nonce := make([]byte, 12)
+	rand.Read(nonce)
+	sealedA, _ := Seal(keyA, []string{"tenant:42"}, nonce)
+	sealedB, _ := Seal(keyB, []string{"tenant:43"}, nonce)
+	token := func(s string) string { return i.sign(t, "RS256", "rsa1", baseClaims(s)) }
+
+	rotated, err := New("https://auth.example.com", "scope", keys, keyB, keyA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, err := rotated.Verify(token(sealedA)); err != nil || c.Scope["tenant"] != "42" {
+		t.Errorf("claim sealed with the previous key: %v %v", c, err)
+	}
+	if c, err := rotated.Verify(token(sealedB)); err != nil || c.Scope["tenant"] != "43" {
+		t.Errorf("claim sealed with the current key: %v %v", c, err)
+	}
+	// Once the old key is removed, its claims are refused.
+	dropped, _ := New("https://auth.example.com", "scope", keys, keyB)
+	if _, err := dropped.Verify(token(sealedA)); !errors.Is(err, ErrScopeCipher) {
+		t.Errorf("claim sealed with a removed key: %v", err)
+	}
+	// A short previous key is refused.
+	if _, err := New("x", "scope", keys, keyB, []byte("short")); err == nil {
+		t.Error("a non-32-byte previous key must be refused")
 	}
 }

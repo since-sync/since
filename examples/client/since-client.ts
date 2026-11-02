@@ -18,8 +18,24 @@ export interface PullPage {
   cursor: string;
   more: boolean;
   bootstrap: boolean;
+  // True when the page ends inside a group (one source transaction's
+  // changes, such as a parent moved with all its children). Absent from
+  // servers before protocol 3.
+  openGroup?: boolean;
   changes: PulledChange[];
 }
+
+export interface Options {
+  // The most changes kept in staging during one pull pass. Past it the
+  // device falls back to applying each group as it closes (see applyPage).
+  // Default 5,000,000.
+  stagingLimit?: number;
+}
+
+// The wire protocol this client speaks, sent as Since-Protocol.
+export const PROTOCOL = 3;
+
+export const DEFAULT_STAGING_LIMIT = 5_000_000;
 
 // A pushed change is the row whole, as the device holds it.
 export interface PushChange {
@@ -67,6 +83,8 @@ export interface Hooks {
   onConflict?(table: string, key: Key, mine: Values, current: Values): void;
   // The change can never apply as sent. The device's values are dropped.
   onRejected?(table: string, key: Key, reason: string, detail?: string): void;
+  // `synced` changed (see SinceClient.synced).
+  onSyncState?(synced: boolean): void;
 }
 
 export class HttpError extends Error {
@@ -85,8 +103,30 @@ export class HttpError extends Error {
 const PUSH_LIMIT = 500;
 
 export class SinceClient {
+  // True only after an apply at a caught-up point (the end of the feed as
+  // the server reported it): the live tables then hold the source as it
+  // was there. False while a pull pass is past its first page, and after
+  // a fallback until the pass catches up.
+  get synced(): boolean {
+    return this.isSynced;
+  }
+  // How many passes outgrew stagingLimit and fell back.
+  get stagingOverflows(): number {
+    return this.overflows;
+  }
+  private isSynced = false;
+  private overflows = 0;
+  // The cursor stored with the rows: only where the device has applied.
   private cursor = "";
   private rows = new Map<string, Entry>();
+  // The pages of this pass not applied yet, and the cursor to pull the
+  // rest with. Never shown by list(). With SQLite, a staging table
+  // emptied when the app starts.
+  private staging: PulledChange[] = [];
+  private stagedCursor = "";
+  private readonly stagingLimit: number;
+  // Set when this pass outgrew stagingLimit.
+  private fallback = false;
   private inflight?: InFlight;
   private readonly baseUrl: string;
   private readonly deviceId: string;
@@ -97,7 +137,8 @@ export class SinceClient {
   // It only labels this device in the server's logs and alerts.
   // timestamps: for each `latest` table, its timestamp column, which every
   // local write sets (see stamp).
-  constructor(baseUrl: string, deviceId: string, hooks: Hooks, timestamps: Record<string, string> = {}) {
+  constructor(baseUrl: string, deviceId: string, hooks: Hooks, timestamps: Record<string, string> = {}, options: Options = {}) {
+    this.stagingLimit = options.stagingLimit ?? DEFAULT_STAGING_LIMIT;
     this.baseUrl = baseUrl;
     this.deviceId = deviceId;
     this.hooks = hooks;
@@ -148,24 +189,64 @@ export class SinceClient {
 
   // ---- pull -----------------------------------------------------------------
 
-  async pullAll(): Promise<void> {
+  async pullAll(limit = 500): Promise<void> {
+    // Staging left by an interrupted pull is discarded, as at a restart:
+    // the pass is pulled again from the stored cursor.
+    this.discardStaging();
+    this.fallback = false;
     if (this.cursor !== "") {
       const check = await this.request<{ hasChanges: boolean }>("GET", `/sync/check?cursor=${encodeURIComponent(this.cursor)}`);
-      if (!check.hasChanges) return;
+      if (!check.hasChanges) {
+        // Everything up to the head is applied.
+        this.setSynced(true);
+        return;
+      }
     }
     for (;;) {
-      const page = await this.request<PullPage>("GET", `/sync/pull?cursor=${encodeURIComponent(this.cursor)}&limit=500`);
+      const page = await this.request<PullPage>("GET", `/sync/pull?cursor=${encodeURIComponent(this.stagedCursor)}&limit=${limit}`);
       this.applyPage(page);
       if (!page.more) return;
     }
   }
 
-  // Apply a page and store its cursor together. With SQLite this is one
-  // transaction: if the app dies halfway, neither the rows nor the cursor
-  // moved, and the same page is pulled again. A local edit not yet
-  // acknowledged stays; the push decides it.
+  private discardStaging(): void {
+    this.staging = [];
+    this.stagedCursor = this.cursor;
+  }
+
+  // Every page of a pass goes to staging until the pass is caught up: a
+  // page that closes its group with more=false. That page is applied
+  // together with staging, and its cursor stored with them. With SQLite
+  // this is one transaction with foreign keys deferred: if the app dies
+  // halfway, neither the rows nor the cursor moved, and the pass is pulled
+  // again. Applying only there matters because the server keeps one entry
+  // per row: a row rewritten by a later transaction leaves its earlier
+  // group, so a closed group can still lack some of its rows.
+  //
+  // When staging would pass stagingLimit the pass falls back: from then
+  // on staging is applied each time a group closes, and a group larger
+  // than the limit page by page (every page is consistent under foreign
+  // keys, so a child never arrives without its parent). The device may
+  // then briefly hold a parent with some of its children, until the pass
+  // catches up. A local edit not yet acknowledged stays; the push decides.
   private applyPage(page: PullPage): void {
-    for (const c of page.changes) {
+    const caughtUp = !page.more && !page.openGroup;
+    if (!this.fallback && !caughtUp && this.staging.length + page.changes.length > this.stagingLimit) {
+      this.fallback = true;
+      this.overflows++;
+    }
+    if (caughtUp || (this.fallback && (!page.openGroup || this.staging.length + page.changes.length > this.stagingLimit))) {
+      this.apply(page);
+      this.setSynced(caughtUp);
+      return;
+    }
+    this.staging.push(...page.changes);
+    this.stagedCursor = page.cursor;
+    this.setSynced(false);
+  }
+
+  private apply(page: PullPage): void {
+    for (const c of [...this.staging, ...page.changes]) {
       const id = rowId(c.table, c.key);
       if (c.op === "delete") {
         this.rows.delete(id);
@@ -177,6 +258,13 @@ export class SinceClient {
       this.rows.set(id, e);
     }
     this.cursor = page.cursor;
+    this.discardStaging();
+  }
+
+  private setSynced(synced: boolean): void {
+    if (this.isSynced === synced) return;
+    this.isSynced = synced;
+    this.hooks.onSyncState?.(synced);
   }
 
   // ---- push -----------------------------------------------------------------
@@ -246,6 +334,7 @@ export class SinceClient {
       headers: {
         Authorization: `Bearer ${await this.hooks.token()}`,
         "Since-Device": this.deviceId,
+        "Since-Protocol": String(PROTOCOL),
         ...(body ? { "Content-Type": "application/json" } : {}),
       },
       body: body ? JSON.stringify(body) : undefined,
@@ -258,6 +347,8 @@ export class SinceClient {
       // over: the next pull is a bootstrap. Rows with local edits keep
       // them, and are pushed after the bootstrap.
       this.cursor = "";
+      this.discardStaging();
+      this.setSynced(false);
       for (const [id, e] of this.rows) {
         if (!e.local) this.rows.delete(id);
       }

@@ -38,6 +38,12 @@ type PullResult struct {
 	More      bool     `json:"more"`
 	Bootstrap bool     `json:"bootstrap"`
 	Changes   []Change `json:"changes"`
+	// OpenGroup is true when the cursor ends inside a group: the next
+	// entry in the device's scopes belongs to a source transaction the
+	// device has already received part of. The device keeps such a page
+	// out of its live tables until a page with OpenGroup false arrives
+	// (protocol 3, spec-wire.md).
+	OpenGroup bool `json:"openGroup"`
 	// RetryAfter is set on a waiting page: the next rows depend on a
 	// change still in flight, and the device pulls again with the same
 	// cursor after this long. It travels as the Retry-After header.
@@ -389,10 +395,18 @@ func (p *Puller) pull(ctx context.Context, keys []string, fingerprint, cursor st
 			return nil, errors.New("the change store has no page source")
 		}
 	}
-	entries, full, err := selectPage(ctx, src, keys, after, upTo, a0, limit)
+	// One entry past the limit is read as a peek: it tells whether the
+	// page ends inside a group without another query.
+	entries, _, err := selectPage(ctx, src, keys, after, upTo, a0, limit+1)
 	if err != nil {
 		return nil, err
 	}
+	var peek *changes.Entry
+	if len(entries) > limit {
+		peek = &entries[limit]
+		entries = entries[:limit]
+	}
+	full := len(entries) >= limit
 
 	b := newBuilder(p, tx, keys, after, upTo)
 	page, err := b.build(ctx, entries, limit)
@@ -413,6 +427,7 @@ func (p *Puller) pull(ctx context.Context, keys []string, fingerprint, cursor st
 		res.Changes = []Change{}
 		res.Cursor, res.More, res.RetryAfter = cursor, true, p.RetryAfter
 		res.Bootstrap = !setupDone || place.Pos < setupEnd
+		res.OpenGroup = openGroup(place, entries, peek)
 		return res, nil
 	}
 	place = changes.Through(upTo)
@@ -431,6 +446,7 @@ func (p *Puller) pull(ctx context.Context, keys []string, fingerprint, cursor st
 		place = after
 	}
 	res.More = page.early || full || held
+	res.OpenGroup = openGroup(place, entries, peek)
 	res.Bootstrap = !setupDone || place.Pos < setupEnd
 
 	next := changes.Cursor{Identity: cur.Identity, Generation: cur.Generation, Fingerprint: fingerprint,
@@ -450,6 +466,28 @@ func (p *Puller) pull(ctx context.Context, keys []string, fingerprint, cursor st
 	}
 	res.Cursor = changes.EncodeCursor(next)
 	return res, nil
+}
+
+// openGroup reports whether place lies inside a group: one source
+// transaction's entries in the device's scopes. A source transaction's
+// positions are one contiguous range starting at its Txn, so place is
+// inside the group of the next entry after it exactly when that entry's
+// transaction started at or before place. The next entry is one of the
+// page's own entries or the peek read past the limit; when there is none,
+// place is applied_through and every transaction up to it is whole. An
+// entry written before transactions were recorded (Txn 0) closes.
+func openGroup(place changes.Position, entries []changes.Entry, peek *changes.Entry) bool {
+	var next *changes.Entry
+	for i := range entries {
+		if changes.ComparePositions(entries[i].At(), place) > 0 {
+			next = &entries[i]
+			break
+		}
+	}
+	if next == nil {
+		next = peek
+	}
+	return next != nil && next.Txn > 0 && next.Txn <= place.Pos
 }
 
 // selectPage selects the next entries after `after`, up to upTo, at most

@@ -452,6 +452,47 @@ func TestPurgedDeletedEntriesAreTrimmed(t *testing.T) {
 	samePulls(t, j, o, o.applied)
 }
 
+// The copy trims with the purge's own predicate: a deleted entry below the
+// horizon that is still younger than the retention stays (the database
+// keeps it too), an old one goes.
+func TestTrimUsesTheRetentionNotOnlyTheHorizon(t *testing.T) {
+	now := time.Date(2026, 10, 31, 12, 0, 0, 0, time.UTC)
+	o := newOrigin()
+	put := func(doc string, pos int64, deleted bool, age time.Duration) {
+		o.put(changes.Entry{SourceTable: "t", DocID: doc, Scope: "*", Position: pos, Txn: pos, Edits: 1, Deleted: deleted, ChangedAt: now.Add(-age)})
+	}
+	put("old", 1, true, 200*24*time.Hour)
+	put("young", 2, true, 24*time.Hour)
+	put("live", 3, false, 200*24*time.Hour)
+	put("above", 9, true, 200*24*time.Hour)
+	o.horizon = 5
+	j, _ := testJournal(t, o, Options{VerifyEvery: time.Nanosecond, Retention: 90 * 24 * time.Hour, Now: func() time.Time { return now }})
+	catchUp(t, j)
+	now = now.Add(time.Minute)
+	catchUp(t, j) // the verification after the copy trims
+	have := map[string]bool{}
+	es, err := j.Page(context.Background(), []string{"*"}, changes.Position{}, 9, 100, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range es {
+		have[e.DocID] = true
+	}
+	if have["old"] || !have["young"] || !have["live"] || !have["above"] {
+		t.Errorf("the copy holds %v, want young, live and above but not old", have)
+	}
+	// Time passes: the young entry is now past the retention, and still
+	// below the horizon, so the next verification trims it.
+	now = now.Add(100 * 24 * time.Hour)
+	catchUp(t, j)
+	es, _ = j.Page(context.Background(), []string{"*"}, changes.Position{}, 9, 100, false)
+	for _, e := range es {
+		if e.DocID == "young" {
+			t.Errorf("the aged entry is still in the copy")
+		}
+	}
+}
+
 func TestTwoInstancesServeIdenticalPages(t *testing.T) {
 	o := newOrigin()
 	populate(o, 50)

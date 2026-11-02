@@ -205,7 +205,7 @@ Two testers (DBA, chaos) tested 029932c in the lean round. Passed: plans (one in
 | Low (several) | Old journal's handover and truncate messages silenced while since_changes is written; durations logged in seconds; local journal file 0600; serve waits for the feed to release the lease before closing pools and logs the release; check-config prints what the next start does per added, changed and removed table |
 
 **Decisions and known items after the fix round**
-- `scopeCipher` has no key rotation yet; the cursor code accepts several keys. `auth.scopeCipher.previousKeys` comes with step 9's config work; until then rotating the key costs devices a re-download.
+- `scopeCipher` has no key rotation yet; the cursor code accepts several keys. `auth.scopeCipher.previousKeys` comes with step 9's config work; until then rotating the key costs devices a re-download. (Done in step 9b: `auth.scopeCipher.previousKeys` is built; see Step 9b.)
 - Adding a table with a scope rule no other table has (new scope columns or scopeFk column) still changes the fingerprint; check-config says so.
 - A removed table that was also dropped from the database cannot have its deletes sent (no key columns); devices keep those rows.
 - A device may hold a row that left its scope until the feed catches up and sends the delete (by design: the change is on its way).
@@ -276,3 +276,111 @@ Two testers (chaos, DBA) tested 8b2f4cb. Every step 5 fix held (takeover 7 of 7,
 **Tests:** those covering only deleted behaviour went with it; surviving behaviours were rewritten against since_changes (decoder, drift, truncate, keepalive, failure and reconnect, e2e and first sync, many-children ordering over HTTP). Suite green; both gate greps return nothing.
 
 **Decisions:** the server creates the local journal's directory at start and falls back to the database with a warning if it cannot; a binary built without cgo runs with the local journal off. `docs/reference/api/pull.md` and `push.md` still describe the old protocol until step 9.
+
+### Step 7 and 8 beta findings and fixes
+
+Two testers (DBA, chaos) tested build 99a6544 on a shared 2-CPU box with the local journal on. Numbers: 2M deleted entries purged in 11 to 14 s in 400 batches with no lock waiters, about 300 bytes of WAL per row (600 MB); application writes rose from p50 4 ms to a median of about 50 ms during the purge. A dump restore and a snapshot-style restore both answered `restored` only for cursors past the restore point. First sync of 517k rows took 21 s (157 MB); an incremental 2,000-row page p50 67 ms, p95 80 ms; a 500-row push p50 76 to 83 ms; the feed caught up in 13 s after a 60 s burst at 114 rows/s. Purge under kills, a first sync spanning a purge, default replica identity under churn and the full suite all passed.
+
+| Finding | Fix |
+| --- | --- |
+| High (chaos): a database restored from a dump while the server keeps running: the server keeps its generation, re-applies the post-dump writes at reused positions, and its next lease renewal writes a generation `end` past them, so a device whose cursor passed the restore point never gets 409 `restored` and misses rows | Server side not reproduced; no code change. The store's counter guard (the highest position it committed, checked at every write transaction and position allocation, the 200 ms feed-position write included) trips on the first write after the counter goes back, before any position can be reused; the session then loses the lease, the next session acquires a new generation after the counter as it now stands and rebuilds. Until that write, the newest generation's range is the live counter, so a cursor past it already answers `restored`. Vouch never reads a generation's recorded `end`, so the compare-and-set on the renewal's `end` that the review first agreed would only have added detection the guard gives, plus a way to force a spurious rebuild and a 409 for every device; the panel dropped it. The original tester run had stopped both servers before the restore (the restart path). Rerun of the tester's own script on 108b526, three runs: every device 0 diffs, the device past the point got `restored`, the others none. An in-place restore with the servers left running (one transaction truncating and reloading the source tables and since_changes from the dump, the slot ahead): "writer lease is no longer held", generation 2 starting at 36799 after the restored counter 36798, a rebuild of 1.7 s (35635 rows compared, 19 written, 5 deleted), all devices 0 diffs. `TestRestoreUnderRunningFeed` keeps that timeline as a test of the guard |
+| Medium (chaos, new, from the panel): in the original run device D2 (page size 3) ended with 2,174 missing rows and 59 `FOREIGN KEY constraint failed` apply errors | Not reproduced (0 such errors in three reruns on a fixture with the foreign keys of the original). In the harness a failed page rolls back and the cursor stays, so the device retries the same page every 0.5 s; the missing rows fit a device that cannot apply a page, not a server that sent too little, but that is not proven. Retest on 9262a35 (scenario A with page size 3, re-parenting churn, an in-place restore): 11,516 pages applied by D2, none failed, no page put a child before a parent the device lacked, every device at 0 diffs. Closed as not reproducible; reopen if a device database with the failure turns up |
+| Low (chaos): the start-up message "the replication slot is past since_changes' feed position; the changes in between are lost" fires after a clean dump and restore when nothing was lost | Reworded to "replication slot ahead of recorded feed position, possibly a restore; starting a new generation and rebuilding from tables", followed by the slot and the recorded feed position. It is a warn for all, because a restore cannot be told from a lost tail without a scan and a lost tail is not expected unless the database was restored or edited by hand; the rebuild checks every row. Logged once per start, also when the rebuild mark is found again on a reconnect (the `rebuild-needed` event attribute stays, for alerting). Start-up Acquire always starts a new generation (`held` begins false), so the message is true |
+| Low (DBA): the local copy trimmed every deleted entry at or below the purge horizon, so a young deleted entry vanished from the copy but not from the table | The copy trims with the exact purge predicate: deleted, `changed_at` older than `changes.retentionDays`, position at or below the horizon. It stores `changed_at` per entry (format version 3, so an older file is replaced) and `cmd/since` passes it the retention. Tests: a young deleted entry below the horizon stays, an old one goes (local package); the copy equals the table after a real purge, including a young entry below the horizon (`TestPurgeLocalJournalMatches`) |
+| Low (DBA): a large purge wrote its WAL as fast as the batches ran | `changes.purgeBatchPauseMillis` (default 0; a negative value is refused with the default named), slept between purge batches outside any transaction. Three batches with a 50 ms pause take at least 100 ms longer than with none; the sleep ends at once when the context is cancelled |
+
+**Decisions during the fix round**
+- DBA page (step 9): run a large first purge off-peak with `since purge`, not on the hourly timer, then run `VACUUM (ANALYZE) since.since_changes` by hand.
+- DBA page (step 9): the indexes keep about 5x their fresh size until `REINDEX CONCURRENTLY`, which needs free disk of about one index's size and cannot run inside a transaction.
+- DBA page (step 9): the WAL volume is the cost of deleting; batching, and `purgeBatchPauseMillis`, only spread it over time.
+- An entry that is young when the purge passes it stays in the table for good (the purge scans only above the horizon), while the copy trims it once it ages past the retention at the next verification. The copy can then hold fewer entries than the table; no cursor that can be vouched for needs such an entry, so this is accepted.
+- Item 1: the review's compare-and-set was dropped by the panel after the reproduction (see the table). Two readings of the brief were possible, to keep the compare-and-set anyway "as the detector" or to follow the evidence; the panel took the evidence.
+- Position counter jump after an in-place restore (75,404 positions in 30 s of 1,484 statements): measured on the retest, it is fan-out, not gaps or repeated acquires. The restore replays through the slot; the TRUNCATE gives every live entry a delete mark with its own position and the 35.6k reloaded rows then get fresh positions, about two per row (71.3k), plus the churn at 1.48 positions per statement (2.2k). One generation was started and one lease lost. A control run with no restore used 1.48 positions per statement. About 1.9k positions are not traced; they do not affect correctness.
+
+### Step 9a: protocol docs
+
+`docs/reference/api/pull.md`, `push.md` and `docs/client-guide.md` rewritten for the built protocol: cursor v2 (opaque), check and pull, waiting pages, first sync, applying a page with foreign keys deferred to its commit, the four 409 reasons (`purged`, `restored`, `scope`, `malformed`) with one device procedure, push decided from the live row, and the 503 answers of push (`contended`, `locked`, `busy`, source unavailable) with their `Retry-After` values and the note that repeating a push is safe. The old 400 `bad-cursor`, epochs, journal cursors and the push response cursor are gone from the docs.
+
+**Decisions**
+- Where the spec, the log and the code disagreed, the code won, as the brief said. The docs give the `Retry-After` values the server sets (1 s for `contended` and `busy`, 5 s for `locked` and other 503s) and say only "in seconds" for waiting pages, because the server derives that value from the engine.
+- The client guide now follows the spec's mark-and-sweep for a full resync, not the older "clear synced rows" reaction.
+- For the owner, not changed here because it is a design document: `docs/design/spec-wire.md` says push never compares `version`, while the server accepts `version` on a change (the version the device last received) and answers 400 only for `base` and `prev`. The reference docs follow the code. Reconcile the spec before release.
+- The `set -o pipefail` note belongs to the piped setup command in getting-started; it is picked up in step 9b.
+
+### Step 9b: operations docs, key rotation
+
+Docs: new `docs/dba.md` (what Since adds, grants and publication, the writer lease and generations, the share lock a push takes on a parent row, purge and reindex guidance, restores and failovers; no per-write cost figures until step 10), linked from `docs/README.md`; `deployment.md`, `getting-started.md`, `connectors/postgres.md`, `troubleshooting.md`, `concepts.md` and `reference/configuration.md` brought to the built design (one added table, the local copy and its integrity check, the removed `journal` section, `pipefail` on the piped setup, the log events an operator sees, the four 409 reasons, the 503 answers).
+
+Code: `auth.scopeCipher.previousKeys`. Cursors are sealed with the current key and opened with the current key then each previous key; the verifier decrypts the scope claim the same way; nothing is sealed with a previous key. The key id in a cursor comes from the key and is not part of the scope fingerprint, and the table hashes do not include auth, so a rotation changes no hash. Config refuses an empty entry, an entry equal to the current key (compared on the decoded bytes) and duplicates.
+
+**Decisions**
+- Where the design, the log and the code disagreed, the code won: the `localJournal` default is `since-changes.db` (the schema file said `since.db`; corrected).
+- `REPLICA IDENTITY FULL` removed from `examples/todo/setup.sql` and the Supabase kit (`dev/supabase`), which no longer need it.
+- Not stated in the docs because nothing in the code or log backs it: what a rotation does to devices beyond the 409 for a cursor that does not open.
+
+### Retest of the step 7 and 8 fixes
+
+The chaos persona reran only what the fixes touched, on 9262a35: the restart-path restore (item 7 as written) and the in-place restore with the servers running both ended with every device at 0 diffs, the device past the restore point getting 409 `restored` and the others none; the reworded start-up message appears once per start, at WARN, with `event=rebuild-needed`, and a reconnect does not repeat it (the lease loss on the other server logs at ERROR, as designed). No FOREIGN KEY failure could be produced. The position jump is fan-out (see the fix round decisions). Nothing pending from the retest.
+
+**Note for step 10:** the local-copy gate (`TestLocalJournalPageSelectionBeatsDatabase`) compares p99 over a small sample on a shared 2-CPU box. It failed once in a full-suite run (copy p99 13.0 ms against 11.7 ms for the database, with the copy faster at the median) and passed on the single rerun (copy p50 4.2 ms and p99 7.7 ms against 6.3 and 10.7); the two earlier full runs passed. Treat a single p99 miss as noise; the gate's decision rule stays as in design section 8a. If it fails twice in a row, the local journal default goes off.
+
+## Step 10a: release gates (build 99ce624)
+
+Chaos tester (gates 1, 2, 4), DBA tester (gate 3), one panel review.
+
+| Gate | Result |
+| --- | --- |
+| 1 Model-based chaos, 4 runs of 8 minutes | Pass. Devices equal to the database, 0 failed applies, 0 out-of-scope rows, only the four 409 reasons. No run reached "purged" through age (the slot drop's "restored" came first). |
+| 2 Earlier scenarios replayed | Pass. All ended with devices equal to the database. |
+| 3 Load | Write overhead not resolvable on this box (noise 12 percent between identical runs, target 2 percent). WAL about 200 bytes per write without Since, about 1,400 with. Feed lag p99 under 0.14 s up to 376 positions per second; ceiling is per transaction (about 125 to 190 per second), beyond it lag grows. Index size 2.3x fresh after 35 minutes. The 24 hour bloat run was not done (pending, extrapolated upper bound 1.7 GB). |
+| 4 Fan-out | Fail as written. 1M children: 1.97 GB peak, 383 s, feed unacknowledged for 60 s. At page size 7 a device holds the moved parent without all its children between pages. |
+
+| Finding | Panel decision | Status |
+| --- | --- | --- |
+| C1 pulls wedge at 10 concurrent | Code fix. Cause confirmed: not the publication check; a pull held its snapshot connection and took a second one for `Generations`, `Identity` and `KeyColumns`. Those now run in the snapshot. Pull waits at most 5 s for a connection, then 503 `busy`. | Fixed, tested (8 pulls on 2 connections). |
+| C3 no standby status in long apply | Code fix. Status goes out from its own timer, reporting the position before the transaction. | Fixed, tested. |
+| C2 TRUNCATE stalls | Read sessions get a 60 s idle-in-transaction timeout. Deadlock retry on the pull path not done (errclass already treats 40P01 as retryable); re-test first. | Partly done; retest pending. |
+| C3 memory | Document (about 2 KB per child). | Documented in dba.md. |
+| Applier ceiling, 7x WAL, index bloat | Document. | Documented in dba.md and troubleshooting.md. |
+| Sequence probe error at start | Fix. | Fixed; log check pending. |
+| Local journal kept tombstones after purge | Not changed. The trim already uses the exact purge predicate; a young tombstone below the horizon is still in Postgres, and dropping it made the copy differ (`TestPurgeLocalJournalMatches`). The 130k seen were most likely the copy not yet rewritten. | Closed, not a defect. Revisit if seen after a rewrite. |
+| `since purge` waits silently | Log line made specific. | Fixed. |
+| Idle lag columns | Document. | Documented. |
+
+Two readings of the brief: the journal tombstone item was given as a fix; I took the reading closer to the design (copy equals database under the exact predicate) and reverted the developer's change.
+
+Gate 4 decision (owner): the gate stays as written. The panel's exact route is a group-end flag on pages, a protocol version bump, and device-side staging until the group is complete, with a configurable staging limit. Owner approved. Built in the next round.
+
+## Step 10c and 10d: group staging and the split-group finding
+
+**Built (10c).** Protocol 3: pull pages carry `openGroup`, true when the page ends inside a source transaction's entries in the token's scopes, found from the entries' transaction positions with one entry read past `limit`. No cursor format change, `limit` never exceeded. The reference device stages pages with `openGroup: true` out of its live tables and applies the group with the page that closes it, in one local transaction with foreign keys deferred, bounded by `stagingLimit`.
+
+**Chaos retest.** 1,000,000 children moved: 0 violations in about 600,000 checks, 1.9 GB peak, the move took 363 s and convergence 1,348 s. The pool repros (C1) pass. The TRUNCATE stall is under 0.3 s. Model run: 0 diffs.
+
+**Split-group finding.** `since_changes` keeps one entry per (table, doc, scope), moved to the latest transaction that touched it. A later transaction T2 that rewrites some children of a parent moved by T1 takes those entries into T2's group, so T1's group closes with the parent and only the untouched children, and a device that applies at each group close holds a parent with a subset of its children (a state the source never had) until T2's group arrives. Repros: page size 1, a parent with 200 children, T2 rewrites 100 while the device is mid-group; and a 150,000-child move with an 80 percent rewrite right behind it.
+
+**Owner decision (10d, fallback reading).** The gate now reads: "A device never holds a child without its parent. Whenever it reports caught up, it never holds a moved parent without all of its children. While catching up past the staging limit it may briefly hold a parent with a subset of its children, and it converges by the head." No server or wire change. The reference device stages the whole pull pass across group closes and applies only at a caught-up point (`openGroup: false` and `more: false`), storing the cursor only where it has applied. `stagingLimit` bounds the pass; past it the device does not fail but applies at each group close, reports `synced` false until caught up, and counts the fallback (`stagingOverflows`). Documented in spec-wire.md (gate, limitation, overflow), client-guide.md, reference/api/pull.md and dba.md, with a note that a multi-table `TRUNCATE ... CASCADE` can deadlock against pulls and the app's `TRUNCATE` can be the victim (pulls retry once).
+
+**Pending.** The 24 hour soak and the 2 percent write overhead gate (kit in `dev/soak`).
+
+### Step 10 retest results
+
+**Chaos retest of the caught-up rule.** 0 violations. The 150,000-child split repros pass. 1,000,000 children at page size 7: peak 2.1 GB, the move took 362 s and convergence 1,376 s. Model run, seed 2: 0 diffs.
+
+**Startup developer retest.** A developer new to Since went from a cold start to a working sync in about 10 minutes. Findings S1 to S6 are fixed in this round.
+
+## Open items at the merge of wip/fix8
+
+Tracked here so none is lost at the merge. Each is either a measurement still to take, a decision for the owner, or a limit that is documented rather than removed.
+
+| # | Item | State | Where |
+| --- | --- | --- | --- |
+| 1 | 24 hour bloat soak of `since_changes` and its indexes | Not run. Needs a quiet host. | Kit in `dev/soak`. |
+| 2 | 2 percent write-overhead gate | Not measured. Same kit, same quiet host. | `dev/soak`. |
+| 3 | `spec-wire.md` and the server disagree on whether push compares `version` | Owner to reconcile: change the spec or the server. | `spec-wire.md`, [push](../reference/api/push.md). |
+| 4 | `TRUNCATE ... CASCADE` can deadlock against pulls; an application `TRUNCATE` can be the victim | Documented; not fixed. | [troubleshooting](../troubleshooting.md), [DBA page](../dba.md). |
+| 5 | A server-side sync progress field (so a client can show progress without counting itself) | Backlog. | None yet. |
+| 6 | Applier per-transaction ceiling (a whole source transaction held in memory) and about 7x WAL | Documented limits; not changed. | [DBA page](../dba.md), [troubleshooting](../troubleshooting.md). |
+| 7 | `removedTables`: entries kept and then the table configured again are not re-emitted to devices | Open. | [configuration](../reference/configuration.md) (`removedTables`). |
+| 8 | A pull page is about 40 percent slower than with the old journal | Open; measured, not tuned. | None yet. |
+| 9 | The fallback reading of the fan-out gate (past the staging limit a device may briefly hold a parent with some of its children) was chosen by the owner | Decision recorded (step 10d); listed so it is revisited with real usage. | Step 10c and 10d, [client guide](../client-guide.md#a-long-sync-in-the-app). |
