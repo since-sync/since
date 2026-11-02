@@ -264,7 +264,11 @@ func (r *Rebuilder) Run(ctx context.Context, src apply.Source, reason string, ha
 	if err != nil {
 		return Result{}, err
 	}
-	run := &runner{r: r, src: src, mark: mark, tables: scan, hashes: hashes, hash: digest(scan, hashes)}
+	rewrite, err := r.newTables(ctx, src, scan)
+	if err != nil {
+		return Result{}, err
+	}
+	run := &runner{r: r, src: src, mark: mark, tables: scan, hashes: hashes, hash: digest(scan, hashes), rewrite: rewrite}
 	run.res = Result{Reason: mark.Reason, Tables: scan, FirstSetup: mark.Reason == changes.RebuildNeverFed}
 	at := mark.Progress
 	if at != nil && (at.Reason != mark.Reason || at.Hash != run.hash || (at.Phase == phaseScan && !slices.Contains(scan, at.Table))) {
@@ -342,6 +346,37 @@ func (r *Rebuilder) tablesOf(m *Mark) []string {
 		}
 	}
 	return out
+}
+
+// newTables lists the tables of scan that have no stored configuration
+// hash while others have one: tables added to the configuration, or
+// configured again after they left it (the rebuild that ended after the
+// removal forgot their hash). Entries of such a table can survive (kept
+// by changes.removedTables: keep) while devices were installed past
+// them, so its scan rewrites its rows at new positions even where the
+// entries match. With no hashes stored at all (a first setup, or the old
+// single-hash form) nothing is new: every table is scanned as usual.
+func (r *Rebuilder) newTables(ctx context.Context, src apply.Source, scan []string) ([]string, error) {
+	rtx, err := src.BeginRead(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer rtx.Rollback(context.WithoutCancel(ctx))
+	data, ok, err := rtx.Get(ctx, changes.DocConfigHash)
+	if err != nil || !ok {
+		return nil, err
+	}
+	stored, err := changes.DecodeConfigHash(data)
+	if err != nil || stored == nil {
+		return nil, err
+	}
+	var out []string
+	for _, t := range scan {
+		if _, had := stored[t]; !had {
+			out = append(out, t)
+		}
+	}
+	return out, nil
 }
 
 // removedTables lists the tables that have live entries but are not
@@ -439,7 +474,11 @@ type runner struct {
 	// is the digest of those of scan.
 	hashes map[string]string
 	hash   string
-	res    Result
+	// rewrite lists the tables whose scan writes every row at a new
+	// position, matching entry or not: tables configured again after
+	// they left the configuration (see newTables).
+	rewrite []string
+	res     Result
 }
 
 // failed logs where a run stopped and passes err on.
@@ -508,7 +547,7 @@ func (run *runner) scan(ctx context.Context, table string, after *string) error 
 			return fmt.Errorf("scan %s: %w", table, err)
 		}
 		if len(page) > 0 {
-			txn := apply.Txn{CommitAt: at, Changes: make([]apply.Change, len(page))}
+			txn := apply.Txn{CommitAt: at, Changes: make([]apply.Change, len(page)), Rewrite: slices.Contains(run.rewrite, table)}
 			for i, row := range page {
 				txn.Changes[i] = apply.Change{Table: table, Op: apply.Update, Key: row.Key, Values: row.Values, Unknown: row.Unknown}
 			}

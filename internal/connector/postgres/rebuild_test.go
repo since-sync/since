@@ -17,6 +17,8 @@ import (
 	"github.com/since-sync/since/internal/changes"
 	"github.com/since-sync/since/internal/changes/rebuild"
 	"github.com/since-sync/since/internal/config"
+	"github.com/since-sync/since/internal/engine"
+	"github.com/since-sync/since/internal/scope"
 )
 
 // The rebuild against a database of its own, built from the fixture
@@ -793,5 +795,171 @@ func TestAddedTableIsRebuiltAtNewPositions(t *testing.T) {
 	r.su.QueryRow(`SELECT count(*), coalesce(min(position), 0) FROM since.since_changes WHERE source_table = 'assets' AND NOT deleted`).Scan(&live, &lowest)
 	if live != sourceRows || lowest <= applied {
 		t.Errorf("assets: %d live entries of %d rows, lowest position %d, applied_through was %d: every row needs an entry past the old cursors", live, sourceRows, lowest, applied)
+	}
+}
+
+// A table removed from the configuration and configured again is
+// rescanned: a device whose cursor predates the removal receives the rows
+// that changed while the table was not configured, the ones inserted and
+// the deletes, whatever changes.removedTables says.
+func TestRemovedTableConfiguredAgain(t *testing.T) {
+	for _, mode := range []string{"keep", "delete"} {
+		t.Run("removedTables "+mode, func(t *testing.T) {
+			section := `"batchRows": 5000, "removedTables": "` + mode + `"`
+			r := newChangesRunWith(t, section)
+			full := strings.Replace(pushCfg, `"mode": "pull-push",`, fmt.Sprintf(`"mode": "pull-push", "feed": { "slot": %q }, "changes": { %s },`, r.slot, section), 1)
+			less := strings.Replace(full, `,
+    "assets": { "scopes": { "team._id": true }, "conflictResolution": "client" }`, "", 1)
+			if less == full {
+				t.Fatal("the table was not removed from the configuration")
+			}
+			r.start()
+			r.settle()
+
+			set := scope.Set{"team._id": "t1"}
+			ctx := context.Background()
+			pull := func(cursor string) (string, map[string]engine.Change) {
+				p := engine.NewPuller(r.cfg, r.cat.tables, NewReader(r.cat, r.cfg), r.pg, nil)
+				got := map[string]engine.Change{}
+				for {
+					pg, err := p.Pull(ctx, set, cursor, 100)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, c := range pg.Changes {
+						if c.Table == "assets" {
+							got[fmt.Sprint(c.Key["id"])] = c
+						}
+					}
+					cursor = pg.Cursor
+					if !pg.More {
+						return cursor, got
+					}
+				}
+			}
+			cursor, first := pull("")
+			if len(first) != 2 {
+				t.Fatalf("the first sync delivered %d assets of team t1, want 2", len(first))
+			}
+
+			r.restartWith(less)
+			r.settle()
+			if _, ok := r.storedHashes()["assets"]; ok {
+				t.Fatal("the stored hashes still know the removed table")
+			}
+			r.exec(`UPDATE assets SET name = 'Drill 2' WHERE id = u(1)`)
+			r.exec(`INSERT INTO assets (id, team, name) VALUES (u(10), '{"_id":"t1"}', 'New')`)
+			r.exec(`DELETE FROM assets WHERE id = u(2)`)
+			r.settle()
+
+			r.restartWith(full)
+			if res := r.feed.lastRebuild(); !slices.Equal(res.Tables, []string{"assets"}) {
+				t.Fatalf("rebuild %+v, want a rebuild of assets", res)
+			}
+			r.settle()
+
+			_, got := pull(cursor)
+			for _, id := range []string{uid(1), uid(10)} {
+				c, ok := got[id]
+				if !ok || c.Op != "upsert" {
+					t.Errorf("asset %s: pulled %+v, want an upsert", id, c)
+				} else if v := r.readerVersion("assets", id); c.Version != v {
+					t.Errorf("asset %s: pulled version %q, the row's is %q", id, c.Version, v)
+				}
+			}
+			if c, ok := got[uid(2)]; !ok || c.Op != "delete" {
+				t.Errorf("asset %s: pulled %+v, want a delete", uid(2), c)
+			}
+			r.checkEqualsSource()
+			r.checkInvariants()
+		})
+	}
+}
+
+// A table removed and configured again, with none of its rows changed in
+// between, is sent in full to a device that was installed while it was not
+// configured: the device's cursor is past the kept entries, so they need
+// new positions (as for a table added for the first time).
+func TestRemovedTableConfiguredAgainReachesNewDevice(t *testing.T) {
+	for _, mode := range []string{"keep", "delete"} {
+		t.Run("removedTables "+mode, func(t *testing.T) {
+			section := `"batchRows": 5000, "removedTables": "` + mode + `"`
+			r := newChangesRunWith(t, section)
+			// gadgets repeats the scope rule of shift_types, so removing it
+			// leaves the scope fingerprint of a device's cursor as it was.
+			less := strings.Replace(pushCfg, `"mode": "pull-push",`, fmt.Sprintf(`"mode": "pull-push", "feed": { "slot": %q }, "changes": { %s },`, r.slot, section), 1)
+			full := strings.Replace(less, `"shift_types": { "scopes": { "tenant_id": true }, "writable": false },`, `"shift_types": { "scopes": { "tenant_id": true }, "writable": false },
+    "gadgets": { "scopes": { "tenant_id": true }, "conflictResolution": "client" },`, 1)
+			if less == full {
+				t.Fatal("the table was not removed from the configuration")
+			}
+			r.start()
+			r.settle()
+			r.restartWith(full) // gadgets is synced, with entries
+			r.settle()
+
+			set := scope.Set{"tenant_id": "42", "site_id": "7"}
+			ctx := context.Background()
+			pull := func(cursor string) (string, map[string]engine.Change) {
+				p := engine.NewPuller(r.cfg, r.cat.tables, NewReader(r.cat, r.cfg), r.pg, nil)
+				got := map[string]engine.Change{}
+				for {
+					pg, err := p.Pull(ctx, set, cursor, 100)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, c := range pg.Changes {
+						if c.Table == "gadgets" {
+							got[fmt.Sprint(c.Key["id"])] = c
+						}
+					}
+					cursor = pg.Cursor
+					if !pg.More {
+						return cursor, got
+					}
+				}
+			}
+			r.restartWith(less)
+			r.settle()
+			c2, none := pull("")
+			if len(none) != 0 {
+				t.Fatalf("a device received %d gadgets while the table was not configured", len(none))
+			}
+
+			r.restartWith(full)
+			if res := r.feed.lastRebuild(); !slices.Equal(res.Tables, []string{"gadgets"}) {
+				t.Fatalf("rebuild %+v, want a rebuild of gadgets", res)
+			}
+			r.settle()
+			_, got := pull(c2)
+			rows, err := r.su.Query(`SELECT id::text FROM gadgets WHERE tenant_id = 42`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := 0
+			for rows.Next() {
+				var id string
+				rows.Scan(&id)
+				want++
+				if c, ok := got[id]; !ok || c.Op != "upsert" {
+					t.Errorf("gadget %s: pulled %+v, want an upsert", id, c)
+				}
+			}
+			rows.Close()
+			if want == 0 {
+				t.Fatal("the fixture has no training records for tenant 42")
+			}
+			// The next start finds nothing to do, and writes no new position.
+			_, before := r.liveEntries()
+			r.restartWith(full)
+			if again := r.feed.lastRebuild(); again.Reason != "" {
+				t.Errorf("a rebuild ran again: %+v", again)
+			}
+			if _, after := r.liveEntries(); !maps.Equal(before, after) {
+				t.Error("entries moved at a start with an unchanged configuration")
+			}
+			r.checkEqualsSource()
+			r.checkInvariants()
+		})
 	}
 }

@@ -166,9 +166,17 @@ Staging on the device holds a whole first sync (or a large move) before the app 
 
 An application `TRUNCATE` on a synced table waits for in-flight pulls to finish, and pulls queue behind it. Avoid it during peak pull traffic.
 
+`TRUNCATE ... CASCADE`, or a `TRUNCATE` of several synced tables in one statement, can deadlock against a pull. Postgres can abort the application's `TRUNCATE` (SQLSTATE `40P01`). A pull that loses is retried once. Truncate one table per statement and retry on `40P01`. See [the DBA page](dba.md#truncate).
+
+### A pull page is slower than before
+
+A pull page is about 40 percent slower than it was with the old journal. This was measured. The local copy offsets it. Tuning is planned after the v0.1.0 release.
+
 ### A device sees a parent before its children
 
 Paging is not atomic. A page in between may hold a parent before all of its children arrive. A device never holds a child without its parent, and once its pull reaches `more: false` it holds the parent with all its children. This is expected; see [the client guide](client-guide.md#pull).
+
+Past the client's `stagingLimit`, a device applies at each group close and may briefly hold a parent with only some of its children until it catches up. The `synced` flag is false meanwhile. Apps should show a syncing state. A long first sync shows an old or empty view until it catches up.
 
 ## Migrating to UUID keys
 

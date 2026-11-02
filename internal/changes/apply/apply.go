@@ -94,6 +94,12 @@ type Txn struct {
 	// FeedPosition, when not empty, is recorded with SetFeedPosition in
 	// the same transaction that moves applied_through.
 	FeedPosition string
+	// Rewrite makes every live document of the transaction get a new
+	// position even when its entry already matches, so devices receive
+	// it again. A rebuild sets it for a table configured again after it
+	// left the configuration. Entries an earlier attempt at the same
+	// transaction wrote (beyond applied_through) are not written twice.
+	Rewrite bool
 }
 
 // Source opens the transactions Apply runs in: one read transaction per
@@ -249,7 +255,7 @@ func (a *Applier) apply(ctx context.Context, src Source, t Txn, removed bool) (f
 // plan. It returns the positions it assigned, also on a stale plan, whose
 // committed batches the next plan finds.
 func (a *Applier) applyOnce(ctx context.Context, src Source, t Txn, removed bool) (first, last int64, err error) {
-	p := &planner{a: a, at: t.CommitAt, docs: map[ref]*doc{}, truncated: map[string]int{}, removed: removed}
+	p := &planner{a: a, at: t.CommitAt, docs: map[ref]*doc{}, truncated: map[string]int{}, removed: removed, rewrite: t.Rewrite}
 	if err := p.collapse(t.Changes); err != nil {
 		return 0, 0, err
 	}
