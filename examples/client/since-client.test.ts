@@ -6,7 +6,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { SinceClient, type PulledChange } from "./since-client.ts";
+import { SinceClient, type PulledChange, type Progress } from "./since-client.ts";
 
 interface Tagged {
   pos: number;
@@ -26,6 +26,10 @@ class FakeServer {
   private txns = 0;
   // Called before each pull is answered, with the cursor asked for.
   beforePull?: (cursor: string) => void;
+  // The estimate sent on the first page of a first sync (an empty cursor).
+  estimate?: { totalPages: number; totalPagesCapped?: boolean };
+  // The pull number (from 1) answered with 409.
+  conflictAt?: number;
   failAt?: number; // the pull number (from 1) that fails with a network error
 
   // One source transaction. Each row it writes moves to the end.
@@ -53,12 +57,13 @@ class FakeServer {
     this.pulls.push(cursor);
     this.beforePull?.(cursor);
     if (this.failAt === this.pulls.length) throw new TypeError("network down");
+    if (this.conflictAt === this.pulls.length) return Response.json({ error: "cursor-purged" }, { status: 409 });
     const limit = Number(u.searchParams.get("limit"));
     const page = after.slice(0, limit);
     const next = after[page.length];
     const openGroup = next !== undefined && page.length > 0 && next.txn === page[page.length - 1].txn;
     const end = page.length > 0 ? String(page[page.length - 1].pos) : cursor;
-    return Response.json({ cursor: end, more: next !== undefined, bootstrap: false, openGroup, changes: page.map((t) => t.change) });
+    return Response.json({ cursor: end, more: next !== undefined, bootstrap: false, openGroup, changes: page.map((t) => t.change), ...(cursor === "" ? this.estimate : {}) });
   };
 }
 
@@ -245,4 +250,91 @@ test("a single page is applied at once; several pages only at the end of the pas
   assert.equal(second.c.list("employees").length, 9);
   assert.equal(seen, 0, "nothing applied before the pass caught up");
   assert.deepEqual(second.states, [true]);
+});
+
+function withProgress(): { s: FakeServer; c: SinceClient; seen: (Progress | undefined)[] } {
+  const s = new FakeServer();
+  globalThis.fetch = s.fetch as typeof fetch;
+  const seen: (Progress | undefined)[] = [];
+  const c = new SinceClient("http://since.test", "device-1", { token: async () => "t", onProgress: (p) => seen.push(p) });
+  return { s, c, seen };
+}
+
+const fill = (s: FakeServer, n: number) => {
+  for (let i = 1; i <= n; i++) s.write([upsert("employees", `e${i}`, "h:1")]);
+};
+
+test("progress counts pages against the first page's estimate, and is gone when synced", async () => {
+  const { s, c, seen } = withProgress();
+  fill(s, 12);
+  s.estimate = { totalPages: 3 };
+  let during: Progress | undefined;
+  s.beforePull = () => (during = c.progress);
+  await c.pullAll(5);
+  assert.deepEqual(seen, [
+    { pagesDone: 0, pagesTotal: undefined, capped: false },
+    { pagesDone: 1, pagesTotal: 3, capped: false },
+    { pagesDone: 2, pagesTotal: 3, capped: false },
+    { pagesDone: 3, pagesTotal: 3, capped: false },
+    undefined,
+  ]);
+  assert.deepEqual(during, { pagesDone: 2, pagesTotal: 3, capped: false }, "before the third page");
+  assert.equal(c.progress, undefined);
+  assert.ok(c.synced);
+});
+
+test("an estimate that was too low never shows more than 100 percent", async () => {
+  const { s, c, seen } = withProgress();
+  fill(s, 12);
+  s.estimate = { totalPages: 2 };
+  await c.pullAll(5);
+  const shown = seen.filter((p): p is Progress => p !== undefined);
+  for (const p of shown.slice(1)) assert.ok(p.pagesTotal! >= p.pagesDone);
+  assert.deepEqual(shown[3], { pagesDone: 3, pagesTotal: 3, capped: false });
+});
+
+test("a capped estimate is reported as capped", async () => {
+  const { s, c, seen } = withProgress();
+  fill(s, 12);
+  s.estimate = { totalPages: 2, totalPagesCapped: true };
+  await c.pullAll(5);
+  assert.deepEqual(seen[1], { pagesDone: 1, pagesTotal: 2, capped: true });
+  assert.deepEqual(seen[3], { pagesDone: 3, pagesTotal: 3, capped: true });
+});
+
+test("without the field (an older server) the total stays unknown", async () => {
+  const { s, c, seen } = withProgress();
+  fill(s, 12);
+  await c.pullAll(5);
+  const shown = seen.filter((p): p is Progress => p !== undefined);
+  assert.deepEqual(shown.map((p) => p.pagesTotal), [undefined, undefined, undefined, undefined]);
+  assert.deepEqual(shown.map((p) => p.pagesDone), [0, 1, 2, 3]);
+  assert.equal(c.progress, undefined);
+});
+
+test("a 409 resets progress, and the next pass counts from zero with its own estimate", async () => {
+  const { s, c, seen } = withProgress();
+  fill(s, 12);
+  s.estimate = { totalPages: 3 };
+  s.conflictAt = 2;
+  await assert.rejects(c.pullAll(5), { status: 409 });
+  assert.equal(c.progress, undefined);
+  assert.equal(seen[seen.length - 1], undefined);
+  s.conflictAt = undefined;
+  s.estimate = { totalPages: 4 };
+  seen.length = 0;
+  await c.pullAll(5);
+  assert.deepEqual(seen[0], { pagesDone: 0, pagesTotal: undefined, capped: false });
+  assert.deepEqual(seen[1], { pagesDone: 1, pagesTotal: 4, capped: false });
+});
+
+test("a pass from a stored cursor takes no total from a later page", async () => {
+  const { s, c, seen } = withProgress();
+  fill(s, 3);
+  await c.pullAll(50);
+  for (let i = 10; i < 20; i++) s.write([upsert("employees", `e${i}`, "h:1")]);
+  s.estimate = { totalPages: 99 }; // only sent for an empty cursor
+  seen.length = 0;
+  await c.pullAll(4);
+  assert.ok(seen.filter((p) => p !== undefined).every((p) => p!.pagesTotal === undefined));
 });

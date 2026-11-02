@@ -44,10 +44,44 @@ type PullResult struct {
 	// out of its live tables until a page with OpenGroup false arrives
 	// (protocol 3, spec-wire.md).
 	OpenGroup bool `json:"openGroup"`
+	// TotalPages is an estimate of how many pages the whole first sync
+	// takes, on the first page of a first sync only (an empty cursor) and
+	// only when it could be counted in time. TotalPagesCapped says it is a
+	// lower bound: the count stopped at TotalPagesCap entries. Never a
+	// completion signal: only More=false ends a pull.
+	TotalPages       *int `json:"totalPages,omitempty"`
+	TotalPagesCapped bool `json:"totalPagesCapped,omitempty"`
 	// RetryAfter is set on a waiting page: the next rows depend on a
 	// change still in flight, and the device pulls again with the same
 	// cursor after this long. It travels as the Retry-After header.
 	RetryAfter time.Duration `json:"-"`
+}
+
+// TotalPagesCap is the most entries the first-sync estimate counts; a var so
+// a test can lower it. EstimateTimeout bounds the count's statement.
+var (
+	TotalPagesCap   = 1_000_000
+	EstimateTimeout = 2 * time.Second
+)
+
+// estimatePages sets res.TotalPages for a first sync: live entries in the
+// keys' scopes up to upTo, over limit, rounded up, at least 1. It runs last,
+// in the pull's own snapshot and connection, and touches nothing the page
+// holds; any failure leaves the field out.
+func estimatePages(ctx context.Context, tx changes.ReadTx, keys []string, upTo int64, limit int, res *PullResult) {
+	ec, ok := tx.(changes.EntryCounter)
+	if !ok || limit < 1 {
+		return
+	}
+	n, err := ec.CountLive(ctx, keys, upTo, TotalPagesCap, EstimateTimeout)
+	if err != nil {
+		return
+	}
+	if n > int64(TotalPagesCap) {
+		n, res.TotalPagesCapped = int64(TotalPagesCap), true
+	}
+	pages := int(max((n+int64(limit)-1)/int64(limit), 1))
+	res.TotalPages = &pages
 }
 
 // CursorError is a cursor Since cannot vouch for: the 409 answer. Reason
@@ -465,6 +499,9 @@ func (p *Puller) pull(ctx context.Context, keys []string, fingerprint, cursor st
 		}
 	}
 	res.Cursor = changes.EncodeCursor(next)
+	if first {
+		estimatePages(ctx, tx, keys, upTo, limit, res)
+	}
 	return res, nil
 }
 

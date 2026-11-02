@@ -88,6 +88,15 @@ A page with `openGroup: true` ends inside a group. A page with `openGroup: true`
 
 Staging costs disk and delays what the app sees. Since the limit bounds a whole pass, a device entering a scope stages its whole first sync, up to the limit, before any of it appears. How much disk that is depends on the size of the rows: about 280 MB was measured for about 1,000,000 entries of small rows, and wide rows cost proportionally more, so size it from your own rows. The disk is freed when the pass applies. A large group also costs round trips: a parent with 1,000,000 children at `limit=7` is about 150,000 pages; at `limit=500`, about 2,000. A server answers `openGroup` only from protocol 3; an older server never sends it, and the client then applies every page as it comes.
 
+### Showing progress
+
+On a first sync (an empty cursor) the first page may carry `totalPages`, an estimate of how many pages the whole pull takes, and `totalPagesCapped: true` when it means "at least". Count the pages you receive in this pass yourself; take the total only from that first page, never from later ones.
+
+- Percentage = `pagesDone / pagesTotal`. If `pagesDone` passes the estimate, show `pagesTotal = pagesDone` (never over 100 percent).
+- When the field is missing (an older server, a pass from a stored cursor, or the server could not count in time) or capped, show a spinner and a row counter instead of a percentage.
+- Remember the page size can change between runs (the server's `pull.maxRows`, or your own `limit`), so do not carry a total across passes: start again at each pass, and after a 409.
+- Never use it to decide completion: only `more: false` ends the pull. The example client exposes `progress` (`pagesDone`, `pagesTotal`, `capped`) and an `onProgress` hook.
+
 ### A long sync in the app
 
 A first sync, or a move of a large parent, can take a while, and for all of it the app's tables still show the old state (or nothing). Build the screen around that:
@@ -233,7 +242,7 @@ Send `Accept-Encoding: zstd, gzip` if your HTTP stack can decode zstd, and `gzip
 
 - [ ] Every table the app writes has a UUID primary key, minted on the device for new rows.
 - [ ] Pull pages and their cursor are applied in one local transaction, with foreign keys deferred to its commit.
-- [ ] Pages go to staging until a page with `openGroup: false` and `more: false` applies the pass; staging is emptied at start; the client has a staging limit (default 5,000,000, not lowered), falls back past it, and exposes `synced` and `stagingOverflows`; the app shows a syncing state while `synced` is false and never reads an empty first sync as "no data".
+- [ ] Pages go to staging until a page with `openGroup: false` and `more: false` applies the pass; staging is emptied at start; the client has a staging limit (default 5,000,000, not lowered), falls back past it, and exposes `synced` and `stagingOverflows`; progress, if shown, counts pages itself and treats `totalPages` as an estimate only; the app shows a syncing state while `synced` is false and never reads an empty first sync as "no data".
 - [ ] The cursor is stored as given, never parsed, and `version` is stored per row and sent back on push.
 - [ ] Sync pushes first, then pulls.
 - [ ] Every local write sets the timestamp column, from one helper, for `latest` tables.
