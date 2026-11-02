@@ -55,6 +55,7 @@ jobs:
       - run: go test ./internal/connector/postgres/...
         env: { SINCE_TEST_PG: "localhost:5432" }
 
+  # Blocking: the MongoDB 7.0 suite on a real single-node replica set.
   mongodb:
     runs-on: ubuntu-latest
     steps:
@@ -64,14 +65,70 @@ jobs:
           go-version-file: go.mod
       - name: Start a single-node replica set
         run: |
-          docker run -d --name mongo -p 27017:27017 mongo:7 mongod --replSet rs0 --bind_ip_all
+          # A plain mongo container is a standalone server with no transactions
+          # and no change streams; the replica set is required (design 11.2).
+          # enableTestCommands lets the tests use failCommand fail points.
+          docker run -d --name mongo -p 27017:27017 mongo:7 \
+            mongod --replSet rs0 --bind_ip_all --setParameter enableTestCommands=1
           for i in $(seq 1 30); do docker exec mongo mongosh --quiet --eval 'db.adminCommand("ping").ok' && break; sleep 1; done
-          docker ps -a --filter name=mongo; docker logs mongo 2>&1 | tail -40
+          docker ps -a --filter name=mongo
+          # init.js runs rs.initiate() and waits for isWritablePrimary.
           docker run --rm --network host -e MONGO_HOST=localhost:27017 -v $PWD/dev/mongo/init.js:/init.js:ro mongo:7 mongosh --host localhost --quiet /init.js
+      - name: Show the server log if it failed to start
+        if: failure()
+        run: docker logs mongo 2>&1 | tail -80
+      - name: Assert the server is a replica set primary, not standalone
+        run: |
+          out=$(docker exec mongo mongosh --quiet --eval 'const h = db.hello(); print(h.setName + " " + h.isWritablePrimary)')
+          echo "hello: $out"
+          [ "$out" = "rs0 true" ] || { echo "mongod is standalone or not primary" >&2; exit 1; }
+      # TODO(task 2): the driver is not in go.mod yet. When task 2 adds it, delete
+      # this step (go get ...@latest and go mod tidy) and keep only the build.
       - name: Fetch the driver and build with it
         run: |
           go get go.mongodb.org/mongo-driver/v2@latest
           go mod tidy
           go build -tags mongo ./...
-      - run: go test -tags mongo ./internal/connector/mongodb/...
+      - run: go test -tags mongo -timeout 30m ./internal/connector/mongodb/...
+        env: { SINCE_TEST_MONGO: "localhost:27017" }
+
+  # NON-BLOCKING: the same suite on MongoDB 8. GitHub runners with a very new
+  # Linux kernel could not start mongo:8 (MongoDB SERVER-121912), so a failure
+  # here must not fail the workflow. It becomes gating once it is green on the
+  # runner kernel (design 11.2).
+  mongodb8:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Start a single-node replica set
+        run: |
+          # A plain mongo container is a standalone server with no transactions
+          # and no change streams; the replica set is required (design 11.2).
+          # enableTestCommands lets the tests use failCommand fail points.
+          docker run -d --name mongo -p 27017:27017 mongo:8 \
+            mongod --replSet rs0 --bind_ip_all --setParameter enableTestCommands=1
+          for i in $(seq 1 30); do docker exec mongo mongosh --quiet --eval 'db.adminCommand("ping").ok' && break; sleep 1; done
+          docker ps -a --filter name=mongo
+          # init.js runs rs.initiate() and waits for isWritablePrimary.
+          docker run --rm --network host -e MONGO_HOST=localhost:27017 -v $PWD/dev/mongo/init.js:/init.js:ro mongo:8 mongosh --host localhost --quiet /init.js
+      - name: Show the server log if it failed to start
+        if: failure()
+        run: docker logs mongo 2>&1 | tail -80
+      - name: Assert the server is a replica set primary, not standalone
+        run: |
+          out=$(docker exec mongo mongosh --quiet --eval 'const h = db.hello(); print(h.setName + " " + h.isWritablePrimary)')
+          echo "hello: $out"
+          [ "$out" = "rs0 true" ] || { echo "mongod is standalone or not primary" >&2; exit 1; }
+      # TODO(task 2): the driver is not in go.mod yet. When task 2 adds it, delete
+      # this step (go get ...@latest and go mod tidy) and keep only the build.
+      - name: Fetch the driver and build with it
+        run: |
+          go get go.mongodb.org/mongo-driver/v2@latest
+          go mod tidy
+          go build -tags mongo ./...
+      - run: go test -tags mongo -timeout 30m ./internal/connector/mongodb/...
         env: { SINCE_TEST_MONGO: "localhost:27017" }
