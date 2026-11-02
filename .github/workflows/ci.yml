@@ -71,6 +71,7 @@ jobs:
       - name: Fetch the driver and build with it
         run: |
           go get go.mongodb.org/mongo-driver/v2@latest
+          go mod tidy
           go build -tags mongo ./...
       - run: go test -tags mongo ./internal/connector/mongodb/...
         env: { SINCE_TEST_MONGO: "localhost:27017" }
