@@ -29,6 +29,8 @@ type planner struct {
 	// replay is true when an earlier attempt left positions beyond
 	// applied_through (see detectReplay).
 	replay bool
+	// rewrite is Txn.Rewrite.
+	rewrite bool
 	// position and applied are the counter and applied_through when the
 	// plan began.
 	position, applied int64
@@ -483,7 +485,7 @@ func (p *planner) ops() []op {
 		if !f.live {
 			continue
 		}
-		if o != nil && f.scope == o.Scope && !d.unknown && samePtr(f.version, o.Version) && samePtr(f.parent, o.Parent) {
+		if o != nil && f.scope == o.Scope && !d.unknown && samePtr(f.version, o.Version) && samePtr(f.parent, o.Parent) && !(p.rewrite && o.Position <= p.applied) {
 			continue
 		}
 		edits := int64(1)

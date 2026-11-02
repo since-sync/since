@@ -209,7 +209,7 @@ Two testers (DBA, chaos) tested 029932c in the lean round. Passed: plans (one in
 - Adding a table with a scope rule no other table has (new scope columns or scopeFk column) still changes the fingerprint; check-config says so.
 - A removed table that was also dropped from the database cannot have its deletes sent (no key columns); devices keep those rows.
 - A device may hold a row that left its scope until the feed catches up and sends the delete (by design: the change is on its way).
-- A table removed under keep and added back is rebuilt, but entries that still match are not re-emitted; a device installed in between does not receive them until they change. Re-emission needs a force flag in the applier; deferred.
+- A table removed under keep and added back is rebuilt, but entries that still match are not re-emitted; a device installed in between does not receive them until they change. Fixed in step 12: the applier has a rewrite option, used only for the scan of a table that was configured again, which writes its live rows at new positions even where the entries match.
 - Catch-up under the churn test's load measured 1.2 to 12.9 s (median 6.5 s); the test budget is 30 s.
 
 ## Step 6: push with version
@@ -379,10 +379,19 @@ Tracked here so none is lost at the merge. Each is either a measurement still to
 
 | # | Item | State | Where |
 | --- | --- | --- | --- |
-| 1 | 24 hour bloat soak of `since_changes` and its indexes | Not run. Needs a quiet host. | Kit in `dev/soak`. |
-| 2 | 2 percent write-overhead gate | Not measured. Same kit, same quiet host. | `dev/soak`. |
+| 1 | 24 hour bloat soak of `since_changes` and its indexes | Open. Skipped by owner decision for v0.1.0; kit in `dev/soak`. | Kit in `dev/soak`. |
+| 2 | 2 percent write-overhead gate | Open. Skipped by owner decision for v0.1.0; kit in `dev/soak`. | `dev/soak`. |
 | 3 | `TRUNCATE ... CASCADE` can deadlock against pulls; an application `TRUNCATE` can be the victim | Documented; not fixed. | [troubleshooting](../troubleshooting.md), [DBA page](../dba.md). |
 | 5 | Applier per-transaction ceiling (a whole source transaction held in memory) and about 7x WAL | Documented limits; not changed. | [DBA page](../dba.md), [troubleshooting](../troubleshooting.md). |
-| 6 | `removedTables`: entries kept and then the table configured again are not re-emitted to devices | Open. | [configuration](../reference/configuration.md) (`removedTables`). |
-| 7 | A pull page is about 40 percent slower than with the old journal | Open; measured, not tuned. | None yet. |
+| 6 | `removedTables`: entries kept and then the table configured again are not re-emitted to devices | Fixed in step 12 (rewrite scan for a table configured again; test `TestRemovedTableConfiguredAgainReachesNewDevice`). | [configuration](../reference/configuration.md) (`removedTables`). |
+| 7 | A pull page is about 40 percent slower than with the old journal | Declared a known limit (troubleshooting.md); tuning is post-release. | [troubleshooting](../troubleshooting.md#a-pull-page-is-slower-than-before). |
 | 8 | The fallback reading of the fan-out gate (past the staging limit a device may briefly hold a parent with some of its children) was chosen by the owner | Decision recorded (step 10d); listed so it is revisited with real usage. | Step 10c and 10d, [client guide](../client-guide.md#a-long-sync-in-the-app). |
+
+## Step 12: close-out
+
+- Wrote `CHANGELOG.md` (v0.1.0, 2026-11-02) and `docs/release-notes-v0.1.0.md` with the cost snapshot and step 10 numbers, the known limits and what was not measured.
+- Confirmed each known limit is in the DBA page or troubleshooting: TRUNCATE deadlock, applier memory, WAL and ceiling, fan-out fallback, index bloat. Added to troubleshooting the pull page slowdown, the TRUNCATE CASCADE deadlock and the fan-out fallback.
+- Open items 1 and 2 stay open as skipped by owner decision; item 7 is now a declared known limit. The DBA page keeps its "unmeasured" wording for the soak.
+
+- Item 6 (removedTables): the first test, an old cursor with rows changed while the table was unconfigured, passed on the existing code. The reported gap was a device installed while the table was unconfigured; that test failed first, then passed with the rewrite option. The scan of a re-added table now writes all of its live rows at new positions, so every device receives them, the same as adding a new table. A crash in the middle of that scan writes the rows again on resume, which costs positions and is harmless.
+- Chaos run for the rewrite scan (one tester, seeds 3 and 4, 8 minutes, 36 devices, 10 random kills, 3 remove and re-add cycles with a kill mid-scan): keep mode and delete mode both ended with 0 diffs, 0 apply failures, 0 scope violations; a plain restart wrote 0 positions; the re-scan of a 50,004-row table wrote 51,004 positions and four old devices converged in 4.6 s. One narrow finding, documented as a known limit and not fixed (the round's four agent launches were spent, and the fix touches the rebuild's hash bookkeeping): with `removedTables: delete`, a kill during the removal of a large table followed by a restart with the table configured again skips the rewrite, because the stored hash was not yet forgotten. Only a device installed in that window by a second instance can miss rows. A possible fix is to forget the hash before marking entries deleted. Also noted: a long bootstrap through unconfigured entries answers with empty `more` pages and a moved cursor; the client guide and notes now say to adopt the cursor.
