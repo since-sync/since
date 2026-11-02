@@ -963,3 +963,108 @@ func TestRemovedTableConfiguredAgainReachesNewDevice(t *testing.T) {
 		})
 	}
 }
+
+// With removedTables delete, a process killed part way through marking a
+// removed table's entries deleted leaves the rest of them live at their
+// old positions. A device installed in that window has a cursor past
+// them, so when the table is configured again its rows must be rewritten
+// at new positions: the stored hash of the table must not survive the
+// start of the removal.
+func TestRemovedTableKilledMidDeleteConfiguredAgain(t *testing.T) {
+	r := newChangesRunWith(t, `"batchRows": 5, "removedTables": "delete"`)
+	less := strings.Replace(pushCfg, `"mode": "pull-push",`, fmt.Sprintf(`"mode": "pull-push", "feed": { "slot": %q }, "changes": { "batchRows": 5, "removedTables": "delete" },`, r.slot), 1)
+	full := strings.Replace(less, `"shift_types": { "scopes": { "tenant_id": true }, "writable": false },`, `"shift_types": { "scopes": { "tenant_id": true }, "writable": false },
+    "gadgets": { "scopes": { "tenant_id": true }, "conflictResolution": "client" },`, 1)
+	if less == full {
+		t.Fatal("the table was not added to the configuration")
+	}
+	r.start()
+	r.settle()
+	for i := 100; i < 130; i++ {
+		r.exec(`INSERT INTO gadgets (id, tenant_id, qty) VALUES (u($1), 42, $1)`, i)
+	}
+	r.restartWith(full) // gadgets is synced, with entries
+	r.settle()
+	var live int
+	r.su.QueryRow(`SELECT count(*) FROM since.since_changes WHERE source_table = 'gadgets' AND NOT deleted`).Scan(&live)
+	if live < 20 {
+		t.Fatalf("%d live gadgets entries, want many", live)
+	}
+
+	// The process is killed after the first batch of the removal.
+	r.stop()
+	cfg := testConfig(t, less)
+	cat, err := Open(context.Background(), r.d, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cat.Close() })
+	r.cfg, r.cat = cfg, cat
+	r.pg = cat.ChangeStore(cfg.Changes.Lease())
+	r.store = &faultStore{Store: r.pg}
+	ctx, cancel := context.WithCancel(context.Background())
+	r.cancel = cancel
+	r.done = make(chan error, 1)
+	r.store.killAfter(1, cancel)
+	r.begin(ctx)
+	r.waitFor("the kill", func() bool { return ctx.Err() != nil })
+	r.stop()
+	var left, gone int
+	r.su.QueryRow(`SELECT count(*) FROM since.since_changes WHERE source_table = 'gadgets' AND NOT deleted`).Scan(&left)
+	r.su.QueryRow(`SELECT count(*) FROM since.since_changes WHERE source_table = 'gadgets' AND deleted`).Scan(&gone)
+	if gone == 0 || left == 0 {
+		t.Fatalf("the kill left %d live and %d deleted gadgets entries, want a removal part way", left, gone)
+	}
+	t.Logf("killed with %d of %d entries marked deleted", gone, live)
+
+	// A device is installed in the window: the table is not configured,
+	// so it receives none of it, and its cursor is past the live entries.
+	set := scope.Set{"tenant_id": "42", "site_id": "7"}
+	pull := func(cursor string) (string, map[string]engine.Change) {
+		p := engine.NewPuller(r.cfg, r.cat.tables, NewReader(r.cat, r.cfg), r.pg, nil)
+		got := map[string]engine.Change{}
+		for {
+			pg, err := p.Pull(context.Background(), set, cursor, 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, c := range pg.Changes {
+				if c.Table == "gadgets" {
+					got[fmt.Sprint(c.Key["id"])] = c
+				}
+			}
+			cursor = pg.Cursor
+			if !pg.More {
+				return cursor, got
+			}
+		}
+	}
+	c2, none := pull("")
+	if len(none) != 0 {
+		t.Fatalf("a device received %d gadgets while the table was not configured", len(none))
+	}
+
+	// Restarted with the table configured again.
+	r.restartWith(full)
+	r.settle()
+	_, got := pull(c2)
+	rows, err := r.su.Query(`SELECT id::text FROM gadgets WHERE tenant_id = 42`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	want := 0
+	for rows.Next() {
+		var id string
+		rows.Scan(&id)
+		want++
+		if c, ok := got[id]; !ok || c.Op != "upsert" {
+			t.Errorf("gadget %s: pulled %+v, want an upsert", id, c)
+		}
+	}
+	if want < 20 {
+		t.Fatalf("%d gadgets of tenant 42, want many", want)
+	}
+	r.checkEqualsSource()
+	r.checkInvariants()
+}

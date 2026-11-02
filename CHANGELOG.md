@@ -37,7 +37,6 @@ All notable changes to Since are listed here. The format follows Keep a Changelo
 - `TRUNCATE ... CASCADE` can deadlock against pulls, and the application's `TRUNCATE` can be the victim. Pulls retry once.
 - Past `stagingLimit` a device may briefly hold a parent with a subset of its children. Apps use the `synced` flag. A long first sync shows an old or empty view until it catches up.
 - A pull page is about 40 percent slower than with the old journal. The local copy can offset this when enabled; the two were not measured together. Tuning is post-release work.
-- With `removedTables: delete`, removing a large table takes tens of seconds. If Since is stopped during that removal and restarted with the table configured again, the table is not rewritten. A device installed in that window can miss rows. Let the removal finish before you configure the table again, or run `since rebuild`.
 - During a long bootstrap through a stretch of unconfigured entries, the server can answer with empty pages that have `more: true` and a moved cursor. A client must adopt the new cursor and continue, not treat the page as a wait.
 - Index bloat needs `REINDEX CONCURRENTLY`. See `docs/dba.md`.
 
