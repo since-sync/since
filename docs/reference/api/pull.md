@@ -34,6 +34,8 @@ GET /sync/pull?cursor=v2.…&limit=500
 Authorization: Bearer …
 ```
 
+Both parameters are optional. `cursor` is empty or absent on a first sync. `limit` is not required: without it the page holds up to `pull.maxRows` rows (2000 by default), the most the server ever sends. A `limit` from 1 up to `pull.maxRows` is honoured, a larger one is capped to `pull.maxRows` without an error, and `0`, a negative number or anything that is not an integer is `400`.
+
 ```json
 {
   "cursor": "v2.…",
@@ -52,7 +54,7 @@ Authorization: Bearer …
 | --- | --- |
 | `cursor` | Store this once the page is applied. |
 | `more` | True when another page is waiting; call again immediately. |
-| `bootstrap` | True while a first sync is still delivering its initial rows, so false on the last page of a first sync. For progress display only. |
+| `bootstrap` | True only while the page's cursor is still inside the server's own initial fill of `since.since_changes` (the first `serve` after setup), and so false on the last page and on every page of a first sync pulled from a server that has been running. It does not say that this device is on a first sync: the device knows that, because it sent an empty cursor. Do not build a first-sync progress state on it; use `synced` (see the [client guide](../../client-guide.md#groups)). |
 | `openGroup` | True when the page ends inside a group: the next change belongs to a source transaction this page already started. A protocol 3 client keeps pages in staging until one arrives with `openGroup: false` and `more: false`. Since protocol 3. |
 | `changes[].op` | `upsert` (the row as it stands now) or `delete` (the row was deleted, or is no longer in this token's scope). |
 | `changes[].key` | The primary key column and its UUID, lowercase and dashed. |
@@ -61,7 +63,7 @@ Authorization: Bearer …
 
 Changes come in position order. Applied in one local transaction with foreign keys deferred to its commit, every page leaves the device consistent (see [Applying a page](#applying-a-page)).
 
-`limit` caps rows per page; the server caps it at `pull.maxRows` rows (2000 unless the [configuration](../configuration.md) says otherwise) and may return fewer than asked. A page may exceed `limit` by the rows its last change refers to, which are sent with it so the page applies; it never exceeds `limit` plus `pull.maxRows`, and the first change's rows always arrive whole.
+`limit` caps rows per page; it is optional, defaults to `pull.maxRows` and is capped at it (2000 unless the [configuration](../configuration.md) says otherwise); the server may return fewer than asked. A page may exceed `limit` by the rows its last change refers to, which are sent with it so the page applies; it never exceeds `limit` plus `pull.maxRows`, and the first change's rows always arrive whole.
 
 A table removed from the server's configuration still has its deletes sent, so a device that has the table drops the rows; its other changes are not sent. A device ignores a delete for a table it does not have.
 
@@ -73,7 +75,17 @@ A protocol 3 client keeps the changes of every page of a pull pass in a hidden s
 
 Why the head and not each group close: the server keeps one entry per row, at the latest transaction that touched it. A later transaction that rewrites some children of a moved parent takes those children out of the earlier group, so that group can close with the parent and only some of its children. The full set is only certain at a caught-up point.
 
-Staging is bounded by a client setting (the example client's `stagingLimit`, default 5,000,000 changes), and the limit bounds a whole pass, not one group. A device entering a scope stages its whole first sync, up to the limit, before the app sees any of it: about 2 KB of disk per change, so about 2 GB for 1,000,000 changes. When staging would pass the limit the client does not fail: for the rest of the pass it applies staging each time a group closes (a group larger than the limit page by page, each page consistent under deferred foreign keys), reports that it is catching up, and counts the fallback (the example client's `synced` flag, `onSyncState` hook and `stagingOverflows` counter). It never holds a child without its parent; it may briefly hold a parent with some of its children, and converges by the head, where `synced` is true again. A large group costs round trips too: a parent with 1,000,000 children, pulled at `limit=7`, is about 150,000 pages.
+Staging is bounded by a client setting, `stagingLimit`, and the limit bounds a whole pass, not one group. The default is 5,000,000 entries (changes). It is part of the client contract, not only of the example client: any client that stages must have the setting, and must expose or emulate three things so the app can see what state it is in:
+
+- **`synced`**: true only after an apply at a caught-up point; false while a pass is past its first page, and after a fallback until it catches up.
+- **`stagingLimit`**: the bound above, with the default above.
+- **`stagingOverflows`**: a counter of passes that outgrew the limit and fell back, which the app can read or report.
+
+(The example client names them `synced`, `onSyncState` and `stagingOverflows`; another client may use other names, but the app needs the same three facts.)
+
+A device entering a scope stages its whole first sync, up to the limit, before the app sees any of it. Staging disk depends on the size of the rows, not on a fixed amount per change: about 280 MB for about 1,000,000 entries of small rows was measured, and wide rows cost proportionally more, so size it from your own row size. When staging would pass the limit the client does not fail: for the rest of the pass it applies staging each time a group closes (a group larger than the limit page by page, each page consistent under deferred foreign keys), reports that it is catching up (`synced` false), and counts the fallback (`stagingOverflows`). It never holds a child without its parent; it may briefly hold a parent with some of its children, and converges by the head, where `synced` is true again. Lowering `stagingLimit` gives up consistency: past it the app can show partial, mixed-version data, so do not lower the default to save disk. A large group costs round trips too: a parent with 1,000,000 children, pulled at `limit=7`, is about 150,000 pages.
+
+A page with `openGroup: true` and `more: false` is not a caught-up page: the server's answer ended inside a group, so keep pulling with its cursor and do not apply anything yet. The client applies only on a page with `openGroup: false` and `more: false`. The same holds for a waiting page, which repeats the `openGroup` its cursor already had.
 
 A client before protocol 3 ignores `openGroup` and applies every page as it comes, as it always did: each page is consistent under foreign keys, but a large group can be partly visible between pages.
 
@@ -81,7 +93,7 @@ A client before protocol 3 ignores `openGroup` and applies every page as it come
 
 ### Waiting pages
 
-When the next rows depend on a change still in flight, the answer is `200` with `changes: []`, the same cursor, `more: true` and a `Retry-After` header (in seconds). It is not an error: store nothing, wait that long, pull again with the same cursor. Its `openGroup` is the one the cursor already had, so staging stays as it is. If a cursor is held in this way until it falls behind the retention period, the next answer is 409 `purged`.
+When the next rows depend on a change still in flight, the answer is `200` with `changes: []`, the same cursor, `more: true` and a `Retry-After` response header (in seconds; it is a header, never a field of the JSON body). It is not an error: store nothing, wait that long, pull again with the same cursor. Its `openGroup` is the one the cursor already had, so staging stays as it is. A waiting page can also appear transiently, and empty, on a first sync, while the feed records a change the first pages depend on; a client must not read it as "no data". If a cursor is held in this way until it falls behind the retention period, the next answer is 409 `purged`.
 
 ### Large rows
 
@@ -114,7 +126,8 @@ A pull with an empty cursor is a first sync. The server sends every row the toke
 
 - A first sync sends no deletes for rows deleted before it began. A row deleted while it runs is sent as a delete.
 - A row that changes during the first sync may arrive more than once. Applying an upsert twice is harmless.
-- `bootstrap` is true until the last page, which has `more: false`; the client's next pull is incremental, exactly as any later pull.
+- A first sync ends with the page that has `more: false`; the client's next pull is incremental, exactly as any later pull. `bootstrap` is not the marker for it (it is false on the last page, and normally on every page, see the field table above).
+- The first answer can be a waiting page (`changes: []`, `more: true`, `Retry-After`). That is transient. An empty page is never "no data" until a page with `more: false` arrives.
 - A first sync is not refused as `purged` while it runs, even if the retention period passes meanwhile.
 
 ## Applying a page
@@ -156,7 +169,7 @@ loop:
   push pending rows
   if cursor != "" and not check(cursor).hasChanges: sleep; continue
   page = pull(cursor, limit)
-  if page.changes is empty and page.more: wait Retry-After; continue
+  if page.changes is empty and page.more: wait the Retry-After header; continue
   caughtUp = not page.openGroup and not page.more
   if not caughtUp and not fallback and staging + page.changes > stagingLimit: fallback = true; synced = false
   if not caughtUp and (not fallback or (page.openGroup and staging + page.changes <= stagingLimit)):

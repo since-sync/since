@@ -55,7 +55,7 @@ func main() {
 		os.Stdout.Write(config.Schema())
 	case "alert-test":
 		alertTest(os.Args[2:])
-	case "version":
+	case "version", "--version", "-version":
 		fmt.Printf("since %s %s/%s\n", version, runtime.GOOS, runtime.GOARCH)
 	case "help", "-h", "--help":
 		usage()
@@ -77,7 +77,7 @@ Commands:
   purge          Purge old deleted entries from since_changes now
   schema         Print the JSON Schema for the config file
   alert-test     Send one test email through alerts.email
-  version        Print version
+  version        Print version (also --version)
 
 Database connection is read from the environment:
   SYNC_DB_TYPE SYNC_DB_HOST SYNC_DB_NAME SYNC_DB_USER SYNC_DB_PASSWORD

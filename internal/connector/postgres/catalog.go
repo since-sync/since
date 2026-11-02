@@ -169,7 +169,7 @@ func Open(ctx context.Context, d *config.Database, cfg *config.Config) (*Catalog
 	defer cancel()
 	if err := db.PingContext(ctx); err != nil {
 		db.Close()
-		return nil, redact(err)
+		return nil, connectError(err)
 	}
 	if err := checkSQLSession(ctx, db); err != nil {
 		db.Close()

@@ -8,9 +8,10 @@ A complete, runnable client is in [`examples/client`](../examples/client): [`sin
 
 ```sh
 cd examples/client
-npm install
-SINCE_JWT_SECRET=... node --experimental-strip-types demo.ts
+SINCE_URL=http://localhost:8080 SINCE_JWT_SECRET=... node --experimental-strip-types demo.ts
 ```
+
+It needs Node 22.6 or later and no `npm install`: the demo and the tests import nothing outside Node (`npm install` is only for `npm run check`, which type-checks with `tsc`). `SINCE_URL` is the server's address (it defaults to `http://localhost:8080`), and `SINCE_JWT_SECRET` is the secret the server was started with.
 
 ## What Since needs from the client
 
@@ -48,9 +49,11 @@ async pullAll(): Promise<void> {
     if (!check.hasChanges) return;
   }
   for (;;) {
-    const page = await this.request("GET", `/sync/pull?cursor=${encodeURIComponent(this.pullCursor)}&limit=500`);
+    const { body: page, headers } = await this.requestWithHeaders("GET", `/sync/pull?cursor=${encodeURIComponent(this.pullCursor)}&limit=500`);
     if (page.changes.length === 0 && page.more) {
-      await sleep(page.retryAfterSeconds * 1000); // waiting page: from the Retry-After header
+      // Waiting page. Retry-After is a response header, not a field of the body.
+      const seconds = Number(headers.get("Retry-After")) || 2;
+      await sleep(seconds * 1000);
       continue;
     }
     // Staged until caught up (openGroup false and more false); then staging,
@@ -62,28 +65,37 @@ async pullAll(): Promise<void> {
 }
 ```
 
-Apply what you pulled and store its cursor **in one local transaction** (staged pages with the page that catches the pass up; see [Groups](#groups)). If the app is killed halfway, neither the rows nor the cursor moved, and the same pages are pulled again. Applying a row twice is harmless. Send `Since-Protocol: 3` on every request.
+Apply what you pulled and store its cursor **in one local transaction** (staged pages with the page that catches the pass up; see [Groups](#groups)). If the app is killed halfway, neither the rows nor the cursor moved, and the same pages are pulled again. Applying a row twice is harmless. Send `Since-Protocol: 3` on every request. `limit` is optional: left out it defaults to the server's `pull.maxRows` (2000), a value from 1 to that is honoured, a larger one is capped without an error, and `0`, a negative or a non-integer value is `400`.
 
 - **Defer foreign keys to the page's commit.** If your local schema enforces foreign keys, run the whole page with the checks deferred to the end of its transaction: in SQLite, `PRAGMA defer_foreign_keys = ON` at its start; in Room, `deferred = true` on each `@ForeignKey`. This is required: a page is complete as a whole, not row by row (a lookup row deleted in the same page as the rows that stopped referring to it, for example). See [Applying a page](reference/api/pull.md#applying-a-page).
 - **`upsert`** is the row as it stands now. Store the row and its `version`. If the user has an edit to that row not yet acknowledged, keep the local row: the push sends it and the table's strategy decides.
 - **`delete`** removes the row, and the local rows that reference it (its children) unless they have edits not yet sent. A row with an edit not yet sent is skipped: the next push decides it. A delete for a table the app does not have is ignored.
-- **A waiting page** (`changes: []`, `more: true`, with a `Retry-After` header) is not an error. Store nothing, wait that many seconds, and pull again with the same cursor.
-- **`bootstrap: true`** pages belong to a first sync. A device can show a progress state until a page arrives with `more: false`. A row changed during the first sync may arrive twice; applying it again is harmless. A first sync sends no deletes for rows deleted before it began. See [First sync](reference/api/pull.md#first-sync).
+- **A waiting page** (`changes: []`, `more: true`, with a `Retry-After` response header) is not an error. Store nothing, wait that many seconds (read the header, not the body), and pull again with the same cursor. It can occur transiently, and empty, on a first sync too: an empty page with `more: true` is never "no data".
+- **First sync.** A pull with an empty cursor is a first sync, and it ends with the page that has `more: false`. Do not use `bootstrap` for a progress state: the server sets it only while its own initial fill of `since_changes` is under way, so it is normally false throughout; use `synced` (see [Groups](#groups)). A row changed during the first sync may arrive twice; applying it again is harmless. A first sync sends no deletes for rows deleted before it began. See [First sync](reference/api/pull.md#first-sync).
 - **Groups are whole at caught-up points.** A group (one source transaction's changes in the token's scope, such as a parent moved with all its children) may span pages. A client that stages as below never holds a child without its parent, and whenever it reports caught up (`synced`) it never holds a moved parent without all of its children. Only after the staging limit is passed may it briefly hold a parent with some of its children, and it converges by the head. A client that applies every page as it comes (before protocol 3) may hold a parent before all of its children have arrived between pages; it never holds a child without its parent, and when the pull ends (`more: false`) it holds the parent with all of its children.
 
 ### Groups
 
-A page with `openGroup: true` ends inside a group. Since protocol 3 (every response carries `Since-Protocol: 3`), apply at caught-up points only:
+A page with `openGroup: true` ends inside a group. A page with `openGroup: true` and `more: false` is not caught up: keep pulling and do not apply (the same can be true of a waiting page, which repeats its cursor's `openGroup`). Since protocol 3 (every response carries `Since-Protocol: 3`), apply at caught-up points only:
 
 - Put each page's changes in a staging table in the device database, not in the tables the app reads, and pull the next page with that page's cursor. Do not store that cursor. Keep staging across group closes.
 - When a page arrives with `openGroup: false` and `more: false` (the pass is caught up: the end of the feed as the server reported it), in one local transaction with foreign keys deferred: apply the staged changes in order, then the page's, empty the staging table, and store the page's cursor. The stored cursor therefore only sits where the device has applied, and the app's tables only move to states the source held.
 - Why not at each group close: the server keeps one entry per row, at the latest transaction that touched it. A later transaction that rewrites some children of a moved parent takes those children out of the earlier group, so the earlier group can close with the parent and only the untouched children. The whole set is only certain at the head.
 - When the app starts, and whenever a pull loop was interrupted, empty the staging table and pull from the stored cursor. The pass is pulled again from there.
-- Bound staging with a setting (the [example client](../examples/client/since-client.ts)'s `stagingLimit`, default 5,000,000 changes). It bounds a whole pass, not one group. When staging would pass it, do not fail: for the rest of the pass apply staging each time a page closes its group (a group larger than the limit page by page; every page is consistent under deferred foreign keys), and store each cursor with its rows. The device may then briefly hold a parent with some of its children; it converges by the head.
-- Show the state. The example client has a `synced` flag (true only after an apply at a caught-up point; false while a pass is past its first page, and after a fallback until it catches up), an `onSyncState` hook called when it changes, and a `stagingOverflows` counter the app can read or report. Show a "syncing" state while `synced` is false, and raise `stagingLimit` (and make room on disk) if the counter grows.
+- Bound staging with a setting, `stagingLimit`, default 5,000,000 entries. It bounds a whole pass, not one group. This is part of the contract for any client that stages, not a feature of the example client. When staging would pass it, do not fail: for the rest of the pass apply staging each time a page closes its group (a group larger than the limit page by page; every page is consistent under deferred foreign keys), and store each cursor with its rows. The device may then briefly hold a parent with some of its children; it converges by the head. Lowering the limit gives up consistency, so do not lower the default to save disk (see [A long sync in the app](#a-long-sync-in-the-app)).
+- Expose the state, because the app needs it. Any client must provide, under whatever names: **`synced`** (true only after an apply at a caught-up point; false while a pass is past its first page, and after a fallback until it catches up), a way to be told when it changes (the example client's `onSyncState` hook), and **`stagingOverflows`** (a counter of passes that outgrew `stagingLimit`, to read or report). Show a "syncing" state while `synced` is false, and make room on disk (or raise `stagingLimit`) if the counter grows.
 - A pass that fits in one page arrives with `openGroup: false` and `more: false` and is applied exactly as before.
 
-Staging costs disk and delays what the app sees. Since the limit bounds a whole pass, a device entering a scope stages its whole first sync, up to the limit, before any of it appears: about 2 KB of disk per change, so about 2 GB for 1,000,000 changes, freed when the pass applies. A large group also costs round trips: a parent with 1,000,000 children at `limit=7` is about 150,000 pages; at `limit=500`, about 2,000. A server answers `openGroup` only from protocol 3; an older server never sends it, and the client then applies every page as it comes.
+Staging costs disk and delays what the app sees. Since the limit bounds a whole pass, a device entering a scope stages its whole first sync, up to the limit, before any of it appears. How much disk that is depends on the size of the rows: about 280 MB was measured for about 1,000,000 entries of small rows, and wide rows cost proportionally more, so size it from your own rows. The disk is freed when the pass applies. A large group also costs round trips: a parent with 1,000,000 children at `limit=7` is about 150,000 pages; at `limit=500`, about 2,000. A server answers `openGroup` only from protocol 3; an older server never sends it, and the client then applies every page as it comes.
+
+### A long sync in the app
+
+A first sync, or a move of a large parent, can take a while, and for all of it the app's tables still show the old state (or nothing). Build the screen around that:
+
+- Show a "syncing" state while `synced` is false. A device that has never synced has nothing to show yet: say it is syncing, with whatever progress you track yourself (pages or entries received).
+- Keep showing the last applied state. The tables only move when a pass applies, so what the app reads is always a state the source held; do not blank it while the next pass runs.
+- Never treat an empty first sync as "no data". An empty result before `synced` is true means nothing has been applied yet (a waiting page can arrive empty and the pass can be many pages long). Only after an apply at a caught-up point, with `synced` true, does an empty table mean the user has no rows.
+- Do not lower `stagingLimit` to save disk. Past the limit the client applies at each group close instead of at the head, so the app can briefly show partial, mixed-version data (a parent with some of its children), which is the consistency staging exists to prevent. Leave the 5,000,000 default, and give the device the disk it needs for its own row sizes.
 
 ## Create, edit, delete
 
@@ -221,7 +233,7 @@ Send `Accept-Encoding: zstd, gzip` if your HTTP stack can decode zstd, and `gzip
 
 - [ ] Every table the app writes has a UUID primary key, minted on the device for new rows.
 - [ ] Pull pages and their cursor are applied in one local transaction, with foreign keys deferred to its commit.
-- [ ] Pages go to staging until a page with `openGroup: false` and `more: false` applies the pass; staging is emptied at start; the app sets a staging limit, falls back past it, and shows when it is not synced.
+- [ ] Pages go to staging until a page with `openGroup: false` and `more: false` applies the pass; staging is emptied at start; the client has a staging limit (default 5,000,000, not lowered), falls back past it, and exposes `synced` and `stagingOverflows`; the app shows a syncing state while `synced` is false and never reads an empty first sync as "no data".
 - [ ] The cursor is stored as given, never parsed, and `version` is stored per row and sent back on push.
 - [ ] Sync pushes first, then pulls.
 - [ ] Every local write sets the timestamp column, from one helper, for `latest` tables.

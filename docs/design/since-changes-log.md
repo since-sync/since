@@ -362,3 +362,25 @@ Gate 4 decision (owner): the gate stays as written. The panel's exact route is a
 **Owner decision (10d, fallback reading).** The gate now reads: "A device never holds a child without its parent. Whenever it reports caught up, it never holds a moved parent without all of its children. While catching up past the staging limit it may briefly hold a parent with a subset of its children, and it converges by the head." No server or wire change. The reference device stages the whole pull pass across group closes and applies only at a caught-up point (`openGroup: false` and `more: false`), storing the cursor only where it has applied. `stagingLimit` bounds the pass; past it the device does not fail but applies at each group close, reports `synced` false until caught up, and counts the fallback (`stagingOverflows`). Documented in spec-wire.md (gate, limitation, overflow), client-guide.md, reference/api/pull.md and dba.md, with a note that a multi-table `TRUNCATE ... CASCADE` can deadlock against pulls and the app's `TRUNCATE` can be the victim (pulls retry once).
 
 **Pending.** The 24 hour soak and the 2 percent write overhead gate (kit in `dev/soak`).
+
+### Step 10 retest results
+
+**Chaos retest of the caught-up rule.** 0 violations. The 150,000-child split repros pass. 1,000,000 children at page size 7: peak 2.1 GB, the move took 362 s and convergence 1,376 s. Model run, seed 2: 0 diffs.
+
+**Startup developer retest.** A developer new to Since went from a cold start to a working sync in about 10 minutes. Findings S1 to S6 are fixed in this round.
+
+## Open items at the merge of wip/fix8
+
+Tracked here so none is lost at the merge. Each is either a measurement still to take, a decision for the owner, or a limit that is documented rather than removed.
+
+| # | Item | State | Where |
+| --- | --- | --- | --- |
+| 1 | 24 hour bloat soak of `since_changes` and its indexes | Not run. Needs a quiet host. | Kit in `dev/soak`. |
+| 2 | 2 percent write-overhead gate | Not measured. Same kit, same quiet host. | `dev/soak`. |
+| 3 | `spec-wire.md` and the server disagree on whether push compares `version` | Owner to reconcile: change the spec or the server. | `spec-wire.md`, [push](../reference/api/push.md). |
+| 4 | `TRUNCATE ... CASCADE` can deadlock against pulls; an application `TRUNCATE` can be the victim | Documented; not fixed. | [troubleshooting](../troubleshooting.md), [DBA page](../dba.md). |
+| 5 | A server-side sync progress field (so a client can show progress without counting itself) | Backlog. | None yet. |
+| 6 | Applier per-transaction ceiling (a whole source transaction held in memory) and about 7x WAL | Documented limits; not changed. | [DBA page](../dba.md), [troubleshooting](../troubleshooting.md). |
+| 7 | `removedTables`: entries kept and then the table configured again are not re-emitted to devices | Open. | [configuration](../reference/configuration.md) (`removedTables`). |
+| 8 | A pull page is about 40 percent slower than with the old journal | Open; measured, not tuned. | None yet. |
+| 9 | The fallback reading of the fan-out gate (past the staging limit a device may briefly hold a parent with some of its children) was chosen by the owner | Decision recorded (step 10d); listed so it is revisited with real usage. | Step 10c and 10d, [client guide](../client-guide.md#a-long-sync-in-the-app). |

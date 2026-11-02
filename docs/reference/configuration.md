@@ -31,7 +31,7 @@ Since never logs a password or a raw connection URL.
 | `since setup` | `--config`, `--role` | Print the SQL that prepares a Postgres database for Since, then exit. It never connects. See [`since setup`](#since-setup). |
 | `since alert-test` | `--config` | Send one sample report through `alerts.email`. |
 | `since schema` | | Print the config file's JSON Schema. |
-| `since version` | | Print the build version. |
+| `since version` | | Print the build version. `since --version` prints the same. |
 
 ## The config file
 
@@ -260,6 +260,7 @@ Tuning for `since.since_changes`, the table Since keeps in your database to reco
 | `probeRows` | 1 to 100000 | `1000` | The keys one existence probe of a rebuild's delete phase asks the source about, in a single query. |
 | `removedTables` | `"delete"` or `"keep"` | `"keep"` | What a rebuild does with the entries of a table that is no longer configured. `delete` marks its live entries deleted, so devices drop the rows; `keep` leaves them alone and logs the table names and counts. |
 | `localJournal` | file path, or `false` | `"since-changes.db"` | The local copy of the change table, or `false` to turn it off. The file is readable by its owner alone (mode `0600`) and holds every scope's entries. The file is opened with an integrity check: a file up to 128 MiB is checked whole when the server starts (`PRAGMA quick_check`); a larger one is checked by its header alone, because the whole check reads the file (9.4 s for 1 GB with a cold cache, measured) and the server must start quickly. Every failed read of the file is followed by the whole check, whatever its size. A file that is corrupt, fails the check or is not a database is replaced like a missing one, at most once a second at first, then waiting twice as long after each replacement, up to five minutes, so a failing disk does not loop; meanwhile pulls read the database. Copy failures are logged once a minute with a count. `since_local_journal_behind_positions` on `/metrics` is how far the copy lags `applied_through`. |
+| `localPollMillis` | 1 to 60000 | `250` | How often, in milliseconds, the local journal looks for `applied_through` having moved, to copy the new entries from `since_changes` into the local file. It is a poll interval for the copy only: it bounds how stale the local copy can be (`since_local_journal_behind_positions` on `/metrics` shows the lag), never what pulls return, because pulls read the database for anything the copy has not reached. Lower it for a fresher copy at the cost of more polling; raise it to poll less. Has no effect when `localJournal` is `false`. |
 
 ```jsonc
 "changes": { "retentionDays": 30, "leaseSeconds": 20 }   // renew defaults to 10

@@ -8,6 +8,38 @@
     "auth",
     "tables"
   ],
+  "if": {
+    "required": [
+      "defaults"
+    ],
+    "properties": {
+      "defaults": {
+        "required": [
+          "scopes"
+        ]
+      }
+    }
+  },
+  "else": {
+    "properties": {
+      "tables": {
+        "additionalProperties": {
+          "anyOf": [
+            {
+              "required": [
+                "scopes"
+              ]
+            },
+            {
+              "required": [
+                "scopeFk"
+              ]
+            }
+          ]
+        }
+      }
+    }
+  },
   "properties": {
     "mode": {
       "description": "Which direction changes flow. \"pull\" delivers changes and rejects every push; \"pull-push\" also accepts client writes on writable tables.",
@@ -144,11 +176,13 @@
         "publication": {
           "type": "string",
           "pattern": "^[a-z_][a-z0-9_]{0,62}$",
+          "default": "since_pub",
           "description": "Publication to read. Default since_pub."
         },
         "slot": {
           "type": "string",
           "pattern": "^[a-z_][a-z0-9_]{0,62}$",
+          "default": "since",
           "description": "Replication slot Since owns. Default since."
         },
         "maxBackoffSeconds": {
@@ -373,18 +407,12 @@
     "table": {
       "type": "object",
       "additionalProperties": false,
-      "oneOf": [
-        {
-          "required": [
-            "scopes"
-          ]
-        },
-        {
-          "required": [
-            "scopeFk"
-          ]
-        }
-      ],
+      "not": {
+        "required": [
+          "scopes",
+          "scopeFk"
+        ]
+      },
       "properties": {
         "scopes": {
           "description": "Columns that count as scope for this table. A row is delivered only when every listed column matches the token. false delivers the whole table to every token and makes it read-only.",

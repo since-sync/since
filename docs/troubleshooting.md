@@ -13,6 +13,9 @@ Problems by where they show up: `check-config`, server startup, the server log, 
 | `database connection is not configured` | Set `SYNC_DB_TYPE`, `SYNC_DB_HOST`, `SYNC_DB_NAME`, `SYNC_DB_USER`, `SYNC_DB_PASSWORD`, or `DATABASE_URL`. The connection never comes from the config file. |
 | `database connection is incomplete: missing ...` | Set the variable named. |
 | `pq: SSL is not enabled on the server` | A local database without TLS: set `SYNC_DB_TLS=false`. Keep TLS on everywhere else. |
+| `database: SQLSTATE 28P01: password authentication failed for user ...` (the password is wrong) | The server was reached but refused the login. Check `SYNC_DB_USER` and `SYNC_DB_PASSWORD` (or the user and password in `DATABASE_URL`), including quoting and trailing spaces or newlines in a secret file. To set the password: `ALTER ROLE since PASSWORD '...';`. Test the same login with `psql`. |
+| `database: SQLSTATE 3D000: database ... does not exist` (the database is missing) | The server is fine but has no database of that name. Check `SYNC_DB_NAME` for a typo, and that it is the right server. Create it with `createdb NAME` if it is new, then apply `since setup`. |
+| `database: dial tcp HOST:PORT: connect: connection refused` or a timeout (the host cannot be reached) | Nothing answered at that host and port. Check `SYNC_DB_HOST` and `SYNC_DB_PORT` (default 5432), that Postgres is running and listens on that address (`listen_addresses`), and that a firewall, security group or `pg_hba.conf` lets the Since host in. Test with `psql -h HOST -p PORT`. |
 | `serve supports postgres today; ... is catalog-only` | Only PostgreSQL can be served yet. `check-config` can validate a MongoDB setup. |
 
 ### Tables and keys
@@ -22,7 +25,7 @@ Problems by where they show up: `check-config`, server startup, the server log, 
 | `table does not exist in the configured schema` | Check the name, and the schema: top-level `schema` in the file, else `SYNC_DB_SCHEMA`, else `public`. |
 | `primary key "id" is integer; Since requires a single-column UUID primary key on every table devices write` | Devices mint keys offline, so keys must be UUIDs where they create rows. If devices only read the table, set `writable: false` and keep the key. Otherwise see [Migrating to UUID keys](#migrating-to-uuid-keys). |
 | `primary key is composite (...)` | Add a single `uuid` key column and make the old key a unique constraint. |
-| `table has no primary key` | Add one: `ALTER TABLE t ADD COLUMN id uuid PRIMARY KEY DEFAULT gen_random_uuid();` |
+| `table has no primary key; Since requires a single-column UUID primary key on every table devices write` | Add one: `ALTER TABLE t ADD COLUMN id uuid PRIMARY KEY DEFAULT gen_random_uuid();` (existing rows get an id as the column is added). If devices only read the table, set `writable: false` instead; a key is still needed. |
 | `exclude: column "..." does not exist; a misspelled exclusion would leak the column` | Fix the spelling. An exclusion that names nothing would let the real column sync. |
 | `declare scope columns (scopes) or a one-hop foreign key to a scoped table (scopeFk), or set defaults.scopes` | Every table needs a way to know whose rows are whose. |
 | `scopeFk.<col>: column has no foreign-key constraint` | Declare the foreign key in the database, or point `scopeFk` at a table that does. |
@@ -42,9 +45,9 @@ Problems by where they show up: `check-config`, server startup, the server log, 
 | `publication "since_pub" does not include ...` | Run `since setup` again (it adds the missing tables), or `ALTER PUBLICATION since_pub ADD TABLE ...;` |
 | `publication ... is FOR ALL TABLES` | It would publish `since.since_changes` too. Stop Since, `DROP PUBLICATION`, and run `since setup` again. The replication slot is not affected. |
 | `since.since_changes` or its bookkeeping rows are missing, or the role lacks a grant on it | Run `since setup -role NAME` and apply the output as a database administrator. |
-| `publication ... must publish insert, update, delete and truncate` | Without truncate, a `TRUNCATE` never reaches devices and they keep rows the table no longer has. | Run the `ALTER PUBLICATION` statement in the message. |
-| `replication slot ... belongs to database ...` | Another database on the same server already has a slot of that name, often a second environment using the defaults. | Set `feed.slot` (and `feed.publication`) to names of their own. |
-| `the database role cannot use schema ...` / `cannot read this table` | Since's role lacks `USAGE` on the schema or `SELECT` on the table; every pull of it would fail. | Run the `GRANT` statement in the message. |
+| `publication ... must publish insert, update, delete and truncate` | Without truncate, a `TRUNCATE` never reaches devices and they keep rows the table no longer has. Run the `ALTER PUBLICATION` statement in the message. |
+| `replication slot ... belongs to database ...` | Another database on the same server already has a slot of that name, often a second environment using the defaults. Set `feed.slot` (and `feed.publication`) to names of their own. |
+| `the database role cannot use schema ...` / `cannot read this table` | Since's role lacks `USAGE` on the schema or `SELECT` on the table; every pull of it would fail. Run the `GRANT` statement in the message. |
 | `publication ... filters rows of ...` / `does not publish every column of ...` | Since needs every row and column of a synced table. Remove the `WHERE` clause or column list. Use `exclude` to keep columns off devices. |
 | `partitioned table(s) ... are not supported by the feed yet` | Configure the partitions as tables, or wait for partitioned-table support. |
 
@@ -95,6 +98,7 @@ The response's `detail` says why the token was refused:
 | --- | --- | --- |
 | `a bearer token is required` | No `Authorization: Bearer <token>` header. | Send it on every request. |
 | `token key id is not in the key set` | The token's `kid` is not in the issuer's key set, even after a refresh. | Check `auth.jwks` points at the issuer that signed the token. |
+| `token is malformed` | The bearer value is not a JWT at all: it does not have three dot-separated base64url parts. Usually the wrong string was sent (an API key, a session cookie, the literal word `null` or `undefined`, a token cut off or wrapped in quotes), or `Bearer ` is doubled. | Send the whole JWT from your auth provider, with `Authorization: Bearer <token>` and nothing else. Decode it with a JWT debugger to check it has three parts. |
 | `token signature is invalid` | Signed with another key or secret. | With `secret:`, Since uses the secret byte for byte, never decoded from hex or base64: use the same string on both sides. With a URL, check it is your issuer's key set. |
 | `token algorithm is not allowed` | An RS or ES token against a shared secret, or HS against a key set. | Match `auth.jwks` to how your issuer signs. |
 | `token audience does not match` | `auth.audience` is set and the token's `aud` does not contain it: usually a token issued for another application. | Request a token for this audience from your issuer, or check the value of `auth.audience`. |
@@ -120,6 +124,7 @@ Decode the token with any JWT debugger to compare its claims with the config.
 | `415` `unsupported-encoding` on push | The body was compressed with something other than zstd or gzip. | Send `Content-Encoding: zstd`, `gzip`, or an uncompressed body. |
 | `403` `pull-only` on push | The server runs in `mode: "pull"`. | Set `"mode": "pull-push"`. |
 | Push `rejected`, reason `scope` | A new row without its scope columns, scope values outside the token, or a change to a scope column. | Include the scope columns in new rows; move rows between scopes on the server. |
+| Push `rejected`, reason `malformed`, `table "x" is not configured` | The change names a table the server does not sync: a typo, a table never added to `tables` in the config, or a table removed from it. The response is `200`; only that change is rejected. | Fix the name the app sends (it is the database table name), or add the table to `tables`, run `since setup` and restart. |
 | Push `rejected`, reason `scope`, `no such ... row in the token's scope` | A new row's `scopeFk` parent was deleted, or is outside the token (another site or tenant). The two read the same on purpose. | Push the parent first, in the same request or an earlier one; or the parent was deleted on the server and the child should go too. |
 | Push `rejected`, reason `read-only`, `column "..." is read-only to devices` | A column-level grant leaves the column out of what Since's role may insert or update. | Working as configured. Stop the app from editing that column, or grant the column if devices should write it. |
 | Push `rejected`, reason `malformed`, `column "..." is binary and takes base64` | A binary (`bytea`) value that is not standard base64. | Send binary columns back exactly as pull delivered them. |
@@ -152,6 +157,10 @@ After 35 minutes at 100 transactions per second with a purge each minute, indexe
 ### The server runs out of memory on one transaction
 
 The applier holds a whole source transaction in memory, about 2 KB per affected child row. Moving a parent with 1,000,000 children needs about 2 GB and takes about 6 minutes. Give the server memory for your largest parent move, or split the move into batches. Bounded streaming is planned for a later release.
+
+### A device runs out of disk while syncing
+
+Staging on the device holds a whole first sync (or a large move) before the app sees it, up to the client's `stagingLimit` (default 5,000,000 entries). The disk depends on the size of the rows: about 280 MB was measured for about 1,000,000 entries of small rows, and wide rows need proportionally more. This is the device's disk, not the server's memory, which is a different figure (the 2 KB per child row above). Give the device the room for its rows rather than lowering `stagingLimit`: below the limit the client applies at each group close and the app can briefly show partial, mixed-version data. See [the client guide](client-guide.md#a-long-sync-in-the-app).
 
 ### Pulls hang around a `TRUNCATE`
 
@@ -242,4 +251,4 @@ FROM pg_constraint WHERE contype = 'f' AND confrelid = 'orders'::regclass;
 
 ## Still stuck
 
-Run `since check-config` and include its output, the server version (`since version`), and the relevant log lines (they never contain row values) when you open an issue.
+Run `since check-config` and include its output, the server version (`since version`, or `since --version`), and the relevant log lines (they never contain row values) when you open an issue.

@@ -42,10 +42,14 @@ CREATE TABLE tasks (
 );
 CREATE INDEX tasks_team_id_idx ON tasks (team_id);
 
+INSERT INTO tasks (team_id, title) VALUES
+  ('red',  'Buy milk'),
+  ('red',  'Fix the gate'),
+  ('blue', 'Not yours');
+
 CREATE ROLE since LOGIN PASSWORD 'since' REPLICATION;
 GRANT USAGE ON SCHEMA public TO since;
 GRANT SELECT, INSERT, UPDATE ON tasks TO since;
-
 ```
 
 | Line | Why |
@@ -53,6 +57,7 @@ GRANT SELECT, INSERT, UPDATE ON tasks TO since;
 | `id uuid PRIMARY KEY` | Every table devices write needs a single-column UUID key. Devices create rows offline and mint the key themselves. See [Concepts](concepts.md#keys-are-uuids). |
 | `team_id` | The scope column. A token for team `red` sees only `red` rows. |
 | `REPLICATION`, `SELECT` | Since reads the change feed and fetches rows. On RDS and Aurora use `GRANT rds_replication TO since` instead of the attribute. |
+| the three `INSERT` rows | Seed data for the steps below: two `red` tasks and one `blue` one. Step 7 relies on them. |
 | `INSERT, UPDATE` | Only for tables devices write to. Since never deletes. |
 
 ## 3. Configure
@@ -204,11 +209,16 @@ config examples/todo/since.json: ok
   auth: issuer https://auth.example.com, scope claim "scope", any audience (set auth.audience if this issuer serves other applications)
   feed: publication since_pub, slot since
   changes: table since.since_changes, retention 90d, batches of 5000 rows, lease 15s renewed every 5s, local journal since-changes.db
+  push: waits at most 5s for a locked row, 30s per transaction, 8 in flight at most (more are answered 503 busy)
   tables (1):
     tasks: scopes team_id (latest by updated_at)
 database: type=postgres host=localhost port=5432 name=todo user=since schema=public tls=false
-catalog: ok
+catalog: ok, 1 warning(s)
+  changes: the first serve start fills since_changes from the synced tables (about 0 rows, a statistics estimate); devices receive no changes until that fill finishes
+since_changes state: cluster identity 7703095898511212947, 0 generation(s) recorded (none yet), position counter 0, purge horizon 0
 ```
+
+The warning is expected here: it is only a notice that the first `serve` fills `since.since_changes` from the existing rows before devices get anything. The row count is a Postgres statistics estimate, so it reads 0 until the new table has been analyzed. The last line is the state of `since.since_changes`: nothing recorded yet, because Since has not run. The cluster identity is yours and will differ.
 
 `check-config` reads the file, then connects and checks the database against it: the table exists, the key is a UUID, the role has its privileges, `since.since_changes` and its four bookkeeping rows are in place, the publication covers the table. Anything wrong is reported with the statement that fixes it. Run it in CI with `--offline` to check the file alone.
 
@@ -219,13 +229,15 @@ catalog: ok
 ```
 
 ```
-{"level":"WARN","msg":"auth.audience is not set: tokens this issuer mints for other applications are accepted; ..."}
-{"level":"INFO","msg":"since listening","addr":":8080","mode":"pull-push","tables":1,"db":"...","slot":"since","publication":"since_pub"}
-{"level":"INFO","msg":"created replication slot","slot":"since","at":"0/2751258"}
-{"level":"INFO","msg":"feed streaming","slot":"since","publication":"since_pub","from":"0/2751258"}
+{"level":"INFO","msg":"since starting","pid":5323,"version":"dev"}
+{"level":"WARN","msg":"auth.audience is not set: tokens this issuer mints for other applications are accepted; set it if the issuer serves more than this app"}
+{"level":"INFO","msg":"since listening","addr":"0.0.0.0:8080","mode":"pull-push","tables":1,"db":"type=postgres host=localhost port=5432 name=todo user=since schema=public tls=false","slot":"since","publication":"since_pub"}
+{"level":"INFO","msg":"created replication slot","slot":"since","at":"11/C164568"}
+{"level":"INFO","msg":"since_changes rebuild finished","reason":"since_changes has never been fed; rows already in the synced tables are not in it","rows compared":3,"written":3,"first setup":true}
+{"level":"INFO","msg":"feed streaming","slot":"since","publication":"since_pub","from":"11/C164568"}
 ```
 
-It listens on port 8080; `--listen :9000` picks another. The server created a replication slot and is following the database's changes. On this first start it also filled `since.since_changes` from the `tasks` table, so devices receive nothing until that finishes (a moment here). The only file it keeps is `since-changes.db`, a local copy of that table used to answer faster (`changes.localJournal`). It is checked when the server opens it (`quick_check`, over the whole file up to 128 MiB and over its header above that) and replaced if it is damaged. It is never needed for correctness, so you can delete it at any time. Leave the server running and open a second terminal (with the same `SINCE_JWT_SECRET`).
+(Real output, shortened: each line also carries a `time`, and a few other `INFO` lines are left out. The `auth.audience` warning is harmless for this walkthrough; set `auth.audience` in production.) By default it listens on every interface on port 8080 (`--listen`, default `:8080`); `--listen :9000` picks another, and then the `localhost:8080` in the commands below changes with it. The server created a replication slot and is following the database's changes. On this first start it also filled `since.since_changes` from the `tasks` table (the `rebuild finished` line: 3 rows), so devices receive nothing until that finishes (a moment here). The only file it keeps is `since-changes.db`, a local copy of that table used to answer faster (`changes.localJournal`). It is checked when the server opens it (`quick_check`, over the whole file up to 128 MiB and over its header above that) and replaced if it is damaged. It is never needed for correctness, so you can delete it at any time. Leave the server running and open a second terminal (with the same `SINCE_JWT_SECRET`).
 
 ## 6. Get a token
 
@@ -249,43 +261,51 @@ curl -s localhost:8080/sync/pull -H "Authorization: Bearer $TOKEN"
 
 ```json
 {
-  "cursor": "c:e861fd3f.5be2c1d0:0",
+  "cursor": "v2.eyJpIjoiNzcwMzA5NTg5ODUxMTIxMjk0NyIsImciOiI3NTRhOTJhODc5OTZkZjcyIiwicCI6MTMs…",
   "more": false,
-  "bootstrap": true,
+  "bootstrap": false,
   "changes": [
     {
       "table": "tasks",
-      "key": { "id": "61a376ab-e093-466c-a285-e444ecb566c3" },
+      "key": { "id": "94c697b7-f943-4886-958c-77465a5cf545" },
       "op": "upsert",
-      "version": "h:ae2f2f52eae315ce4033196364ff2753",
-      "row": { "id": "61a376ab-...", "team_id": "red", "title": "Buy milk", "done": false, "notes": "", "updated_at": "..." }
+      "version": "h:b6a2bde63739b4d0e36a11af6400e728",
+      "row": { "done": false, "id": "94c697b7-f943-4886-958c-77465a5cf545", "notes": "", "team_id": "red", "title": "Buy milk", "updated_at": "2026-11-02T03:06:38.46099Z" }
     },
     {
       "table": "tasks",
-      "key": { "id": "9d8fa6d1-0f93-4714-8dce-e954c7a258e7" },
+      "key": { "id": "d781f2f3-5c80-45a3-9f3b-9fb72f7a0199" },
       "op": "upsert",
-      "version": "h:86dc3219f904698da1f0edbb038f851c",
-      "row": { "id": "9d8fa6d1-...", "team_id": "red", "title": "Fix the gate", "done": false, "notes": "", "updated_at": "..." }
+      "version": "h:b6f2b212c22c00deeb058bb9bf86256a",
+      "row": { "done": false, "id": "d781f2f3-5c80-45a3-9f3b-9fb72f7a0199", "notes": "", "team_id": "red", "title": "Fix the gate", "updated_at": "2026-11-02T03:06:38.46099Z" }
     }
-  ]
+  ],
+  "openGroup": false
 }
 ```
 
-Two rows, not three: the `blue` task is outside the token's scope. The device stores each row, then stores the `cursor`. Your ids and versions will differ.
+(Real output, reformatted; the server sends one line. The cursor is shortened here: a real one is a `v2.` followed by about 200 characters, and you send it back whole. Your ids, versions, times and cursor will differ.)
+
+Two rows, not three: the `blue` task is outside the token's scope. The device stores each row, then stores the `cursor`. `more` is false, so this first sync took one page. `bootstrap` is `false` here and stays false on a first sync you pull from a running server: it is `true` only on pages whose cursor is still inside the very first fill of `since.since_changes` after the first `serve`. It is not a first-sync marker; a device knows it is on a first sync because it sent an empty cursor. See [Pull](reference/api/pull.md#first-sync).
+
+Keep the cursor for the next steps, in full:
+
+```sh
+CUR='v2.eyJ…'    # the cursor from your pull, whole
+```
 
 ## 8. First push
 
-Mark "Buy milk" done, and create a task. The device sends each row whole, as it holds it, with `updated_at` set to the time of the edit; it mints the new row's UUID itself. Replace the ids and cursor below with the ones your pull returned, and the rows' other values with what your pull returned:
+Mark "Buy milk" done, and create a task. The device sends each row whole, as it holds it, with `updated_at` set to the time of the edit; it mints the new row's UUID itself. Replace the ids below with the ones your pull returned, and the rows' other values with what your pull returned:
 
 ```sh
 NEW=$(python3 -c "import uuid; print(uuid.uuid4())")
 NOW=$(python3 -c "import datetime; print(datetime.datetime.now(datetime.timezone.utc).isoformat())")
 
 curl -s localhost:8080/sync/push -H "Authorization: Bearer $TOKEN" -d '{
-  "cursor": "c:e861fd3f.5be2c1d0:0",
   "changes": [
-    { "table": "tasks", "key": { "id": "61a376ab-e093-466c-a285-e444ecb566c3" },
-      "values": { "id": "61a376ab-e093-466c-a285-e444ecb566c3", "team_id": "red", "title": "Buy milk",
+    { "table": "tasks", "key": { "id": "94c697b7-f943-4886-958c-77465a5cf545" },
+      "values": { "id": "94c697b7-f943-4886-958c-77465a5cf545", "team_id": "red", "title": "Buy milk",
                   "done": true, "notes": "", "updated_at": "'$NOW'" } },
     { "table": "tasks", "key": { "id": "'$NEW'" },
       "values": { "id": "'$NEW'", "team_id": "red", "title": "Call the plumber",
@@ -297,36 +317,35 @@ curl -s localhost:8080/sync/push -H "Authorization: Bearer $TOKEN" -d '{
 ```json
 {
   "results": [
-    { "table": "tasks", "key": { "id": "61a376ab-..." }, "status": "applied",
-      "version": "h:eb218fe0b83a50741ac7cebe9eda6fd4",
-      "row": { "id": "61a376ab-...", "team_id": "red", "title": "Buy milk", "done": true, "notes": "", "updated_at": "..." },
+    { "table": "tasks", "key": { "id": "94c697b7-f943-4886-958c-77465a5cf545" }, "status": "applied",
+      "version": "h:3a3e43685e3d39b5d5a4a5358799529a",
+      "row": { "done": true, "id": "94c697b7-f943-4886-958c-77465a5cf545", "notes": "", "team_id": "red", "title": "Buy milk", "updated_at": "2026-11-02T03:07:29.931023Z" },
       "applied": ["done", "updated_at"] },
-    { "table": "tasks", "key": { "id": "a66e3288-..." }, "status": "applied",
-      "version": "h:6f130d5f07a98070997c2e2ac9c14520",
-      "row": { "id": "a66e3288-...", "team_id": "red", "title": "Call the plumber", "done": false, "notes": "", "updated_at": "..." },
+    { "table": "tasks", "key": { "id": "825c75c8-ce96-4c29-9aa8-c5648df093e3" }, "status": "applied",
+      "version": "h:3a225af3d1053cc1fd7ba5fbc804d4db",
+      "row": { "done": false, "id": "825c75c8-ce96-4c29-9aa8-c5648df093e3", "notes": "", "team_id": "red", "title": "Call the plumber", "updated_at": "2026-11-02T03:07:29.931023Z" },
       "applied": ["done", "notes", "team_id", "title", "updated_at"] }
-  ],
-  "cursor": "c:e861fd3f.5be2c1d0:0"
+  ]
 }
 ```
 
-There is no "insert" or "update" in the request, and no version. The first key is in the database, so the table's strategy decides: the pushed `updated_at` is later than the database's, so the row is written, and only the columns that differ (`applied`). The second key is not in the database, so it is a new row. Each result carries the row as it now stands; the device stores it.
+A push response has no `cursor`: a push does not move the device's pull position, and the request needs none. There is no "insert" or "update" in the request, and no version. The first key is in the database, so the table's strategy decides: the pushed `updated_at` is later than the database's, so the row is written, and only the columns that differ (`applied`). The second key is not in the database, so it is a new row. Each result carries the row as it now stands; the device stores it.
 
 ## 9. Pull again
 
 ```sh
-curl -s "localhost:8080/sync/check?cursor=c:e861fd3f.5be2c1d0:0" -H "Authorization: Bearer $TOKEN"
+curl -s "localhost:8080/sync/check?cursor=$CUR" -H "Authorization: Bearer $TOKEN"
 ```
 
 ```json
-{"hasChanges":true,"cursor":"c:e861fd3f.5be2c1d0:2"}
+{"hasChanges":true,"cursor":"v2.eyJ…"}
 ```
 
 ```sh
-curl -s "localhost:8080/sync/pull?cursor=c:e861fd3f.5be2c1d0:0" -H "Authorization: Bearer $TOKEN"
+curl -s "localhost:8080/sync/pull?cursor=$CUR" -H "Authorization: Bearer $TOKEN"
 ```
 
-The two rows you pushed come back, with the same versions push returned. A device that already holds a row at that version may skip it. Every write reaches every device through the same path, whether it came from a device, your web app, or `psql`.
+The two rows you pushed come back, with the same versions push returned, and a new `cursor`. A device that already holds a row at that version may skip it. Every write reaches every device through the same path, whether it came from a device, your web app, or `psql`.
 
 ## 10. A race with the database
 
@@ -341,10 +360,9 @@ Now the device, which has not pulled, pushes both rows as it edited them offline
 
 ```sh
 curl -s localhost:8080/sync/push -H "Authorization: Bearer $TOKEN" -d '{
-  "cursor": "c:e861fd3f.5be2c1d0:2",
   "changes": [
-    { "table": "tasks", "key": { "id": "9d8fa6d1-0f93-4714-8dce-e954c7a258e7" },
-      "values": { "id": "9d8fa6d1-0f93-4714-8dce-e954c7a258e7", "team_id": "red", "title": "Fix the gate latch",
+    { "table": "tasks", "key": { "id": "d781f2f3-5c80-45a3-9f3b-9fb72f7a0199" },
+      "values": { "id": "d781f2f3-5c80-45a3-9f3b-9fb72f7a0199", "team_id": "red", "title": "Fix the gate latch",
                   "done": false, "notes": "bring a screwdriver", "updated_at": "2026-01-01T09:00:00.000Z" } },
     { "table": "tasks", "key": { "id": "'$NEW'" },
       "values": { "id": "'$NEW'", "team_id": "red", "title": "Call the plumber",
@@ -356,13 +374,11 @@ curl -s localhost:8080/sync/push -H "Authorization: Bearer $TOKEN" -d '{
 ```json
 {
   "results": [
-    { "table": "tasks", "key": { "id": "9d8fa6d1-..." }, "status": "conflict",
-      "version": "h:0fc0bebf9ab4c5b6ea458255c28a4410",
-      "current": { "id": "9d8fa6d1-...", "team_id": "red", "title": "Fix the back gate", "done": false, "notes": "", "updated_at": "..." },
-      "missed": [3] },
-    { "table": "tasks", "key": { "id": "a66e3288-..." }, "status": "gone", "missed": [4] }
-  ],
-  "cursor": "c:e861fd3f.5be2c1d0:2"
+    { "table": "tasks", "key": { "id": "d781f2f3-5c80-45a3-9f3b-9fb72f7a0199" }, "status": "conflict",
+      "version": "h:c5368b1afd4adfd3347097f014663db9",
+      "current": { "done": false, "id": "d781f2f3-5c80-45a3-9f3b-9fb72f7a0199", "notes": "", "team_id": "red", "title": "Fix the back gate", "updated_at": "2026-11-02T03:07:38.480266Z" } },
+    { "table": "tasks", "key": { "id": "825c75c8-ce96-4c29-9aa8-c5648df093e3" }, "status": "gone" }
+  ]
 }
 ```
 
@@ -372,7 +388,7 @@ curl -s localhost:8080/sync/push -H "Authorization: Bearer $TOKEN" -d '{
 The server log has a line for the conflict, with who sent it:
 
 ```
-{"level":"INFO","msg":"push conflict","table":"tasks","key":"9d8fa6d1-...","status":"conflict","subject":"dev-user"}
+{"level":"INFO","msg":"push conflict","table":"tasks","key":"d781f2f3-5c80-45a3-9f3b-9fb72f7a0199","status":"conflict","subject":"dev-user"}
 ```
 
 ## Next
