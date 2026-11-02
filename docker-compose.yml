@@ -1,0 +1,44 @@
+# Local databases for development and integration tests.
+#
+#   docker compose up -d
+#   make test-integration
+#
+# Postgres runs with logical replication on and the test schema loaded.
+# MongoDB runs as a single-node replica set, which change streams require.
+
+services:
+  postgres:
+    image: postgres:16
+    command: ["postgres", "-c", "wal_level=logical", "-c", "max_replication_slots=8", "-c", "max_wal_senders=8"]
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: app
+    ports: ["54329:5432"]
+    volumes:
+      - ./internal/connector/postgres/testdata/schema.sql:/docker-entrypoint-initdb.d/10-schema.sql:ro
+      - ./internal/connector/postgres/testdata/seed.sql:/docker-entrypoint-initdb.d/20-seed.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d app"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  mongo:
+    image: mongo:8
+    command: ["mongod", "--replSet", "rs0", "--bind_ip_all"]
+    ports: ["27019:27017"]
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  mongo-init:
+    image: mongo:8
+    depends_on:
+      mongo:
+        condition: service_healthy
+    volumes:
+      - ./dev/mongo/init.js:/init.js:ro
+    entrypoint: ["mongosh", "--host", "mongo", "--quiet", "/init.js"]
+    restart: "no"

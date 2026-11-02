@@ -8,21 +8,23 @@
     "scopeClaim": "scope"
   },
 
-  "tables": {
-    "employees": {
-      "scopes": { "tenant_id": true, "site_id": true },
-      "exclude": ["password_hash", "internal_notes"],
-      "conflict": "reject"
-    },
-    "training_records": {
-      "scopeVia": { "employee_id": "employees" },
-      "conflict": "last-write-wins"
-    },
-    "shift_types": {
-      "scopes": { "tenant_id": true },
-      "writable": false
-    }
+  // Said once, inherited by every table that does not say otherwise.
+  "defaults": {
+    "scopes": { "tenant_id": true, "site_id": true },
+    "exclude": ["created_by", "updated_by"],
+    // A pushed row replaces the database's only if its updated_at is later
+    // or equal; otherwise the device gets the database's row back.
+    "conflictResolution": { "strategy": "latest", "timestamp": "updated_at" }
   },
 
-  "journal": { "retentionHours": 72 }
+  "tables": {
+    "employees": { "exclude": ["password_hash"] },
+    // No scope columns of its own: follows the foreign key to employees.
+    "training_records": { "scopeFk": { "employee_id": "employees" } },
+    "shift_types": { "scopes": { "tenant_id": true }, "writable": false }
+  },
+
+
+  // Postgres only. Defaults shown; the slot is created on first start.
+  "feed": { "publication": "since_pub", "slot": "since" }
 }

@@ -7,13 +7,19 @@
 *.db
 *.db-wal
 *.db-shm
+since.lock
 /data/
 
 # Secrets and local config
 .env
 *.local.json
+dev/supabase/key.pem
+dev/supabase/jwks.json
+dev/supabase/since.db*
 
 # Editors and OS
 .idea/
 .vscode/
 .DS_Store
+graphify-out/
+.code-review-graph/

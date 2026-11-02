@@ -1,0 +1,7 @@
+\set e random(1,20000)
+\set n random(1,1000000000)
+BEGIN;
+UPDATE employees SET notes='u'||:n WHERE id=u(1000000+:e);
+UPDATE training_records SET score=:n%100, comment='c'||:n WHERE id=u(2000000+:e);
+INSERT INTO gadgets(id,tenant_id,qty) VALUES (gen_random_uuid(),42,:n%1000);
+END;

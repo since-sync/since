@@ -2,85 +2,90 @@
 
 **Keep your database. Keep your local storage. Add sync.**
 
-Since is an open-source synchronization server for existing applications. It reads your database's native change feed, delivers scoped changes to clients over a three-call HTTP API, and writes client changes back with conflict detection the server owns.
+Since is an open-source sync server for apps that work offline. It follows your existing database's own change feed, serves each device the rows it is allowed to see over a three-call HTTP API, and writes device edits back to your database with conflict detection the server owns.
 
-- No proprietary database on the server or the client.
-- No sync rules or sync queries to write and maintain.
-- No SDK you have to rebuild your app around.
-- One static binary, one SQLite file, one JSON config.
-
-> Status: pre-release. The design is settled; the code is not. See [docs/requirements.md](docs/requirements.md) for the requirements and scope and [docs/roadmap.md](docs/roadmap.md) for milestones.
+- **Your database stays yours.** No extra tables, columns, or triggers. Your web app and jobs keep writing as they do, and their changes reach devices.
+- **Your device storage stays yours.** SQLite, Room, Core Data, IndexedDB: the API is JSON over HTTP, and you apply rows however you store them.
+- **Scoping is a column.** Name your tenant or team columns once; the JWT you already issue says which values a device holds.
+- **No silent overwrites.** A device pushes each row whole, and a per-table strategy you choose (latest timestamp wins, device always wins, or create-only) decides whether it is written. A row not written comes back in the response with the database's row, so the device knows.
+- **Small to run.** One binary, one JSON config, one SQLite journal that holds no row data.
 
 ## How it works
 
 ```
-Your database ──native change feed──▶ since ──check / pull / push──▶ your clients
-Postgres · MongoDB · MySQL · SQL Server                             SQLite · Room · IndexedDB · yours
+Your database ──change feed──▶ Since ──check / pull / push──▶ devices
+      ▲                          │
+      └──── pushed writes ───────┘
 ```
 
-**Scoping is a column, not a rule.** Tell Since which columns are your tenant and site. Grants arrive in the JWT you already issue. A row is delivered only when every declared scope column matches the token.
+```sh
+# Is anything new for me?
+curl "$SINCE/sync/check?cursor=$CURSOR" -H "Authorization: Bearer $TOKEN"
+# Give it to me.
+curl "$SINCE/sync/pull?cursor=$CURSOR"  -H "Authorization: Bearer $TOKEN"
+# Here is what I changed.
+curl "$SINCE/sync/push" -H "Authorization: Bearer $TOKEN" \
+     -d '{"cursor":"...","changes":[{"table":"tasks","key":{"id":"..."},"values":{"id":"...","tenant_id":7,"done":true,"updated_at":"..."}}]}'
+```
 
-**Writes go back to your database.** Every push is a compare-and-set against the version the client last saw. The server detects stale writes from its own journal before touching the database, then verifies against the row inside the transaction. Nothing is written blind.
-
-**The server holds metadata, never your data.** The journal records what changed — table, key, operation, scopes, hash — and rows are read from your database when a client asks. Delete the journal and Since rebuilds it.
-
-## Quick look
+A whole configuration can be this small:
 
 ```json
 {
-  "mode": "pull",
+  "mode": "pull-push",
   "auth": {
     "issuer": "https://auth.example.com",
-    "jwks": "https://auth.example.com/.well-known/jwks.json",
-    "scopeClaim": "scope"
+    "jwks": "https://auth.example.com/.well-known/jwks.json"
+  },
+  "defaults": {
+    "scopes": { "tenant_id": true },
+    "conflictResolution": { "strategy": "latest", "timestamp": "updated_at" }
   },
   "tables": {
-    "employees": {
-      "scopes": { "tenant_id": true, "site_id": true },
-      "exclude": ["password_hash"]
-    },
-    "training_records": {
-      "scopeVia": { "employee_id": "employees" }
-    }
+    "tasks": {},
+    "comments": { "scopeFk": { "task_id": "tasks" } }
   }
 }
 ```
 
+## Documentation
+
+| | |
+| --- | --- |
+| [Getting started](docs/getting-started.md) | Run Since against Postgres and sync your first rows with `curl`, in ten minutes. |
+| [Concepts](docs/concepts.md) | Scopes, cursors, versions, conflicts and deletes. |
+| [Client guide](docs/client-guide.md) | The sync loop for your app, with a runnable [TypeScript client](examples/client). |
+| [How push works](docs/how-push-works.md) | What the server does with a push: ordering, locking, writing, step by step. |
+| [Configuration](docs/reference/configuration.md) | Every field of the config file and environment. |
+| [API reference](docs/reference/api/) | [Pull and check](docs/reference/api/pull.md), [push](docs/reference/api/push.md), [row versions](docs/reference/api/version.md). |
+| [Deployment](docs/deployment.md) | Docker, Kubernetes, systemd, the journal, monitoring and alerts. |
+| [PostgreSQL](docs/connectors/postgres.md) | How the change feed works and what it needs. |
+| [Troubleshooting](docs/troubleshooting.md) | Every error message, its cause and its fix. |
+
+## Requirements
+
+- **PostgreSQL** with logical replication (`wal_level = logical`). Tested on 16 and 17. MongoDB, MySQL and SQL Server are planned.
+- **A UUID primary key on every table devices write.** Devices create rows offline and mint their keys. [Migrating an integer key](docs/troubleshooting.md#migrating-to-uuid-keys) keeps the integer for existing code. Tables devices only read (`writable: false`) keep any single-column key, and a reference table every device receives in full (statuses, units) is declared with `"scopes": false`.
+- **A JWT issuer** you already use, or a shared secret for internal services.
+- **Persistent local or block storage** for the journal.
+
+Since is a preview: the protocol is stable in shape and only grows, but expect rough edges.
+
+**Not in the preview: optimized transport for large rows.** Every row travels whole inside a JSON pull page, paged by row count only. There is no per-table paging for wide rows, no byte cap per page, and no separate path for files. A table with large columns (base64 images, scanned documents, long JSON bodies) can produce pages of hundreds of megabytes. Until this lands, `exclude` such columns from sync and fetch the files through your own API. See [Large rows](docs/reference/api/pull.md#large-rows).
+
+## Build
+
 ```sh
-export SYNC_DB_TYPE=postgres SYNC_DB_HOST=db.internal SYNC_DB_NAME=app \
-       SYNC_DB_USER=since SYNC_DB_PASSWORD=...
-since serve --config since.json
+make build                      # Go 1.24+ and a C compiler: the SQLite journal uses cgo
+./since check-config --config since.json
+./since serve --config since.json
 ```
 
-A client with a token carrying `["tenant:42", "site:7"]` then calls `check`, `pull`, and `push`. That's the whole public surface.
-
-## Integration levels
-
-- **Level 1 — the API.** Three HTTP calls, an opaque cursor, a JSON change format. You own local persistence and change capture. Works with any storage engine in any language.
-- **Level 2 — the SDK.** Brings no database. Hand it your database handle and an adapter applies pulls, captures local changes, suppresses echoes, and keeps an outbox. Ships with an explicit list of supported engines; anything else is Level 1.
-
-## Database support
-
-| Tier | Database | Mechanism |
-| --- | --- | --- |
-| 1 | PostgreSQL | Logical replication (`pgoutput`) |
-| 1 | MongoDB | Change streams |
-| 2 | MySQL / MariaDB | Row-format binlog with GTIDs |
-| 2 | SQL Server | Change Tracking |
-
-Postgres ships first.
-
-## Building
-
-```sh
-go build ./cmd/since
-```
-
-Requires Go 1.24 or later. Produces a single static binary.
+Or build the container image: `docker build -t since .` (see [Deployment](docs/deployment.md#docker)).
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Database connectors and local-storage adapters have a clear extension contract and are the easiest place to start.
+See [CONTRIBUTING.md](CONTRIBUTING.md). Design notes behind the protocol and the roadmap are in [design/](design/).
 
 ## License
 

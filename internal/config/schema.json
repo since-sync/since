@@ -1,0 +1,524 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Since configuration",
+  "description": "The since.json config file. The database connection is not here; it comes from SYNC_DB_* or DATABASE_URL in the environment. String values may contain ${ENV_VAR} references, and a value starting with file:// is replaced by the file's contents. Line comments (//) are allowed.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "auth",
+    "tables"
+  ],
+  "if": {
+    "required": [
+      "defaults"
+    ],
+    "properties": {
+      "defaults": {
+        "required": [
+          "scopes"
+        ]
+      }
+    }
+  },
+  "else": {
+    "properties": {
+      "tables": {
+        "additionalProperties": {
+          "anyOf": [
+            {
+              "required": [
+                "scopes"
+              ]
+            },
+            {
+              "required": [
+                "scopeFk"
+              ]
+            }
+          ]
+        }
+      }
+    }
+  },
+  "properties": {
+    "mode": {
+      "description": "Which direction changes flow. \"pull\" delivers changes and rejects every push; \"pull-push\" also accepts client writes on writable tables.",
+      "type": "string",
+      "enum": [
+        "pull",
+        "pull-push"
+      ],
+      "default": "pull"
+    },
+    "schema": {
+      "description": "Namespace every table lives in: a Postgres schema or a SQL Server schema. Omitted means SYNC_DB_SCHEMA, then the engine's default (public on Postgres, dbo on SQL Server). Ignored by MongoDB. Clients never see it.",
+      "type": "string",
+      "minLength": 1
+    },
+    "auth": {
+      "description": "How client JWTs are verified and where their scopes are read from.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "issuer",
+        "jwks"
+      ],
+      "properties": {
+        "issuer": {
+          "description": "Expected \"iss\" claim; an http(s) URL.",
+          "type": "string",
+          "format": "uri"
+        },
+        "jwks": {
+          "description": "URL of the issuer's JSON Web Key Set, or the key set itself as a JSON document (typically via a file:// reference).",
+          "type": "string"
+        },
+        "scopeClaim": {
+          "description": "Claim carrying the flat scope array, e.g. [\"tenant:42\", \"site:7\"]. At most one value per dimension.",
+          "type": "string",
+          "minLength": 1,
+          "default": "scope"
+        },
+        "scopeCipher": {
+          "description": "Optional. When set, the scope claim is AES-256-GCM ciphertext of the JSON array (base64 of nonce || ciphertext || tag) and is decrypted with this key. Omit for a plain signed claim, which is standard practice.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "alg",
+            "key"
+          ],
+          "properties": {
+            "alg": {
+              "type": "string",
+              "enum": [
+                "aes-256-gcm"
+              ]
+            },
+            "key": {
+              "type": "string",
+              "description": "32-byte key, base64, usually via ${ENV} or file://.",
+              "minLength": 1
+            },
+            "previousKeys": {
+              "type": "array",
+              "description": "Optional. Keys that were replaced, in the same form as key. Scope claims and cursors made with them are still opened; nothing is made with them. No empty strings, no duplicates, none equal to key.",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "uniqueItems": true
+            }
+          }
+        },
+        "audience": {
+          "description": "When set, the token's aud claim (a string or an array) must contain this value. Use it when your issuer also issues tokens for other applications.",
+          "type": "string",
+          "minLength": 1
+        },
+        "deviceClaim": {
+          "description": "A token claim that identifies the device, for attribution in logs and alert reports. Trusted over the Since-Device header when present. Never affects authorization.",
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "defaults": {
+      "description": "Settings every table inherits unless it says otherwise. A table with neither scopes nor scopeFk takes the default scopes; exclude is the union and a default exclusion a table lacks is skipped; conflict fields merge with the table winning per column.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "scopes": {
+          "description": "Columns that count as scope for this table. A row is delivered only when every listed column matches the token.",
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+            "minLength": 1,
+            "pattern": "^[^.]+(\\.[^.]+)?$"
+          },
+          "additionalProperties": {
+            "const": true
+          }
+        },
+        "exclude": {
+          "description": "Columns never delivered to clients. Scope columns, the scopeFk column, and the primary key cannot be excluded.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "writable": {
+          "description": "Set false for reference tables that must never accept client writes.",
+          "type": "boolean",
+          "default": true
+        },
+        "conflictResolution": {
+          "$ref": "#/$defs/resolution"
+        }
+      }
+    },
+    "tables": {
+      "description": "Every synced table, by name. Each declares either scope columns or a one-hop foreign key to a table that does, or inherits defaults.scopes.",
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "minLength": 1
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/table"
+      }
+    },
+    "feed": {
+      "description": "Change-feed objects on the source database. Postgres only.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "publication": {
+          "type": "string",
+          "pattern": "^[a-z_][a-z0-9_]{0,62}$",
+          "default": "since_pub",
+          "description": "Publication to read. Default since_pub."
+        },
+        "slot": {
+          "type": "string",
+          "pattern": "^[a-z_][a-z0-9_]{0,62}$",
+          "default": "since",
+          "description": "Replication slot Since owns. Default since."
+        },
+        "maxBackoffSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600,
+          "default": 30,
+          "description": "The longest the feed waits between attempts to reconnect after the connection is lost."
+        }
+      }
+    },
+    "connections": {
+      "description": "Caps on the connections Since opens to the source database. A request that finds every connection busy waits for one.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "read": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500,
+          "default": 10,
+          "description": "Connections shared by pulls, checks and lookups."
+        },
+        "write": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500,
+          "default": 10,
+          "description": "Connections pushes write through."
+        }
+      }
+    },
+    "push": {
+      "description": "Bounds on how long and how many pushes may wait on the source database.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "lockTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600,
+          "default": 5,
+          "description": "The longest a push waits for a row lock another transaction holds. Past it the push is answered 503 with detail locked."
+        },
+        "transactionSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600,
+          "default": 30,
+          "description": "The longest one push transaction may run (statement_timeout, and transaction_timeout on Postgres 17). Past it the push is answered 503 with detail locked."
+        },
+        "maxConcurrent": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500,
+          "description": "The most pushes in flight at once; beyond it a push is answered 503 with detail busy. Default: connections.write minus 2, at least 1."
+        }
+      }
+    },
+    "pull": {
+      "description": "Bounds on pull pages.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "maxRows": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 2000,
+          "description": "The most rows one pull page carries, whatever limit a client asks for."
+        }
+      }
+    },
+    "disk": {
+      "description": "When the disk holding the local journal counts as nearly full. The disk-low warning fires when free space is under the smaller of lowPercent of the disk and lowBytes.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "lowPercent": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 5,
+          "description": "Free space, in percent of the disk, under which it counts as nearly full."
+        },
+        "lowBytes": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1073741824,
+          "description": "Free space, in bytes, under which a disk counts as nearly full."
+        }
+      }
+    },
+    "changes": {
+      "description": "Tuning for the since_changes table that holds every change. Every field is optional.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "retentionDays": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 90,
+          "description": "How long deleted entries are kept before they are purged. A device offline longer than this must download again. A tunable, not a limit: there is no maximum."
+        },
+        "batchRows": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000,
+          "default": 5000,
+          "description": "The most rows one feed write transaction carries. A larger source transaction is applied in several batches."
+        },
+        "transactionSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600,
+          "default": 30,
+          "description": "The longest any Since transaction on since_changes may stay open. Not shorter than leaseRenewSeconds."
+        },
+        "leaseSeconds": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 300,
+          "default": 15,
+          "description": "How long the writer lease lasts without a renewal. Another instance takes over once it has expired."
+        },
+        "leaseRenewSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 5,
+          "description": "How often the instance holding the lease renews it. At most half of leaseSeconds. Default 5, or half of leaseSeconds when only leaseSeconds is set."
+        },
+        "retryAfterSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60,
+          "default": 2,
+          "description": "The Retry-After a pull sends with an empty page, so devices wait before asking again."
+        },
+        "probeRows": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000,
+          "default": 1000,
+          "description": "The keys one existence probe of a rebuild's delete phase asks the source about, in a single query."
+        },
+        "removedTables": {
+          "enum": ["delete", "keep"],
+          "default": "keep",
+          "description": "What a rebuild does with the entries of a table that is no longer configured: delete marks its live entries deleted so devices drop the rows; keep leaves them alone."
+        },
+        "purgeIntervalMinutes": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 60,
+          "description": "How often, in minutes, the instance holding the writer lease purges deleted entries older than retentionDays."
+        },
+        "purgeBatchPauseMillis": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "How long, in milliseconds, a purge pass sleeps between two batches (outside any transaction). 0 means no pause. Spreads the WAL a large purge writes."
+        },
+        "localPollMillis": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60000,
+          "default": 250,
+          "description": "How often, in milliseconds, the local journal looks for new entries to copy from since_changes."
+        },
+        "localJournal": {
+          "description": "This instance's local copy of since_changes, for checks and page selection. A file path, or false to turn it off. It is derived data and never the source of truth.",
+          "oneOf": [
+            { "type": "string", "minLength": 1 },
+            { "const": false }
+          ],
+          "default": "since-changes.db"
+        }
+      }
+    },
+    "alerts": {
+      "description": "Operator notifications for what devices cannot see: push rejections, conflicts, overridden values, and events that affect every device.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "email": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "smtp",
+            "from",
+            "to"
+          ],
+          "properties": {
+            "smtp": {
+              "description": "smtp://user:pass@host:587 (STARTTLS) or smtps://user:pass@host:465 (TLS). Use ${ENV} for the password.",
+              "type": "string"
+            },
+            "from": {
+              "type": "string",
+              "description": "Sender address."
+            },
+            "to": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "description": "Recipients."
+            },
+            "digestMinutes": {
+              "type": "integer",
+              "minimum": 60,
+              "maximum": 1440,
+              "default": 60,
+              "description": "How often the digest is sent when something happened."
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "table": {
+      "type": "object",
+      "additionalProperties": false,
+      "not": {
+        "required": [
+          "scopes",
+          "scopeFk"
+        ]
+      },
+      "properties": {
+        "scopes": {
+          "description": "Columns that count as scope for this table. A row is delivered only when every listed column matches the token. false delivers the whole table to every token and makes it read-only.",
+          "oneOf": [
+            {
+              "type": "object",
+              "minProperties": 1,
+              "propertyNames": {
+                "minLength": 1,
+                "pattern": "^[^.]+(\\.[^.]+)?$"
+              },
+              "additionalProperties": {
+                "const": true
+              }
+            },
+            {
+              "const": false
+            }
+          ]
+        },
+        "scopeFk": {
+          "description": "Reach scope through one foreign key, stated in full: the column on this table mapped to the configured table it points at, e.g. {\"employee_id\": \"employees\"}. That table must declare scopes itself (one hop at most).",
+          "type": "object",
+          "minProperties": 1,
+          "maxProperties": 1,
+          "propertyNames": {
+            "minLength": 1
+          },
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "exclude": {
+          "description": "Columns never delivered to clients. Scope columns, the scopeFk column, and the primary key cannot be excluded.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "writable": {
+          "description": "Set false for reference tables that must never accept client writes.",
+          "type": "boolean",
+          "default": true
+        },
+        "conflictResolution": {
+          "$ref": "#/$defs/resolution"
+        }
+      }
+    },
+    "rule": {
+      "type": "string",
+      "enum": [
+        "server",
+        "client",
+        "reject"
+      ],
+      "description": "server: keep the current value and report the client's. client: write the client's. reject: write nothing from the push and return a conflict. Rules pick a side and never judge or alter values."
+    },
+    "fieldRule": {
+      "$ref": "#/$defs/rule"
+    },
+    "resolution": {
+      "description": "How a push against a row that changed since the client saw it is resolved. Detection uses the row version, not a clock. An object, or a bare strategy name.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "server",
+            "client",
+            "latest"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "strategy": {
+              "description": "Whose values the colliding columns without a rule take. server keeps the row as the server has it (the first sync to land); client takes the push (the last sync to land); latest compares the timestamp column and takes the later side. None of them knows which edit a person meant; use column rules where that matters.",
+              "type": "string",
+              "enum": [
+                "server",
+                "client",
+                "latest"
+              ],
+              "default": "server"
+            },
+            "timestamp": {
+              "description": "Column, or column.key path into a json column, that carries the edit time. Required for latest; a timestamp or a number.",
+              "type": "string",
+              "minLength": 1
+            },
+            "columns": {
+              "description": "Rule per column, for columns both sides changed. Columns only the client changed are always written. A column rule applies whatever the strategy.",
+              "type": "object",
+              "propertyNames": {
+                "minLength": 1
+              },
+              "additionalProperties": {
+                "$ref": "#/$defs/fieldRule"
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

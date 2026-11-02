@@ -1,0 +1,179 @@
+//go:build mongo
+
+// The real Source over the official driver. Built only with -tags mongo
+// until the module is added to go.mod; see design/mongodb.md.
+
+package mongodb
+
+import (
+	"context"
+	"fmt"
+	"net/url"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+
+	"github.com/since-sync/since/internal/config"
+)
+
+func init() { open = openDriver }
+
+// URI builds a connection URI from the environment connection. Multi-host
+// values and mongodb+srv are passed through as given.
+func URI(d *config.Database) string {
+	scheme := "mongodb"
+	host := d.Host
+	if d.SRV {
+		scheme = "mongodb+srv"
+	} else if d.Port != 0 && !containsPort(host) {
+		host = fmt.Sprintf("%s:%d", host, d.Port)
+	}
+	u := url.URL{Scheme: scheme, User: url.UserPassword(d.User, d.Password), Host: host, Path: "/" + d.Name}
+	q := url.Values{}
+	q.Set("authSource", "admin")
+	if !d.TLS {
+		q.Set("tls", "false")
+	} else if !d.SRV {
+		q.Set("tls", "true")
+	}
+	for k, v := range d.Params {
+		q.Set(k, v)
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+func containsPort(h string) bool {
+	for i := len(h) - 1; i >= 0; i-- {
+		if h[i] == ':' {
+			return true
+		}
+		if h[i] == ']' || h[i] == ',' {
+			return false
+		}
+	}
+	return false
+}
+
+type driverSource struct {
+	client *mongo.Client
+	db     *mongo.Database
+}
+
+func openDriver(ctx context.Context, d *config.Database, cfg *config.Config) (*Catalog, func() error, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	client, err := mongo.Connect(options.Client().ApplyURI(URI(d)).SetServerSelectionTimeout(10 * time.Second))
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := client.Ping(ctx, nil); err != nil {
+		client.Disconnect(context.Background())
+		return nil, nil, fmt.Errorf("cannot reach MongoDB at %s: %v", d.Host, err)
+	}
+	src := &driverSource{client: client, db: client.Database(d.Name)}
+	cat, err := Load(ctx, src, d.Name, d.User, cfg)
+	if err != nil {
+		client.Disconnect(context.Background())
+		return nil, nil, err
+	}
+	return cat, func() error { return client.Disconnect(context.Background()) }, nil
+}
+
+func (s *driverSource) Collections(ctx context.Context) ([]Collection, error) {
+	cur, err := s.db.ListCollections(ctx, bson.D{})
+	if err != nil {
+		return nil, err
+	}
+	defer cur.Close(ctx)
+	var out []Collection
+	for cur.Next(ctx) {
+		var spec struct {
+			Name    string `bson:"name"`
+			Type    string `bson:"type"`
+			Options struct {
+				Validator map[string]any `bson:"validator"`
+			} `bson:"options"`
+		}
+		if err := cur.Decode(&spec); err != nil {
+			return nil, err
+		}
+		if spec.Type != "collection" {
+			continue
+		}
+		c := Collection{Name: spec.Name}
+		if js, ok := spec.Options.Validator["$jsonSchema"].(map[string]any); ok {
+			c.Schema = js
+		}
+		out = append(out, c)
+	}
+	return out, cur.Err()
+}
+
+func (s *driverSource) Indexes(ctx context.Context, collection string) ([][]string, error) {
+	cur, err := s.db.Collection(collection).Indexes().List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer cur.Close(ctx)
+	var out [][]string
+	for cur.Next(ctx) {
+		var spec struct {
+			Key bson.D `bson:"key"`
+		}
+		if err := cur.Decode(&spec); err != nil {
+			return nil, err
+		}
+		keys := make([]string, len(spec.Key))
+		for i, e := range spec.Key {
+			keys[i] = e.Key
+		}
+		out = append(out, keys)
+	}
+	return out, cur.Err()
+}
+
+func (s *driverSource) Topology(ctx context.Context) (Topology, error) {
+	var hello struct {
+		SetName string `bson:"setName"`
+		Msg     string `bson:"msg"`
+	}
+	if err := s.db.RunCommand(ctx, bson.D{{Key: "hello", Value: 1}}).Decode(&hello); err != nil {
+		return Topology{}, err
+	}
+	var build struct {
+		Version string `bson:"version"`
+	}
+	_ = s.client.Database("admin").RunCommand(ctx, bson.D{{Key: "buildInfo", Value: 1}}).Decode(&build)
+	return Topology{SetName: hello.SetName, Mongos: hello.Msg == "isdbgrid", Version: build.Version}, nil
+}
+
+func (s *driverSource) Privileges(ctx context.Context) ([]Privilege, error) {
+	var status struct {
+		AuthInfo struct {
+			Privileges []struct {
+				Resource struct {
+					DB         string `bson:"db"`
+					Collection string `bson:"collection"`
+					AnyRes     bool   `bson:"anyResource"`
+					Cluster    bool   `bson:"cluster"`
+				} `bson:"resource"`
+				Actions []string `bson:"actions"`
+			} `bson:"authenticatedUserPrivileges"`
+		} `bson:"authInfo"`
+	}
+	cmd := bson.D{{Key: "connectionStatus", Value: 1}, {Key: "showPrivileges", Value: true}}
+	if err := s.client.Database("admin").RunCommand(ctx, cmd).Decode(&status); err != nil {
+		return nil, err
+	}
+	var out []Privilege
+	for _, p := range status.AuthInfo.Privileges {
+		if p.Resource.Cluster {
+			continue
+		}
+		out = append(out, Privilege{DB: p.Resource.DB, Collection: p.Resource.Collection, Actions: p.Actions})
+	}
+	return out, nil
+}

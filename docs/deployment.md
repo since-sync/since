@@ -1,0 +1,197 @@
+# Deployment
+
+Since is a server process. The database connection comes from the environment ([configuration.md](reference/configuration.md#database-connection-environment)) and the behavior from the config file. Its state lives in your database, in one table, `since.since_changes`, which `since setup` creates (see [For the database administrator](dba.md)). The only file the server keeps is an optional local copy of that table.
+
+## Setting up the database
+
+`since setup` prints the SQL that creates the `since` schema, the table, its grants and the publication. It never connects. Apply it as a database administrator, with `pipefail` so that a failure in `since setup` stops the pipe into `psql`:
+
+```sh
+set -o pipefail
+since setup -config since.json -role since | psql -v ON_ERROR_STOP=1 -U postgres -d mydb
+```
+
+Without `pipefail`, a failed `since setup` leaves `psql` an empty script, and the pipeline's exit status is `psql`'s. To have a DBA review it first, write it to a file: `since setup -config since.json -role since > since-setup.sql`. Running it again is safe; it only adds.
+
+## The local journal
+
+Each server keeps a local copy of `since_changes` in a SQLite file, `changes.localJournal` (default `since-changes.db`, relative to the working directory; `false` turns it off). It speeds up checks and page selection. It is never needed for correctness: it is filled only by reading `since_changes`, a pull reads the database whenever the copy is behind, and the copy never causes a device to download again.
+
+| Check | What happens |
+| --- | --- |
+| Permissions | The file is readable by its owner alone (mode `0600`). |
+| Integrity | On open, SQLite's `PRAGMA quick_check` runs over the whole file when it is up to 128 MiB, and over its header only above that, so the server starts quickly. A failed read later is followed by the whole check. |
+| Damage | A damaged, unreadable or mismatched file is replaced and refilled from `since_changes`; the log says `local journal: ... rebuilding it`. Meanwhile pulls read the database. |
+| Missing directory | The server creates it. If it cannot, the server warns and runs without the copy. |
+| No cgo | A binary built without cgo (`CGO_ENABLED=0`) runs with the local journal off. |
+| Containers | The file can live on the container's own filesystem: losing it costs speed for a moment, nothing else. |
+
+**Do not back it up.** It is rebuilt from the database. Back up the config, the secrets and the database (which includes `since.since_changes`).
+
+**The `journal` config section is gone.** A config that still has it is refused at start, naming each key (`journal.path: was removed with the old journal; remove it ...`). Delete the section. `changes.retentionDays` now bounds how long deleted entries are kept, and `changes.localJournal` places the copy.
+
+**Upgrading from the old design.** The old SQLite journal file (`since.db`, its `since.lock`, and any `since.db.corrupt-*`) is no longer read and can be deleted. Run `since setup` to create `since.since_changes`, then start the new version. The first start fills `since_changes` from your synced tables, and devices receive no changes until the fill finishes. Cursors from the old design cannot be read, so each device's first sync after the upgrade answers `409` with `detail` `malformed`, and the device pushes its pending changes and downloads its scope again. Use `since check-config` first; it says what the first start will do and the approximate row count.
+
+## Monitoring
+
+Devices learn what happened to their pushes from the response, but a response can be lost or ignored. Operators get the same facts three ways, all from the same events and none carrying row values:
+
+- **Logs.** JSON lines on stderr when it is not a terminal (readable text when it is). Every push change that was rejected or came back `conflict` is one line with table, key, status, reason, the token's `sub`, and the device (from the token's `deviceClaim` when configured, else the `Since-Device` header, with `device_source` saying which). Events that affect every device are logged at error level with an `event` field.
+- **Metrics.** `GET /metrics` in the Prometheus text format, on the same port as the API:
+
+| Series | Meaning |
+| --- | --- |
+| `since_push_changes_total{table,status,reason}` | Every pushed change by outcome. |
+| `since_push_problem_devices` | Distinct devices with a push problem in the last hour. One series; which devices they are is in the log and the report. |
+| `since_http_requests_total{route,code}` | `check`, `pull`, `push` responses. |
+| `since_pull_protocol_total{protocol}` | Pulls by the protocol the client sends in `Since-Protocol` (`2` when it sends none), so devices on an older client show. |
+| `since_feed_up` | 1 while the change feed is streaming. |
+| `since_feed_slot_retained_bytes` | WAL the replication slot holds back on the database server, sampled every 30 seconds. It grows while the feed is down or behind. |
+| `since_critical_events_total{kind}` | Feed down or stopped, rebuilds needed (`rebuild-needed`), schema changes, disk low, slot at risk, and `source-unavailable`: requests failing with 503 because the source database refused or did not answer (unreachable, a revoked grant, a read-only database). |
+| `since_warnings_total` | Warnings such as missing indexes. |
+| `since_alert_emails_total{result}` | Alert emails sent and failed. |
+| `since_process_cpu_ratio` | CPU over the last 15 seconds, as a share of the cores available. |
+| `since_process_memory_bytes` | Resident memory. |
+| `since_disk_free_bytes`, `since_disk_total_bytes` | Space on the local journal's disk. |
+| `since_changes_purge_horizon`, `since_changes_purged_total` | The purge horizon and the entries purged. |
+| `since_local_journal_behind_positions` | How far the local copy lags `since_changes`. |
+| `since_push_contended_total{reason}` | Pushes answered 503 `contended`, `locked` or `busy`. |
+
+  Device ids are never metric labels: a label per device would turn thousands of devices into thousands of series and burden whatever scrapes them. Counts live on `/metrics`; names live in the log and the email report.
+
+  `/metrics` needs no token. It exposes table names and counts, never keys or values; if that is too much for your network, keep the port private and let the load balancer route only `/sync/*` and `/healthz`.
+
+- **Email.** A scheduled report (server stats plus any push problems, sent every interval so its absence is itself an alert) and immediate notices over SMTP, configured under `alerts` ([configuration.md](reference/configuration.md#alerts)). For teams without a monitoring stack this is the whole story; teams with one can alert from `/metrics` instead and leave email off.
+
+## Sizing
+
+Since is light on CPU and memory; the database and the network set the limits.
+
+**Compression.** Pull and push responses are compressed when the device asks (`Accept-Encoding`), with zstd at its default level or gzip. There is no level to configure: higher zstd levels cost many times the CPU for a few percent less data. Measured on one machine, single core ([benchmarks](transport-compression-benchmarks.md)):
+
+| Payload | zstd compress | Decompress on the device | Size |
+| --- | --- | --- | --- |
+| A page of 2,000 ordinary rows (3.6 MB of JSON) | about 38 ms, 95 MB/s | about 30 ms | 5x to 9x smaller (key-heavy rows nearer 5x) |
+| Rows dominated by a base64 blob column | about 640 MB/s | about 560 MB/s | about 1.9x smaller |
+
+Plan for about one core per 100 MB/s of ordinary pull traffic, which is more than most network links carry. Slower phones decompress several times slower than the test machine, still small next to downloading the uncompressed page. Blob columns barely compress at all; exclude them from sync and fetch them separately. The preview has no optimized transport for wide rows: pages are capped by row count, not size ([Large rows](reference/api/pull.md#large-rows)).
+
+## Docker
+
+The image runs as an unprivileged user (uid 65532) and keeps the local journal in `/var/lib/since`, which is a declared volume. No image is published yet; build it from the repository:
+
+```sh
+docker build -t since --build-arg VERSION=$(git describe --tags --always) .
+```
+
+Then run it with a named volume on that directory (optional: the local journal is rebuilt if it is lost):
+
+```sh
+docker volume create since-data
+docker run -d --name since \
+  -v since-data:/var/lib/since \
+  -v "$PWD/since.json:/etc/since/since.json:ro" \
+  -e SYNC_DB_TYPE=postgres -e SYNC_DB_HOST=db.internal -e SYNC_DB_NAME=app \
+  -e SYNC_DB_USER=since -e SYNC_DB_PASSWORD="$SINCE_DB_PASSWORD" \
+  -p 8080:8080 \
+  since
+```
+
+Leave `changes.localJournal` unset in the config (it defaults to `since-changes.db`, relative to `/var/lib/since`) or give it an absolute path inside the volume.
+
+A named volume gets the right owner automatically. A bind mount (`-v /srv/since:/var/lib/since`) needs the host directory owned by uid 65532 with mode `0700`: `sudo install -d -m 0700 -o 65532 -g 65532 /srv/since`.
+
+Docker Desktop on macOS and Windows serves bind mounts through a file-sharing layer; use a named volume there.
+
+### Compose
+
+```yaml
+services:
+  since:
+    image: since
+    restart: unless-stopped
+    ports: ["8080:8080"]
+    environment:
+      SYNC_DB_TYPE: postgres
+      SYNC_DB_HOST: db.internal
+      SYNC_DB_NAME: app
+      SYNC_DB_USER: since
+      SYNC_DB_PASSWORD: ${SINCE_DB_PASSWORD}
+    volumes:
+      - since-data:/var/lib/since
+      - ./since.json:/etc/since/since.json:ro
+    stop_grace_period: 30s
+
+volumes:
+  since-data:
+```
+
+## Kubernetes
+
+One replica is enough; a StatefulSet with a small volume keeps the local journal across restarts:
+
+```yaml
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: since
+spec:
+  replicas: 1
+  serviceName: since
+  selector:
+    matchLabels: { app: since }
+  template:
+    metadata:
+      labels: { app: since }
+    spec:
+      securityContext:
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: since
+          image: since   # your registry's copy of the built image
+          ports: [{ containerPort: 8080 }]
+          envFrom:
+            - secretRef: { name: since-db }
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/since }
+            - { name: config, mountPath: /etc/since, readOnly: true }
+          readinessProbe:
+            httpGet: { path: /healthz, port: 8080 }
+          livenessProbe:
+            httpGet: { path: /healthz, port: 8080 }
+            initialDelaySeconds: 30
+      volumes:
+        - name: config
+          configMap: { name: since-config }
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: { requests: { storage: 1Gi } }
+```
+
+- **Storage class:** any local or block storage will do for the local journal. Avoid network filesystems (EFS, Filestore, Azure Files) for a SQLite file; if it is slow or damaged it is replaced from the database.
+- **Size:** the local journal is a copy of `since_changes`, so it grows with the number of synced documents plus the deleted entries kept for `changes.retentionDays`. The table itself is in your database; size that disk for it (see [the DBA page](dba.md#purge)).
+- **More replicas.** Every instance serves pulls and pushes; one at a time, the holder of the writer lease, reads the change feed. Each instance needs its own local journal path, not a shared one. A second pod takes over the lease within `changes.leaseSeconds` of the first stopping.
+- **Rolling updates** work with a Deployment: the new pod serves immediately and takes the writer lease once the old pod has released it or the lease has lapsed.
+
+## Without containers
+
+Run the binary under a service manager as a dedicated user, with the local journal under that user's state directory:
+
+```ini
+# /etc/systemd/system/since.service
+[Service]
+User=since
+StateDirectory=since
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/since
+EnvironmentFile=/etc/since/env
+ExecStart=/usr/local/bin/since serve --config /etc/since/since.json
+Restart=on-failure
+```
+
+`StateDirectory` creates `/var/lib/since` owned by the service user with the right mode on first start.

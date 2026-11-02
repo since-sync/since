@@ -1,0 +1,14 @@
+{
+  "mode": "pull",
+  "auth": {
+    "issuer": "https://since.dev",
+    "jwks": "file://jwks.json"
+  },
+  "defaults": { "scopes": { "team._id": true } },
+  "tables": {
+    "employees": { "exclude": ["qrCodeImage"] },
+    "employee_certificates": {},
+    "trainings": {}
+  },
+  "feed": { "publication": "since_pub", "slot": "since_dev" }
+}

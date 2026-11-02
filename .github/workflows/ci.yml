@@ -16,6 +16,62 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: No em-dashes in code or docs
+        run: |
+          if grep -rn $'\xe2\x80\x94' --exclude-dir=.git . ; then
+            echo "em-dash found; use a comma, colon, or parentheses" >&2; exit 1
+          fi
       - run: go vet ./...
       - run: go build ./...
       - run: go test ./...
+
+  postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: app
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+        ports: ["5432:5432"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Enable logical replication
+        run: |
+          docker exec $(docker ps -q -f ancestor=postgres:16) \
+            psql -U postgres -c "ALTER SYSTEM SET wal_level = logical"
+          docker restart $(docker ps -q -f ancestor=postgres:16)
+          for i in $(seq 1 20); do pg_isready -h localhost -U postgres && break; sleep 1; done
+      - name: Load test schema
+        run: |
+          psql -h localhost -U postgres -d app -v ON_ERROR_STOP=1 -f internal/connector/postgres/testdata/schema.sql
+          psql -h localhost -U postgres -d app -v ON_ERROR_STOP=1 -f internal/connector/postgres/testdata/seed.sql
+        env: { PGPASSWORD: postgres }
+      - run: go test ./internal/connector/postgres/...
+        env: { SINCE_TEST_PG: "localhost:5432" }
+
+  mongodb:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Start a single-node replica set
+        run: |
+          docker run -d --name mongo -p 27017:27017 mongo:7 mongod --replSet rs0 --bind_ip_all
+          for i in $(seq 1 30); do docker exec mongo mongosh --quiet --eval 'db.adminCommand("ping").ok' && break; sleep 1; done
+          docker ps -a --filter name=mongo; docker logs mongo 2>&1 | tail -40
+          docker run --rm --network host -e MONGO_HOST=localhost:27017 -v $PWD/dev/mongo/init.js:/init.js:ro mongo:7 mongosh --host localhost --quiet /init.js
+      - name: Fetch the driver and build with it
+        run: |
+          go get go.mongodb.org/mongo-driver/v2@latest
+          go mod tidy
+          go build -tags mongo ./...
+      - run: go test -tags mongo ./internal/connector/mongodb/...
+        env: { SINCE_TEST_MONGO: "localhost:27017" }
