@@ -638,6 +638,9 @@ func (run *runner) probe(ctx context.Context, table string, keys []string) (map[
 // the source: the table is not synced any more, so none of its entries has
 // a row to keep it.
 func (run *runner) deleteAll(ctx context.Context, table string, after *string) error {
+	if err := run.forgetHash(ctx, table); err != nil {
+		return fmt.Errorf("forget the configuration hash of %s: %w", table, err)
+	}
 	var deleted int64
 	batches := 0
 	for {
@@ -670,6 +673,38 @@ func (run *runner) deleteAll(ctx context.Context, table string, after *string) e
 	}
 	run.r.opts.Log.Info("since_changes rebuild marked the entries of a table no longer configured deleted", "table", table, "deleted", deleted)
 	return nil
+}
+
+// forgetHash removes table from the stored configuration hashes, in a
+// transaction of its own, before any of its entries is marked deleted. A
+// run killed part way through the removal then leaves the table with no
+// stored hash, so the next start with the table configured again finds
+// it new and rewrites its remaining entries at new positions.
+func (run *runner) forgetHash(ctx context.Context, table string) error {
+	tx, err := run.src.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(context.WithoutCancel(ctx))
+	data, ok, err := tx.Get(ctx, changes.DocConfigHash)
+	if err != nil || !ok {
+		return err
+	}
+	stored, err := changes.DecodeConfigHash(data)
+	if err != nil {
+		return err
+	}
+	if _, had := stored[table]; !had {
+		return nil
+	}
+	delete(stored, table)
+	if data, err = changes.EncodeConfigHash(stored); err != nil {
+		return err
+	}
+	if err := tx.Set(ctx, changes.DocConfigHash, data); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // liveKeys reads one page of table's live entry keys in a read

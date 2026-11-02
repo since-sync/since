@@ -448,6 +448,19 @@ type faultStore struct {
 	// plans lists when each plan's read transaction began, finals when
 	// each commit that moved applied_through ended.
 	plans, finals []time.Time
+	// stopAfter calls onStop once, right after the Nth commit that wrote
+	// entries (counted from killAfter): a process killed between two
+	// batches.
+	stopAfter, stopped int
+	onStop             func()
+}
+
+// killAfter arms the store to call stop after the nth commit that writes
+// entries.
+func (s *faultStore) killAfter(n int, stop func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stopAfter, s.stopped, s.onStop = n, 0, stop
 }
 
 func (s *faultStore) BeginRead(ctx context.Context) (changes.ReadTx, error) {
@@ -534,6 +547,11 @@ func (t *faultTx) Commit(ctx context.Context) error {
 	defer s.mu.Unlock()
 	if t.wrote {
 		s.sinceFinal++
+		if s.stopAfter > 0 {
+			if s.stopped++; s.stopped == s.stopAfter {
+				s.onStop()
+			}
+		}
 	}
 	if t.applied > 0 {
 		s.applied = append(s.applied, t.applied)
