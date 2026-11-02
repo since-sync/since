@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/since-sync/since/internal/changes"
-	"github.com/since-sync/since/internal/connector/postgres"
 	"github.com/since-sync/since/internal/observe"
 )
 
@@ -40,7 +39,7 @@ func instanceID() string {
 // changeStorer is a connector that can keep since_changes. The Postgres
 // connector is the only one today.
 type changeStorer interface {
-	ChangeStore(leaseTTL time.Duration) *postgres.Store
+	ChangeStore(leaseTTL time.Duration) changes.Store
 }
 
 // changeFeeder is a feed that can write since_changes.

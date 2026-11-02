@@ -240,6 +240,12 @@ func (tx *tx) Get(_ context.Context, doc string) (json.RawMessage, bool, error) 
 		return json.RawMessage(fmt.Sprintf(`{"n": %d}`, tx.counter)), true, nil
 	case changes.DocAppliedThrough:
 		return json.RawMessage(fmt.Sprintf(`{"n": %d}`, tx.applied)), true, nil
+	case changes.DocFeedPosition:
+		// As the Postgres store writes it for SetFeedPosition.
+		if tx.feed != "" {
+			data, err := json.Marshal(map[string]string{"lsn": tx.feed})
+			return data, true, err
+		}
 	}
 	d, ok := tx.docs[doc]
 	return d, ok, nil

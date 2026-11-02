@@ -6,9 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"slices"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/jackc/pglogrepl"
@@ -18,6 +16,7 @@ import (
 
 	"github.com/since-sync/since/internal/changes"
 	"github.com/since-sync/since/internal/changes/apply"
+	"github.com/since-sync/since/internal/changes/feedcore"
 	"github.com/since-sync/since/internal/config"
 	"github.com/since-sync/since/internal/observe"
 )
@@ -52,19 +51,20 @@ type Feed struct {
 	// its position; Run uses it to tell a recovery from a failure loop.
 	progressed time.Time
 
-	// side and applier write since_changes, set by WriteChanges. The feed
-	// cannot run without them.
-	side    *changeSide
+	// side and applier write since_changes, set by WriteChanges, with
+	// starter, which decides where each session resumes, and vis, the
+	// visibility wait. The feed cannot run without them.
+	side    *feedcore.Side
 	applier *apply.Applier
+	starter *feedcore.Starter
+	vis     *visibility
 	// progress is how far behind the source the feed is, for the gauges.
-	progress *progress
+	progress *feedcore.Progress
 	// ownEnd is the server's WAL insert position read right after the feed
 	// last recorded its position on a keepalive: WAL up to it past that
 	// position is the feed's own write (or precedes it) and carries
 	// nothing the feed must apply, so it does not call for another write.
 	ownEnd pglogrepl.LSN
-	// rebuildLogged keeps the rebuild-needed event to one per start.
-	rebuildLogged bool
 }
 
 // WriteChanges gives the feed the store it writes since_changes through:
@@ -74,7 +74,17 @@ type Feed struct {
 // since_changes has committed it.
 func (f *Feed) WriteChanges(store changes.Store, owner string) {
 	c := f.cfg.Changes
-	f.side = &changeSide{store: store, owner: owner, lease: c.Lease(), renew: c.LeaseRenew(), txLimit: c.Transaction(), log: f.log}
+	f.side = newSide(store, owner, c.Lease(), c.LeaseRenew(), c.Transaction(), f.log)
+	f.vis = &visibility{txLimit: c.Transaction(), log: f.log}
+	f.starter = &feedcore.Starter{
+		Side: f.side, Config: f.cfg, Log: f.log,
+		Position:   recordedLSN,
+		LostPrefix: slotAheadReason,
+		LostReason: func(slot, recorded string) string {
+			return fmt.Sprintf("%s (slot %s, recorded feed position %s)", slotAheadReason, slot, recorded)
+		},
+		EventAttrs: []any{"slot", f.cfg.Feed.Slot},
+	}
 	f.applier = apply.New(f.cfg, f.cat.tables, apply.Options{
 		BatchRows:   c.BatchRows,
 		ExtendEvery: c.Lease() / 2,
@@ -96,7 +106,7 @@ func (f *Feed) waitVisible(ctx context.Context, t apply.Txn) error {
 	if err != nil {
 		return fmt.Errorf("visibility wait: transaction id %q: %w", t.XID, err)
 	}
-	return f.side.waitVisible(ctx, f.cat.db, uint32(xid))
+	return f.vis.waitVisible(ctx, f.cat.db, uint32(xid))
 }
 
 // NewFeed builds a Feed over an open catalog and reader.
@@ -104,7 +114,7 @@ func NewFeed(cat *Catalog, cfg *config.Config, db *config.Database, reader *Read
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Feed{cat: cat, cfg: cfg, db: db, reader: reader, log: log, progress: newProgress(),
+	return &Feed{cat: cat, cfg: cfg, db: db, reader: reader, log: log, progress: feedcore.NewProgress(),
 		MinBackoff: time.Second, MaxBackoff: maxBackoff(cfg), StatusInterval: 10 * time.Second, DownAlert: 2 * time.Minute}
 }
 
@@ -119,11 +129,7 @@ func maxBackoff(cfg *config.Config) time.Duration {
 // critical reports an event that affects every device through the
 // observer when there is one, and to the feed's log otherwise.
 func critical(o *observe.Observer, log *slog.Logger, kind observe.Kind, msg string, attrs ...any) {
-	if o != nil {
-		o.Critical(kind, msg, attrs...)
-		return
-	}
-	log.Error(msg, attrs...)
+	feedcore.Critical(o, log, kind, msg, attrs...)
 }
 
 // fatalError wraps a condition the feed must not retry: a slot or publication problem on the first connection.
@@ -131,13 +137,6 @@ type fatalError struct{ err error }
 
 func (e *fatalError) Error() string { return e.err.Error() }
 func (e *fatalError) Unwrap() error { return e.err }
-
-// setupError marks slot and publication problems; fatal on the first
-// connection, retried afterwards.
-type setupError struct{ err error }
-
-func (e *setupError) Error() string { return e.err.Error() }
-func (e *setupError) Unwrap() error { return e.err }
 
 // Run streams until ctx ends. It returns nil on cancellation, and an error
 // only for conditions that cannot be retried. Connection loss reconnects
@@ -165,23 +164,23 @@ func (f *Feed) Run(ctx context.Context) error {
 			return &fatalError{err}
 		}
 	}
-	go f.side.keep(ctx)
-	defer f.side.release()
+	go f.side.Keep(ctx)
+	defer f.side.Release()
 	for {
 		began := time.Now()
-		err := f.side.hold(ctx)
+		err := f.side.Hold(ctx)
 		streamed := false
 		if err == nil {
 			streamed, err = f.session(ctx)
 		}
 		f.Observe.FeedState(false)
-		f.progress.down()
+		f.progress.Down()
 		if ctx.Err() != nil {
 			return nil
 		}
 		f.Observe.ChangesSessionFailed()
 		if errors.Is(err, changes.ErrLeaseLost) || errors.Is(err, changes.ErrRestored) {
-			f.side.lost()
+			f.side.Lost()
 		}
 		// Only a session that moved the feed forward (applied a
 		// transaction or advanced its position) ends an outage. One that
@@ -267,8 +266,8 @@ func (f *Feed) session(ctx context.Context) (streamed bool, err error) {
 	// may not write. A renewal that finds the lease lost ends this session.
 	sctx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
-	f.side.attach(stop)
-	defer f.side.attach(nil)
+	f.side.Attach(stop)
+	defer f.side.Attach(nil)
 	defer func() {
 		if cause := context.Cause(sctx); errors.Is(cause, changes.ErrLeaseLost) {
 			err = cause
@@ -291,7 +290,7 @@ func (f *Feed) session(ctx context.Context) (streamed bool, err error) {
 	// settings, which DSN sets in options; a feed that hashed text printed
 	// any other way would give rows versions the readers never compute.
 	if err := checkConnSession(ctx, conn); err != nil {
-		return false, &setupError{err}
+		return false, &setupError{Err: err}
 	}
 
 	// fPos is how far since_changes holds the stream: the stream resumes
@@ -325,7 +324,7 @@ func (f *Feed) session(ctx context.Context) (streamed bool, err error) {
 			// is taken over (startReplication) once the lease is held.
 			return false, fmt.Errorf("start replication on slot %q: it is held by another session: %w", slot, redact(err))
 		}
-		return false, &setupError{fmt.Errorf("start replication on slot %q: %w", slot, redact(err))}
+		return false, &setupError{Err: fmt.Errorf("start replication on slot %q: %w", slot, redact(err))}
 	}
 	// Replication has started: this session reached streaming, whatever
 	// happens to it from here on.
@@ -392,7 +391,7 @@ func (f *Feed) session(ctx context.Context) (streamed bool, err error) {
 					// write) and the slot is confirmed there at once, so it
 					// retains no WAL for nothing.
 					if pos > fPos && pos > f.ownEnd && time.Since(keptAt) >= f.StatusInterval {
-						if err := f.side.setFeedPosition(ctx, pos, ""); err != nil {
+						if err := f.side.SetFeedPosition(ctx, pos.String(), ""); err != nil {
 							return streamed, sideErr(err)
 						}
 						fPos, keptAt = pos, time.Now()
@@ -404,7 +403,7 @@ func (f *Feed) session(ctx context.Context) (streamed bool, err error) {
 						}
 					}
 				}
-				f.progress.keepalive(act == actAdvance)
+				f.progress.Keepalive(act == actAdvance)
 				if pk.ReplyRequested {
 					if err := ack(false); err != nil {
 						return streamed, err
@@ -420,7 +419,7 @@ func (f *Feed) session(ctx context.Context) (streamed bool, err error) {
 					return streamed, fmt.Errorf("pgoutput: %w", err)
 				}
 				if b, ok := lm.(*pglogrepl.BeginMessage); ok {
-					f.progress.began(b.CommitTime)
+					f.progress.Began(b.CommitTime)
 				}
 				txn, pos, act := m.handle(lm)
 				if act != actCommit {
@@ -441,7 +440,7 @@ func (f *Feed) session(ctx context.Context) (streamed bool, err error) {
 					return streamed, err
 				}
 				nextStatus = time.Now().Add(f.StatusInterval)
-				f.progress.applied()
+				f.progress.Applied()
 				advanced()
 				if err := ack(false); err != nil {
 					return streamed, err
@@ -504,12 +503,12 @@ func (f *Feed) commit(ctx context.Context, txn apply.Txn, pos pglogrepl.LSN, fPo
 	began := time.Now()
 	first, _, err := f.applier.Apply(ctx, f.side, txn)
 	if err != nil {
-		if took := time.Since(began); took >= f.side.lease && ctx.Err() == nil {
+		if took := time.Since(began); took >= f.side.Lease() && ctx.Err() == nil {
 			// The replay plans and writes the same transaction again
 			// and takes as long: say which one, so an operator can
 			// tell a feed stuck on it from a passing failure.
 			f.log.Error("a source transaction failed to apply after running longer than the writer lease; if it fails the same way again the feed is stuck on it",
-				"lsn", pos.String(), "rows", len(txn.Changes), "elapsed", observe.Seconds(took), "lease", observe.Seconds(f.side.lease), "err", redact(err))
+				"lsn", pos.String(), "rows", len(txn.Changes), "elapsed", observe.Seconds(took), "lease", observe.Seconds(f.side.Lease()), "err", redact(err))
 		}
 		return sideErr(fmt.Errorf("since_changes: %w", err))
 	}
@@ -517,7 +516,7 @@ func (f *Feed) commit(ctx context.Context, txn apply.Txn, pos pglogrepl.LSN, fPo
 		// Nothing to write: possibly the replay of a transaction
 		// whose batches all committed before its final write failed.
 		// Their positions still wait for applied_through.
-		if err := f.side.catchUpApplied(ctx); err != nil {
+		if err := f.side.CatchUpApplied(ctx); err != nil {
 			return sideErr(fmt.Errorf("since_changes: %w", err))
 		}
 	}
@@ -531,164 +530,39 @@ func (f *Feed) commit(ctx context.Context, txn apply.Txn, pos pglogrepl.LSN, fPo
 // acquires again.
 func sideErr(err error) error {
 	if errors.Is(err, changes.ErrNotSetUp) {
-		return &setupError{err}
+		return &setupError{Err: err}
 	}
 	return err
 }
 
 // changesStart decides where since_changes resumes, and whether it must
-// be rebuilt before streaming. It resumes at its own recorded feed
-// position, unless the slot is past it (the slot was lost and created
-// again, or something else acknowledged beyond it) or there is none (the
-// feed never wrote since_changes). Then changes are missing from it: it
-// resumes at the slot, marked as needing a rebuild. Cursors stay valid,
-// and the rebuild writes only what differs.
-//
-// A configuration hash that differs from the stored one marks a rebuild
-// too (config-changed), unless one is marked already: that rebuild
-// compares every row under the new configuration anyway, and progress it
-// made under the old one does not count. reason is the rebuild to run,
-// "" for none.
+// be rebuilt before streaming (feedcore.Starter.Start). The slot is the
+// stream: since_changes resumes at its own recorded feed position, unless
+// the slot is past it (the slot was lost and created again, or something
+// else acknowledged beyond it) or there is none; then it resumes at the
+// slot, marked as needing a rebuild. reason is the rebuild to run, "" for
+// none.
 func (f *Feed) changesStart(ctx context.Context, slot pglogrepl.LSN) (start pglogrepl.LSN, reason string, err error) {
-	hashes := f.cfg.Hash(f.cat.tables)
-	stored, haveStored, err := f.side.configHash(ctx)
+	stream := func(_ context.Context, recorded string, found bool) (string, bool, error) {
+		if !found {
+			return slot.String(), false, nil
+		}
+		lsn, err := pglogrepl.ParseLSN(recorded)
+		if err != nil {
+			return "", false, err
+		}
+		return slot.String(), lsn < slot, nil
+	}
+	pos, reason, err := f.starter.Start(ctx, f.Observe, f.cfg.Hash(f.cat.tables), stream)
 	if err != nil {
 		return 0, "", err
 	}
-	lsn, ok, mark, err := f.side.feedPosition(ctx)
+	start, err = pglogrepl.ParseLSN(pos)
 	if err != nil {
 		return 0, "", err
 	}
-	start = lsn
-	var why string
-	switch {
-	case ok && lsn >= slot:
-		if mark != nil {
-			f.rebuildNeeded(mark.Reason, mark.From, mark.Reason != neverFedReason && !strings.HasPrefix(mark.Reason, slotAheadReason))
-		}
-	case !ok:
-		why = neverFedReason
-	default:
-		why = fmt.Sprintf("%s (slot %s, recorded feed position %s)", slotAheadReason, slot, lsn)
-	}
-	if why != "" {
-		if err := f.side.setFeedPosition(ctx, slot, why); err != nil {
-			return 0, "", err
-		}
-		f.rebuildNeeded(why, slot.String(), ok && !strings.HasPrefix(why, slotAheadReason))
-		mark, start = &rebuildMark{Reason: why, From: slot.String()}, slot
-	}
-	// With changes.removedTables set to delete, live entries of a table
-	// that is no longer configured are marked deleted by a rebuild, however
-	// the table came to be unconfigured: the hashes only know of tables
-	// removed since they were stored (a table removed while the setting was
-	// keep has none), so the entries themselves are asked.
-	gone, err := f.liveUnconfigured(ctx)
-	if err != nil {
-		return 0, "", err
-	}
-	var changed, removed []string
-	if !haveStored {
-		// Nothing stored yet: the first start, or entries written before
-		// the hashes were kept. Nothing to compare with.
-		if err := f.side.storeConfigHash(ctx, hashes); err != nil {
-			return 0, "", err
-		}
-		if len(gone) == 0 {
-			return start, rebuildReason(mark), nil
-		}
-	} else {
-		// A stored old-form hash has no table hashes: every table changed.
-		changed, removed = config.ChangedTables(stored, hashes)
-	}
-	removed = mergeTables(removed, gone, false)
-	if len(changed) == 0 && len(removed) == 0 {
-		return start, rebuildReason(mark), nil
-	}
-	allTables := haveStored && stored == nil
-	var tables []string
-	if !allTables {
-		tables = append(slices.Clone(changed), removed...)
-	}
-	switch {
-	case mark == nil:
-		f.log.Warn("the synced-column or scope configuration changed since since_changes was last written; rebuilding the tables it touched before the feed resumes",
-			"tables", tablesText(tables), "added or changed tables", changed, "removed tables", removed, "removed tables with live entries", gone)
-		if err := f.side.markRebuild(ctx, changes.RebuildConfigChanged, start.String(), tables); err != nil {
-			return 0, "", err
-		}
-		mark = &rebuildMark{Reason: changes.RebuildConfigChanged, From: start.String(), Tables: tables}
-	case len(mark.Tables) == 0:
-		f.log.Info("the synced-column or scope configuration changed too; the pending rebuild covers it", "tables", tablesText(tables))
-	default:
-		// The pending rebuild is partial: it grows to cover these tables
-		// too, and progress made before does not count.
-		union := mergeTables(mark.Tables, tables, allTables)
-		if !slices.Equal(union, mark.Tables) {
-			f.log.Info("the configuration changed again; the pending rebuild now covers more tables", "tables", tablesText(union))
-			if err := f.side.markRebuild(ctx, mark.Reason, mark.From, union); err != nil {
-				return 0, "", err
-			}
-			mark = &rebuildMark{Reason: mark.Reason, From: mark.From, Tables: union}
-		}
-	}
-	return start, rebuildReason(mark), nil
+	return start, reason, nil
 }
-
-// liveUnconfigured lists, sorted, the tables that are not configured and
-// still have live entries, when changes.removedTables is delete (a rebuild
-// is the only thing that marks them deleted). With keep it is empty.
-func (f *Feed) liveUnconfigured(ctx context.Context) ([]string, error) {
-	if f.cfg.Changes.RemovedTables != config.RemovedTablesDelete {
-		return nil, nil
-	}
-	rtx, err := f.side.BeginRead(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer rtx.Rollback(context.WithoutCancel(ctx))
-	live, err := rtx.LiveTables(ctx, f.cfg.TableNames())
-	if err != nil {
-		return nil, err
-	}
-	var out []string
-	for _, t := range live {
-		if t.Live > 0 {
-			out = append(out, t.Table)
-		}
-	}
-	slices.Sort(out)
-	return out, nil
-}
-
-// tablesText names tables for a log line; no tables means all of them.
-func tablesText(tables []string) any {
-	if len(tables) == 0 {
-		return "all"
-	}
-	return tables
-}
-
-// mergeTables is the sorted union of two table lists; all (or an empty
-// add that means all) gives nil, which stands for every table.
-func mergeTables(have, add []string, all bool) []string {
-	if all {
-		return nil
-	}
-	out := slices.Clone(have)
-	for _, t := range add {
-		if !slices.Contains(out, t) {
-			out = append(out, t)
-		}
-	}
-	slices.Sort(out)
-	return out
-}
-
-// RebuildNeededMessage is what the rebuild-needed event says: what will
-// happen and what the operator does about it.
-const RebuildNeededMessage = "since_changes needs a rebuild: it is rebuilt now, before the feed resumes, and devices keep their cursors. " +
-	"Nothing needs doing; if it is interrupted, the next start (or `since rebuild`) finishes it"
 
 // slotAheadReason starts the rebuild mark of a start whose replication
 // slot is ahead of the feed position since_changes recorded. Nothing can
@@ -696,26 +570,6 @@ const RebuildNeededMessage = "since_changes needs a rebuild: it is rebuilt now, 
 // not expected unless the database was restored or edited by hand, so
 // the event is a warning either way; the rebuild checks every row.
 const slotAheadReason = "replication slot ahead of recorded feed position, possibly a restore; starting a new generation and rebuilding from tables"
-
-// neverFedReason is the rebuild mark of a first-ever start.
-const neverFedReason = changes.RebuildNeverFed
-
-// rebuildNeeded reports, once per start, that the rebuild mark is set.
-// Sessions (reconnects) find the same mark and say nothing more. A lost
-// position is critical (devices are missing changes until the rebuild);
-// a first-ever start is expected and only logged.
-func (f *Feed) rebuildNeeded(why, from string, lost bool) {
-	if f.rebuildLogged {
-		return
-	}
-	f.rebuildLogged = true
-	attrs := []any{"event", string(observe.RebuildNeeded), "why", why, "from", from, "slot", f.cfg.Feed.Slot}
-	if !lost {
-		f.log.Warn(RebuildNeededMessage, attrs...)
-		return
-	}
-	critical(f.Observe, f.log, observe.RebuildNeeded, RebuildNeededMessage, attrs[2:]...)
-}
 
 // checkPrimary refuses a database in recovery: the plan's reads, the
 // visibility wait and the writes all run on the catalog's pool, and they
@@ -762,7 +616,7 @@ func (f *Feed) slotPosition(ctx context.Context, conn *pgconn.PgConn) (pglogrepl
 		// max_slot_wal_keep_size allows): it can never stream again. Drop
 		// it and start over as if it had been dropped.
 		if err := pglogrepl.DropReplicationSlot(ctx, conn, slot, pglogrepl.DropReplicationSlotOptions{}); err != nil {
-			return 0, &setupError{fmt.Errorf("drop invalidated replication slot %q: %w", slot, redact(err))}
+			return 0, &setupError{Err: fmt.Errorf("drop invalidated replication slot %q: %w", slot, redact(err))}
 		}
 		f.log.Warn("dropped invalidated replication slot", "slot", slot)
 		haveSlot = false
@@ -772,7 +626,7 @@ func (f *Feed) slotPosition(ctx context.Context, conn *pgconn.PgConn) (pglogrepl
 	}
 	res, err := pglogrepl.CreateReplicationSlot(ctx, conn, slot, "pgoutput", pglogrepl.CreateReplicationSlotOptions{Mode: pglogrepl.LogicalReplication})
 	if err != nil {
-		return 0, &setupError{fmt.Errorf("create replication slot %q: %w", slot, redact(err))}
+		return 0, &setupError{Err: fmt.Errorf("create replication slot %q: %w", slot, redact(err))}
 	}
 	lsn, err := pglogrepl.ParseLSN(res.ConsistentPoint)
 	if err != nil {

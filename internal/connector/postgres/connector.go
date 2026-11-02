@@ -3,7 +3,9 @@ package postgres
 import (
 	"context"
 	"log/slog"
+	"time"
 
+	"github.com/since-sync/since/internal/changes"
 	"github.com/since-sync/since/internal/config"
 	"github.com/since-sync/since/internal/connector"
 	"github.com/since-sync/since/internal/connector/postgres/pgtext"
@@ -39,6 +41,12 @@ func OpenConnector(ctx context.Context, d *config.Database, cfg *config.Config) 
 		return nil, err
 	}
 	return &Connector{Catalog: cat, Reader: NewReader(cat, cfg), db: d, cfg: cfg}, nil
+}
+
+// ChangeStore returns the store since_changes is kept in, as the server
+// takes it: the catalog's (Catalog.ChangeStore), as a changes.Store.
+func (c *Connector) ChangeStore(leaseTTL time.Duration) changes.Store {
+	return c.Catalog.ChangeStore(leaseTTL)
 }
 
 // Feed implements connector.Connector with logical replication.

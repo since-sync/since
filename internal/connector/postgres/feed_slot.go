@@ -97,10 +97,10 @@ func (f *Feed) sinceNames() []string {
 // caller's to close either way.
 func (f *Feed) startReplication(ctx context.Context, conn *pgconn.PgConn, slot string, start pglogrepl.LSN, opts pglogrepl.StartReplicationOptions) (*pgconn.PgConn, error) {
 	err := pglogrepl.StartReplication(ctx, conn, slot, start, opts)
-	if err == nil || !slotInUse(err) || f.side == nil || !f.side.holding() {
+	if err == nil || !slotInUse(err) || f.side == nil || !f.side.Holding() {
 		return conn, err
 	}
-	deadline := time.Now().Add(f.side.lease)
+	deadline := time.Now().Add(f.side.Lease())
 	delay := 250 * time.Millisecond
 	terminated, told := false, ""
 	for {
@@ -147,7 +147,7 @@ func (f *Feed) startReplication(ctx context.Context, conn *pgconn.PgConn, slot s
 		}
 		conn = next
 		if cerr := checkConnSession(ctx, conn); cerr != nil {
-			return conn, &setupError{cerr}
+			return conn, &setupError{Err: cerr}
 		}
 		err = pglogrepl.StartReplication(ctx, conn, slot, start, opts)
 		if err == nil || !slotInUse(err) {
