@@ -51,7 +51,7 @@ const privileges = [
   {resource: {db: "app", collection: "employees"}, actions: ["insert", "update"]},
   {resource: {db: "app", collection: "shift_types"}, actions: ["insert", "update"]},
   {resource: {db: "app", collection: "since_changes"}, actions: ["find", "insert", "remove", "update"]},
-  {resource: {db: "app", collection: "since_locks"}, actions: ["find", "update"]}
+  {resource: {db: "app", collection: "since_locks"}, actions: ["find", "insert", "update"]}
 ];
 if (app.getRole("since_sync") === null) {
   app.createRole({role: "since_sync", privileges: privileges, roles: []}, majority.writeConcern);

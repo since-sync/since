@@ -142,7 +142,7 @@ func MongoSetupScript(db, role string, tables []string) string {
 		w("  {resource: %s, actions: [\"insert\", \"update\"]},\n", resource(t))
 	}
 	w("  {resource: %s, actions: [\"find\", \"insert\", \"remove\", \"update\"]},\n", resource(Table))
-	w("  {resource: %s, actions: [\"find\", \"update\"]}\n", resource(LocksCollection))
+	w("  {resource: %s, actions: [\"find\", \"insert\", \"update\"]}\n", resource(LocksCollection))
 	w("];\n")
 	w("if (app.getRole(%s) === null) {\n", q(MongoRole))
 	w("  app.createRole({role: %s, privileges: privileges, roles: []}, majority.writeConcern);\n", q(MongoRole))

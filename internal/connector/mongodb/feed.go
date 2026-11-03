@@ -20,6 +20,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"go.mongodb.org/mongo-driver/v2/mongo/writeconcern"
 
 	"github.com/since-sync/since/internal/changes"
 	"github.com/since-sync/since/internal/changes/apply"
@@ -117,6 +118,10 @@ type Feed struct {
 	// time of that write: a token not past it carries nothing new.
 	keptAt time.Time
 	ownAt  bson.Timestamp
+	// nudgedAt is when the feed last made its idle write (4.3), and
+	// nudgeOff says the role may not make it (logged once).
+	nudgedAt time.Time
+	nudgeOff bool
 	// scan is the rebuild's scanner; beforePage, when set, runs before
 	// each page it reads (tests slow a rebuild down with it).
 	scan       *scanner
@@ -538,6 +543,9 @@ func (f *Feed) stream(ctx context.Context, cs *mongo.ChangeStream, cur bool, sta
 			}
 			idle := g.idle()
 			f.progress.Keepalive(idle)
+			if g.pending() != nil {
+				f.nudgeCluster(ctx)
+			}
 			if idle {
 				if err := f.recordIdle(ctx, pbrt, &fPos); err != nil {
 					return sideErr(err)
@@ -844,6 +852,39 @@ func (f *Feed) recordIdle(ctx context.Context, pbrt string, fPos *string) error 
 	f.ownAt = f.lastWrite(ctx)
 	return nil
 }
+
+// nudgeCluster moves the cluster time while a group is pending, so the
+// stream's post-batch token passes the group within one max await instead
+// of at the server's periodic no-op write (design 4.3). It is one tiny
+// majority-acknowledged upsert of a fixed document of since_locks, which
+// the stream's $match excludes: it makes no event, so it cannot wake the
+// feed again, and it touches neither a lock bucket, the lease nor the
+// counter. At most one per MaxAwait; a failure is only logged, the group
+// then completes at the next periodic write as before.
+func (f *Feed) nudgeCluster(ctx context.Context) {
+	if f.nudgeOff || time.Since(f.nudgedAt) < f.MaxAwait {
+		return
+	}
+	f.nudgedAt = time.Now()
+	coll := f.db.Collection(changes.LocksCollection, options.Collection().SetWriteConcern(writeconcern.Majority()))
+	_, err := coll.UpdateOne(ctx, bson.D{{Key: "_id", Value: idleDoc}},
+		bson.D{{Key: "$set", Value: bson.D{{Key: "at", Value: time.Now().UnixNano()}}}},
+		options.UpdateOne().SetUpsert(true))
+	if err == nil || ctx.Err() != nil {
+		return
+	}
+	var ce mongo.CommandError
+	if errors.As(err, &ce) && ce.Code == 13 {
+		f.nudgeOff = true
+		f.log.Warn("the role may not insert into "+changes.LocksCollection+", so the last change before an idle period waits for the server's periodic no-op write (up to 10 s); re-run since setup to grant it", "err", err)
+		return
+	}
+	f.log.Debug("idle write failed", "err", err)
+}
+
+// idleDoc is the _id of the document nudgeCluster writes in since_locks,
+// outside the integer ids of the lock buckets.
+const idleDoc = "feed_idle"
 
 // lastWrite is the cluster time of the primary's last write, read right
 // after the feed's own: an idle token not past it carries nothing new.

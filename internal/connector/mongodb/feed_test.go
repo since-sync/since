@@ -1041,3 +1041,34 @@ func TestRebuildScansAtT0(t *testing.T) {
 	r.checkEqualsSource()
 	r.checkInvariants()
 }
+
+// On a quiet replica set the last change before an idle period reaches
+// since_changes within about the max await, not at the server's next
+// periodic no-op write (10 s): while a group is pending the feed makes a
+// tiny write of its own that moves the cluster time (design 4.3). Nothing
+// here writes to the database but the changes under test: no nudge.
+func TestFeedIdleLatency(t *testing.T) {
+	r := newFeedRun(t, `"batchRows": 5000`)
+	r.start()
+	r.settle()
+	var worst time.Duration
+	for i := 0; i < 4; i++ {
+		time.Sleep(700 * time.Millisecond)
+		id := bson.NewObjectID()
+		start := time.Now()
+		r.insert("shift_types", bson.D{{Key: "_id", Value: id}, {Key: "tenant_id", Value: int32(42)}, {Key: "name", Value: "quiet"}})
+		for {
+			if _, ok := r.entry("shift_types", id.Hex()); ok {
+				break
+			}
+			if time.Since(start) > 2*time.Second {
+				t.Fatalf("change %d not in since_changes after %v on a quiet replica set", i, time.Since(start))
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if d := time.Since(start); d > worst {
+			worst = d
+		}
+	}
+	t.Logf("worst latency %v with a max await of %v", worst.Round(time.Millisecond), r.feed.MaxAwait)
+}

@@ -160,7 +160,7 @@ func TestMongoSetupScriptIdempotent(t *testing.T) {
 		"orders":        {"insert", "update"},
 		"sites":         {"insert", "update"},
 		Table:           {"find", "insert", "remove", "update"},
-		LocksCollection: {"find", "update"},
+		LocksCollection: {"find", "insert", "update"},
 	}
 	if len(privs) != len(wantPrivs) {
 		t.Errorf("privileges = %v", privs)
