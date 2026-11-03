@@ -25,7 +25,8 @@ import (
 
 // feedCfg is the fixture configuration: the collections of
 // dev/mongo/init.js, with training_records a scopeFk child of employees.
-// gadgets is added or removed by the tests of removed tables.
+// gadgets is added, and training_records removed, by the tests of removed
+// tables.
 const feedCfg = `{
   "mode": "pull-push",
   "auth": { "issuer": "https://auth.example.com", "jwks": "https://auth.example.com/jwks.json" },
@@ -33,10 +34,12 @@ const feedCfg = `{
   "tables": {
     "employees": { "scopes": { "tenant_id": true, "site_id": true }, "exclude": ["password_hash"],
                    "conflictResolution": "client" },
-    "training_records": { "scopeFk": { "employee_id": "employees" }, "conflictResolution": "client" },
-    "shift_types": { "scopes": { "tenant_id": true }, "writable": false }%s
+    %s"shift_types": { "scopes": { "tenant_id": true }, "writable": false }%s
   }
 }`
+
+const trainingCfg = `"training_records": { "scopeFk": { "employee_id": "employees" }, "conflictResolution": "client" },
+    `
 
 const gadgetsCfg = `,
     "gadgets": { "scopes": { "tenant_id": true }, "conflictResolution": "client" }`
@@ -61,19 +64,21 @@ type feedRun struct {
 	admin *mongo.Client
 	name  string
 	db    *mongo.Database
-	// section is the changes section of the configuration, gadgets
-	// whether gadgets is configured.
-	section string
-	gadgets bool
-	cfg     *config.Config
-	cat     *Catalog
-	store   *Store
-	fault   *faultStore
-	feed    *Feed
-	owner   string
-	cancel  context.CancelFunc
-	done    chan error
-	log     *slog.Logger
+	// section is the changes section of the configuration; gadgets and
+	// noTraining say whether gadgets is configured and training_records
+	// is not.
+	section    string
+	gadgets    bool
+	noTraining bool
+	cfg        *config.Config
+	cat        *Catalog
+	store      *Store
+	fault      *faultStore
+	feed       *Feed
+	owner      string
+	cancel     context.CancelFunc
+	done       chan error
+	log        *slog.Logger
 	// tune adjusts a feed before it runs.
 	tune func(*Feed)
 }
@@ -126,11 +131,14 @@ func (r *feedRun) fixture() {
 // catalog of the fixture database.
 func (r *feedRun) configure(gadgets bool) {
 	r.t.Helper()
-	extra := ""
+	extra, training := "", trainingCfg
 	if gadgets {
 		extra = gadgetsCfg
 	}
-	cfg, err := config.Parse([]byte(fmt.Sprintf(feedCfg, r.section, extra)), config.Resolver{})
+	if r.noTraining {
+		training = ""
+	}
+	cfg, err := config.Parse([]byte(fmt.Sprintf(feedCfg, r.section, training, extra)), config.Resolver{})
 	if err != nil {
 		r.t.Fatal(err)
 	}
