@@ -304,6 +304,41 @@ func TestStartConfigChanged(t *testing.T) {
 	}
 }
 
+// The hash of a removed table is forgotten at the start that marks its
+// removal, not when the rebuild ends: a rebuild that never finishes (a
+// process killed, or one that never held the lease long enough) must not
+// leave the hash for the table configured again to match, or a device
+// installed in between never receives its rows.
+func TestStartForgetsRemovedHashes(t *testing.T) {
+	for _, mode := range []string{config.RemovedTablesKeep, config.RemovedTablesDelete} {
+		t.Run(mode, func(t *testing.T) {
+			r := newStartRun(t, mode, "a", "b")
+			r.fed(t, "200", map[string]string{"a": "ha", "b": "old", "gone": "hg"})
+			if _, reason := r.start(t, hashesAB); reason != changes.RebuildConfigChanged {
+				t.Fatalf("reason %q", reason)
+			}
+			h := r.storedHashes(t)
+			if _, ok := h["gone"]; ok {
+				t.Errorf("stored hashes %v still know the removed table", h)
+			}
+			if h["a"] != "ha" || h["b"] != "old" {
+				t.Errorf("stored hashes %v, want the others as they were", h)
+			}
+			// Configured again before any rebuild ran: it reads as new.
+			r.st.logged = false
+			if _, reason := r.start(t, map[string]string{"a": "ha", "b": "hb", "gone": "hg"}); reason != changes.RebuildConfigChanged {
+				t.Fatalf("reason %q", reason)
+			}
+			if m := r.mark(t); m == nil || !slices.Contains(m.Tables, "gone") {
+				t.Errorf("mark %+v, want it to cover the table configured again", m)
+			}
+			if _, ok := r.storedHashes(t)["gone"]; ok {
+				t.Error("the table configured again has a stored hash before its rebuild ran")
+			}
+		})
+	}
+}
+
 // The old single-hash form counts as every table changed: the mark names
 // no tables, which means all of them.
 func TestStartOldFormHash(t *testing.T) {

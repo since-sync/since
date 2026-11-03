@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 
@@ -160,6 +161,17 @@ func (s *Starter) Start(ctx context.Context, o *observe.Observer, hashes map[str
 		// A stored old-form hash has no table hashes: every table changed.
 		changed, removed = config.ChangedTables(stored, hashes)
 	}
+	// The hashes of removed tables are forgotten now, before the rebuild
+	// that removes them runs: one that never finishes (a process killed,
+	// or a start that never got that far) must not leave a hash that
+	// matches when the table is configured again, or its kept entries
+	// stay at positions a device installed in between has passed. A
+	// table without a hash reads as new, and its rebuild rewrites it.
+	if forget := hashesWithout(stored, removed); forget != nil {
+		if err := s.Side.storeConfigHash(ctx, forget); err != nil {
+			return "", "", err
+		}
+	}
 	removed = mergeTables(removed, gone, false)
 	if len(changed) == 0 && len(removed) == 0 {
 		return start, RebuildReason(mark), nil
@@ -192,6 +204,22 @@ func (s *Starter) Start(ctx context.Context, o *observe.Observer, hashes map[str
 		}
 	}
 	return start, RebuildReason(mark), nil
+}
+
+// hashesWithout is stored without the tables of removed, or nil when it
+// has none of them.
+func hashesWithout(stored map[string]string, removed []string) map[string]string {
+	var out map[string]string
+	for _, t := range removed {
+		if _, ok := stored[t]; !ok {
+			continue
+		}
+		if out == nil {
+			out = maps.Clone(stored)
+		}
+		delete(out, t)
+	}
+	return out
 }
 
 // liveUnconfigured lists, sorted, the tables that are not configured and
