@@ -484,7 +484,12 @@ func (r *readTx) Page(ctx context.Context, scopes []string, after changes.Positi
 	if r.done {
 		return nil, errTxDone
 	}
-	return pageEntries(r.ctx(ctx), r.s.rc(), scopes, after, upTo, limit, skipDeleted)
+	var out []changes.Entry
+	err := r.read(ctx, func(ctx context.Context) (err error) {
+		out, err = pageEntries(ctx, r.s.rc(), scopes, after, upTo, limit, skipDeleted)
+		return err
+	})
+	return out, err
 }
 
 // HasChanges implements changes.PageSource in the snapshot.
@@ -492,7 +497,12 @@ func (r *readTx) HasChanges(ctx context.Context, scopes []string, after changes.
 	if r.done {
 		return false, errTxDone
 	}
-	return hasChanges(r.ctx(ctx), r.s.rc(), scopes, after, upTo)
+	var ok bool
+	err := r.read(ctx, func(ctx context.Context) (err error) {
+		ok, err = hasChanges(ctx, r.s.rc(), scopes, after, upTo)
+		return err
+	})
+	return ok, err
 }
 
 // countFilter is the live entries of keys up to upTo, read from the keys
@@ -514,7 +524,11 @@ func (r *readTx) CountLive(ctx context.Context, scopes []string, upTo int64, lim
 	}
 	cctx, cancel := context.WithTimeout(ctx, max(timeout, time.Millisecond))
 	defer cancel()
-	n, err := r.s.rc().CountDocuments(r.ctx(cctx), countFilter(keys, upTo), options.Count().SetLimit(int64(limit)+1))
+	var n int64
+	err := r.read(cctx, func(ctx context.Context) (err error) {
+		n, err = r.s.rc().CountDocuments(ctx, countFilter(keys, upTo), options.Count().SetLimit(int64(limit)+1))
+		return err
+	})
 	if err != nil {
 		return 0, storeErr(err)
 	}

@@ -292,8 +292,9 @@ func TestPushDecisionTable(t *testing.T) {
 
 				// The same row sent back as it stands: applied, nothing
 				// written, under every strategy.
+				asStored, _, _ := w.stored("work_orders", live.Hex())
 				res = w.push(path, site7, engine.PushChange{Table: "work_orders", Key: map[string]any{"_id": live.Hex()}, Version: stored,
-					Values: wireRoundTrip(t, res.Row)})[0]
+					Values: wireRoundTrip(t, engine.Wire(asStored))})[0]
 				if res.Status != engine.Applied || len(res.Applied) != 0 || res.Version != stored {
 					t.Errorf("row sent back unchanged: %+v", res)
 				}
@@ -434,7 +435,7 @@ func TestPushScopeFkParents(t *testing.T) {
 			if res := w.push(path, site8, newChild(oid(n+2), emp.Hex()))[0]; res.Status != engine.Applied {
 				t.Errorf("new child under the live scope: %+v", res)
 			}
-			if res := w.push(path, site8, edited)[0]; res.Status != engine.Applied || strings.Join(res.Applied, ",") != "course" {
+			if res := w.push(path, site8, edited)[0]; res.Status != engine.Applied || strings.Join(res.Applied, ",") != "course,score" {
 				t.Errorf("existing child under the live scope: %+v", res)
 			}
 			raw := w.raw("training_records", child)

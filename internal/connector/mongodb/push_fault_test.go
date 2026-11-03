@@ -54,9 +54,18 @@ func TestPushErrorClasses(t *testing.T) {
 		for _, c := range cases {
 			t.Run(path+"/"+c.name, func(t *testing.T) {
 				w.t = t
-				data := bson.D{{Key: "failCommands", Value: bson.A{c.command}}, {Key: "errorCode", Value: c.code}, {Key: "appName", Value: w.app}}
-				if c.labels != nil {
-					data = append(data, bson.E{Key: "errorLabels", Value: c.labels})
+				data := bson.D{{Key: "failCommands", Value: bson.A{c.command}}, {Key: "appName", Value: w.app}}
+				switch {
+				case c.command == "commitTransaction":
+					// The commit runs and its write concern fails: the
+					// outcome is unknown to the client, and no transaction
+					// is left open on the server.
+					data = append(data, bson.E{Key: "writeConcernError", Value: bson.D{{Key: "code", Value: c.code},
+						{Key: "codeName", Value: "WriteConcernFailed"}, {Key: "errmsg", Value: "injected"}, {Key: "errorLabels", Value: c.labels}}})
+				case c.labels != nil:
+					data = append(data, bson.E{Key: "errorCode", Value: c.code}, bson.E{Key: "errorLabels", Value: c.labels})
+				default:
+					data = append(data, bson.E{Key: "errorCode", Value: c.code})
 				}
 				mongotest.FailPoint(t, w.admin, "alwaysOn", data)
 				_, err := w.pushers[path].Push(w.ctx, site7, edit("fault"))

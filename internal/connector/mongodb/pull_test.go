@@ -47,7 +47,7 @@ func newPullSide(r *feedRun) *pullSide {
 	if err != nil {
 		r.t.Fatal(err)
 	}
-	cat.conn = &catalogConn{client: client, uri: mongotest.URI(r.t), cfg: r.cfg}
+	cat.conn = &catalogConn{client: client, uri: mongotest.URI(r.t), cfg: r.cfg, readGate: true}
 	r.t.Cleanup(cat.conn.close)
 	conn := &Connector{Catalog: cat, close: func() error { return nil }}
 	store := cat.ChangeStore(r.cfg.Changes.Lease())
@@ -283,6 +283,7 @@ func TestPullBusyWhenEveryConnectionIsHeld(t *testing.T) {
 	db := storeDatabase(client, r.name)
 	s := NewStore(db, db, time.Minute)
 	s.AcquireWait = 500 * time.Millisecond
+	s.gate = true
 
 	// Hold the only connection with a slow command.
 	held := make(chan error, 1)
