@@ -54,6 +54,7 @@ func (r *feedRun) bulkInsert(base, n int, name string) {
 // it recorded. No position is handed out twice, nothing is lost, and the
 // writer keeps its generation (no device sees a restore).
 func TestFeedPrimaryStepdown(t *testing.T) {
+	mongotest.Disruptive(t)
 	r := newFeedRun(t, `"batchRows": 500`)
 	r.start()
 	r.settle()
@@ -297,6 +298,7 @@ func TestRebuildPastTheSnapshotWindow(t *testing.T) {
 // gone (ChangeStreamHistoryLost), which the next start treats as a
 // possible restore: a new generation and a rebuild.
 func TestFeedOplogRollover(t *testing.T) {
+	mongotest.Disruptive(t)
 	if testing.Short() {
 		t.Skip("writes more than the minimum oplog size")
 	}

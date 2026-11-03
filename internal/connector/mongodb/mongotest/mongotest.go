@@ -120,6 +120,23 @@ func Name(prefix string) string {
 	return prefix + hex.EncodeToString(b[:])
 }
 
+// FaultsEnv names the variable that allows the tests that disrupt the
+// whole test server (a primary stepdown, an oplog rollover).
+const FaultsEnv = "SINCE_TEST_MONGO_FAULTS"
+
+// Disruptive skips t unless SINCE_TEST_MONGO_FAULTS is set: t disrupts the
+// whole server, which would fail the tests of other packages that `go
+// test` runs against it at the same time. Run them on their own, as the
+// fault-injection job does: SINCE_TEST_MONGO_FAULTS=1 go test -tags mongo
+// -p 1 ./internal/connector/mongodb/.
+func Disruptive(t testing.TB) {
+	t.Helper()
+	URI(t)
+	if os.Getenv(FaultsEnv) == "" {
+		t.Skip(FaultsEnv + " not set: this test disrupts the whole server")
+	}
+}
+
 // TempDB returns the name of a database of its own for t, dropped when t
 // ends. Nothing is created until something is written to it.
 func TempDB(t testing.TB, c *mongo.Client) string {
