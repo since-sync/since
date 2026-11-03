@@ -25,6 +25,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"slices"
 	"sort"
 	"time"
@@ -91,7 +92,10 @@ type pushTx struct {
 	base context.Context
 	// locked are the buckets this transaction has written.
 	locked map[int32]bool
-	done   bool
+	// present are the collections this push found to exist before its
+	// first insert into them.
+	present map[string]bool
+	done    bool
 	// failed is set once an operation has failed: the transaction may be
 	// left open on the server (an operation the client gave up on can
 	// still start it there), so rollback ends the session too.
@@ -121,7 +125,7 @@ func (c *Connector) startPush(ctx context.Context) (*pushTx, error) {
 		return nil, classify(err)
 	}
 	return &pushTx{c: c, sh: c.shapes(), sess: sess, db: c.conn.client.Database(c.db), deadline: time.Now().Add(limit),
-		base: context.WithoutCancel(ctx), locked: map[int32]bool{}}, nil
+		base: context.WithoutCancel(ctx), locked: map[int32]bool{}, present: map[string]bool{}}, nil
 }
 
 // op is ctx in the transaction, under the push's deadline.
@@ -240,6 +244,9 @@ func (t *pushTx) write(ctx context.Context, w connector.Write) (connector.Row, e
 	}
 	var doc bson.Raw
 	if w.Insert {
+		if err := t.mustExist(ctx, w.Table); err != nil {
+			return connector.Row{}, err
+		}
 		if _, err := coll.InsertOne(octx, append(bson.D{{Key: "_id", Value: id}}, fields...)); err != nil {
 			return connector.Row{}, t.fail(err)
 		}
@@ -255,6 +262,31 @@ func (t *pushTx) write(ctx context.Context, w connector.Write) (connector.Row, e
 		return connector.Row{}, t.fail(err)
 	}
 	return t.sh.row(w.Table, doc)
+}
+
+// mustExist makes sure table exists before the push's first insert into
+// it: an insert creates a missing collection, and a synced collection
+// dropped meanwhile would come back without its validator and indexes.
+// The push then fails as a whole (unavailable), naming the collection,
+// and the device sends it again once the collection is there. The check
+// runs outside the transaction, which cannot list collections; a drop in
+// the moment between the check and the insert is not caught.
+func (t *pushTx) mustExist(ctx context.Context, table string) error {
+	if t.present[table] {
+		return nil
+	}
+	octx, cancel := context.WithDeadline(ctx, t.deadline)
+	defer cancel()
+	names, err := t.db.ListCollectionNames(octx, bson.D{{Key: "name", Value: table}}, options.ListCollections().SetAuthorizedCollections(true))
+	if err != nil {
+		return t.fail(err)
+	}
+	if len(names) == 0 {
+		t.failed = true
+		return &dbError{"", fmt.Errorf("collection %s does not exist (dropped?); a push does not create it, since it would lack its validator and indexes. Create it again as it was, then devices resend", table)}
+	}
+	t.present[table] = true
+	return nil
 }
 
 // errBadKey is a refusal decided before the database was asked: the

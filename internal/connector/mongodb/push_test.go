@@ -667,3 +667,32 @@ func TestPushUndeclaredFieldWithValidator(t *testing.T) {
 		})
 	}
 }
+
+// A push into a synced collection that was dropped meanwhile fails as a
+// whole with an error naming it, and does not create the collection: a
+// collection created by an insert would come back without its validator
+// and indexes.
+func TestPushIntoDroppedCollection(t *testing.T) {
+	w := newPushWorld(t, `"client"`)
+	site7 := mustScope(t, "tenant_id:42", "site_id:7")
+	if err := w.db.Collection("work_orders").Drop(w.ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"batched", "sequential"} {
+		t.Run(path, func(t *testing.T) {
+			w.t = t
+			res, err := w.pushers[path].Push(w.ctx, site7, []engine.PushChange{{Table: "work_orders", Key: map[string]any{"_id": oid(7200).Hex()},
+				Values: map[string]any{"tenant_id": 42, "site_id": 7, "status": "new", "notes": "", "edited_at": "2026-02-01T00:00:00Z"}}})
+			if err == nil || !errors.Is(err, engine.ErrUnavailable) || !strings.Contains(err.Error(), "work_orders") {
+				t.Errorf("push into the dropped collection: %+v %v, want unavailable naming it", res, err)
+			}
+			names, err := w.db.ListCollectionNames(w.ctx, bson.D{{Key: "name", Value: "work_orders"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(names) != 0 {
+				t.Error("the push created the dropped collection")
+			}
+		})
+	}
+}
