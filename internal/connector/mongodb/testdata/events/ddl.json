@@ -1,0 +1,264 @@
+[
+ {
+  "events": null,
+  "pbrt": "826AE940090000000C2B0429296E1404"
+ },
+ {
+  "events": [
+   {
+    "_id": {
+     "_data": "826AE940090000000C2B042C0100296E5A1004FB81691AF0B94176B5CD446CB532A35F463C6F7065726174696F6E54797065003C696E736572740046646F63756D656E744B657900461E5F6964002B02000004"
+    },
+    "operationType": "insert",
+    "clusterTime": {
+     "$timestamp": {
+      "t": 1793671177,
+      "i": 12
+     }
+    },
+    "wallTime": {
+     "$date": {
+      "$numberLong": "1793671177509"
+     }
+    },
+    "ns": {
+     "db": "since_t_9afa5d08bb9f",
+     "coll": "a"
+    },
+    "documentKey": {
+     "_id": {
+      "$numberInt": "1"
+     }
+    }
+   },
+   {
+    "_id": {
+     "_data": "826AE940090000000D2B042C0100296E5A1004FB81691AF0B94176B5CD446CB532A35F463C6F7065726174696F6E54797065003C64726F70000004"
+    },
+    "operationType": "drop",
+    "clusterTime": {
+     "$timestamp": {
+      "t": 1793671177,
+      "i": 13
+     }
+    },
+    "wallTime": {
+     "$date": {
+      "$numberLong": "1793671177511"
+     }
+    },
+    "ns": {
+     "db": "since_t_9afa5d08bb9f",
+     "coll": "a"
+    }
+   },
+   {
+    "_id": {
+     "_data": "826AE940090000000E2B042C0100296E5A10045819D4BACD3149588B556B247D3A88C3463C6F7065726174696F6E54797065003C696E736572740046646F63756D656E744B657900461E5F6964002B02000004"
+    },
+    "operationType": "insert",
+    "clusterTime": {
+     "$timestamp": {
+      "t": 1793671177,
+      "i": 14
+     }
+    },
+    "wallTime": {
+     "$date": {
+      "$numberLong": "1793671177513"
+     }
+    },
+    "ns": {
+     "db": "since_t_9afa5d08bb9f",
+     "coll": "b"
+    },
+    "documentKey": {
+     "_id": {
+      "$numberInt": "1"
+     }
+    }
+   },
+   {
+    "to": {
+     "db": "since_t_9afa5d08bb9f",
+     "coll": "y"
+    },
+    "_id": {
+     "_data": "826AE940090000000F2B042C0100296E5A10045819D4BACD3149588B556B247D3A88C3463C6F7065726174696F6E54797065003C72656E616D6500466F7065726174696F6E4465736372697074696F6E004646746F00463C6462003C73696E63655F745F396166613564303862623966003C636F6C6C003C790000000004"
+    },
+    "operationType": "rename",
+    "clusterTime": {
+     "$timestamp": {
+      "t": 1793671177,
+      "i": 15
+     }
+    },
+    "wallTime": {
+     "$date": {
+      "$numberLong": "1793671177515"
+     }
+    },
+    "ns": {
+     "db": "since_t_9afa5d08bb9f",
+     "coll": "b"
+    }
+   },
+   {
+    "to": {
+     "db": "since_t_9afa5d08bb9f",
+     "coll": "a"
+    },
+    "_id": {
+     "_data": "826AE94009000000102B042C0100296E5A10041E8AA667AD7D427492F258308B04A55D463C6F7065726174696F6E54797065003C72656E616D6500466F7065726174696F6E4465736372697074696F6E004646746F00463C6462003C73696E63655F745F396166613564303862623966003C636F6C6C003C610000000004"
+    },
+    "operationType": "rename",
+    "clusterTime": {
+     "$timestamp": {
+      "t": 1793671177,
+      "i": 16
+     }
+    },
+    "wallTime": {
+     "$date": {
+      "$numberLong": "1793671177518"
+     }
+    },
+    "ns": {
+     "db": "since_t_9afa5d08bb9f",
+     "coll": "z"
+    }
+   },
+   {
+    "_id": {
+     "_data": "826AE94009000000112B042C0100296E5A10041E8AA667AD7D427492F258308B04A55D463C6F7065726174696F6E54797065003C696E736572740046646F63756D656E744B657900461E5F6964002B04000004"
+    },
+    "operationType": "insert",
+    "clusterTime": {
+     "$timestamp": {
+      "t": 1793671177,
+      "i": 17
+     }
+    },
+    "wallTime": {
+     "$date": {
+      "$numberLong": "1793671177519"
+     }
+    },
+    "ns": {
+     "db": "since_t_9afa5d08bb9f",
+     "coll": "a"
+    },
+    "documentKey": {
+     "_id": {
+      "$numberInt": "2"
+     }
+    }
+   },
+   {
+    "_id": {
+     "_data": "826AE94009000000122B042C0100296E5A10041A2F56BC98664FF8838E32E45FFAC11C463C6F7065726174696F6E54797065003C64726F70000004"
+    },
+    "operationType": "drop",
+    "clusterTime": {
+     "$timestamp": {
+      "t": 1793671177,
+      "i": 18
+     }
+    },
+    "wallTime": {
+     "$date": {
+      "$numberLong": "1793671177521"
+     }
+    },
+    "ns": {
+     "db": "since_t_9afa5d08bb9f",
+     "coll": "since_changes"
+    }
+   },
+   {
+    "_id": {
+     "_data": "826AE94009000000132B042C0100296E5A10041E8AA667AD7D427492F258308B04A55D463C6F7065726174696F6E54797065003C64726F70000004"
+    },
+    "operationType": "drop",
+    "clusterTime": {
+     "$timestamp": {
+      "t": 1793671177,
+      "i": 19
+     }
+    },
+    "wallTime": {
+     "$date": {
+      "$numberLong": "1793671177521"
+     }
+    },
+    "ns": {
+     "db": "since_t_9afa5d08bb9f",
+     "coll": "a"
+    }
+   },
+   {
+    "_id": {
+     "_data": "826AE94009000000152B042C0100296E5A100495658B0476DC44F59E5A58B506B05735463C6F7065726174696F6E54797065003C64726F70000004"
+    },
+    "operationType": "drop",
+    "clusterTime": {
+     "$timestamp": {
+      "t": 1793671177,
+      "i": 21
+     }
+    },
+    "wallTime": {
+     "$date": {
+      "$numberLong": "1793671177521"
+     }
+    },
+    "ns": {
+     "db": "since_t_9afa5d08bb9f",
+     "coll": "since_locks"
+    }
+   },
+   {
+    "_id": {
+     "_data": "826AE94009000000162B042C0100296E14463C6F7065726174696F6E54797065003C64726F704461746162617365000004"
+    },
+    "operationType": "dropDatabase",
+    "clusterTime": {
+     "$timestamp": {
+      "t": 1793671177,
+      "i": 22
+     }
+    },
+    "wallTime": {
+     "$date": {
+      "$numberLong": "1793671177621"
+     }
+    },
+    "ns": {
+     "db": "since_t_9afa5d08bb9f"
+    }
+   },
+   {
+    "_id": {
+     "_data": "826AE94009000000162B042C0100296F14463C6F7065726174696F6E54797065003C64726F704461746162617365000004"
+    },
+    "operationType": "invalidate",
+    "clusterTime": {
+     "$timestamp": {
+      "t": 1793671177,
+      "i": 22
+     }
+    },
+    "wallTime": {
+     "$date": {
+      "$numberLong": "1793671177621"
+     }
+    }
+   }
+  ],
+  "pbrt": "826AE94009000000162B042C0100296F14463C6F7065726174696F6E54797065003C64726F704461746162617365000004"
+ },
+ {
+  "events": null,
+  "pbrt": "826AE94009000000162B042C0100296F14463C6F7065726174696F6E54797065003C64726F704461746162617365000004"
+ }
+]

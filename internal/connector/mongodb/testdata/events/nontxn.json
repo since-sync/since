@@ -1,0 +1,249 @@
+[
+ {
+  "events": null,
+  "pbrt": "826AE93FF5000000062B0429296E1404"
+ },
+ {
+  "events": [
+   {
+    "_id": {
+     "_data": "826AE93FF5000000062B042C0100296E5A1004996EF7C023D6493592EF434580104848463C6F7065726174696F6E54797065003C696E736572740046646F63756D656E744B657900461E5F6964002B02000004"
+    },
+    "operationType": "insert",
+    "clusterTime": {
+     "$timestamp": {
+      "t": 1793671157,
+      "i": 6
+     }
+    },
+    "wallTime": {
+     "$date": {
+      "$numberLong": "1793671157217"
+     }
+    },
+    "ns": {
+     "db": "since_t_80475ea35220",
+     "coll": "a"
+    },
+    "documentKey": {
+     "_id": {
+      "$numberInt": "1"
+     }
+    }
+   },
+   {
+    "_id": {
+     "_data": "826AE93FF5000000072B042C0100296E5A1004996EF7C023D6493592EF434580104848463C6F7065726174696F6E54797065003C7570646174650046646F63756D656E744B657900461E5F6964002B02000004"
+    },
+    "operationType": "update",
+    "clusterTime": {
+     "$timestamp": {
+      "t": 1793671157,
+      "i": 7
+     }
+    },
+    "wallTime": {
+     "$date": {
+      "$numberLong": "1793671157218"
+     }
+    },
+    "ns": {
+     "db": "since_t_80475ea35220",
+     "coll": "a"
+    },
+    "documentKey": {
+     "_id": {
+      "$numberInt": "1"
+     }
+    }
+   },
+   {
+    "_id": {
+     "_data": "826AE93FF5000000082B042C0100296E5A1004996EF7C023D6493592EF434580104848463C6F7065726174696F6E54797065003C7265706C6163650046646F63756D656E744B657900461E5F6964002B02000004"
+    },
+    "operationType": "replace",
+    "clusterTime": {
+     "$timestamp": {
+      "t": 1793671157,
+      "i": 8
+     }
+    },
+    "wallTime": {
+     "$date": {
+      "$numberLong": "1793671157219"
+     }
+    },
+    "ns": {
+     "db": "since_t_80475ea35220",
+     "coll": "a"
+    },
+    "documentKey": {
+     "_id": {
+      "$numberInt": "1"
+     }
+    }
+   },
+   {
+    "_id": {
+     "_data": "826AE93FF5000000092B042C0100296E5A1004996EF7C023D6493592EF434580104848463C6F7065726174696F6E54797065003C696E736572740046646F63756D656E744B657900461E5F6964002B04000004"
+    },
+    "operationType": "insert",
+    "clusterTime": {
+     "$timestamp": {
+      "t": 1793671157,
+      "i": 9
+     }
+    },
+    "wallTime": {
+     "$date": {
+      "$numberLong": "1793671157221"
+     }
+    },
+    "ns": {
+     "db": "since_t_80475ea35220",
+     "coll": "a"
+    },
+    "documentKey": {
+     "_id": {
+      "$numberInt": "2"
+     }
+    }
+   },
+   {
+    "_id": {
+     "_data": "826AE93FF50000000A2B042C0100296E5A1004996EF7C023D6493592EF434580104848463C6F7065726174696F6E54797065003C696E736572740046646F63756D656E744B657900461E5F6964002B06000004"
+    },
+    "operationType": "insert",
+    "clusterTime": {
+     "$timestamp": {
+      "t": 1793671157,
+      "i": 10
+     }
+    },
+    "wallTime": {
+     "$date": {
+      "$numberLong": "1793671157221"
+     }
+    },
+    "ns": {
+     "db": "since_t_80475ea35220",
+     "coll": "a"
+    },
+    "documentKey": {
+     "_id": {
+      "$numberInt": "3"
+     }
+    }
+   },
+   {
+    "_id": {
+     "_data": "826AE93FF50000000B2B042C0100296E5A1004996EF7C023D6493592EF434580104848463C6F7065726174696F6E54797065003C7570646174650046646F63756D656E744B657900461E5F6964002B02000004"
+    },
+    "operationType": "update",
+    "clusterTime": {
+     "$timestamp": {
+      "t": 1793671157,
+      "i": 11
+     }
+    },
+    "wallTime": {
+     "$date": {
+      "$numberLong": "1793671157222"
+     }
+    },
+    "ns": {
+     "db": "since_t_80475ea35220",
+     "coll": "a"
+    },
+    "documentKey": {
+     "_id": {
+      "$numberInt": "1"
+     }
+    }
+   },
+   {
+    "_id": {
+     "_data": "826AE93FF50000000C2B042C0100296E5A1004996EF7C023D6493592EF434580104848463C6F7065726174696F6E54797065003C7570646174650046646F63756D656E744B657900461E5F6964002B04000004"
+    },
+    "operationType": "update",
+    "clusterTime": {
+     "$timestamp": {
+      "t": 1793671157,
+      "i": 12
+     }
+    },
+    "wallTime": {
+     "$date": {
+      "$numberLong": "1793671157223"
+     }
+    },
+    "ns": {
+     "db": "since_t_80475ea35220",
+     "coll": "a"
+    },
+    "documentKey": {
+     "_id": {
+      "$numberInt": "2"
+     }
+    }
+   },
+   {
+    "_id": {
+     "_data": "826AE93FF50000000D2B042C0100296E5A1004996EF7C023D6493592EF434580104848463C6F7065726174696F6E54797065003C7570646174650046646F63756D656E744B657900461E5F6964002B06000004"
+    },
+    "operationType": "update",
+    "clusterTime": {
+     "$timestamp": {
+      "t": 1793671157,
+      "i": 13
+     }
+    },
+    "wallTime": {
+     "$date": {
+      "$numberLong": "1793671157223"
+     }
+    },
+    "ns": {
+     "db": "since_t_80475ea35220",
+     "coll": "a"
+    },
+    "documentKey": {
+     "_id": {
+      "$numberInt": "3"
+     }
+    }
+   },
+   {
+    "_id": {
+     "_data": "826AE93FF50000000F2B042C0100296E5A1004996EF7C023D6493592EF434580104848463C6F7065726174696F6E54797065003C64656C6574650046646F63756D656E744B657900461E5F6964002B02000004"
+    },
+    "operationType": "delete",
+    "clusterTime": {
+     "$timestamp": {
+      "t": 1793671157,
+      "i": 15
+     }
+    },
+    "wallTime": {
+     "$date": {
+      "$numberLong": "1793671157227"
+     }
+    },
+    "ns": {
+     "db": "since_t_80475ea35220",
+     "coll": "a"
+    },
+    "documentKey": {
+     "_id": {
+      "$numberInt": "1"
+     }
+    }
+   }
+  ],
+  "pbrt": "826AE93FF50000000F2B042C0100296E5A1004996EF7C023D6493592EF434580104848463C6F7065726174696F6E54797065003C64656C6574650046646F63756D656E744B657900461E5F6964002B02000004"
+ },
+ {
+  "events": null,
+  "pbrt": "826AE93FF50000000F2B042C0100296E5A1004996EF7C023D6493592EF434580104848463C6F7065726174696F6E54797065003C64656C6574650046646F63756D656E744B657900461E5F6964002B02000004"
+ }
+]

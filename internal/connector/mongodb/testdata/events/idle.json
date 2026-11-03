@@ -1,0 +1,105 @@
+[
+ {
+  "events": null,
+  "pbrt": "826AE93FFD000000072B0429296E1404"
+ },
+ {
+  "events": [
+   {
+    "txnNumber": {
+     "$numberLong": "13"
+    },
+    "lsid": {
+     "id": {
+      "$binary": {
+       "base64": "HKFz7t7pTS+90ptTYkCbDQ==",
+       "subType": "04"
+      }
+     },
+     "uid": {
+      "$binary": {
+       "base64": "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
+       "subType": "00"
+      }
+     }
+    },
+    "_id": {
+     "_data": "826AE93FFD000000072B042C0100296E5A100494C691173A1E422BA2FF7A3448FD3F0D463C6F7065726174696F6E54797065003C696E736572740046646F63756D656E744B657900461E5F6964002B02000004"
+    },
+    "operationType": "insert",
+    "clusterTime": {
+     "$timestamp": {
+      "t": 1793671165,
+      "i": 7
+     }
+    },
+    "wallTime": {
+     "$date": {
+      "$numberLong": "1793671165065"
+     }
+    },
+    "ns": {
+     "db": "since_t_1434da649a90",
+     "coll": "a"
+    },
+    "documentKey": {
+     "_id": {
+      "$numberInt": "1"
+     }
+    }
+   },
+   {
+    "txnNumber": {
+     "$numberLong": "13"
+    },
+    "lsid": {
+     "id": {
+      "$binary": {
+       "base64": "HKFz7t7pTS+90ptTYkCbDQ==",
+       "subType": "04"
+      }
+     },
+     "uid": {
+      "$binary": {
+       "base64": "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
+       "subType": "00"
+      }
+     }
+    },
+    "_id": {
+     "_data": "826AE93FFD000000072B042C01002B026E5A100449687F16ACAA4B45A8BAB4743F54F41E463C6F7065726174696F6E54797065003C696E736572740046646F63756D656E744B657900461E5F6964002B02000004"
+    },
+    "operationType": "insert",
+    "clusterTime": {
+     "$timestamp": {
+      "t": 1793671165,
+      "i": 7
+     }
+    },
+    "wallTime": {
+     "$date": {
+      "$numberLong": "1793671165065"
+     }
+    },
+    "ns": {
+     "db": "since_t_1434da649a90",
+     "coll": "b"
+    },
+    "documentKey": {
+     "_id": {
+      "$numberInt": "1"
+     }
+    }
+   }
+  ],
+  "pbrt": "826AE93FFD000000072B042C01002B026E5A100449687F16ACAA4B45A8BAB4743F54F41E463C6F7065726174696F6E54797065003C696E736572740046646F63756D656E744B657900461E5F6964002B02000004"
+ },
+ {
+  "events": null,
+  "pbrt": "826AE93FFD000000072B042C01002B026E5A100449687F16ACAA4B45A8BAB4743F54F41E463C6F7065726174696F6E54797065003C696E736572740046646F63756D656E744B657900461E5F6964002B02000004"
+ },
+ {
+  "events": null,
+  "pbrt": "826AE94008000000012B0429296E1404"
+ }
+]
