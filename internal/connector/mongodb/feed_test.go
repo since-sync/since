@@ -1011,3 +1011,33 @@ func TestFeedRecordsTheIdleToken(t *testing.T) {
 		t.Errorf("feed position %v, was %v", at, was)
 	}
 }
+
+// The rebuild scans a snapshot at T0, the stream position it resumes
+// from: documents written while it scans are not in its pages (they come
+// through the replay after T0), and since_changes still ends equal to the
+// source.
+func TestRebuildScansAtT0(t *testing.T) {
+	r := newFeedRun(t, `"batchRows": 5000`)
+	pages := 0
+	r.tune = func(f *Feed) {
+		f.beforePage = func() {
+			if pages++; pages == 1 {
+				for i := 0; i < 5; i++ {
+					r.insert("employees", bson.D{{Key: "_id", Value: oid(1100 + i)}, {Key: "tenant_id", Value: int32(42)}, {Key: "site_id", Value: int32(7)}})
+				}
+				r.remove("shift_types", oid(1))
+			}
+		}
+	}
+	r.start()
+	if res := r.feed.lastRebuild(); !res.FirstSetup || res.Scanned != 4 {
+		t.Errorf("rebuild %+v, want the 4 documents there at T0 scanned", res)
+	}
+	r.waitFor("the replay", func() bool { _, ok := r.entry("employees", uid(1104)); return ok })
+	r.settle()
+	if _, ok := r.entry("shift_types", uid(1)); ok {
+		t.Error("the shift type deleted during the scan is live")
+	}
+	r.checkEqualsSource()
+	r.checkInvariants()
+}
