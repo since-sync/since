@@ -61,6 +61,10 @@ type Catalog struct {
 	noValidator []string
 	topology    Topology
 	privileges  []Privilege
+
+	// conn is the open connection the driver build sets (driver.go); nil
+	// for a catalog loaded from a fake Source.
+	conn *catalogConn
 }
 
 // Load introspects the configured collections through src.

@@ -79,7 +79,11 @@ func openDriver(ctx context.Context, d *config.Database, cfg *config.Config) (*C
 		client.Disconnect(context.Background())
 		return nil, nil, err
 	}
-	return cat, func() error { return client.Disconnect(context.Background()) }, nil
+	cat.conn = &catalogConn{client: client, uri: URI(d), cfg: cfg}
+	return cat, func() error {
+		cat.conn.close()
+		return client.Disconnect(context.Background())
+	}, nil
 }
 
 func (s *driverSource) Collections(ctx context.Context) ([]Collection, error) {
