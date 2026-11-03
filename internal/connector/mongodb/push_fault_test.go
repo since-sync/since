@@ -9,6 +9,7 @@ package mongodb
 // acknowledged push.
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"sync"
@@ -145,5 +146,80 @@ func TestPushPrimaryStepdown(t *testing.T) {
 	n, err := w.db.Collection("training_records").CountDocuments(w.ctx, bson.D{{Key: "_id", Value: oid(9101)}})
 	if err != nil || n != 1 {
 		t.Errorf("the child: %d documents, %v", n, err)
+	}
+}
+
+// A commit whose outcome the client cannot know (UnknownTransactionCommitResult
+// on every commitTransaction retry) after the transaction did commit: the
+// push answers unavailable, never a refusal, and the device's resend of the
+// same push lands as applied without writing again, under every strategy,
+// for a new document and for an edit.
+func TestPushAmbiguousCommitThatLanded(t *testing.T) {
+	site7 := mustScope(t, "tenant_id:42", "site_id:7")
+	n := 9500
+	for _, s := range []struct{ name, resolution string }{
+		{"client", `"client"`},
+		{"latest", `{ "strategy": "latest", "timestamp": "edited_at" }`},
+		{"create-only", `"create-only"`},
+	} {
+		w := newPushWorld(t, s.resolution)
+		for _, path := range []string{"batched", "sequential"} {
+			t.Run(s.name+"/"+path, func(t *testing.T) {
+				w.t = t
+				n++
+				created := oid(n)
+				n++
+				edited := oid(n)
+				w.office(edited, "open", "2026-01-01T00:00:00Z")
+				_, v, _ := w.stored("work_orders", edited.Hex())
+				w.entry("work_orders", edited.Hex(), scope7, v, false)
+				changes := []engine.PushChange{
+					{Table: "work_orders", Key: map[string]any{"_id": created.Hex()},
+						Values: map[string]any{"tenant_id": 42, "site_id": 7, "status": "new", "notes": "", "edited_at": "2026-02-01T00:00:00Z"}},
+					{Table: "work_orders", Key: map[string]any{"_id": edited.Hex()}, Version: v,
+						Values: map[string]any{"tenant_id": 42, "site_id": 7, "status": "done", "notes": "", "edited_at": "2026-02-01T00:00:00Z"}},
+				}
+				if s.name == "create-only" {
+					changes = changes[:1]
+				}
+				mongotest.FailPoint(t, w.admin, "alwaysOn", bson.D{{Key: "failCommands", Value: bson.A{"commitTransaction"}}, {Key: "appName", Value: w.app},
+					{Key: "writeConcernError", Value: bson.D{{Key: "code", Value: 64}, {Key: "codeName", Value: "WriteConcernFailed"},
+						{Key: "errmsg", Value: "injected"}, {Key: "errorLabels", Value: bson.A{"UnknownTransactionCommitResult"}}}}})
+				res, err := w.pushers[path].Push(w.ctx, site7, changes)
+				if !errors.Is(err, engine.ErrUnavailable) {
+					t.Fatalf("push with an unknown commit outcome: %+v %v, want unavailable", res, err)
+				}
+				off := bson.D{{Key: "configureFailPoint", Value: "failCommand"}, {Key: "mode", Value: "off"}}
+				if err := w.admin.Database("admin").RunCommand(context.Background(), off).Err(); err != nil {
+					t.Fatal(err)
+				}
+				// The first commit landed (the sequential path stops
+				// there; the batched one commits every change in it).
+				before := map[string]bson.Raw{}
+				for i, c := range changes {
+					id, _ := bson.ObjectIDFromHex(c.Key["_id"].(string))
+					raw, err := w.db.Collection("work_orders").FindOne(w.ctx, bson.D{{Key: "_id", Value: id}}).Raw()
+					st, _ := raw.Lookup("status").StringValueOK()
+					switch {
+					case err == nil && st == c.Values["status"]:
+						before[id.Hex()] = raw
+					case i == 0 || path == "batched":
+						t.Fatalf("%s: %v %q, want the push's %q: the commit landed", c.Key["_id"], err, st, c.Values["status"])
+					}
+				}
+				for i, r := range w.push(path, site7, changes...) {
+					_, landed := before[changes[i].Key["_id"].(string)]
+					if r.Status != engine.Applied || (landed && len(r.Applied) != 0) {
+						t.Errorf("resend of change %d (landed %v): %+v, want applied, with nothing written for what landed", i, landed, r)
+					}
+				}
+				for k, b := range before {
+					id, _ := bson.ObjectIDFromHex(k)
+					if after := w.raw("work_orders", id); !bytes.Equal(after, b) {
+						t.Errorf("%s written again: %v, then %v", k, b, after)
+					}
+				}
+			})
+		}
 	}
 }
