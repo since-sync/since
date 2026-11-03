@@ -280,8 +280,8 @@ func (c *Catalog) TableProblems(table string, t config.Table, writable bool) []s
 	case "timeseries":
 		probs = append(probs, "is a time-series collection; change streams cannot follow it and it cannot take a push")
 	}
-	if col.Capped && writable {
-		probs = append(probs, "is a capped collection that devices write; a capped collection cannot take every write a push may make. Set writable: false, or use an uncapped collection")
+	if col.Capped {
+		probs = append(probs, "is a capped collection; the server trims it with no change events, so devices would keep every trimmed document, and it cannot take every write a push may make. Use an uncapped collection")
 	}
 	if info, ok := c.tables[table]; ok {
 		declared := info.Columns["_id"].Type

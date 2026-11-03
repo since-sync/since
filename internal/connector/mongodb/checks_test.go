@@ -262,13 +262,13 @@ func TestCheckCollections(t *testing.T) {
 	})
 	t.Run("capped and writable", func(t *testing.T) {
 		problems, _ := check(t, set("training_records", func(c *Collection) { c.Capped = true }), cfgSrc, nil)
-		wantIn(t, "problems", problems, "tables.training_records:", "capped", "writable")
+		wantIn(t, "problems", problems, "tables.training_records:", "capped", "no change events")
 	})
-	t.Run("capped and read-only is fine", func(t *testing.T) {
+	// The server trims a capped collection with no change event, so
+	// devices would keep every trimmed document: read-only is refused too.
+	t.Run("capped and read-only", func(t *testing.T) {
 		problems, _ := check(t, set("shift_types", func(c *Collection) { c.Capped = true }), cfgSrc, nil)
-		if problems != "" {
-			t.Errorf("a read-only capped collection is supported:\n%s", problems)
-		}
+		wantIn(t, "problems", problems, "tables.shift_types:", "capped", "no change events")
 	})
 }
 
