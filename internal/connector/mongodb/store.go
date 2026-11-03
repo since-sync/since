@@ -43,10 +43,17 @@ import (
 	"github.com/since-sync/since/internal/changes"
 )
 
-// appFeed is the appName of the client the feed's write transactions run
-// on. A standby ends a dead writer's session only when it comes from a
-// client of that name (design 3.5).
+// appFeed starts the appName of the client the feed's write transactions
+// run on; feedAppName completes it with the database.
 const appFeed = "since-feed"
+
+// feedAppName is the appName of the feed's client for the application
+// database db: since-feed followed by the database name. A standby ends a
+// dead writer's session only when it comes from a client of exactly this
+// name (design 3.5), so it never touches the writer of another Since
+// deployment syncing another database on the same cluster. One database
+// has one since_changes and one lease, so the name is the deployment.
+func feedAppName(db string) string { return appFeed + " " + db }
 
 var _ changes.Store = (*Store)(nil)
 
@@ -406,7 +413,8 @@ func (s *Store) acquire(ctx context.Context, owner string, ttl time.Duration, id
 
 // endIdleWriter is the optional takeover of design 3.5: when the lease, as
 // committed, has expired while a transaction still holds the lease
-// document, it looks for open transactions of since-feed clients and ends
+// document, it looks for open transactions of this database's feed
+// clients (feedAppName) and ends
 // the session of one whose active time has not moved for a whole lease
 // (ttl) since this store first saw it. A writer that is alive makes a
 // statement at least every half lease (Extend), so its active time moves;
@@ -426,7 +434,7 @@ func (s *Store) endIdleWriter(ctx context.Context, ttl time.Duration) bool {
 	admin := s.write.Client().Database("admin")
 	cur, err := admin.Aggregate(ctx, mongo.Pipeline{
 		{{Key: "$currentOp", Value: bson.D{{Key: "allUsers", Value: true}, {Key: "idleSessions", Value: true}}}},
-		{{Key: "$match", Value: bson.D{{Key: "type", Value: "idleSession"}, {Key: "appName", Value: appFeed}, {Key: "transaction", Value: bson.D{{Key: "$exists", Value: true}}}}}},
+		{{Key: "$match", Value: bson.D{{Key: "type", Value: "idleSession"}, {Key: "appName", Value: feedAppName(s.write.Name())}, {Key: "transaction", Value: bson.D{{Key: "$exists", Value: true}}}}}},
 		{{Key: "$project", Value: bson.D{{Key: "lsid", Value: 1}, {Key: "transaction.parameters.txnNumber", Value: 1}, {Key: "transaction.timeActiveMicros", Value: 1}}}},
 	})
 	if err != nil {

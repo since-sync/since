@@ -47,7 +47,7 @@ func (c *Catalog) ChangeStore(leaseTTL time.Duration) changes.Store {
 	}
 	read := storeDatabase(c.conn.client, c.db)
 	write := read
-	if wc, err := mongo.Connect(options.Client().ApplyURI(c.conn.uri).SetAppName(appFeed)); err == nil {
+	if wc, err := mongo.Connect(options.Client().ApplyURI(c.conn.uri).SetAppName(feedAppName(c.db))); err == nil {
 		c.conn.mu.Lock()
 		c.conn.extra = append(c.conn.extra, wc)
 		c.conn.mu.Unlock()

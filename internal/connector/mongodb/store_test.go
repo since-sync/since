@@ -55,7 +55,7 @@ func setUpDatabase(t *testing.T, admin *mongo.Client, setup bool) string {
 // of Since would, with the feed's appName.
 func openStore(t *testing.T, name string, ttl time.Duration) *Store {
 	t.Helper()
-	db := storeDatabase(mongotest.Client(t, appFeed), name)
+	db := storeDatabase(mongotest.Client(t, feedAppName(name)), name)
 	return NewStore(db, db, ttl)
 }
 
