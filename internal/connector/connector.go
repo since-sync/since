@@ -11,6 +11,7 @@ package connector
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/since-sync/since/internal/changes"
@@ -34,6 +35,11 @@ type Row struct {
 	Key     string
 	Values  version.Row
 	Version string
+	// Native is the row as the connector read it from the database, for
+	// the connector's own use: a StoredWireDecoder reads the stored type
+	// of a field from it. The engine never looks inside. Nil for a
+	// connector that needs nothing more than Values.
+	Native any
 }
 
 // Reader is the read side of a connector: everything pull needs.
@@ -101,6 +107,24 @@ var SkippedError = &ConstraintError{
 // Without it, push compares and writes values as sent.
 type WireDecoder interface {
 	FromWire(v any, col config.Column) (any, error)
+}
+
+// StoredWireDecoder is a WireDecoder for a database whose stored values
+// carry their own types (MongoDB): the type a pushed value is written as
+// may depend on the value the row holds now (docs/design/mongodb.md 7.4).
+// A connector that implements it is asked by push for every value it
+// writes or compares.
+//
+// FromWireAs converts v, a value as the request body carries it, for the
+// column named name. stored is the row as the push's transaction read it,
+// or nil for a row that does not exist. write is what the connector is
+// handed to write; read is the same value in the form the connector's own
+// reads give (Row.Values), which push compares with the stored row and
+// checks scope with. The error names the column's type and the forms it
+// accepts; push prefixes the column.
+type StoredWireDecoder interface {
+	WireDecoder
+	FromWireAs(v any, name string, col config.Column, stored *Row) (write, read any, err error)
 }
 
 // Writer is the write side of a connector: everything push needs.
@@ -182,3 +206,23 @@ type WriteResult struct {
 	Row Row
 	Err error
 }
+
+// WriteAbortedError is what Batch.Apply returns from a database that has
+// no savepoints, where a refused write aborts the whole transaction
+// (MongoDB): Index is the write, among those Apply was given, that the
+// database refused, and Err why (a *ConstraintError or *PermissionError).
+// Nothing of the transaction stands. The engine records that change as
+// rejected and runs the push again without it as a fresh transaction;
+// after a second abort in one push it runs the rest one transaction per
+// change (docs/design/mongodb.md 8.4). A connector with savepoints never
+// returns it.
+type WriteAbortedError struct {
+	Index int
+	Err   error
+}
+
+func (e *WriteAbortedError) Error() string {
+	return fmt.Sprintf("write %d refused, transaction aborted: %v", e.Index, e.Err)
+}
+
+func (e *WriteAbortedError) Unwrap() error { return e.Err }

@@ -7,6 +7,7 @@ package mongodb
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"time"
@@ -65,7 +66,7 @@ type driverSource struct {
 func openDriver(ctx context.Context, d *config.Database, cfg *config.Config) (*Catalog, func() error, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	client, err := mongo.Connect(options.Client().ApplyURI(URI(d)).SetServerSelectionTimeout(10 * time.Second))
+	client, err := mongo.Connect(ReadClientOptions(options.Client().ApplyURI(URI(d)).SetServerSelectionTimeout(10 * time.Second)))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -79,7 +80,7 @@ func openDriver(ctx context.Context, d *config.Database, cfg *config.Config) (*C
 		client.Disconnect(context.Background())
 		return nil, nil, err
 	}
-	cat.conn = &catalogConn{client: client, uri: URI(d), cfg: cfg}
+	cat.conn = &catalogConn{client: client, uri: URI(d), cfg: cfg, readGate: true}
 	return cat, func() error {
 		cat.conn.close()
 		return client.Disconnect(context.Background())
@@ -98,7 +99,7 @@ func (s *driverSource) Collections(ctx context.Context) ([]Collection, error) {
 			Name    string `bson:"name"`
 			Type    string `bson:"type"`
 			Options struct {
-				Validator map[string]any `bson:"validator"`
+				Validator bson.Raw `bson:"validator"`
 			} `bson:"options"`
 		}
 		if err := cur.Decode(&spec); err != nil {
@@ -108,12 +109,32 @@ func (s *driverSource) Collections(ctx context.Context) ([]Collection, error) {
 			continue
 		}
 		c := Collection{Name: spec.Name}
-		if js, ok := spec.Options.Validator["$jsonSchema"].(map[string]any); ok {
+		if js, ok := schemaOf(spec.Options.Validator); ok {
 			c.Schema = js
 		}
 		out = append(out, c)
 	}
 	return out, cur.Err()
+}
+
+// schemaOf reads the $jsonSchema of a validator as nested maps. The driver
+// decodes an embedded document inside a map[string]any as a bson.D, which
+// the catalog does not read, so the validator goes through relaxed
+// Extended JSON instead.
+func schemaOf(validator bson.Raw) (map[string]any, bool) {
+	js, err := validator.LookupErr("$jsonSchema")
+	if err != nil || js.Type != bson.TypeEmbeddedDocument {
+		return nil, false
+	}
+	text, err := bson.MarshalExtJSON(js.Document(), false, false)
+	if err != nil {
+		return nil, false
+	}
+	var out map[string]any
+	if err := json.Unmarshal(text, &out); err != nil {
+		return nil, false
+	}
+	return out, true
 }
 
 func (s *driverSource) Indexes(ctx context.Context, collection string) ([][]string, error) {

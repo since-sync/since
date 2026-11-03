@@ -21,6 +21,9 @@ type catalogConn struct {
 	client *mongo.Client
 	uri    string
 	cfg    *config.Config
+	// readGate says client was made with ReadClientOptions, so a pull's
+	// reads wait at most the acquire wait for a connection (design 6.1).
+	readGate bool
 
 	mu    sync.Mutex
 	extra []*mongo.Client
@@ -53,7 +56,9 @@ func (c *Catalog) ChangeStore(leaseTTL time.Duration) changes.Store {
 		c.conn.mu.Unlock()
 		write = storeDatabase(wc, c.db)
 	}
-	return NewStore(read, write, leaseTTL)
+	s := NewStore(read, write, leaseTTL)
+	s.gate = c.conn.readGate
+	return s
 }
 
 // ChangesState describes since_changes for check-config: the identity

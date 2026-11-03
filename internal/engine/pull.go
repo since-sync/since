@@ -380,7 +380,21 @@ func (p *Puller) Pull(ctx context.Context, set scope.Set, cursor string, limit i
 	return p.pull(ctx, p.ScopeKeys(set), p.Fingerprint(set), cursor, limit)
 }
 
+// pull answers one page. A snapshot the database stopped holding while the
+// page was read (changes.ErrSnapshotTooOld: the pull ran past MongoDB's
+// snapshot history window) is answered as a waiting page: nothing, the
+// same cursor, more. Its openGroup is true for any cursor but the empty
+// one, so a device holding part of a group keeps it staged until a page
+// read in full says the group is closed.
 func (p *Puller) pull(ctx context.Context, keys []string, fingerprint, cursor string, limit int) (*PullResult, error) {
+	res, err := p.page(ctx, keys, fingerprint, cursor, limit)
+	if errors.Is(err, changes.ErrSnapshotTooOld) {
+		return &PullResult{Cursor: cursor, More: true, Changes: []Change{}, RetryAfter: p.RetryAfter, OpenGroup: cursor != ""}, nil
+	}
+	return res, err
+}
+
+func (p *Puller) page(ctx context.Context, keys []string, fingerprint, cursor string, limit int) (*PullResult, error) {
 	if limit <= 0 || limit > p.MaxRows {
 		limit = p.MaxRows
 	}

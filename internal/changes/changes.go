@@ -163,6 +163,12 @@ var (
 	// returns it has already rolled back. It is the second line of
 	// defence; the generation id in every cursor is the first.
 	ErrRestored = errors.New("changes: the position counter went back; the database was restored, acquire the lease again")
+	// ErrSnapshotTooOld is a read of a ReadTx whose snapshot the database
+	// no longer holds: the read ran past the history window a snapshot
+	// can be read in (MongoDB's minSnapshotHistoryWindowInSeconds). Nothing
+	// was read; pull answers it as a waiting page and the device asks
+	// again. Postgres never returns it.
+	ErrSnapshotTooOld = errors.New("changes: the read snapshot is older than the database keeps")
 	// ErrStalePlan is returned by WriteTx.CheckPlan when the position
 	// counter or applied_through no longer equal what a plan read: another
 	// writer moved them, or an earlier attempt committed part of the same

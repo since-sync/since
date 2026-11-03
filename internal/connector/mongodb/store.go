@@ -41,6 +41,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/writeconcern"
 
 	"github.com/since-sync/since/internal/changes"
+	"github.com/since-sync/since/internal/connector"
 )
 
 // appFeed starts the appName of the client the feed's write transactions
@@ -74,6 +75,14 @@ type Store struct {
 	// inprog and killAnySession privileges, and without them the standby
 	// waits for transactionLifetimeLimitSeconds.
 	killIdle bool
+	// AcquireWait is how long a pull's read waits for a connection of the
+	// read client's pool before it answers connector.ErrBusy (design 6.1);
+	// zero is readAcquireWait. The wait is kept only on a client made with
+	// ReadClientOptions; elsewhere a read waits as long as its context.
+	AcquireWait time.Duration
+	// gate is set when the read client was made with ReadClientOptions,
+	// which the acquire wait needs.
+	gate bool
 
 	mu sync.Mutex
 	// high is the highest position this store has seen committed, or the
@@ -635,12 +644,32 @@ func (s *Store) Begin(ctx context.Context, owner string) (changes.WriteTx, error
 // BeginRead implements changes.Store: a snapshot session (design 6.1).
 // Every read in it, entries and documents alike, is at the cluster time
 // its first read chooses. It holds no transaction and no lock.
+//
+// Its first read is made here, so the snapshot's cluster time is taken at
+// BeginRead, as Postgres takes its snapshot at the transaction's start,
+// and a pull that finds every connection of the pool held waits at most
+// AcquireWait for one and is turned away with connector.ErrBusy.
 func (s *Store) BeginRead(ctx context.Context) (changes.ReadTx, error) {
 	sess, err := s.read.Client().StartSession(options.Session().SetSnapshot(true))
 	if err != nil {
 		return nil, storeErr(err)
 	}
-	return &readTx{s: s, sess: sess}, nil
+	r := &readTx{s: s, sess: sess}
+	err = r.read(ctx, func(ctx context.Context) error {
+		err := s.rc().FindOne(ctx, bk(changes.DocAppliedThrough), options.FindOne().SetProjection(bson.D{{Key: "_id", Value: 1}})).Err()
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			return nil
+		}
+		return err
+	})
+	if err != nil {
+		r.Rollback(ctx)
+		if errors.Is(err, connector.ErrBusy) || errors.Is(err, changes.ErrSnapshotTooOld) {
+			return nil, err
+		}
+		return nil, storeErr(err)
+	}
+	return r, nil
 }
 
 // snapshotSession returns the snapshot session of the read transaction ctx
@@ -654,13 +683,15 @@ func snapshotSession(ctx context.Context, client *mongo.Client) *mongo.Session {
 	return rt.sess
 }
 
-// reads is ctx bound to the snapshot of the read transaction ctx carries,
-// when there is one on this store's client.
-func (s *Store) reads(ctx context.Context) context.Context {
-	if sess := snapshotSession(ctx, s.read.Client()); sess != nil {
-		return mongo.NewSessionContext(ctx, sess)
+// snapshot runs a read in the snapshot of the read transaction ctx
+// carries, when there is one on this store's client, as a read of that
+// pull (snapshotRead); otherwise as a plain read.
+func (s *Store) snapshot(ctx context.Context, read func(ctx context.Context) error) error {
+	sess := snapshotSession(ctx, s.read.Client())
+	if sess == nil {
+		return read(ctx)
 	}
-	return ctx
+	return snapshotRead(ctx, sess, s.gate, s.AcquireWait, read)
 }
 
 // errTxDone is returned by a transaction used after it ended.
@@ -673,8 +704,9 @@ type readTx struct {
 	done bool
 }
 
-func (r *readTx) ctx(ctx context.Context) context.Context {
-	return mongo.NewSessionContext(ctx, r.sess)
+// read runs one read in the snapshot (snapshotRead).
+func (r *readTx) read(ctx context.Context, read func(ctx context.Context) error) error {
+	return snapshotRead(ctx, r.sess, r.s.gate, r.s.AcquireWait, read)
 }
 
 // Rollback implements changes.ReadTx.
@@ -691,42 +723,74 @@ func (r *readTx) Get(ctx context.Context, docID string) (json.RawMessage, bool, 
 	if r.done {
 		return nil, false, errTxDone
 	}
-	return getDoc(r.ctx(ctx), r.s.rc(), docID)
+	var data json.RawMessage
+	var ok bool
+	err := r.read(ctx, func(ctx context.Context) (err error) {
+		data, ok, err = getDoc(ctx, r.s.rc(), docID)
+		return err
+	})
+	return data, ok, err
 }
 
 func (r *readTx) Lookup(ctx context.Context, table string, docIDs []string) (map[string]changes.Entry, error) {
 	if r.done {
 		return nil, errTxDone
 	}
-	return lookupEntries(r.ctx(ctx), r.s.rc(), table, docIDs)
+	var out map[string]changes.Entry
+	err := r.read(ctx, func(ctx context.Context) (err error) {
+		out, err = lookupEntries(ctx, r.s.rc(), table, docIDs)
+		return err
+	})
+	return out, err
 }
 
 func (r *readTx) EntryAny(ctx context.Context, table, docID string) (changes.Entry, bool, error) {
 	if r.done {
 		return changes.Entry{}, false, errTxDone
 	}
-	return entryAny(r.ctx(ctx), r.s.rc(), table, docID)
+	var e changes.Entry
+	var ok bool
+	err := r.read(ctx, func(ctx context.Context) (err error) {
+		e, ok, err = entryAny(ctx, r.s.rc(), table, docID)
+		return err
+	})
+	return e, ok, err
 }
 
 func (r *readTx) Children(ctx context.Context, childTable string, parentKeys []string) ([]changes.Entry, error) {
 	if r.done {
 		return nil, errTxDone
 	}
-	return childEntries(r.ctx(ctx), r.s.rc(), childTable, parentKeys)
+	var out []changes.Entry
+	err := r.read(ctx, func(ctx context.Context) (err error) {
+		out, err = childEntries(ctx, r.s.rc(), childTable, parentKeys)
+		return err
+	})
+	return out, err
 }
 
 func (r *readTx) LiveKeys(ctx context.Context, table string, after *string, limit int) ([]string, error) {
 	if r.done {
 		return nil, errTxDone
 	}
-	return liveKeys(r.ctx(ctx), r.s.rc(), table, after, limit)
+	var out []string
+	err := r.read(ctx, func(ctx context.Context) (err error) {
+		out, err = liveKeys(ctx, r.s.rc(), table, after, limit)
+		return err
+	})
+	return out, err
 }
 
 func (r *readTx) LiveTables(ctx context.Context, except []string) ([]changes.LiveTable, error) {
 	if r.done {
 		return nil, errTxDone
 	}
-	return liveTables(r.ctx(ctx), r.s.rc(), except)
+	var out []changes.LiveTable
+	err := r.read(ctx, func(ctx context.Context) (err error) {
+		out, err = liveTables(ctx, r.s.rc(), except)
+		return err
+	})
+	return out, err
 }
 
 // writeTx is the MongoDB changes.WriteTx.
@@ -1118,7 +1182,12 @@ func readGenerations(ctx context.Context, coll *mongo.Collection) ([]changes.Gen
 // Generations implements changes.Store, in the snapshot of the read
 // transaction ctx carries, if any.
 func (s *Store) Generations(ctx context.Context) ([]changes.Generation, error) {
-	return readGenerations(s.reads(ctx), s.rc())
+	var out []changes.Generation
+	err := s.snapshot(ctx, func(ctx context.Context) (err error) {
+		out, err = readGenerations(ctx, s.rc())
+		return err
+	})
+	return out, err
 }
 
 // Identity implements changes.Store: the replica set name joined with the
@@ -1130,7 +1199,11 @@ func (s *Store) Identity(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	id, err := identityID(s.reads(ctx), s.rc())
+	var id string
+	err = s.snapshot(ctx, func(ctx context.Context) (err error) {
+		id, err = identityID(ctx, s.rc())
+		return err
+	})
 	if err != nil {
 		return "", err
 	}
