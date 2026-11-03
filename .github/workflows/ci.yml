@@ -84,7 +84,10 @@ jobs:
           [ "$out" = "rs0 true" ] || { echo "mongod is standalone or not primary" >&2; exit 1; }
       - name: Build with the driver
         run: go build -tags mongo ./...
-      - run: go test -tags mongo -timeout 30m ./internal/connector/mongodb/...
+      - name: Install mongosh on the runner
+        # The store tests apply the setup script with mongosh, as a DBA does.
+        run: npm install -g mongosh && mongosh --version
+      - run: go test -tags mongo -timeout 30m ./internal/connector/mongodb/... ./internal/changes/...
         env: { SINCE_TEST_MONGO: "localhost:27017" }
 
   # NON-BLOCKING: the same suite on MongoDB 8. GitHub runners with a very new
@@ -120,5 +123,8 @@ jobs:
           [ "$out" = "rs0 true" ] || { echo "mongod is standalone or not primary" >&2; exit 1; }
       - name: Build with the driver
         run: go build -tags mongo ./...
-      - run: go test -tags mongo -timeout 30m ./internal/connector/mongodb/...
+      - name: Install mongosh on the runner
+        # The store tests apply the setup script with mongosh, as a DBA does.
+        run: npm install -g mongosh && mongosh --version
+      - run: go test -tags mongo -timeout 30m ./internal/connector/mongodb/... ./internal/changes/...
         env: { SINCE_TEST_MONGO: "localhost:27017" }
