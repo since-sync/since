@@ -72,6 +72,9 @@ func (s *scanner) read(ctx context.Context, fn func(ctx context.Context) error) 
 // apart, so both ends of one type mean no other type is there.
 func (s *scanner) ScanTable(ctx context.Context, table string, after *string, limit int) ([]rebuild.Row, string, bool, error) {
 	f := s.f
+	if f.beforePage != nil {
+		f.beforePage()
+	}
 	idType := f.ids[table]
 	filter := bson.D{}
 	if after != nil {

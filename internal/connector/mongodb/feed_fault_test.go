@@ -4,7 +4,6 @@ package mongodb
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -222,19 +221,38 @@ func TestFeedPastTheSnapshotWindow(t *testing.T) {
 
 	// The feed is held for 3 s at its next write; meanwhile the source
 	// moves on, so the following groups' commits leave the window.
-	release := make(chan struct{})
+	release, held := make(chan struct{}), make(chan struct{})
 	var once sync.Once
 	r.fault.mu.Lock()
-	r.fault.hold = func() { once.Do(func() { <-release }) }
+	r.fault.hold = func() {
+		once.Do(func() {
+			close(held)
+			<-release
+		})
+	}
 	r.fault.mu.Unlock()
 	r.insert("shift_types", bson.D{{Key: "_id", Value: oid(900)}, {Key: "tenant_id", Value: int32(42)}})
-	time.Sleep(200 * time.Millisecond)
+	for done := false; !done; {
+		select {
+		case <-held:
+			done = true
+		case <-time.After(50 * time.Millisecond):
+			r.nudge()
+		}
+	}
 	for i := 0; i < 20; i++ {
 		r.update("employees", oid(1), bson.D{{Key: "title", Value: fmt.Sprint("t", i)}})
 		r.insert("training_records", bson.D{{Key: "_id", Value: oid(910 + i)}, {Key: "employee_id", Value: oid(1)}})
 	}
-	time.Sleep(3 * time.Second)
+	// Other writes move the server's oldest timestamp on meanwhile.
+	for end := time.Now().Add(3 * time.Second); time.Now().Before(end); {
+		r.nudge()
+		time.Sleep(100 * time.Millisecond)
+	}
 	close(release)
+	// Nothing synced is written until those groups are applied: a later
+	// group merged into their run would be read at its own, recent time.
+	r.waitFor("the held writes", func() bool { _, ok := r.entry("training_records", uid(929)); return ok })
 	r.settle()
 	if !strings.Contains(logs.String(), "event=snapshot-window") || !strings.Contains(logs.String(), "behind the server's snapshot history window") {
 		t.Errorf("no snapshot-window event for the fallback in\n%s", logs.String())
@@ -351,5 +369,3 @@ func TestFeedOplogRollover(t *testing.T) {
 	r.checkEqualsSource()
 	r.checkInvariants()
 }
-
-var _ = errors.New

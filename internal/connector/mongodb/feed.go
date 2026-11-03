@@ -117,8 +117,10 @@ type Feed struct {
 	// time of that write: a token not past it carries nothing new.
 	keptAt time.Time
 	ownAt  bson.Timestamp
-	// scan is the rebuild's scanner.
-	scan *scanner
+	// scan is the rebuild's scanner; beforePage, when set, runs before
+	// each page it reads (tests slow a rebuild down with it).
+	scan       *scanner
+	beforePage func()
 }
 
 var (
@@ -708,6 +710,7 @@ func (f *Feed) readImages(ctx context.Context, r run) (map[docRef]bson.Raw, erro
 		return nil, nil
 	}
 	lag := time.Since(time.Unix(int64(r.at.T), 0))
+	f.log.Debug("reading documents at their commit", "at", fmt.Sprint(r.at), "lag", observe.Seconds(lag), "documents", len(r.docs))
 	f.Observe.FeedImageLag(lag)
 	near := lag > f.window*8/10
 	if near && !f.lagWarned {
