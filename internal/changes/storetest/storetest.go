@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"testing"
 	"time"
 
@@ -43,6 +44,13 @@ type Harness interface {
 	// state, and removes it when the test ends. A harness without a
 	// database to test against skips t.
 	Database(t *testing.T, s Setup) Database
+
+	// FeedPosition is a feed position as this store's feed records it
+	// (WriteTx.SetFeedPosition), and the document Get must return for
+	// changes.DocFeedPosition once it is set, as JSON. The document's shape
+	// is the store's own: an LSN on Postgres, a resume token and its
+	// cluster time on MongoDB.
+	FeedPosition() (position, doc string)
 }
 
 // Database is one test's database, and what the suite does to it by hand.
@@ -565,7 +573,8 @@ func bookkeepingRows(t *testing.T, h Harness) {
 	if _, ok, err := tx.Get(ctx, changes.DocFeedPosition); err != nil || ok {
 		t.Errorf("feed position before any write: %v %v", ok, err)
 	}
-	if err := tx.SetFeedPosition(ctx, "0/16B3748"); err != nil {
+	feedPos, feedDoc := h.FeedPosition()
+	if err := tx.SetFeedPosition(ctx, feedPos); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Set(ctx, changes.DocConfigHash, json.RawMessage(`{"hash": "abc"}`)); err != nil {
@@ -596,16 +605,27 @@ func bookkeepingRows(t *testing.T, h Harness) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(ctx)
-	for doc, want := range map[string]string{changes.DocFeedPosition: "0/16B3748", changes.DocConfigHash: "def"} {
-		data, ok, err := tx.Get(ctx, doc)
-		var v map[string]string
-		if err == nil && ok {
-			err = json.Unmarshal(data, &v)
-		}
-		if err != nil || !ok || (v["lsn"] != want && v["hash"] != want) {
-			t.Errorf("Get(%s) = %s %v %v", doc, data, ok, err)
-		}
+	data, ok, err := tx.Get(ctx, changes.DocFeedPosition)
+	if err != nil || !ok || !sameJSON(data, feedDoc) {
+		t.Errorf("Get(%s) = %s %v %v, want %s", changes.DocFeedPosition, data, ok, err, feedDoc)
 	}
+	data, ok, err = tx.Get(ctx, changes.DocConfigHash)
+	var v map[string]string
+	if err == nil && ok {
+		err = json.Unmarshal(data, &v)
+	}
+	if err != nil || !ok || len(v) != 1 || v["hash"] != "def" {
+		t.Errorf("Get(%s) = %s %v %v, want {\"hash\": \"def\"}", changes.DocConfigHash, data, ok, err)
+	}
+}
+
+// sameJSON reports whether two JSON texts hold the same value.
+func sameJSON(a []byte, b string) bool {
+	var x, y any
+	if json.Unmarshal(a, &x) != nil || json.Unmarshal([]byte(b), &y) != nil {
+		return false
+	}
+	return reflect.DeepEqual(x, y)
 }
 
 // Every method says ErrNotSetUp, rather than a raw database error, when

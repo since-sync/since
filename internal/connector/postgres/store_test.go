@@ -121,6 +121,11 @@ func (pgHarness) Database(t *testing.T, s storetest.Setup) storetest.Database {
 	return &pgDatabase{d: d, su: su}
 }
 
+// FeedPosition is an LSN, recorded as {"lsn"}.
+func (pgHarness) FeedPosition() (position, doc string) {
+	return "0/16B3748", `{"lsn": "0/16B3748"}`
+}
+
 // pgDatabase is one test's database: d is how since_rw reaches it, su a
 // superuser connection that does what the suite does by hand.
 type pgDatabase struct {
