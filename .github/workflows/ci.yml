@@ -128,3 +128,75 @@ jobs:
         run: npm install -g mongosh && mongosh --version
       - run: go test -tags mongo -timeout 30m ./internal/connector/mongodb/... ./internal/changes/...
         env: { SINCE_TEST_MONGO: "localhost:27017" }
+
+  # NON-BLOCKING: the fault-injection layer (design 11.1) on a three-member
+  # replica set: a killed primary during a feed write and during a push, a
+  # stepdown during a push batch, the lease taken over when the writer's
+  # primary dies, killed feed processes, oplog rollover. It becomes gating
+  # after a week of green runs.
+  mongodb-faults:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Start a three-member replica set
+        run: |
+          # Member mN listens on port 27016+N inside the docker network and
+          # on the runner, where /etc/hosts points mN at 127.0.0.1, so the
+          # set and the tests name the members alike. enableTestCommands
+          # lets the tests use fail points; 990 MB is the smallest oplog
+          # replSetResizeOplog accepts.
+          docker network create mongo3
+          for i in 1 2 3; do
+            port=$((27016 + i))
+            docker run -d --name m$i --hostname m$i --network mongo3 -p $port:$port mongo:7 \
+              mongod --replSet rs3 --port $port --bind_ip_all --oplogSize 990 \
+                --setParameter enableTestCommands=1
+          done
+          echo "127.0.0.1 m1 m2 m3" | sudo tee -a /etc/hosts
+          for i in 1 2 3; do
+            for _ in $(seq 1 30); do
+              docker exec m$i mongosh --port $((27016 + i)) --quiet --eval 'db.adminCommand("ping").ok' && break
+              sleep 1
+            done
+          done
+          docker exec m1 mongosh --port 27017 --quiet --eval 'rs.initiate({_id: "rs3",
+            settings: {electionTimeoutMillis: 3000},
+            members: [{_id: 0, host: "m1:27017"}, {_id: 1, host: "m2:27018"}, {_id: 2, host: "m3:27019"}]})'
+          n=0
+          for _ in $(seq 1 60); do
+            n=$(docker exec m1 mongosh --port 27017 --quiet --eval \
+              'rs.status().members.filter(m => m.state === 1 || m.state === 2).length' || echo 0)
+            [ "$n" = "3" ] && break
+            sleep 1
+          done
+          [ "$n" = "3" ] || { echo "the set has no primary and two secondaries" >&2; exit 1; }
+          # The failover tests kill a member's container with SIGKILL and
+          # start it again, naming it by its host:port in the set.
+          cat > "$RUNNER_TEMP/member.sh" <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          case "$1" in
+            kill) docker kill -s KILL "${2%%:*}" >/dev/null ;;
+            revive) docker start "${2%%:*}" >/dev/null ;;
+            *) echo "usage: member.sh kill|revive HOST:PORT" >&2; exit 2 ;;
+          esac
+          SH
+          chmod +x "$RUNNER_TEMP/member.sh"
+      - name: Install mongosh on the runner
+        # The store tests apply the setup script with mongosh, as a DBA does.
+        run: npm install -g mongosh && mongosh --version
+      - name: Fault-injection tests, one package at a time
+        run: go test -tags mongo -p 1 -count=1 -timeout 30m -v -run 'Failover|Stepdown|Rollover|Killed' ./internal/connector/mongodb/
+        env:
+          SINCE_TEST_MONGO: "m1:27017,m2:27018,m3:27019"
+          SINCE_TEST_MONGO_MEMBERS: "3"
+          SINCE_TEST_MONGO_FAULTS: "1"
+          SINCE_TEST_MONGO_KILL: "${{ runner.temp }}/member.sh kill"
+          SINCE_TEST_MONGO_REVIVE: "${{ runner.temp }}/member.sh revive"
+      - name: Show the member logs after a failure
+        if: failure()
+        run: for i in 1 2 3; do echo "== m$i"; docker logs m$i 2>&1 | tail -60; done
