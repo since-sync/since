@@ -696,3 +696,40 @@ func TestPushIntoDroppedCollection(t *testing.T) {
 		})
 	}
 }
+
+// A push of an edit to a document whose collection was renamed away fails
+// as a whole (unavailable) naming the collection, never gone: gone makes
+// the device drop its copy, and no pull brings it back once the
+// collection is renamed back, since no entry moves. Once it is back the
+// same push applies.
+func TestPushIntoRenamedAwayCollection(t *testing.T) {
+	w := newPushWorld(t, `"client"`)
+	site7 := mustScope(t, "tenant_id:42", "site_id:7")
+	for i, path := range []string{"batched", "sequential"} {
+		t.Run(path, func(t *testing.T) {
+			w.t = t
+			id := oid(7300 + i)
+			w.office(id, "open", "2026-01-01T00:00:00Z")
+			_, v, _ := w.stored("work_orders", id.Hex())
+			w.entry("work_orders", id.Hex(), scope7, v, false)
+			edit := engine.PushChange{Table: "work_orders", Key: map[string]any{"_id": id.Hex()}, Version: v,
+				Values: map[string]any{"tenant_id": 42, "site_id": 7, "status": "done", "notes": "", "edited_at": "2026-02-01T00:00:00Z"}}
+			rename := func(from, to string) {
+				t.Helper()
+				cmd := bson.D{{Key: "renameCollection", Value: w.name + "." + from}, {Key: "to", Value: w.name + "." + to}}
+				if err := w.admin.Database("admin").RunCommand(w.ctx, cmd).Err(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rename("work_orders", "work_orders_away")
+			res, err := w.pushers[path].Push(w.ctx, site7, []engine.PushChange{edit})
+			if err == nil || !errors.Is(err, engine.ErrUnavailable) || !strings.Contains(err.Error(), "work_orders") {
+				t.Errorf("push while the collection is renamed away: %+v %v, want unavailable naming it", res, err)
+			}
+			rename("work_orders_away", "work_orders")
+			if res := w.push(path, site7, edit)[0]; res.Status != engine.Applied {
+				t.Errorf("push once the collection is back: %+v", res)
+			}
+		})
+	}
+}

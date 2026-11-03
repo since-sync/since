@@ -189,6 +189,13 @@ func (t *pushTx) read(ctx context.Context, table string, keys []string, share bo
 	for _, r := range rows {
 		out[r.Key] = r
 	}
+	if len(rows) < len(ids) {
+		// A document not found is gone only if its collection exists: a
+		// find in a missing collection finds nothing.
+		if err := t.mustExist(ctx, table); err != nil {
+			return nil, err
+		}
+	}
 	return out, nil
 }
 
@@ -256,6 +263,9 @@ func (t *pushTx) write(ctx context.Context, w connector.Write) (connector.Row, e
 			options.FindOneAndUpdate().SetReturnDocument(options.After)).Raw()
 	}
 	if errors.Is(err, mongo.ErrNoDocuments) {
+		if err := t.mustExist(ctx, w.Table); err != nil {
+			return connector.Row{}, err
+		}
 		return connector.Row{}, errSkipped
 	}
 	if err != nil {
@@ -265,12 +275,16 @@ func (t *pushTx) write(ctx context.Context, w connector.Write) (connector.Row, e
 }
 
 // mustExist makes sure table exists before the push's first insert into
-// it: an insert creates a missing collection, and a synced collection
-// dropped meanwhile would come back without its validator and indexes.
-// The push then fails as a whole (unavailable), naming the collection,
-// and the device sends it again once the collection is there. The check
-// runs outside the transaction, which cannot list collections; a drop in
-// the moment between the check and the insert is not caught.
+// it, and before it takes a document it did not find for absent: an
+// insert creates a missing collection, and a synced collection dropped
+// meanwhile would come back without its validator and indexes; a find or
+// update in a collection renamed away matches nothing, and answering gone
+// would make the device drop a row that is back once the collection is,
+// with no entry moving to deliver it again. The push then fails as a
+// whole (unavailable), naming the collection, and the device sends it
+// again once the collection is there. The check runs outside the
+// transaction, which cannot list collections; a drop or rename in the
+// moment between the check and the write is not caught.
 func (t *pushTx) mustExist(ctx context.Context, table string) error {
 	if t.present[table] {
 		return nil
@@ -283,7 +297,7 @@ func (t *pushTx) mustExist(ctx context.Context, table string) error {
 	}
 	if len(names) == 0 {
 		t.failed = true
-		return &dbError{"", fmt.Errorf("collection %s does not exist (dropped?); a push does not create it, since it would lack its validator and indexes. Create it again as it was, then devices resend", table)}
+		return &dbError{"", fmt.Errorf("collection %s does not exist (dropped or renamed?); a push neither creates it (it would lack its validator and indexes) nor reports its documents gone. Rename it back or create it again as it was, then devices resend", table)}
 	}
 	t.present[table] = true
 	return nil

@@ -128,7 +128,7 @@ An office update of a parent never waits for a push.
 
 **An unknown commit outcome.** When the server cannot tell whether a push's commit landed (`UnknownTransactionCommitResult`), Since retries the commit itself, never the writes, three times in all, and then answers `503`. The device sends the push again: a change that landed compares equal to the stored document and answers `applied` with nothing written, so nothing is applied twice and nothing that landed is answered as refused.
 
-**A dropped collection.** A push never creates a collection: an insert into a synced collection that was dropped fails the push with `503` and an error naming the collection, since a collection created by an insert would lack its validator and indexes. Create the collection again as it was; devices send the push again.
+**A dropped or renamed collection.** A push never creates a collection, and never answers `gone` for a document of one that is missing: an insert, an edit or a version check against a synced collection that was dropped or renamed away fails the push with `503` and an error naming the collection, since a collection created by an insert would lack its validator and indexes, and a device told `gone` drops a row no pull brings back once the collection is renamed back. Rename it back or create it again as it was; devices send the push again. The check runs outside the push's transaction, so a drop or rename in the moment between the check and the write is not caught.
 
 ## The change stream
 
