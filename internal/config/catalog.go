@@ -129,6 +129,26 @@ type ChangeStore interface {
 	SinceTable() error
 }
 
+// TableChecker is implemented by catalogs with checks of their own on one
+// configured table, beyond the ones every catalog gets: a MongoDB
+// collection that is a view, a scope below the top level, a mixed _id type.
+// Each problem is a phrase that follows "tables.NAME: ". writable is true
+// for a table devices write in a pull-push server.
+type TableChecker interface {
+	TableProblems(table string, t Table, writable bool) []string
+}
+
+// Phrases is implemented by catalogs that word two shared messages in their
+// own terms. An empty result keeps the shared wording.
+type Phrases interface {
+	// NoTable completes "tables.NAME: " for a configured table the
+	// database does not have.
+	NoTable(table string) string
+	// CannotWrite completes "the database role cannot write to this table;
+	// " with the fix.
+	CannotWrite(table string) string
+}
+
 // Warning is a layer-2 finding that does not block startup.
 type Warning struct {
 	// Table is the configured table the finding is about. Empty when the
@@ -203,11 +223,22 @@ func (c *Config) validateCatalog(cat Catalog, dialect IndexDialect, scan bool) (
 		p := "tables." + name
 		info, ok := cat.Table(name)
 		if !ok {
-			v.addf("%s: table does not exist in the configured schema", p)
+			msg := "table does not exist in the configured schema"
+			if ph, ok := cat.(Phrases); ok {
+				if m := ph.NoTable(name); m != "" {
+					msg = m
+				}
+			}
+			v.addf("%s: %s", p, msg)
 			continue
 		}
 		if msg := keyProblem(info, c.PushEnabled() && c.Tables[name].IsWritable()); msg != "" {
 			v.addf("%s: %s", p, msg)
+		}
+		if tc, ok := cat.(TableChecker); ok {
+			for _, prob := range tc.TableProblems(name, t, c.PushEnabled() && t.IsWritable()) {
+				v.addf("%s: %s", p, prob)
+			}
 		}
 
 		// Columns the file names must exist, when the database can say.
@@ -333,7 +364,13 @@ func (c *Config) validateCatalog(cat Catalog, dialect IndexDialect, scan bool) (
 			}
 		}
 		if c.PushEnabled() && t.IsWritable() && !cat.CanWrite(name) {
-			v.addf("%s: the database role cannot write to this table; grant INSERT, UPDATE or set writable: false", p)
+			fix := "grant INSERT, UPDATE or set writable: false"
+			if ph, ok := cat.(Phrases); ok {
+				if m := ph.CannotWrite(name); m != "" {
+					fix = m
+				}
+			}
+			v.addf("%s: the database role cannot write to this table; %s", p, fix)
 		} else if wc, ok := cat.(WriteChecker); ok && c.PushEnabled() && t.IsWritable() {
 			// Every create writes the key and the scope; a device cannot
 			// create a row without them.

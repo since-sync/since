@@ -307,6 +307,12 @@ type Push struct {
 	// is answered 503 busy. Default: the write connection cap minus 2, at
 	// least 1.
 	MaxConcurrent int `json:"maxConcurrent,omitempty"`
+
+	// LockTimeoutSet says the file named lockTimeoutSeconds. MongoDB
+	// ignores it and check-config warns when it is set. MaxConcurrentSet
+	// says the file named maxConcurrent, so a connector's own default does
+	// not replace it.
+	LockTimeoutSet, MaxConcurrentSet bool `json:"-"`
 }
 
 // Defaults of the push section.
@@ -503,6 +509,22 @@ type Feed struct {
 	// MaxBackoffSeconds is the longest the feed waits between attempts to
 	// reconnect after the connection is lost. Default 30.
 	MaxBackoffSeconds int `json:"maxBackoffSeconds,omitempty"`
+	// MaxAwaitMillis is how long an idle MongoDB change stream waits for
+	// news before it answers, and so how late the last group before an
+	// idle period is applied. Default 500, from 50 to 10000. Postgres
+	// ignores it.
+	MaxAwaitMillis int `json:"maxAwaitMillis,omitempty"`
+	// StatusSeconds is how often the feed reports its position while the
+	// source is idle: the Postgres status interval, and on MongoDB how
+	// often an idle stream's resume token is recorded. Default 10, from 1
+	// to 3600.
+	StatusSeconds int `json:"statusSeconds,omitempty"`
+
+	// PublicationSet and SlotSet say the file named the key, before the
+	// defaults filled it in. MongoDB ignores both keys and check-config
+	// warns when they are set.
+	PublicationSet bool `json:"-"`
+	SlotSet        bool `json:"-"`
 }
 
 // Defaults for the feed section.
@@ -512,6 +534,13 @@ const (
 
 	DefaultMaxBackoffSeconds = 30
 	MaxMaxBackoffSeconds     = 3600
+
+	DefaultMaxAwaitMillis = 500
+	MinMaxAwaitMillis     = 50
+	MaxMaxAwaitMillis     = 10000
+
+	DefaultStatusSeconds = 10
+	MaxStatusSeconds     = 3600
 )
 
 //go:embed schema.json
@@ -640,11 +669,21 @@ func (c *Config) applyDefaults() {
 	if c.Auth.ScopeClaim == "" {
 		c.Auth.ScopeClaim = DefaultScopeClaim
 	}
+	c.Feed.PublicationSet = c.Feed.Publication != ""
+	c.Feed.SlotSet = c.Feed.Slot != ""
+	c.Push.LockTimeoutSet = c.Push.LockTimeoutSeconds != 0
+	c.Push.MaxConcurrentSet = c.Push.MaxConcurrent != 0
 	if c.Feed.Publication == "" {
 		c.Feed.Publication = DefaultPublication
 	}
 	if c.Feed.Slot == "" {
 		c.Feed.Slot = DefaultSlot
+	}
+	if c.Feed.MaxAwaitMillis == 0 {
+		c.Feed.MaxAwaitMillis = DefaultMaxAwaitMillis
+	}
+	if c.Feed.StatusSeconds == 0 {
+		c.Feed.StatusSeconds = DefaultStatusSeconds
 	}
 	if c.Feed.MaxBackoffSeconds == 0 {
 		c.Feed.MaxBackoffSeconds = DefaultMaxBackoffSeconds

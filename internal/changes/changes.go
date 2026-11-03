@@ -154,7 +154,7 @@ var (
 	// ErrNotSetUp is returned when the since schema, the table or its
 	// bookkeeping rows are missing. The fix is to run `since setup` and
 	// apply its output.
-	ErrNotSetUp = errors.New("changes: the since_changes table is not set up; run `since setup | psql` as a database administrator")
+	ErrNotSetUp = errors.New("changes: the since_changes table is not set up; run `since setup` and apply its output as a database administrator")
 	// ErrRestored is returned when the position counter in the database is
 	// lower than the highest position this process has seen committed: the
 	// database went back to an earlier point under a running writer. The
@@ -176,6 +176,21 @@ var (
 	// again. A WriteTx that returns it has already rolled back.
 	ErrStalePlan = errors.New("changes: since_changes moved after the plan read it; plan again")
 )
+
+// notSetUp is ErrNotSetUp with the instruction of one database.
+type notSetUp struct{ msg string }
+
+func (e *notSetUp) Error() string { return e.msg }
+
+// Is makes the error match ErrNotSetUp.
+func (e *notSetUp) Is(target error) bool { return target == ErrNotSetUp }
+
+// NotSetUp returns an error that matches ErrNotSetUp (errors.Is) and says
+// what to run for one database: how = "run `since setup | psql` as a
+// database administrator". Each connector keeps one.
+func NotSetUp(how string) error {
+	return &notSetUp{msg: "changes: the since_changes table is not set up; " + how}
+}
 
 // Lease is the writer lease as the holder sees it after acquiring it.
 type Lease struct {

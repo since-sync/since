@@ -31,14 +31,47 @@ const (
 // the order it prints them.
 var MongoSeedDocs = []string{DocLease, DocPosition, DocAppliedThrough, DocPurgeHorizon, DocIdentity}
 
-// mongoIndexes are the indexes of since_changes (design section 2.3), as
-// createIndexes specifications in the order the script prints them.
-var mongoIndexes = []string{
-	`{name: "` + IndexPrimaryKey + `", key: {source_table: 1, doc_id: 1, scope: 1}, unique: true}`,
-	`{name: "` + IndexLive + `", key: {source_table: 1, doc_id: 1}, unique: true, partialFilterExpression: {deleted: false}}`,
-	`{name: "` + IndexScopePosition + `", key: {scope: 1, position: 1, doc_id: 1, deleted: 1}}`,
-	`{name: "` + IndexPosition + `", key: {position: 1, scope: 1, doc_id: 1}}`,
-	`{name: "` + IndexParent + `", key: {source_table: 1, parent: 1}, partialFilterExpression: {parent: {$exists: true}}}`,
+// IndexDef is one index of since_changes as MongoDB holds it (design
+// section 2.3): setup creates it and check-config compares what the server
+// has with it.
+type IndexDef struct {
+	Name string
+	// Keys are the indexed fields, all ascending, in order.
+	Keys   []string
+	Unique bool
+	// PartialJSON is the partial filter as compact JSON ("" for none), the
+	// form check-config reads the server's index in; PartialJS is the same
+	// filter as the setup script writes it.
+	PartialJSON, PartialJS string
+}
+
+// MongoIndexes are the indexes of since_changes (design section 2.3), in
+// the order the setup script prints them.
+var MongoIndexes = []IndexDef{
+	{Name: IndexPrimaryKey, Keys: []string{"source_table", "doc_id", "scope"}, Unique: true},
+	{Name: IndexLive, Keys: []string{"source_table", "doc_id"}, Unique: true,
+		PartialJSON: `{"deleted":false}`, PartialJS: `{deleted: false}`},
+	{Name: IndexScopePosition, Keys: []string{"scope", "position", "doc_id", "deleted"}},
+	{Name: IndexPosition, Keys: []string{"position", "scope", "doc_id"}},
+	{Name: IndexParent, Keys: []string{"source_table", "parent"},
+		PartialJSON: `{"parent":{"$exists":true}}`, PartialJS: `{parent: {$exists: true}}`},
+}
+
+// createSpec renders the index as the createIndexes specification the
+// script prints.
+func (d IndexDef) createSpec() string {
+	keys := make([]string, len(d.Keys))
+	for i, k := range d.Keys {
+		keys[i] = k + ": 1"
+	}
+	s := `{name: "` + d.Name + `", key: {` + strings.Join(keys, ", ") + `}`
+	if d.Unique {
+		s += ", unique: true"
+	}
+	if d.PartialJS != "" {
+		s += ", partialFilterExpression: " + d.PartialJS
+	}
+	return s + "}"
 }
 
 // jsString quotes s as a JavaScript string literal.
@@ -89,12 +122,12 @@ func MongoSetupScript(db, role string, tables []string) string {
 	w("// The indexes of %s. An index of the same name with other keys or\n", Table)
 	w("// options is an error here: drop it and run the script again.\n")
 	w("app.runCommand({createIndexes: %s, indexes: [\n", q(Table))
-	for i, idx := range mongoIndexes {
+	for i, idx := range MongoIndexes {
 		end := ","
-		if i == len(mongoIndexes)-1 {
+		if i == len(MongoIndexes)-1 {
 			end = ""
 		}
-		w("  %s%s\n", idx, end)
+		w("  %s%s\n", idx.createSpec(), end)
 	}
 	w("], writeConcern: {w: \"majority\"}});\n\n")
 

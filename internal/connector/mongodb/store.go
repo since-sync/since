@@ -272,7 +272,7 @@ func counter(ctx context.Context, coll *mongo.Collection, doc string) (int64, er
 	}
 	err := coll.FindOne(ctx, bk(doc), options.FindOne().SetProjection(bson.D{{Key: "data.n", Value: 1}})).Decode(&d)
 	if errors.Is(err, mongo.ErrNoDocuments) {
-		return 0, changes.ErrNotSetUp
+		return 0, errNotSetUp
 	}
 	if err != nil {
 		return 0, storeErr(err)
@@ -298,7 +298,7 @@ func notSetUpUnless(ok bool, err error) error {
 		return err
 	}
 	if !ok {
-		return changes.ErrNotSetUp
+		return errNotSetUp
 	}
 	return nil
 }
@@ -841,7 +841,7 @@ func (w *writeTx) fail(ctx context.Context, err error) error {
 		return fmt.Errorf("%w (the transaction did not commit: %v)", changes.ErrRestored, storeErr(err))
 	}
 	if errors.Is(cerr, changes.ErrNotSetUp) {
-		return fmt.Errorf("%w (the transaction did not commit: %v)", changes.ErrNotSetUp, storeErr(err))
+		return fmt.Errorf("%w (the transaction did not commit: %v)", errNotSetUp, storeErr(err))
 	}
 	return fmt.Errorf("changes: the write transaction did not commit: %w", storeErr(err))
 }
@@ -861,7 +861,7 @@ func (w *writeTx) NextPositions(ctx context.Context, n int) (first, last int64, 
 	err = w.s.wc().FindOneAndUpdate(w.ctx(ctx), bk(changes.DocPosition), bson.D{{Key: "$inc", Value: bson.D{{Key: "data.n", Value: int64(n)}}}},
 		options.FindOneAndUpdate().SetReturnDocument(options.After).SetProjection(bson.D{{Key: "data.n", Value: 1}})).Decode(&d)
 	if errors.Is(err, mongo.ErrNoDocuments) {
-		return 0, 0, w.abort(changes.ErrNotSetUp)
+		return 0, 0, w.abort(errNotSetUp)
 	}
 	if err != nil {
 		return 0, 0, w.fail(ctx, err)
@@ -1218,7 +1218,7 @@ func identityID(ctx context.Context, coll *mongo.Collection) (string, error) {
 	}
 	err := coll.FindOne(ctx, bk(changes.DocIdentity)).Decode(&d)
 	if errors.Is(err, mongo.ErrNoDocuments) {
-		return "", changes.ErrNotSetUp
+		return "", errNotSetUp
 	}
 	if err != nil {
 		return "", storeErr(err)

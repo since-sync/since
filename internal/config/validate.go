@@ -101,6 +101,13 @@ func (c *Config) validate(skipSecrets bool) error {
 		v.addf("feed.maxBackoffSeconds: must be from 1 to %d seconds, got %d", MaxMaxBackoffSeconds, n)
 	}
 
+	if n := c.Feed.MaxAwaitMillis; n < MinMaxAwaitMillis || n > MaxMaxAwaitMillis {
+		v.addf("feed.maxAwaitMillis: must be from %d to %d milliseconds, got %d", MinMaxAwaitMillis, MaxMaxAwaitMillis, n)
+	}
+	if n := c.Feed.StatusSeconds; n < 1 || n > MaxStatusSeconds {
+		v.addf("feed.statusSeconds: must be from 1 to %d seconds, got %d", MaxStatusSeconds, n)
+	}
+
 	if len(c.Tables) == 0 {
 		v.add("tables: at least one table is required")
 	}

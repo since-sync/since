@@ -36,8 +36,7 @@ func instanceID() string {
 	return host + "-" + hex.EncodeToString(b[:])
 }
 
-// changeStorer is a connector that can keep since_changes. The Postgres
-// connector is the only one today.
+// changeStorer is a connector that can keep since_changes.
 type changeStorer interface {
 	ChangeStore(leaseTTL time.Duration) changes.Store
 }

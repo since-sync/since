@@ -11,8 +11,12 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/topology"
 
+	"github.com/since-sync/since/internal/changes"
 	"github.com/since-sync/since/internal/connector"
 )
+
+// errNotSetUp is changes.ErrNotSetUp with the MongoDB instruction.
+var errNotSetUp = changes.NotSetUp("run `since setup` and apply the script it prints with mongosh, as a database administrator")
 
 // dbError is a MongoDB error given the SQLSTATE of the Postgres error with
 // the same meaning, so the push engine, which classifies failures by

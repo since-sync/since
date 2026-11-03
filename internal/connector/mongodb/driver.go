@@ -31,9 +31,13 @@ func URI(d *config.Database) string {
 	} else if d.Port != 0 && !containsPort(host) {
 		host = fmt.Sprintf("%s:%d", host, d.Port)
 	}
-	u := url.URL{Scheme: scheme, User: url.UserPassword(d.User, d.Password), Host: host, Path: "/" + d.Name}
+	u := url.URL{Scheme: scheme, Host: host, Path: "/" + d.Name}
 	q := url.Values{}
-	q.Set("authSource", "admin")
+	if d.User != "" {
+		// A server without access control takes no credentials.
+		u.User = url.UserPassword(d.User, d.Password)
+		q.Set("authSource", "admin")
+	}
 	if !d.TLS {
 		q.Set("tls", "false")
 	} else if !d.SRV {
@@ -80,6 +84,7 @@ func openDriver(ctx context.Context, d *config.Database, cfg *config.Config) (*C
 		client.Disconnect(context.Background())
 		return nil, nil, err
 	}
+	cat.SetURLParams(d.Params)
 	cat.conn = &catalogConn{client: client, uri: URI(d), cfg: cfg, readGate: true}
 	return cat, func() error {
 		cat.conn.close()
@@ -100,15 +105,19 @@ func (s *driverSource) Collections(ctx context.Context) ([]Collection, error) {
 			Type    string `bson:"type"`
 			Options struct {
 				Validator bson.Raw `bson:"validator"`
+				Capped    bool     `bson:"capped"`
+				Collation struct {
+					Locale string `bson:"locale"`
+				} `bson:"collation"`
 			} `bson:"options"`
 		}
 		if err := cur.Decode(&spec); err != nil {
 			return nil, err
 		}
+		c := Collection{Name: spec.Name, Capped: spec.Options.Capped, Collation: spec.Options.Collation.Locale}
 		if spec.Type != "collection" {
-			continue
+			c.Kind = spec.Type
 		}
-		c := Collection{Name: spec.Name}
 		if js, ok := schemaOf(spec.Options.Validator); ok {
 			c.Schema = js
 		}
@@ -161,23 +170,31 @@ func (s *driverSource) Indexes(ctx context.Context, collection string) ([][]stri
 }
 
 func (s *driverSource) Topology(ctx context.Context) (Topology, error) {
+	var helloRaw bson.Raw
+	if err := s.db.RunCommand(ctx, bson.D{{Key: "hello", Value: 1}}).Decode(&helloRaw); err != nil {
+		return Topology{}, err
+	}
 	var hello struct {
 		SetName string `bson:"setName"`
 		Msg     string `bson:"msg"`
 	}
-	if err := s.db.RunCommand(ctx, bson.D{{Key: "hello", Value: 1}}).Decode(&hello); err != nil {
+	if err := bson.Unmarshal(helloRaw, &hello); err != nil {
 		return Topology{}, err
 	}
+	var buildRaw bson.Raw
+	_ = s.client.Database("admin").RunCommand(ctx, bson.D{{Key: "buildInfo", Value: 1}}).Decode(&buildRaw)
 	var build struct {
 		Version string `bson:"version"`
 	}
-	_ = s.client.Database("admin").RunCommand(ctx, bson.D{{Key: "buildInfo", Value: 1}}).Decode(&build)
-	return Topology{SetName: hello.SetName, Mongos: hello.Msg == "isdbgrid", Version: build.Version}, nil
+	_ = bson.Unmarshal(buildRaw, &build)
+	return Topology{SetName: hello.SetName, Mongos: hello.Msg == "isdbgrid", Version: build.Version,
+		Service: serviceOf(helloRaw, buildRaw)}, nil
 }
 
 func (s *driverSource) Privileges(ctx context.Context) ([]Privilege, error) {
 	var status struct {
 		AuthInfo struct {
+			Users      []bson.Raw `bson:"authenticatedUsers"`
 			Privileges []struct {
 				Resource struct {
 					DB         string `bson:"db"`
@@ -193,9 +210,19 @@ func (s *driverSource) Privileges(ctx context.Context) ([]Privilege, error) {
 	if err := s.client.Database("admin").RunCommand(ctx, cmd).Decode(&status); err != nil {
 		return nil, err
 	}
+	if len(status.AuthInfo.Users) == 0 {
+		// A server without access control lets every connection do
+		// everything.
+		return []Privilege{{Actions: []string{"*"}}, {Cluster: true, Actions: []string{"*"}}}, nil
+	}
 	var out []Privilege
 	for _, p := range status.AuthInfo.Privileges {
+		if p.Resource.AnyRes {
+			out = append(out, Privilege{Actions: p.Actions}, Privilege{Cluster: true, Actions: p.Actions})
+			continue
+		}
 		if p.Resource.Cluster {
+			out = append(out, Privilege{Cluster: true, Actions: p.Actions})
 			continue
 		}
 		out = append(out, Privilege{DB: p.Resource.DB, Collection: p.Resource.Collection, Actions: p.Actions})

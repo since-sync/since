@@ -142,6 +142,12 @@ func NewFeed(cat *Catalog, cfg *config.Config, log *slog.Logger) *Feed {
 		MinBackoff: time.Second, MaxBackoff: maxBackoff(cfg), StatusInterval: 10 * time.Second,
 		MaxAwait: 500 * time.Millisecond, DownAlert: 2 * time.Minute, window: defaultSnapshotWindow,
 		fields: map[string]bsonval.Fields{}, ids: map[string]bsonval.IDType{}}
+	if cfg.Feed.MaxAwaitMillis > 0 {
+		f.MaxAwait = time.Duration(cfg.Feed.MaxAwaitMillis) * time.Millisecond
+	}
+	if cfg.Feed.StatusSeconds > 0 {
+		f.StatusInterval = time.Duration(cfg.Feed.StatusSeconds) * time.Second
+	}
 	if cat != nil && cat.conn != nil {
 		f.db = storeDatabase(cat.conn.client, cat.db)
 	}
@@ -625,7 +631,7 @@ func (f *Feed) control(ctx context.Context, ev event) error {
 	c := controlOf(ev, f.cfg.TableNames())
 	switch c.kind {
 	case ctlNotSetUp:
-		return &feedcore.SetupError{Err: fmt.Errorf("%s of %s: %w", ev.op, ev.coll, changes.ErrNotSetUp)}
+		return &feedcore.SetupError{Err: fmt.Errorf("%s of %s: %w", ev.op, ev.coll, errNotSetUp)}
 	case ctlRebuild:
 		what := fmt.Sprintf("%s of %s", ev.op, ev.coll)
 		if ev.to != "" {

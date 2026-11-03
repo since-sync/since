@@ -77,11 +77,11 @@ This works with Kubernetes secrets, Vault Agent, Infisical, and AWS Secrets Mana
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `mode` | `"pull"` or `"pull-push"` | `"pull"` | `pull` delivers changes and rejects every push. `pull-push` also accepts client writes on writable tables. |
-| `schema` | string | `SYNC_DB_SCHEMA`, then `public` / `dbo` | The namespace every table lives in: a Postgres schema or a SQL Server schema. MongoDB ignores it. A server-side detail like the host; clients see plain table names and never learn it. |
+| `schema` | string | `SYNC_DB_SCHEMA`, then `public` / `dbo` | The namespace every table lives in: a Postgres schema or a SQL Server schema. MongoDB ignores it, and `check-config` warns when it is set. A server-side detail like the host; clients see plain table names and never learn it. |
 | `auth` | object | required | How client tokens are verified. |
 | `defaults` | object | `{}` | Settings every table inherits unless it says otherwise. See [`defaults`](#defaults). |
 | `tables` | object | required, at least one | The synced tables, by name. An entry may be `{}` when the defaults say everything. |
-| `feed` | object | `{}` | The change-feed objects on the source database. |
+| `feed` | object | `{}` | How the change feed follows the source database: the Postgres publication and slot, the MongoDB stream's timing. |
 | `connections` | object | `{}` | Caps on connections to the source database. |
 | `pull` | object | `{}` | Bounds on pull pages. |
 | `changes` | object | `{}` | Tuning for Since's own change table. See [`changes`](#changes). |
@@ -185,9 +185,11 @@ On every table devices write that decides by `latest`, `check-config` verifies t
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `publication` | identifier | `since_pub` | The Postgres publication the feed reads. It must include every configured table and publish insert, update, delete and truncate (the default for a new publication). |
-| `slot` | identifier | `since` | The replication slot Since owns. Created on first start; never share it between servers. |
+| `publication` | identifier | `since_pub` | Postgres only. The publication the feed reads. It must include every configured table and publish insert, update, delete and truncate (the default for a new publication). MongoDB ignores it, and `check-config` warns when it is set. |
+| `slot` | identifier | `since` | Postgres only. The replication slot Since owns. Created on first start; never share it between servers. MongoDB ignores it, and `check-config` warns when it is set. |
 | `maxBackoffSeconds` | 1 to 3600 | `30` | The longest the feed waits between attempts to reconnect after the connection is lost. `0` or a negative number is an error that names the default. |
+| `maxAwaitMillis` | 50 to 10000 | `500` | MongoDB only. How long an idle change stream waits for news before it answers, in milliseconds. It sets how late the last group before an idle period is applied. Postgres ignores it. |
+| `statusSeconds` | 1 to 3600 | `10` | How often the feed reports its position while the source is idle: the standby status interval on Postgres, and on MongoDB how often an idle stream's resume token is recorded. |
 
 On a Postgres that other applications or other Since servers share, give each Since server its own `publication` and `slot` names.
 
@@ -206,9 +208,9 @@ How long a push may wait on your database, and how many may run at once. Every f
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `lockTimeoutSeconds` | 1 to 3600 | `5` | The longest a push waits for a row another transaction holds (the office editing the same row, say). Set as `lock_timeout` on the push transaction. |
-| `transactionSeconds` | 1 to 3600 | `30` | The longest one push transaction may run. Set as `statement_timeout` on the push transaction, and also as `transaction_timeout` on Postgres 17 and later. |
-| `maxConcurrent` | 1 to 500 | `connections.write` minus 2, at least 1 | The most pushes in flight at once. A push that arrives when that many are running is not queued: it is answered `503` with `detail: busy` at once. |
+| `lockTimeoutSeconds` | 1 to 3600 | `5` | The longest a push waits for a row another transaction holds (the office editing the same row, say). Set as `lock_timeout` on the push transaction. MongoDB ignores it: a transaction does not wait for a document lock there, it conflicts at once. |
+| `transactionSeconds` | 1 to 3600 | `30` | The longest one push transaction may run. Set as `statement_timeout` on the push transaction, and also as `transaction_timeout` on Postgres 17 and later. On MongoDB it is the deadline of every push operation and of the commit; keep it below the server's `transactionLifetimeLimitSeconds`. |
+| `maxConcurrent` | 1 to 500 | `connections.write` minus 2, at least 1. On MongoDB the driver's `maxPoolSize` (100 unless the URL sets it) minus 2 | The most pushes in flight at once. A push that arrives when that many are running is not queued: it is answered `503` with `detail: busy` at once. |
 
 ```jsonc
 "push": { "lockTimeoutSeconds": 3, "maxConcurrent": 6 }
@@ -341,12 +343,13 @@ Validation has two layers, and a configuration is valid only when both pass. The
 - every `scopes` column and every `exclude` column exists (a misspelled exclusion would otherwise leak the column forever);
 - every `scopeFk` column exists and, where the database declares foreign keys, its constraint points at the configured target table (a mismatch is an error; a schema with no declared foreign keys passes on the file's word);
 - on a writable `latest` table, the timestamp column exists and is a date or time column (a key in a json column is checked at push time);
-- the change feed is enabled and readable by the role: `wal_level=logical`, the `REPLICATION` attribute on the role, and the configured publication (`since_pub` by default) on Postgres; a replica set on MongoDB; `CHANGE_TRACKING` on SQL Server; row-format binlog on MySQL; on Postgres the configured publication must also include every configured table, with every column and no row filter, and must publish insert, update, delete and truncate, and a replication slot of the configured name, if one exists, must belong to this database;
+- the change feed is enabled and readable by the role: `wal_level=logical`, the `REPLICATION` attribute on the role, and the configured publication (`since_pub` by default) on Postgres; on MongoDB a replica set (not a standalone server and not `mongos`) running 7.0 or later, with `changeStream`, `find`, `listCollections` and `listIndexes` on the database; `CHANGE_TRACKING` on SQL Server; row-format binlog on MySQL; on Postgres the configured publication must also include every configured table, with every column and no row filter, and must publish insert, update, delete and truncate, and a replication slot of the configured name, if one exists, must belong to this database;
 - the role can use the schema and read every configured table (`USAGE` and `SELECT`);
 - on Postgres, `since.since_changes` exists with its columns, primary key and four indexes, the role has `USAGE` on the `since` schema and `SELECT`, `INSERT`, `UPDATE` and `DELETE` on the table, and the four bookkeeping rows are present; anything missing names `since setup`;
-- in `pull-push` mode the role can write to every writable table.
+- in `pull-push` mode the role can write to every writable table (on MongoDB, `insert` and `update` on the collection);
+- on MongoDB, `since_changes` and `since_locks` exist with the simple collation, `since_changes` has its five indexes (name, keys, uniqueness, partial filter), the five bookkeeping documents and the 4,096 lock buckets are present, and the role holds the actions listed on [the connector page](../connectors/mongodb.md#the-role-and-its-privileges); every configured collection exists and is a collection (not a view or a time-series collection), a collection devices write is not capped, its `_id` has a supported type and no document has another (a time-bounded probe), no scope or `scopeFk` field is below the top level, `changes.transactionSeconds` and `push.transactionSeconds` are below the server's `transactionLifetimeLimitSeconds` when the role can read it, and the connection URL's `readPreference` is `primary`.
 
-Layer 2 also produces warnings, which never block: a scope column or `scopeFk` column without an index, reported with the `CREATE INDEX` statement for that database ready to paste, a timestamp column whose type cannot be verified (a MongoDB collection without declared types), and on Postgres a publication that is `FOR ALL TABLES`, that also publishes tables nobody configured, or that lacks `truncate` in its `publish` option (each with the statement that fixes it).
+Layer 2 also produces warnings, which never block. On MongoDB they include: configuration keys MongoDB ignores (`schema`, `feed.publication`, `feed.slot`, `push.lockTimeoutSeconds`), `readConcernLevel` or `w` in the URL, a missing `insert` on `since_locks`, missing optional privileges, the oplog window and `minSnapshotHistoryWindowInSeconds` (or that they are not readable with this role), and the count of `scopeFk` children whose parent document is missing (`check-config` only). In general: a scope column or `scopeFk` column without an index, reported with the `CREATE INDEX` statement for that database ready to paste, a timestamp column whose type cannot be verified (a MongoDB collection without declared types), and on Postgres a publication that is `FOR ALL TABLES`, that also publishes tables nobody configured, or that lacks `truncate` in its `publish` option (each with the statement that fixes it).
 
 `check-config` also reads your configured tables for one more warning: for every declared foreign key between two configured tables it counts the rows that point at a row in another scope, because a device in one scope never receives the row it references. The count joins the two tables, and each join is limited to 30 seconds (a join that does not finish is reported as such). `since serve` never runs this scan, so a start is not slowed by large tables.
 
@@ -390,6 +393,8 @@ To add a column that devices should receive:
 Until the restart, the change is reported as `schema-changed` in the log and by email. Pull and push keep working on the columns read at startup, and versions stay consistent between them. Removing or renaming a synced column also needs a restart, and the app must stop relying on the old name first.
 
 ## `since setup`
+
+For MongoDB, `since setup` prints a mongosh script instead (see [the MongoDB connector](../connectors/mongodb.md#setting-up)): the `since_changes` and `since_locks` collections, the indexes, the bookkeeping documents and lock buckets, and, with `-role`, the `since_sync` role granted to that user. It never connects, only adds, and prints the same bytes for the same inputs. Apply it with `mongosh "$ADMIN_URI" --file since-setup.js`. The rest of this section describes the Postgres script.
 
 `since setup` prints the SQL that prepares a Postgres database for Since: the `since` schema and its `since_changes` table with indexes and autovacuum settings, the grants for the role Since connects as, the bookkeeping rows, and the publication over the configured tables. It never connects. A database administrator reads the output and applies it:
 

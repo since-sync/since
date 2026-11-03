@@ -1,6 +1,6 @@
 # For the database administrator
 
-What Since adds to your database, what it needs, and what it costs to run. Everything here is something you can see in the database or the logs.
+What Since adds to your database, what it needs, and what it costs to run. Everything here is something you can see in the database or the logs. The page is written for PostgreSQL; the [MongoDB](#mongodb) section at the end says what differs.
 
 ## What Since adds
 
@@ -141,3 +141,73 @@ A `TRUNCATE` of several synced tables in one statement (or with `CASCADE`) takes
 - Entries for a table that is removed under `removedTables: keep` and later added back are not re-emitted; devices do not receive them again.
 - A pull page is about 40 percent slower than it was with the old journal. The local copy offsets this.
 - Paging is not atomic on the wire, and `since_changes` keeps one entry per row, so a later transaction that rewrites some children of a moved parent takes them out of the parent's group. A protocol 3 client therefore stages a whole pull pass and applies it only when caught up (the last page, `more: false`): whenever it reports caught up it holds every moved parent with all of its children, and never a child without its parent. Staging is bounded per pass (default 5,000,000 changes, about 2 KB of disk per change, so a device entering a large scope stages its whole first sync); past the limit the client applies at each group close, may briefly hold a parent with some of its children, and converges by the head. See [the client guide](client-guide.md#groups).
+
+
+## MongoDB
+
+The sections above are written for PostgreSQL. On MongoDB the same ideas hold (one change table, a writer lease, generations, purge, restores), with these differences. The connector page, [MongoDB](connectors/mongodb.md), has the full list of what is and is not supported.
+
+### What Since adds
+
+- **`since_changes`**, a collection in your application database (the database named in the connection), created with the simple (binary) collation and no validator, with five indexes: `since_changes_pk`, `since_changes_live_idx`, `since_changes_scope_position_idx`, `since_changes_position_idx` and `since_changes_parent_idx`. It holds one document per synced document, plus five bookkeeping documents (`source_table: '~since'`): `lease`, `position`, `applied_through`, `purge_horizon` and `identity`. The feed position, a resume token, is stored with `applied_through`. Do not edit or delete these by hand, and include the collection in your backups. A dump and restore of the application database carries it along, as `pg_dump` carries the `since` schema.
+- **`since_locks`**, 4,096 small documents (`_id` 0 to 4095 and a counter) that pushes use to serialize scope checks (see below). The set is fixed and never grows.
+- **One role**, `since_sync`, when you give `-role` to `since setup`.
+
+Nothing is added to your collections or documents. The change stream watches the whole database, but it drops every event on Since's two collections on the server, so Since's own writes never come back to it.
+
+`since setup` prints a mongosh script and never connects:
+
+```sh
+since setup -config since.json -role since > since-setup.js
+mongosh "$ADMIN_URI" --file since-setup.js
+```
+
+It only adds, is safe to run again, and prints the same bytes for the same inputs. The role functions need `userAdmin` on the database, so you apply it. The privileges are listed on the [connector page](connectors/mongodb.md#the-role-and-its-privileges). Two are optional: `clusterMonitor` lets `check-config` read the server settings, and `inprog` with `killAnySession` shortens a takeover.
+
+### The write cost
+
+Every synced write becomes one more write to `since_changes`, committed with `w: majority`. Since roughly doubles the oplog volume of synced writes, and the oplog window shrinks with it. Keep `oplogMinRetentionHours: 24`, or size the oplog for 24 hours of the new volume. An outage longer than the window costs a rebuild of `since_changes` from your collections (devices keep their cursors and receive only what changed). `check-config` reports the window in hours when the role can read it.
+
+The feed reads each change's documents in a snapshot at the change's commit time. That works while the commit time is inside `minSnapshotHistoryWindowInSeconds` (default 300 seconds). Past it, the feed reads the current state instead, and `since_feed_image_lag_seconds`, `since_feed_snapshot_window_seconds` and `since_feed_late_images_total` show it. Alert on `since_feed_image_lag_seconds` passing 80 percent of the window (the `snapshot-window` event fires there too). To raise the window on every member, run `db.adminCommand({setParameter: 1, minSnapshotHistoryWindowInSeconds: 1800})`. It costs WiredTiger cache and disk for the extra history, so size it to the longest feed lag you expect.
+
+### The writer lease and takeover
+
+The lease works as above: one instance feeds, the others serve devices and take over when the lease lapses (`changes.leaseSeconds`, 15). The difference is a writer that dies in the middle of a transaction. MongoDB ends such a transaction only after `transactionLifetimeLimitSeconds` (60 by default), and the lease document is held until then. Takeover can therefore take up to about 75 seconds instead of about 15. Pulls and pushes are unaffected meanwhile. A clean shutdown releases the lease at once.
+
+Since asks for no change to that cluster-wide setting. Give the role `inprog` and `killAnySession` and a standby ends the dead writer's session with `killSessions` instead. It matches only sessions whose application name is `since-feed <database>`, never any other session.
+
+`check-config` refuses `changes.transactionSeconds` or `push.transactionSeconds` at or above `transactionLifetimeLimitSeconds` when it can read the setting.
+
+### Pushes
+
+A push is one multi-document transaction with `w: majority`. There are no row locks to wait on: a concurrent write to the same document makes one transaction fail with a write conflict, which Since retries once and then answers `503` with `detail: contended`. A transaction that waited past the server's lock limit, or ran past `push.transactionSeconds`, is `503` with `detail: locked`. `push.lockTimeoutSeconds` does nothing on MongoDB.
+
+**There is no share lock on parents.** The section "The share lock a push takes" above does not apply: an office update of a parent never waits for a push. Instead, pushes serialize on the `since_locks` documents, so two Since pushes cannot race on a parent. Against your application's own transactions the guarantee is weaker, and the connector page states exactly what happens when an application deletes or moves a parent in the same few milliseconds as a push touches its children. `check-config` counts `scopeFk` children whose parent is missing and warns.
+
+### Purge
+
+Deleted entries older than `changes.retentionDays` are purged by the lease holder, in batches of `changes.batchRows`, each batch one short transaction, as above. There is no VACUUM: WiredTiger reuses freed space, and `compact` returns it to the operating system if you need that. Purge writes one oplog entry per purged document, which is the MongoDB form of the WAL cost.
+
+### Restores and failover
+
+| Scenario | Result for devices |
+| --- | --- |
+| `mongorestore --drop` of the database while Since runs | Drop events of synced collections start a rebuild. The restored, older `since_changes` trips the position guard and a new generation starts. Cursors past the restore point get `409 restored`. Others see nothing |
+| A restore with Since stopped | The stored resume token is older. It resumes if it is still in the oplog, otherwise Since rebuilds. Same result |
+| A file system snapshot or point-in-time restore of the replica set | The oplog is new, so the stored token no longer resumes. Taken as a restore: new generation, rebuild. Same result |
+| The database restored into another replica set | The replica set name in the identity differs: every cursor gets `409 restored` |
+| A failover that loses nothing | The stream resumes from the stored token on the new primary. Generations are unchanged. No 409 |
+
+Writes that were not majority-committed and were rolled back on the old primary were never in the stream or in `since_changes`.
+
+A primary-secondary-arbiter set with a secondary down cannot acknowledge majority writes. The feed and pushes stop (change streams stop too). This is documented and not worked around.
+
+### What to watch
+
+| Where | What |
+| --- | --- |
+| `since_feed_image_lag_seconds`, `since_feed_snapshot_window_seconds`, `since_feed_late_images_total`, event `snapshot-window` | How close the feed is to the snapshot history window |
+| `since_changes_feed_lag_seconds`, `since_changes_purge_horizon` | Feed lag and purge progress, as on Postgres |
+| Log events `rebuild-needed`, `feed disconnected; reconnecting` | See [Troubleshooting](troubleshooting.md#in-the-server-log) |
+| `db.currentOp()` | The feed's write transactions run in sessions named `since-feed <database>` |
+| The oplog window (`rs.printReplicationInfo()`) | Keep it at 24 hours or more |
