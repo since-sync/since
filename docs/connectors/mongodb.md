@@ -58,10 +58,9 @@ In the connection URL, `readPreference` must be `primary` (or absent): `check-co
 
 ## What is supported
 
-- Pull, push, deletes, scopes, `scopeFk` children, `exclude`, all three conflict strategies, `totalPages`, the local journal, purge, rebuild and restores, with the same device contract and the same wire protocol as Postgres.
-- Collections with a `$jsonSchema` validator and collections without one. Without a validator `check-config` warns that nothing checks what clients push and that a misspelled scope or `exclude` field cannot be detected.
+- Pull, push, deletes, scopes, `scopeFk` children, `exclude`, all three conflict strategies, `totalPages`, the local journal, purge, rebuild and restores, with the same device contract and the same wire protocol as Postgres: the same sync semantics on replica sets of 7.0 or later, with the limits below. Each committed row version is delivered at least once and applied idempotently.
+- Collections with a `$jsonSchema` validator and collections without one. Without a validator `check-config` warns that nothing checks what clients push and that a misspelled scope or `exclude` field cannot be detected. A document may hold fields the validator does not declare: pull sends them and push writes them, and the validator decides whether the database takes them.
 - Writable collections whose `_id` is an ObjectId or a binary UUID (subtype 4). Read-only collections (`writable: false`) may also have a string, int32 or int64 `_id`.
-- Read-only collections that are capped.
 - Several Since instances: one holds the writer lease, the others serve devices.
 
 ## What is not supported
@@ -73,8 +72,8 @@ In the connection URL, `readPreference` must be `primary` (or absent): `check-co
 | MongoDB before 7.0 | `check-config` error naming the version |
 | Amazon DocumentDB, Azure Cosmos DB for MongoDB | `check-config` error when the server identifies itself as one. They differ in snapshot reads, transactions and change streams. Detection is best effort: one that reports nothing recognizable fails on its first change stream |
 | Views and time-series collections | `check-config` error naming the collection |
-| A capped collection that devices write | `check-config` error. Capped collections cannot take every write a push may make |
-| An `_id` that is an embedded document, an array, a double, a decimal, a date or a regex, and mixed `_id` types in one collection | `check-config` probes each collection and errors. If a document of another type appears later, the rebuild stops with an error naming the collection and the type, and the feed raises a critical event and stops at that change. Nothing is skipped silently: fix the data or the configuration |
+| Capped collections, writable or not | `check-config` error. The server trims a capped collection with no change event, so devices would keep every trimmed document, and a capped collection cannot take every write a push may make |
+| An `_id` that is an embedded document, an array, a double, a decimal, a date or a regex, and mixed `_id` types in one collection | `check-config` probes each collection and errors. If a document of another type appears later, the rebuild stops with an error naming the collection and the type, and the feed raises a critical event and stops at that change, logging it again at every reconnect. Nothing is skipped silently and nothing after it is applied: fix the data or the configuration |
 | A scope field or `scopeFk` field below the top level (`a.b`) | `check-config` error |
 | Client-side field level or queryable encryption on synced fields | Not detected. Randomized ciphertext changes on every write, so versions never settle |
 | Primary-secondary-arbiter sets with a secondary down | Majority writes cannot be acknowledged, so the feed and pushes stop (change streams stop too). Not worked around |
@@ -125,9 +124,15 @@ Your own application's writes are different. An application transaction that del
 
 An office update of a parent never waits for a push.
 
+**Write skew.** The lock documents protect only Since pushes against each other. Your application's own writes take no lock document, so the protection against write skew covers only Since pushes.
+
+**An unknown commit outcome.** When the server cannot tell whether a push's commit landed (`UnknownTransactionCommitResult`), Since retries the commit itself, never the writes, three times in all, and then answers `503`. The device sends the push again: a change that landed compares equal to the stored document and answers `applied` with nothing written, so nothing is applied twice and nothing that landed is answered as refused.
+
+**A dropped collection.** A push never creates a collection: an insert into a synced collection that was dropped fails the push with `503` and an error naming the collection, since a collection created by an insert would lack its validator and indexes. Create the collection again as it was; devices send the push again.
+
 ## The change stream
 
-**Documents at commit time.** The feed reads the documents of each change in one snapshot read at the change's commit time, so a version is exact. This works while the commit time is inside `minSnapshotHistoryWindowInSeconds` (default 300 seconds). If the feed falls further behind (a long outage, a burst, a long rebuild), it reads the current state instead, which is correct for `since_changes` and may briefly show a device a delete and then the upsert of a child while it catches up. The metric `since_feed_image_lag_seconds` and the event `snapshot-window` warn before that point. To widen the window on every member:
+**Documents at commit time.** The feed reads the documents of each change in one snapshot read at the change's commit time, so a version is exact. This works while the commit time is inside `minSnapshotHistoryWindowInSeconds` (default 300 seconds). If the feed falls further behind (a long outage, a burst, a long rebuild), it reads the current state instead, which is correct for `since_changes` and may briefly show a device a delete and then the upsert of a child while it catches up. Past the window, changes coalesce: the intermediate versions of a document are dropped, and devices receive only its current state. Within the window, a document created and then deleted or moved away while the feed was behind still leaves a delete in the scope it was created in, as on Postgres; past it, that delete can be lost too. The metric `since_feed_image_lag_seconds` and the event `snapshot-window` warn before that point. To widen the window on every member:
 
 ```js
 db.adminCommand({setParameter: 1, minSnapshotHistoryWindowInSeconds: 1800})
@@ -137,7 +142,7 @@ The cost is WiredTiger cache and disk for the extra history. Size it to the long
 
 **The oplog.** Since roughly doubles the oplog volume of synced writes, because each becomes a `since_changes` write too. Keep 24 hours or more: `oplogMinRetentionHours: 24`, or an oplog sized for 24 hours of the new volume. An outage past the window costs a rebuild, never a device re-download. `check-config` reports the window when the role can read it.
 
-**Events that are not document changes.** A drop or rename of a synced collection, or of the database, starts a rebuild of what it touched. A drop or rename of `since_changes` ends the session with the setup command. Changes to validators are ignored while running, and the next start rebuilds the collection if its declared fields changed.
+**Events that are not document changes.** A drop or rename of a synced collection, or of the database, starts a rebuild of what it touched. A drop or rename of `since_changes` ends the session with the setup command while `since_changes` is missing. When the stream replays such a drop and `since_changes` is there again (a restore of the whole database, `since_changes` included), it is taken as a restore: a new generation and a rebuild of every collection. Changes to validators are ignored while running, and the next start rebuilds the collection if its declared fields changed.
 
 **Takeover.** An instance holds the writer lease. If it stops cleanly, it releases the lease at once. If it dies in the middle of a write transaction, the server ends that transaction after `transactionLifetimeLimitSeconds` (60 seconds by default), and only then can another instance take over. So takeover can take up to that plus `changes.leaseSeconds`, about 75 seconds by default, instead of about 15. Pulls and pushes are unaffected meanwhile. Only the feed waits. `check-config` refuses a `changes.transactionSeconds` or `push.transactionSeconds` at or above the server value when the role can read it.
 
@@ -147,7 +152,7 @@ When the role holds `inprog` and `killAnySession`, a standby that finds the leas
 
 | Scenario | Result for devices |
 | --- | --- |
-| `mongorestore --drop` of the database while Since runs | Cursors past the restore point get `409 restored`. Others see nothing |
+| `mongorestore --drop` of the database while Since runs, `since_changes` included | Cursors past the restore point get `409 restored`. Others see nothing. The stream replays the restore's own drop of `since_changes` from the restored feed position, finds `since_changes` there again and takes it as a restore: new generation, rebuild |
 | A restore with Since stopped | The stored resume token is older. Since resumes if it is still in the oplog, otherwise it rebuilds. Same result |
 | A file system snapshot or point-in-time restore of the replica set | The stored token no longer resumes. Taken as a restore: new generation, rebuild |
 | The database restored into another replica set | Every cursor gets `409 restored` |

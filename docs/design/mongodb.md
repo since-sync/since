@@ -1,6 +1,6 @@
 # MongoDB sync: design (v0.2)
 
-Status: design round, for review. Nothing here is built. It brings MongoDB to full parity with the Postgres implementation of [since_changes](since-changes.md) as released in v0.1.0, using the lessons of the [build log](since-changes-log.md), without changing the [wire protocol](spec-wire.md), the [device contract](spec-device.md) or the [version encoding](spec-version.md).
+Status: design round, for review. Nothing here is built. It gives MongoDB what the Postgres implementation of [since_changes](since-changes.md) as released in v0.1.0 gives: the same sync semantics on replica sets of 7.0 or later, with the limits below. It uses the lessons of the [build log](since-changes-log.md), without changing the [wire protocol](spec-wire.md), the [device contract](spec-device.md) or the [version encoding](spec-version.md).
 
 Since stays a transport: it validates no data and runs no business rules. Every decision below is about moving documents correctly, never about judging them.
 
@@ -29,7 +29,7 @@ Since stays a transport: it validates no data and runs no business rules. Every 
 | Standalone `mongod` (no replica set) | No change streams and no multi-document transactions. A single-node replica set is enough. | check-config error with the `--replSet` and `rs.initiate()` steps (exists today) |
 | Sharded clusters (`mongos`) | `since_changes` would need a shard key that the partial unique index and the position order do not fit; the counter and lease documents would be single-shard hot spots; cross-shard transactions and the merged stream make commit order and grouping much harder to prove. Postgres has no equivalent, so there is nothing to keep parity with. | check-config error (today the catalog accepts `mongos`; that changes) |
 | Views, time-series collections | No change streams on them. | check-config error naming the collection |
-| Capped collections on a writable table | Capped collections cannot take every write a push may make in a transaction. Read-only (`writable: false`) capped collections are fine. | check-config error |
+| Capped collections | The server trims a capped collection with no change event, so devices would keep every trimmed document; and a capped collection cannot take every write a push may make in a transaction. Refused whether writable or not. | check-config error |
 | `_id` that is an embedded document, an array, a double, a decimal, a date or a regex; mixed `_id` types in one collection | One `_id` type per collection gives one key text and one sort order (section 7.1). | check-config error for a declared type or a document of another type; the rebuild scanner and the feed stop loudly on one (section 13, decision 6) |
 | Scope fields or `scopeFk` fields below the top level (`a.b`) | The catalog and the scope keys are top-level only, as columns are on Postgres. | check-config error |
 | Client-side field level or queryable encryption on synced fields | Randomized ciphertext changes on every write, so versions never settle. | Not detected; documented |
@@ -459,7 +459,7 @@ check-config verifies each required action and names the missing ones with the `
 
 ### 10.4 What check-config validates
 
-Errors: not a replica-set member, `mongos`, a version below 7.0, a wire-compatible service; `since_changes` missing, a wrong index (name, keys, unique, partial filter), a non-simple collation, a missing seed document (each with the setup command); missing privileges; a configured collection that is missing, a view, time-series, or capped and writable; an unsupported or mixed `_id` type (mixed: a `$type` probe with a limit and a time bound); a scope or `scopeFk` path below the top level; `changes.transactionSeconds` or `push.transactionSeconds` at or above `transactionLifetimeLimitSeconds` when readable; a non-primary read preference.
+Errors: not a replica-set member, `mongos`, a version below 7.0, a wire-compatible service; `since_changes` missing, a wrong index (name, keys, unique, partial filter), a non-simple collation, a missing seed document (each with the setup command); missing privileges; a configured collection that is missing, a view, time-series, or capped; an unsupported or mixed `_id` type (mixed: a `$type` probe with a limit and a time bound); a scope or `scopeFk` path below the top level; `changes.transactionSeconds` or `push.transactionSeconds` at or above `transactionLifetimeLimitSeconds` when readable; a non-primary read preference.
 Warnings and reports: collections without a validator (exists today); ignored keys; the oplog window in hours and the `since_changes` share of oplog writes once fed; `minSnapshotHistoryWindowInSeconds`; the pending rebuild and configuration changes per table; the changes state line (identity, generations, counter, horizon), through the same `stateDescriber` and `configChanger` hooks as Postgres.
 
 ### 10.5 Required server settings
