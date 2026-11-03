@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -699,6 +700,9 @@ func (f *Feed) applyRun(ctx context.Context, r run, fPos *string) error {
 	if err != nil {
 		return err
 	}
+	if err := f.applyGone(ctx, r, images); err != nil {
+		return err
+	}
 	txn := r.txn(images, f.rowOf)
 	began := time.Now()
 	first, _, err := f.applier.Apply(ctx, f.side, txn)
@@ -717,6 +721,119 @@ func (f *Feed) applyRun(ctx context.Context, r run, fPos *string) error {
 	*fPos = r.last.token
 	f.progressed = time.Now()
 	return nil
+}
+
+// applyGone keeps the merging of groups from losing a delete. A document
+// the run created (it had no live entry) and that, by the run's end, is
+// deleted or in another scope would otherwise leave nothing in the scope
+// it was created in, where a device that pushed it, or pulled it from
+// the feed of another process, holds it. Postgres applies every source
+// transaction by itself and always writes that delete; here the
+// document as its first group left it is applied first, as a source
+// transaction of its own that does not move the feed position, so the
+// run then deletes or moves it as usual. Only documents whose events
+// span more than one group, the first not a delete, are read again. Past
+// the snapshot history window the earlier state is gone, and the
+// coalescing of design 4.4 drops it with the intermediate versions.
+func (f *Feed) applyGone(ctx context.Context, r run, images map[docRef]bson.Raw) error {
+	var cand []runDoc
+	for _, d := range r.docs {
+		if d.multi && !d.firstDelete {
+			cand = append(cand, d)
+		}
+	}
+	if len(cand) == 0 {
+		return nil
+	}
+	live, err := f.liveDocs(ctx, cand)
+	if err != nil {
+		return sideErr(fmt.Errorf("since_changes: %w", err))
+	}
+	byAt := map[bson.Timestamp][]runDoc{}
+	var ats []bson.Timestamp
+	for _, d := range cand {
+		if live[d.ref()] {
+			continue
+		}
+		if _, ok := byAt[d.first]; !ok {
+			ats = append(ats, d.first)
+		}
+		byAt[d.first] = append(byAt[d.first], d)
+	}
+	var txn apply.Txn
+	for _, at := range ats {
+		docs := byAt[at]
+		early, err := f.readAt(ctx, run{docs: docs}, &at)
+		if snapshotGone(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		for _, d := range docs {
+			doc, ok := early[d.ref()]
+			if !ok {
+				continue
+			}
+			if fin, ok := images[d.ref()]; ok && f.sameScope(d.coll, doc, fin) {
+				continue
+			}
+			if txn.CommitAt.IsZero() || d.firstWall.Before(txn.CommitAt) {
+				txn.CommitAt = d.firstWall
+			}
+			txn.Changes = append(txn.Changes, apply.Change{Table: d.coll, Op: apply.Insert, Key: d.key, Values: f.rowOf(d.coll, doc)})
+		}
+	}
+	if len(txn.Changes) == 0 {
+		return nil
+	}
+	f.log.Debug("applying documents a run created and then deleted or moved", "documents", len(txn.Changes))
+	if _, _, err := f.applier.Apply(ctx, f.side, txn); err != nil {
+		return sideErr(fmt.Errorf("since_changes: %w", err))
+	}
+	return nil
+}
+
+// liveDocs reports which of docs have a live entry.
+func (f *Feed) liveDocs(ctx context.Context, docs []runDoc) (map[docRef]bool, error) {
+	byColl := map[string][]string{}
+	for _, d := range docs {
+		byColl[d.coll] = append(byColl[d.coll], d.key)
+	}
+	tx, err := f.side.BeginRead(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(context.WithoutCancel(ctx))
+	out := map[docRef]bool{}
+	for coll, keys := range byColl {
+		got, err := tx.Lookup(ctx, coll, keys)
+		if err != nil {
+			return nil, err
+		}
+		for k := range got {
+			out[docRef{coll, k}] = true
+		}
+	}
+	return out, nil
+}
+
+// sameScope reports whether two states of a document of coll agree on
+// the fields its scope comes from: its scope fields, or its scopeFk.
+func (f *Feed) sameScope(coll string, a, b bson.Raw) bool {
+	t := f.cfg.Tables[coll]
+	ra, rb := f.rowOf(coll, a), f.rowOf(coll, b)
+	for name := range t.Scopes {
+		if !reflect.DeepEqual(ra[name], rb[name]) {
+			return false
+		}
+	}
+	for name := range t.ScopeFk {
+		if !reflect.DeepEqual(ra[name], rb[name]) {
+			return false
+		}
+	}
+	return true
 }
 
 // rowOf is a document's row, as the version hashes it.

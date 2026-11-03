@@ -281,6 +281,15 @@ func (g *grouper) take(maxDocs int) []group {
 type runDoc struct {
 	coll, key string
 	id        bson.RawValue
+	// first and firstWall are the cluster time and wall time of the
+	// document's first event in the run, and firstGroup the index of its
+	// group; firstDelete says that event is a delete, and multi that the
+	// document's events span more than one group.
+	first       bson.Timestamp
+	firstWall   time.Time
+	firstGroup  int
+	firstDelete bool
+	multi       bool
 }
 
 func (d runDoc) ref() docRef { return docRef{d.coll, d.key} }
@@ -305,13 +314,17 @@ func newRun(gs []group) run {
 	lastGroup := gs[len(gs)-1]
 	r.at, r.last = lastGroup.at, lastGroup.events[len(lastGroup.events)-1]
 	pos := map[docRef]int{}
-	for _, gr := range gs {
+	for gi, gr := range gs {
 		for _, e := range gr.events {
 			if !e.document() {
 				continue
 			}
 			ref := docRef{e.coll, e.key}
+			d := runDoc{coll: e.coll, key: e.key, id: e.id, first: e.at, firstWall: e.wall, firstGroup: gi, firstDelete: e.op == "delete"}
 			if i, ok := pos[ref]; ok {
+				old := r.docs[i]
+				d.first, d.firstWall, d.firstGroup, d.firstDelete = old.first, old.firstWall, old.firstGroup, old.firstDelete
+				d.multi = old.multi || old.firstGroup != gi
 				r.docs = slices.Delete(r.docs, i, i+1)
 				for k, v := range pos {
 					if v > i {
@@ -320,7 +333,7 @@ func newRun(gs []group) run {
 				}
 			}
 			pos[ref] = len(r.docs)
-			r.docs = append(r.docs, runDoc{coll: e.coll, key: e.key, id: e.id})
+			r.docs = append(r.docs, d)
 		}
 	}
 	return r
