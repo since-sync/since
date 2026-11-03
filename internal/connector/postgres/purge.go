@@ -79,7 +79,7 @@ func (s *Store) PurgeBatch(ctx context.Context, owner string, o changes.PurgeOpt
 	var horizon sql.NullInt64
 	if err := w.tx.QueryRowContext(ctx, `SELECT (data->>'n')::bigint FROM `+qualifiedTable+` WHERE `+bk("$1")+` FOR UPDATE`, changes.DocPurgeHorizon).Scan(&horizon); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return changes.PurgeBatchResult{}, w.abort(changes.ErrNotSetUp)
+			return changes.PurgeBatchResult{}, w.abort(errNotSetUp)
 		}
 		return changes.PurgeBatchResult{}, w.fail(ctx, err)
 	}
@@ -140,7 +140,7 @@ func (s *Store) PurgeGenerations(ctx context.Context, owner string, limit time.D
 	var horizon sql.NullInt64
 	if err := w.tx.QueryRowContext(ctx, `SELECT (data->>'n')::bigint FROM `+qualifiedTable+` WHERE `+bk("$1"), changes.DocPurgeHorizon).Scan(&horizon); err != nil || !horizon.Valid {
 		if err == nil || errors.Is(err, sql.ErrNoRows) {
-			return 0, w.abort(changes.ErrNotSetUp)
+			return 0, w.abort(errNotSetUp)
 		}
 		return 0, w.fail(ctx, err)
 	}

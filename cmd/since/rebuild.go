@@ -22,8 +22,7 @@ import (
 	"github.com/since-sync/since/internal/connector"
 )
 
-// changeRebuilder is a connector that can rebuild since_changes. The
-// Postgres connector is the only one today.
+// changeRebuilder is a connector that can rebuild since_changes.
 type changeRebuilder interface {
 	RebuildChanges(ctx context.Context, store changes.Store, owner string, log *slog.Logger) (rebuild.Result, error)
 }

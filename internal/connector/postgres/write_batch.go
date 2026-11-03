@@ -203,7 +203,7 @@ func (b *pgBatch) Entries(ctx context.Context, table string, keys []string) (map
 		b.bad = true
 		var pe *pgconn.PgError
 		if errors.As(res.Err, &pe) && (pe.Code == "42P01" || pe.Code == "3F000") {
-			return nil, changes.ErrNotSetUp
+			return nil, errNotSetUp
 		}
 		return nil, redact(res.Err)
 	}

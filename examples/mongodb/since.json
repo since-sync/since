@@ -1,0 +1,21 @@
+{
+  "mode": "pull-push",
+  "auth": {
+    "issuer": "https://auth.example.com",
+    "jwks": "secret:${SINCE_JWT_SECRET}"
+  },
+  "defaults": {
+    "scopes": { "team_id": true },
+    // A pushed document replaces the database's only if its updated_at is
+    // later or equal; otherwise the device gets the database's document back.
+    "conflictResolution": { "strategy": "latest", "timestamp": "updated_at" }
+  },
+  "tables": {
+    // A MongoDB collection. Its _id is an ObjectId (or a binary UUID) so a
+    // device can mint it offline.
+    "tasks": {}
+  },
+  // MongoDB only. Defaults shown: an idle change stream waits 500 ms for
+  // news, and the feed records its position every 10 s while idle.
+  "feed": { "maxAwaitMillis": 500, "statusSeconds": 10 }
+}

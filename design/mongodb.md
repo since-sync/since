@@ -1,8 +1,6 @@
 # MongoDB connector (design)
 
-Not available yet: `since serve` runs on PostgreSQL only. This note records how the MongoDB connector is designed.
-
-The catalog half is implemented in `internal/connector/mongodb`; the feed and push halves follow the design below. The differences from Postgres come from MongoDB having no catalog of constraints.
+This note records the catalog design of the MongoDB connector. The connector is built: `since serve` and `check-config` run on MongoDB replica sets. How to use it is in [the MongoDB connector page](../docs/connectors/mongodb.md), and the full design (feed, pull, push, setup, role) is [docs/design/mongodb.md](../docs/design/mongodb.md). The differences from Postgres come from MongoDB having no catalog of constraints.
 
 ## Building with the driver
 
@@ -24,9 +22,9 @@ A binary built without the tag reports `this build has no MongoDB driver; build 
 | Columns and kinds | From the collection's `$jsonSchema` validator when one exists (top-level `properties` and `bsonType` → kind). A collection with no validator has unknown columns: scope, `scopeFk`, `exclude`, and rule fields are accepted on the file's word, and `check-config` **warns** that nothing validates writes to the collection, with a `collMod` skeleton to paste. |
 | Foreign keys | None. `DeclaresForeignKeys()` is false, so `scopeFk` is always the explicit `{ field: collection }` form and is taken on the file's word. |
 | Indexes | `listIndexes`, keys in order. Same prefix rule as Postgres. |
-| Write grants | `connectionStatus` with `showPrivileges` → `authenticatedUserPrivileges`; `insert`, `update`, `remove` on the collection or on the whole database. |
+| Write grants | `connectionStatus` with `showPrivileges` → `authenticatedUserPrivileges`; `insert` and `update` on the collection or on the whole database (push never deletes). |
 
-`ChangeFeed()` requires a replica set or `mongos` (`hello` reports `setName` or `msg: "isdbgrid"`) and the `changeStream` and `find` actions on the configured collections. A standalone `mongod` fails with: *"change streams need a replica set; start mongod with `--replSet rs0` and run `rs.initiate()`"*.
+`ChangeFeed()` requires a replica set (`hello` reports `setName`), MongoDB 7.0 or later, and the `changeStream`, `find`, `listCollections` and `listIndexes` actions on the database. A `mongos` router is refused. A standalone `mongod` fails with: *"change streams need a replica set; start mongod with `--replSet rs0` and run `rs.initiate()`"*.
 
 Index suggestions render as `db.<collection>.createIndex({ <field>: 1, ... })`.
 

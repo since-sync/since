@@ -36,6 +36,10 @@ import (
 
 var binary string
 
+// buildTags are the extra flags the binary is built with; the mongo build
+// tag sets them (buildtags_mongo_test.go).
+var buildTags []string
+
 func TestMain(m *testing.M) {
 	dir, err := os.MkdirTemp("", "since-bin")
 	if err != nil {
@@ -43,7 +47,7 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	binary = filepath.Join(dir, "since")
-	build := exec.Command("go", "build", "-cover", "-o", binary, ".")
+	build := exec.Command("go", append(append([]string{"build", "-cover"}, buildTags...), "-o", binary, ".")...)
 	build.Stderr = os.Stderr
 	if err := build.Run(); err != nil {
 		fmt.Fprintln(os.Stderr, "building since:", err)

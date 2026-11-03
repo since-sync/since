@@ -190,6 +190,10 @@ func notSetUp(err error) bool {
 	return false
 }
 
+// errNotSetUp is changes.ErrNotSetUp with the text Postgres users have seen
+// since v0.1.0.
+var errNotSetUp = changes.NotSetUp("run `since setup | psql` as a database administrator")
+
 // storeErr turns a missing schema or table into changes.ErrNotSetUp and
 // removes quoted values from other database errors.
 func storeErr(err error) error {
@@ -197,7 +201,7 @@ func storeErr(err error) error {
 		return err
 	}
 	if notSetUp(err) {
-		return changes.ErrNotSetUp
+		return errNotSetUp
 	}
 	return redact(err)
 }
@@ -220,7 +224,7 @@ func counter(ctx context.Context, q querier, doc string) (int64, error) {
 	var n sql.NullInt64
 	err := q.QueryRowContext(ctx, `SELECT (data->>'n')::bigint FROM `+qualifiedTable+` WHERE `+bk("$1"), doc).Scan(&n)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, changes.ErrNotSetUp
+		return 0, errNotSetUp
 	}
 	if err != nil {
 		return 0, storeErr(err)
@@ -277,7 +281,7 @@ func (s *Store) Acquire(ctx context.Context, owner string, ttl time.Duration) (c
 			return changes.Lease{}, false, err
 		}
 		if !ok {
-			return changes.Lease{}, false, changes.ErrNotSetUp
+			return changes.Lease{}, false, errNotSetUp
 		}
 		return changes.Lease{}, false, nil
 	}
@@ -297,7 +301,7 @@ func (s *Store) Acquire(ctx context.Context, owner string, ttl time.Duration) (c
 	var pos sql.NullInt64
 	err = tx.QueryRowContext(ctx, `SELECT (data->>'n')::bigint FROM `+qualifiedTable+` WHERE `+bk("$1")+` FOR UPDATE`, changes.DocPosition).Scan(&pos)
 	if errors.Is(err, sql.ErrNoRows) {
-		return changes.Lease{}, false, changes.ErrNotSetUp
+		return changes.Lease{}, false, errNotSetUp
 	}
 	if err != nil {
 		return changes.Lease{}, false, storeErr(err)
@@ -371,7 +375,7 @@ func notSetUpUnless(ok bool, err error) error {
 		return err
 	}
 	if !ok {
-		return changes.ErrNotSetUp
+		return errNotSetUp
 	}
 	return nil
 }
@@ -617,7 +621,7 @@ func (w *writeTx) fail(ctx context.Context, err error) error {
 	w.tx.Rollback()
 	w.done = true
 	if notSetUp(err) {
-		return changes.ErrNotSetUp
+		return errNotSetUp
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
@@ -642,7 +646,7 @@ func (w *writeTx) NextPositions(ctx context.Context, n int) (first, last int64, 
 	err = w.tx.QueryRowContext(ctx, `UPDATE `+qualifiedTable+` SET data = jsonb_set(data, '{n}', to_jsonb((data->>'n')::bigint + $2::bigint))
 		WHERE `+bk("$1")+` RETURNING (data->>'n')::bigint`, changes.DocPosition, n).Scan(&last)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, 0, w.abort(changes.ErrNotSetUp)
+		return 0, 0, w.abort(errNotSetUp)
 	}
 	if err != nil {
 		return 0, 0, w.fail(ctx, err)
@@ -690,7 +694,7 @@ func (w *writeTx) CheckPlan(ctx context.Context, position, appliedThrough int64)
 		return w.fail(ctx, err)
 	}
 	if !pos.Valid || !applied.Valid {
-		return w.abort(changes.ErrNotSetUp)
+		return w.abort(errNotSetUp)
 	}
 	if pos.Int64 != position || applied.Int64 != appliedThrough {
 		return w.abort(fmt.Errorf("%w: the plan read position %d and applied_through %d, the table now holds %d and %d",
@@ -711,13 +715,13 @@ func (w *writeTx) SetAppliedThrough(ctx context.Context, pos int64) error {
 		(SELECT (data->>'n')::bigint FROM `+qualifiedTable+` WHERE `+bk("$2")+`)
 		FROM `+qualifiedTable+` WHERE `+bk("$1")+` FOR UPDATE`, changes.DocAppliedThrough, changes.DocPosition).Scan(&cur, &top)
 	if errors.Is(err, sql.ErrNoRows) {
-		return w.abort(changes.ErrNotSetUp)
+		return w.abort(errNotSetUp)
 	}
 	if err != nil {
 		return w.fail(ctx, err)
 	}
 	if !top.Valid {
-		return w.abort(changes.ErrNotSetUp)
+		return w.abort(errNotSetUp)
 	}
 	if cur.Valid && pos < cur.Int64 {
 		return fmt.Errorf("changes: applied_through cannot move back from %d to %d", cur.Int64, pos)
@@ -931,7 +935,7 @@ func readGenerations(ctx context.Context, q txQuerier) ([]changes.Generation, er
 		return nil, err
 	}
 	if !seeded {
-		return nil, changes.ErrNotSetUp
+		return nil, errNotSetUp
 	}
 	return out, nil
 }
@@ -982,7 +986,7 @@ func (s *Store) Vouch(ctx context.Context, identity, genID string, pos int64) (s
 		return "", storeErr(err)
 	}
 	if !horizon.Valid || !counter.Valid {
-		return "", changes.ErrNotSetUp
+		return "", errNotSetUp
 	}
 	// Restored is decided first: against another history, the purge
 	// horizon says nothing about the cursor's position.

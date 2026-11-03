@@ -153,7 +153,7 @@ func (t *pushTx) lock(ctx context.Context, table string, keys []string) error {
 		return t.fail(err)
 	}
 	if res.MatchedCount != int64(len(buckets)) {
-		return changes.ErrNotSetUp
+		return errNotSetUp
 	}
 	return nil
 }
