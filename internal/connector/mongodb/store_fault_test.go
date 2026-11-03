@@ -125,6 +125,53 @@ func TestStoreTakeoverEndsOnlyAnIdleWriter(t *testing.T) {
 	}
 }
 
+// Two Since deployments on one cluster, each syncing its own database:
+// a standby of one ends only its own deployment's dead writer, never the
+// other's idle writer, however long that one has been idle.
+func TestStoreTakeoverStaysInItsDatabase(t *testing.T) {
+	admin := mongotest.Client(t, "")
+	ctx := context.Background()
+	other := setUpDatabase(t, admin, true)
+	name := setUpDatabase(t, admin, true)
+	// The other deployment's writer holds a long lease and sits idle in a
+	// write transaction, as a live writer between statements does.
+	o := openStore(t, other, time.Minute)
+	mustAcquire(t, o, "o", time.Minute)
+	otx, err := o.Begin(ctx, "o")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer otx.Rollback(ctx)
+	if _, _, err := otx.NextPositions(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	const ttl = time.Second
+	a, b := openStore(t, name, ttl), openStore(t, name, ttl)
+	mustAcquire(t, a, "a", ttl)
+	tx, err := a.Begin(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	// a dies here; b takes over once a has been idle for a lease.
+	died := time.Now()
+	for {
+		if _, ok, err := b.Acquire(ctx, "b", ttl); err != nil {
+			t.Fatal(err)
+		} else if ok {
+			break
+		}
+		if time.Since(died) > 10*time.Second {
+			t.Fatal("the standby never took over")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if err := otx.Commit(ctx); err != nil {
+		t.Errorf("the other deployment's idle writer was ended: commit = %v", err)
+	}
+}
+
 // A TransientTransactionError on the counter increment fails the whole
 // transaction; the replay takes the positions again from the counter as
 // committed, so none is handed out twice and none is skipped.
