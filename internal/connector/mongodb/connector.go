@@ -69,3 +69,8 @@ func (c *Connector) Feed(obs *observe.Observer, log *slog.Logger) (connector.Fee
 	f.Observe = obs
 	return f, nil
 }
+
+// BeginBatch is not implemented yet.
+func (c *Connector) BeginBatch(context.Context) (connector.Batch, error) {
+	return nil, connector.ErrNotImplemented
+}

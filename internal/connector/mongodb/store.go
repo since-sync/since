@@ -74,6 +74,11 @@ type Store struct {
 	// inprog and killAnySession privileges, and without them the standby
 	// waits for transactionLifetimeLimitSeconds.
 	killIdle bool
+	// AcquireWait is how long a pull's read waits for a connection of the
+	// read client's pool before it answers connector.ErrBusy (design 6.1);
+	// zero is readAcquireWait. The wait is kept only on a client made with
+	// ReadClientOptions; elsewhere a read waits as long as its context.
+	AcquireWait time.Duration
 
 	mu sync.Mutex
 	// high is the highest position this store has seen committed, or the

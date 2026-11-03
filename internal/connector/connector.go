@@ -11,6 +11,7 @@ package connector
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/since-sync/since/internal/changes"
@@ -182,3 +183,23 @@ type WriteResult struct {
 	Row Row
 	Err error
 }
+
+// WriteAbortedError is what Batch.Apply returns from a database that has
+// no savepoints, where a refused write aborts the whole transaction
+// (MongoDB): Index is the write, among those Apply was given, that the
+// database refused, and Err why (a *ConstraintError or *PermissionError).
+// Nothing of the transaction stands. The engine records that change as
+// rejected and runs the push again without it as a fresh transaction;
+// after a second abort in one push it runs the rest one transaction per
+// change (docs/design/mongodb.md 8.4). A connector with savepoints never
+// returns it.
+type WriteAbortedError struct {
+	Index int
+	Err   error
+}
+
+func (e *WriteAbortedError) Error() string {
+	return fmt.Sprintf("write %d refused, transaction aborted: %v", e.Index, e.Err)
+}
+
+func (e *WriteAbortedError) Unwrap() error { return e.Err }
