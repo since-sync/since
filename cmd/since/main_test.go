@@ -597,7 +597,7 @@ func TestSetupPrintsMongoScript(t *testing.T) {
 	pullPush := writeConfig(t, `{
   "auth": { "issuer": "https://auth.example.com", "jwks": "secret:0123456789abcdef0123456789abcdef" },
   "mode": "pull-push",
-  "defaults": { "scopes": { "tenant_id": true } },
+  "defaults": { "scopes": { "tenant_id": true }, "conflictResolution": { "strategy": "client" } },
   "tables": { "sites": {}, "employees": {}, "audits": { "writable": false } }
 }`)
 	pull := writeConfig(t, fmt.Sprintf(setupConfig, ""))

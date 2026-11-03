@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"strings"
 
@@ -12,12 +13,14 @@ import (
 	"github.com/since-sync/since/internal/config"
 )
 
-// setup prints the SQL that prepares the database for Since. It never
-// connects: a database administrator reads the output and applies it. It
-// needs no secrets: only the schema, the tables and the publication are
-// read from the config file, so ${VAR} references that are not set (the
-// issuer, the JWKS, the SMTP password) and file:// references that cannot
-// be read are left alone.
+// setup prints what prepares the database for Since: SQL for Postgres, a
+// mongosh script for MongoDB, picked by the database type of the
+// environment (Postgres when it names none). It never connects: a database
+// administrator reads the output and applies it. It needs no secrets: only
+// the schema, the tables and the publication are read from the config
+// file, so ${VAR} references that are not set (the issuer, the JWKS, the
+// SMTP password) and file:// references that cannot be read are left
+// alone.
 func setup(args []string) {
 	if code := runSetup(args, os.Stdout, os.Stderr, os.LookupEnv); code != 0 {
 		os.Exit(code)
@@ -37,6 +40,12 @@ a database administrator reads it and applies it:
 
   since setup -config since.json -role since_rw | psql -v ON_ERROR_STOP=1 -U postgres -d mydb
   since setup -config since.json -role since_rw > since-setup.sql   (give the file to your DBA)
+
+For MongoDB (SYNC_DB_TYPE=mongodb, or a mongodb:// DATABASE_URL) it prints
+a mongosh script for the database the environment names instead; -role
+names the user the since_sync role is granted to:
+
+  since setup -config since.json -role since_app > since-setup.js && mongosh "$ADMIN_URI" --file since-setup.js
 
 It needs no secrets. Only the schema, the tables and the feed publication
 are read from the config file, so ${VAR} and file:// references that cannot
@@ -63,6 +72,15 @@ a publication that exists, except to add the configured tables to it.
 		fmt.Fprintf(stderr, "since: %v\n", err)
 		return 1
 	}
+	if setupType(lookup) == config.MongoDB {
+		roleName, dbName, err := mongoSetupTargets(*role, lookup)
+		if err != nil {
+			fmt.Fprintf(stderr, "since: %v\n", err)
+			return 1
+		}
+		io.WriteString(stdout, changes.MongoSetupScript(dbName, roleName, pushTables(cfg)))
+		return 0
+	}
 	roleName, schema, err := setupTargets(cfg, *role, lookup)
 	if err != nil {
 		fmt.Fprintf(stderr, "since: %v\n", err)
@@ -87,7 +105,7 @@ func setupTargets(cfg *config.Config, roleFlag string, lookup func(string) (stri
 	// incomplete one still supplies a role and a schema.
 	db, dbErr := config.DatabaseFromEnv(lookup)
 	if dbErr == nil && db.Type != config.Postgres {
-		return "", "", fmt.Errorf("since setup prints SQL for Postgres; %s is %q", config.EnvDBType, db.Type)
+		return "", "", fmt.Errorf("since setup prints SQL for Postgres and a mongosh script for MongoDB; %s is %q", config.EnvDBType, db.Type)
 	}
 
 	role = strings.TrimSpace(roleFlag)
@@ -114,4 +132,77 @@ func setupTargets(cfg *config.Config, roleFlag string, lookup func(string) (stri
 		schema = "public"
 	}
 	return role, schema, nil
+}
+
+// setupType is the database type the environment names, read without
+// needing a complete connection: SYNC_DB_TYPE, else the scheme of
+// DATABASE_URL, else Postgres.
+func setupType(lookup func(string) (string, bool)) config.DBType {
+	if v, _ := lookup(config.EnvDBType); strings.TrimSpace(v) != "" {
+		return config.DBType(strings.ToLower(strings.TrimSpace(v)))
+	}
+	if v, _ := lookup(config.EnvDBURL); strings.TrimSpace(v) != "" {
+		scheme, _, _ := strings.Cut(strings.TrimSpace(v), "://")
+		switch strings.ToLower(scheme) {
+		case "mongodb", "mongodb+srv":
+			return config.MongoDB
+		}
+	}
+	return config.Postgres
+}
+
+// mongoSetupTargets resolves the user the role is granted to and the
+// application database for MongoDB, without a complete connection: the
+// role is the flag, then SYNC_DB_USER (or the user in DATABASE_URL), and
+// may be empty (the script then prints no role); the database is
+// SYNC_DB_NAME, or the path of DATABASE_URL, and must be known.
+func mongoSetupTargets(roleFlag string, lookup func(string) (string, bool)) (role, name string, err error) {
+	get := func(key string) string {
+		v, _ := lookup(key)
+		return strings.TrimSpace(v)
+	}
+	db, dbErr := config.DatabaseFromEnv(lookup)
+	if dbErr != nil {
+		db = nil
+	}
+	role = strings.TrimSpace(roleFlag)
+	name = get(config.EnvDBName)
+	if db != nil {
+		if role == "" {
+			role = db.User
+		}
+		if name == "" {
+			name = db.Name
+		}
+	}
+	if role == "" {
+		role = get(config.EnvDBUser)
+	}
+	if name == "" {
+		if u, err := url.Parse(get(config.EnvDBURL)); err == nil {
+			name = strings.TrimPrefix(u.Path, "/")
+			if role == "" && u.User != nil {
+				role = u.User.Username()
+			}
+		}
+	}
+	if name == "" {
+		return "", "", fmt.Errorf("the MongoDB database is not known: set %s or give it in the path of %s", config.EnvDBName, config.EnvDBURL)
+	}
+	return role, name, nil
+}
+
+// pushTables are the collections pushes write: the writable ones, when
+// the configuration accepts pushes.
+func pushTables(cfg *config.Config) []string {
+	if !cfg.PushEnabled() {
+		return nil
+	}
+	var out []string
+	for _, name := range cfg.TableNames() {
+		if cfg.Tables[name].IsWritable() {
+			out = append(out, name)
+		}
+	}
+	return out
 }
