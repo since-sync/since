@@ -583,9 +583,53 @@ func TestSetupRoleResolution(t *testing.T) {
 	if _, code, e := role(nil); code != 1 || !strings.Contains(e, "pass -role NAME or set SYNC_DB_USER") {
 		t.Errorf("no role = %d %s", code, e)
 	}
-	// Not a Postgres database.
-	if _, code, e := role([]string{"DATABASE_URL=mongodb://u:p@db.example.com/app"}); code != 1 || !strings.Contains(e, "prints SQL for Postgres") {
-		t.Errorf("mongodb = %d %s", code, e)
+	// Neither Postgres nor MongoDB.
+	if _, code, e := role([]string{"DATABASE_URL=mysql://u:p@db.example.com/app"}); code != 1 || !strings.Contains(e, "prints SQL for Postgres and a mongosh script for MongoDB") {
+		t.Errorf("mysql = %d %s", code, e)
+	}
+}
+
+// For MongoDB, since setup prints the mongosh script of
+// changes.MongoSetupScript, picked by the database type: the database
+// from the environment, the role as for Postgres, and the collections
+// pushes write.
+func TestSetupPrintsMongoScript(t *testing.T) {
+	pullPush := writeConfig(t, `{
+  "auth": { "issuer": "https://auth.example.com", "jwks": "secret:0123456789abcdef0123456789abcdef" },
+  "mode": "pull-push",
+  "defaults": { "scopes": { "tenant_id": true } },
+  "tables": { "sites": {}, "employees": {}, "audits": { "writable": false } }
+}`)
+	pull := writeConfig(t, fmt.Sprintf(setupConfig, ""))
+	for _, c := range []struct {
+		name string
+		cfg  string
+		env  []string
+		args []string
+		want string
+	}{
+		{"discrete variables", pullPush, []string{"SYNC_DB_TYPE=mongodb", "SYNC_DB_NAME=appdb", "SYNC_DB_USER=envrole"}, nil,
+			changes.MongoSetupScript("appdb", "envrole", []string{"employees", "sites"})},
+		{"the flag wins", pullPush, []string{"SYNC_DB_TYPE=MongoDB", "SYNC_DB_NAME=appdb", "SYNC_DB_USER=envrole"}, []string{"-role", "flagrole"},
+			changes.MongoSetupScript("appdb", "flagrole", []string{"employees", "sites"})},
+		{"a URL", pullPush, []string{"DATABASE_URL=mongodb+srv://urlrole:pw@cluster.example.com/fromurl"}, nil,
+			changes.MongoSetupScript("fromurl", "urlrole", []string{"employees", "sites"})},
+		{"pull only writes nothing", pull, []string{"DATABASE_URL=mongodb://urlrole:pw@db.example.com:27017/fromurl"}, nil,
+			changes.MongoSetupScript("fromurl", "urlrole", nil)},
+		{"no role", pull, []string{"SYNC_DB_TYPE=mongodb", "SYNC_DB_NAME=appdb"}, nil,
+			changes.MongoSetupScript("appdb", "", nil)},
+	} {
+		out, errOut, code := since(t, append(append([]string{}, noDB...), c.env...), append([]string{"setup", "-config", c.cfg}, c.args...)...)
+		if code != 0 || out != c.want {
+			t.Errorf("%s: exit %d %s\n%s", c.name, code, errOut, out)
+		}
+	}
+	if _, errOut, code := since(t, append(append([]string{}, noDB...), "SYNC_DB_TYPE=mongodb"), "setup", "-config", pull); code != 1 || !strings.Contains(errOut, "SYNC_DB_NAME") {
+		t.Errorf("no database name = %d %s", code, errOut)
+	}
+	_, help, _ := since(t, nil, "setup", "-h")
+	if !strings.Contains(help, "mongosh") {
+		t.Errorf("setup help does not mention mongosh:\n%s", help)
 	}
 }
 
