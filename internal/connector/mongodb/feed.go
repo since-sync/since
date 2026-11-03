@@ -45,6 +45,11 @@ const (
 // resume token no longer resumes (design 4.8).
 const historyLostReason = "change stream history lost: the recorded resume token no longer resumes, possibly a restore; starting a new generation and rebuilding from collections"
 
+// restoredReason starts the rebuild mark of a replayed drop of
+// since_changes or since_locks while since_changes is there again: a
+// restore of the whole database (design 9.2).
+const restoredReason = "since_changes was dropped and is there again, possibly a restore of the whole database; starting a new generation and rebuilding from collections"
+
 // collectionGoneReason starts the rebuild mark of a synced collection that
 // was dropped or renamed, or of a stream that was invalidated (design 4.7).
 const collectionGoneReason = "a synced collection was dropped or renamed"
@@ -631,7 +636,7 @@ func (f *Feed) control(ctx context.Context, ev event) error {
 	c := controlOf(ev, f.cfg.TableNames())
 	switch c.kind {
 	case ctlNotSetUp:
-		return &feedcore.SetupError{Err: fmt.Errorf("%s of %s: %w", ev.op, ev.coll, errNotSetUp)}
+		return f.ownDropped(ctx, ev)
 	case ctlRebuild:
 		what := fmt.Sprintf("%s of %s", ev.op, ev.coll)
 		if ev.to != "" {
@@ -650,6 +655,34 @@ func (f *Feed) control(ctx context.Context, ev event) error {
 		return errRestart
 	}
 	return nil
+}
+
+// ownDropped handles a drop or rename of since_changes or since_locks. When
+// since_changes is not there now, the session ends as not set up and
+// waits for the setup. When it is there again, the event is history the
+// stream replays from a restored, older feed position (a whole-database
+// mongorestore --drop, design 9.2): it is taken as a restore, as a token
+// that no longer resumes is (4.8). The rebuild mark for every table is set
+// from the event, the lease is given up so the next session starts a new
+// generation after the counter as it stands, and the stream resumes after
+// the event once the rebuild ran.
+func (f *Feed) ownDropped(ctx context.Context, ev event) error {
+	what := fmt.Sprintf("%s of %s", ev.op, ev.coll)
+	if ev.to != "" {
+		what += " to " + ev.to
+	}
+	reason := fmt.Sprintf("%s (%s, and since_changes is there again)", restoredReason, what)
+	if err := f.side.MarkRebuildAt(ctx, ev.token, reason, nil); err != nil {
+		if errors.Is(err, changes.ErrNotSetUp) {
+			return &feedcore.SetupError{Err: fmt.Errorf("%s: %w", what, errNotSetUp)}
+		}
+		return sideErr(err)
+	}
+	feedcore.Critical(f.Observe, f.log, observe.RebuildNeeded, feedcore.RebuildNeededMessage,
+		"why", reason, "from", ev.token, "database", f.cat.db)
+	f.side.Release()
+	f.progressed = time.Now()
+	return errRestart
 }
 
 func tablesText(tables []string) any {
