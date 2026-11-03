@@ -183,7 +183,9 @@ func Load(ctx context.Context, src Source, dbName, user string, cfg *config.Conf
 		if !ok {
 			continue
 		}
-		info := config.TableInfo{PrimaryKey: []string{"_id"}}
+		// A document may hold fields its validator does not declare, and
+		// pull sends them (design 7.2): push writes them too.
+		info := config.TableInfo{PrimaryKey: []string{"_id"}, OpenColumns: true}
 		if col.Schema == nil {
 			info.ColumnsUnknown = true
 			info.Columns = map[string]config.Column{"_id": {Kind: config.KindUUID, Type: "objectId"}}

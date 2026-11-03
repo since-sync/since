@@ -31,8 +31,13 @@ type TableInfo struct {
 	// MongoDB collection without a $jsonSchema validator). Column existence
 	// and rule-type checks are then skipped and the file is taken on its word.
 	ColumnsUnknown bool
-	PrimaryKey     []string
-	ForeignKeys    []ForeignKey
+	// OpenColumns is true when a row may carry columns beyond Columns (a
+	// MongoDB document holds fields its validator does not declare, and
+	// pull sends them): a push may then write such a column, and the
+	// database, its validator if any, stays the last word.
+	OpenColumns bool
+	PrimaryKey  []string
+	ForeignKeys []ForeignKey
 	// Indexes lists each index by its column names in order. The primary key
 	// index is included.
 	Indexes [][]string

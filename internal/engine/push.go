@@ -687,7 +687,7 @@ func (p *Pusher) prepare(c PushChange) (prepared, *Result) {
 		sent, write = make(map[string]any, len(c.Values)), make(map[string]any, len(c.Values))
 	}
 	for col, v := range c.Values {
-		if _, exists := info.Columns[col]; !exists && !info.ColumnsUnknown {
+		if _, exists := info.Columns[col]; !exists && !info.ColumnsUnknown && !info.OpenColumns {
 			return fail(reject(res, ReasonMalformed, fmt.Sprintf("column %q does not exist", col)))
 		}
 		if t.Excluded(col) {

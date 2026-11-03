@@ -627,3 +627,43 @@ func TestPushRefusalInsideABatch(t *testing.T) {
 		}
 	}
 }
+
+// A collection with a $jsonSchema validator that does not forbid other
+// fields: a document holding a field the validator does not declare is
+// pulled with it, so the row the device sends back with it, and a new
+// undeclared field, are pushed as they are (the validator is the last
+// word), not refused as malformed.
+func TestPushUndeclaredFieldWithValidator(t *testing.T) {
+	w := newPushWorld(t, `"client"`)
+	site7 := mustScope(t, "tenant_id:42", "site_id:7")
+	for _, path := range []string{"batched", "sequential"} {
+		t.Run(path, func(t *testing.T) {
+			w.t = t
+			id := oid(7100)
+			if path == "sequential" {
+				id = oid(7101)
+			}
+			w.insert("employees", bson.D{{Key: "_id", Value: id}, {Key: "tenant_id", Value: int32(42)}, {Key: "site_id", Value: int32(7)},
+				{Key: "first_name", Value: "Ann"}, {Key: "extra_tag", Value: "x1"}})
+			row, v, _ := w.stored("employees", id.Hex())
+			if row["extra_tag"] != "x1" {
+				t.Fatalf("the pulled row %v lacks the undeclared field", row)
+			}
+			w.entry("employees", id.Hex(), scope7, v, false)
+			values := wireRoundTrip(t, engine.Wire(row))
+			values["first_name"] = "Anna"
+			values["badge"] = "b7"
+			res := w.push(path, site7, engine.PushChange{Table: "employees", Key: map[string]any{"_id": id.Hex()}, Version: v, Values: values})[0]
+			if res.Status != engine.Applied {
+				t.Fatalf("push of the pulled row with an undeclared field: %+v", res)
+			}
+			raw := w.raw("employees", id)
+			if s, _ := raw.Lookup("extra_tag").StringValueOK(); s != "x1" {
+				t.Errorf("extra_tag %v", raw)
+			}
+			if s, _ := raw.Lookup("badge").StringValueOK(); s != "b7" {
+				t.Errorf("badge %v", raw)
+			}
+		})
+	}
+}
