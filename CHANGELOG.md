@@ -2,6 +2,32 @@
 
 All notable changes to Since are listed here. The format follows Keep a Changelog.
 
+## [0.2.0] - 2026-11-03 (not tagged yet)
+
+### Added
+- MongoDB as a source: the same sync semantics as Postgres, on replica sets of 7.0 or later. A database-level change stream fills `since_changes`; push runs in a transaction with lock buckets in `since_locks`. Each committed row version is delivered at least once and applied idempotently.
+- `since setup` prints a script for MongoDB, with the `since_sync` role. `since check-config` reads the server settings, the two collections and the `_id` types.
+- CI jobs for MongoDB: a single-node replica set, a non-blocking 8.0 job and a three-member fault-injection job. `dev/mongo/local.sh` gives a local `mongod` without Docker.
+
+### Changed
+- The MongoDB driver is part of every build. The `mongo` build tag is gone, and so is the "this build has no MongoDB driver" message. The binary grows by about 90 KB.
+
+### Known limits
+- Replica sets of 7.0 or later only. No sharded clusters, standalone servers, DocumentDB or Cosmos DB. No views, time-series or capped collections. One `_id` type per collection.
+- Direct application writes are not covered by the Since lock buckets; write-skew protection covers only Since pushes.
+- Takeover can take up to `transactionLifetimeLimitSeconds` without the `inprog` and `killAnySession` privileges.
+- Past the 300 s history window, intermediate versions are dropped.
+- The idle no-op upsert needs write access to `since_locks`.
+- A standby that never held the lease can serve a device installed without a table that is configured again later; that device misses the rows.
+- A drop or rename between the push existence check and the write is not caught.
+- The first sync can stall after the counter document is reset backwards.
+- Log noise: a first purge `WriteConflict`, and `change stream event without a resume token` after rebuilds.
+
+### Not measured
+- MongoDB 8.0 (non-blocking in CI), Atlas and managed services, throughput and feed lag at scale, transactions near 16 MB, long step-downs, clock skew and partitions, the oplog cost of the no-op upserts, pull load and pool limits.
+
+See `docs/release-notes-v0.2.0.md` for details.
+
 ## [0.1.0] - 2026-11-02
 
 ### Added

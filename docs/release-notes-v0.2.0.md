@@ -1,0 +1,53 @@
+# Release notes: v0.2.0
+
+Date: 2026-11-03 (not tagged yet). These notes are for an operator and for an app developer.
+
+## What is new: MongoDB
+
+Since can now sync from MongoDB. The sync semantics are the same as with Postgres: pull with cursors, groups, push with the table's strategy, purge, and handling of restores. The source must be a replica set of version 7.0 or later. A single-node replica set is enough.
+
+Every committed row version is delivered to a device at least once, and a device applies it idempotently. Since does not promise more than that.
+
+The driver is part of every build now. There is no build tag. `go build ./cmd/since`, `make build` and the Docker image all serve MongoDB.
+
+### How it works, in short
+- A database-level change stream feeds `since_changes`, a collection Since owns in your application database. The stream's resume token is the feed position, saved in the same transaction as the changes it follows.
+- Push runs in a transaction. Lock buckets in a second collection, `since_locks`, stand in for the share lock Postgres takes on a parent row.
+- Nothing is added to your collections: no fields, no triggers.
+- Restores, rebuilds and writer failover work as they do with Postgres, with the limits below.
+
+### How to configure it
+See [the MongoDB connector page](connectors/mongodb.md). It covers setup (`since setup`, the `since_sync` role), the settings, what is and is not supported, and getting a local `mongod`. `since check-config` reports what is missing. Problems are listed in [troubleshooting.md](troubleshooting.md).
+
+## Known limits
+- Replica sets of 7.0 or later only. 8.0 runs in a CI job that does not block a merge, so it is not listed as supported.
+- Not supported: sharded clusters, standalone servers, Amazon DocumentDB, Azure Cosmos DB.
+- Not supported: views, time-series collections and capped collections.
+- One `_id` type per collection (ObjectId or UUID for a writable collection).
+- Direct application writes are not covered by the Since lock buckets. Write-skew protection holds only between Since pushes. Your own code that writes the same documents at the same moment is not serialized with them.
+- Takeover of the writer lease can take up to `transactionLifetimeLimitSeconds` (60 s by default, so about 75 s in all instead of about 15) when the role lacks `inprog` and `killAnySession`. The standby waits for the dead writer's open transaction to expire. Pulls and pushes are unaffected meanwhile.
+- Documents are read at the commit time of each change. If the feed falls behind past the history window (`minSnapshotHistoryWindowInSeconds`, 300 s by default), it reads the current state instead. Changes coalesce: the intermediate versions of a document are dropped, and devices receive its current state. A delete of a document that was created and moved away while the feed was behind can be lost too.
+- The idle write that keeps the stream moving is a no-op upsert into `since_locks`. It needs write access to that collection. Without it, changes can reach devices up to about 10 seconds late while the source is quiet.
+- A standby that never held the writer lease can serve a device that was installed while a table was not configured, if that table is configured again later. That device misses the rows of the table until it downloads again.
+- A collection dropped or renamed in the moment between a push's existence check and its write is not caught. A collection that is already missing when the push starts gives a 503, and the device sends the push again once the collection is back.
+- If the counter document in `since_changes` is reset backwards by hand, the first sync can stall until the counter moves past its old value.
+- Log noise: a `WriteConflict` on the first purge, and `change stream event without a resume token` after a rebuild. Both are known and do not stop the feed.
+
+## What was tested
+- Unit and integration tests against a real replica set, in CI and locally.
+- Model-based chaos runs on a single node and on a three-member replica set. Devices sync, push and apply while the primary is killed and the server restarts, and a model checks what each device holds. The runs found several defects during the cycle, which are fixed. The final runs are evidence, not a proof.
+- Fault tests on a three-member set: step-downs, a killed primary, oplog rollover, and writer failover.
+- The Postgres suite is unchanged and still runs on every change.
+
+## Not measured
+- MongoDB 8.0 in CI does not block merges. Results there are not a gate.
+- Atlas and other managed services. Nothing was run against them.
+- Throughput and feed lag at scale.
+- Very large transactions near the 16 MB document and transaction limits.
+- Long step-downs, clock skew and long network partitions.
+- The effect of the no-op upserts on oplog size. Synced writes roughly double the oplog volume; keep 24 hours or more.
+- Pull load and connection pool limits.
+
+## Upgrading
+- A Postgres setup needs no change.
+- For MongoDB, follow [the MongoDB connector page](connectors/mongodb.md) from the start.
