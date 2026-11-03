@@ -1,5 +1,3 @@
-//go:build mongo
-
 package mongodb
 
 // Push on MongoDB (docs/design/mongodb.md section 8): the decision table of

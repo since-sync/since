@@ -1,5 +1,3 @@
-//go:build mongo
-
 package mongodb
 
 // Pull on MongoDB (docs/design/mongodb.md section 6): the engine's pull

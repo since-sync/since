@@ -1,5 +1,3 @@
-//go:build mongo
-
 package mongodb
 
 // End to end over HTTP on MongoDB: the change stream feeds since_changes, a

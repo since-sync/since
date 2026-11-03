@@ -82,12 +82,12 @@ jobs:
           out=$(docker exec mongo mongosh --quiet --eval 'const h = db.hello(); print(h.setName + " " + h.isWritablePrimary)')
           echo "hello: $out"
           [ "$out" = "rs0 true" ] || { echo "mongod is standalone or not primary" >&2; exit 1; }
-      - name: Build with the driver
-        run: go build -tags mongo ./...
+      - name: Build
+        run: go build ./...
       - name: Install mongosh on the runner
         # The store tests apply the setup script with mongosh, as a DBA does.
         run: npm install -g mongosh && mongosh --version
-      - run: go test -tags mongo -timeout 30m ./internal/connector/mongodb/... ./internal/changes/...
+      - run: go test -timeout 30m ./internal/connector/mongodb/... ./internal/changes/...
         env: { SINCE_TEST_MONGO: "localhost:27017" }
 
   # NON-BLOCKING: the same suite on MongoDB 8. GitHub runners with a very new
@@ -121,12 +121,12 @@ jobs:
           out=$(docker exec mongo mongosh --quiet --eval 'const h = db.hello(); print(h.setName + " " + h.isWritablePrimary)')
           echo "hello: $out"
           [ "$out" = "rs0 true" ] || { echo "mongod is standalone or not primary" >&2; exit 1; }
-      - name: Build with the driver
-        run: go build -tags mongo ./...
+      - name: Build
+        run: go build ./...
       - name: Install mongosh on the runner
         # The store tests apply the setup script with mongosh, as a DBA does.
         run: npm install -g mongosh && mongosh --version
-      - run: go test -tags mongo -timeout 30m ./internal/connector/mongodb/... ./internal/changes/...
+      - run: go test -timeout 30m ./internal/connector/mongodb/... ./internal/changes/...
         env: { SINCE_TEST_MONGO: "localhost:27017" }
 
   # NON-BLOCKING: the fault-injection layer (design 11.1) on a three-member
@@ -190,7 +190,7 @@ jobs:
         # The store tests apply the setup script with mongosh, as a DBA does.
         run: npm install -g mongosh && mongosh --version
       - name: Fault-injection tests, one package at a time
-        run: go test -tags mongo -p 1 -count=1 -timeout 30m -v -run 'Failover|Stepdown|Rollover|Killed' ./internal/connector/mongodb/
+        run: go test -p 1 -count=1 -timeout 30m -v -run 'Failover|Stepdown|Rollover|Killed' ./internal/connector/mongodb/
         env:
           SINCE_TEST_MONGO: "m1:27017,m2:27018,m3:27019"
           SINCE_TEST_MONGO_MEMBERS: "3"

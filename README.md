@@ -70,7 +70,7 @@ A whole configuration can be this small:
   | Database | Status |
   | --- | --- |
   | PostgreSQL | Works. Logical replication (`wal_level = logical`). Tested on 16 and 17. |
-  | MongoDB | Works, with limits. A replica set (a single node is enough), version 7.0 or later; 8.0 runs in a non-blocking test job and is not yet listed as supported. Not supported: standalone servers, sharded clusters, views, time-series collections, and a writable collection whose `_id` is not an ObjectId or a UUID. The driver is compiled in only with `-tags mongo` for now (`go build -tags mongo ./cmd/since`). See [the MongoDB page](docs/connectors/mongodb.md). |
+  | MongoDB | Works, with limits. A replica set (a single node is enough), version 7.0 or later; 8.0 runs in a non-blocking test job and is not yet listed as supported. Not supported: standalone servers, sharded clusters, views, time-series collections, and a writable collection whose `_id` is not an ObjectId or a UUID. See [the MongoDB page](docs/connectors/mongodb.md). |
   | MySQL, SQL Server | Planned. |
 - **A UUID primary key on every table devices write.** Devices create rows offline and mint their keys. [Migrating an integer key](docs/troubleshooting.md#migrating-to-uuid-keys) keeps the integer for existing code. Tables devices only read (`writable: false`) keep any single-column key, and a reference table every device receives in full (statuses, units) is declared with `"scopes": false`.
 - **A JWT issuer** you already use, or a shared secret for internal services.

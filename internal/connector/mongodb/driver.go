@@ -1,7 +1,4 @@
-//go:build mongo
-
-// The real Source over the official driver. Built only with -tags mongo
-// until the module is added to go.mod; see design/mongodb.md.
+// The real Source over the official driver.
 
 package mongodb
 
@@ -18,8 +15,6 @@ import (
 
 	"github.com/since-sync/since/internal/config"
 )
-
-func init() { open = openDriver }
 
 // URI builds a connection URI from the environment connection. Multi-host
 // values and mongodb+srv are passed through as given.

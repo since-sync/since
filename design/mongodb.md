@@ -2,16 +2,9 @@
 
 This note records the catalog design of the MongoDB connector. The connector is built: `since serve` and `check-config` run on MongoDB replica sets. How to use it is in [the MongoDB connector page](../docs/connectors/mongodb.md), and the full design (feed, pull, push, setup, role) is [docs/design/mongodb.md](../docs/design/mongodb.md). The differences from Postgres come from MongoDB having no catalog of constraints.
 
-## Building with the driver
+## The driver
 
-The catalog logic is written over a small `Source` interface and tested with a fake, so the package builds and tests without the driver. The real `Source` lives in `driver.go` behind the `mongo` build tag:
-
-```sh
-go get go.mongodb.org/mongo-driver/v2
-go build -tags mongo ./cmd/since
-```
-
-A binary built without the tag reports `this build has no MongoDB driver; build with -tags mongo` when `SYNC_DB_TYPE=mongodb`. Once the module is in `go.mod` the tag is dropped and the driver is always included.
+The catalog logic is written over a small `Source` interface and tested with a fake. The real `Source` lives in `driver.go`. The driver is in `go.mod` and every build includes it, so `go build ./cmd/since` serves MongoDB with no build tag.
 
 ## Catalog (layer-2 validation)
 

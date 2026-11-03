@@ -1,5 +1,3 @@
-//go:build mongo
-
 package mongodb
 
 // Push fault injection (docs/design/mongodb.md 8.5 and 11.1): each class of

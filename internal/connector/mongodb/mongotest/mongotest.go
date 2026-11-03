@@ -296,7 +296,7 @@ const FaultsEnv = "SINCE_TEST_MONGO_FAULTS"
 // Disruptive skips t unless SINCE_TEST_MONGO_FAULTS is set: t disrupts the
 // whole server, which would fail the tests of other packages that `go
 // test` runs against it at the same time. Run them on their own, as the
-// fault-injection job does: SINCE_TEST_MONGO_FAULTS=1 go test -tags mongo
+// fault-injection job does: SINCE_TEST_MONGO_FAULTS=1 go test
 // -p 1 ./internal/connector/mongodb/.
 func Disruptive(t testing.TB) {
 	t.Helper()

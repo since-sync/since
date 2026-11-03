@@ -1,5 +1,3 @@
-//go:build mongo
-
 package mongodb
 
 // The removedTables keep and delete rules and the rewrite scan of a table

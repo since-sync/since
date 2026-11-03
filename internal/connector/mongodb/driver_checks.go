@@ -1,5 +1,3 @@
-//go:build mongo
-
 package mongodb
 
 // The reads check-config makes beyond the catalog: the server settings, the

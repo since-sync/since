@@ -1,5 +1,3 @@
-//go:build mongo
-
 package mongodb
 
 // Failover fault injection on a three-member replica set (docs/design/
@@ -9,7 +7,7 @@ package mongodb
 // SIGKILL in the middle of a group. They run only with
 // SINCE_TEST_MONGO_FAULTS=1 and, but for the killed process, with
 // SINCE_TEST_MONGO_MEMBERS=3 (dev/mongo/local.sh start3, or the CI
-// fault-injection job), on their own: go test -tags mongo -p 1.
+// fault-injection job), on their own: go test -p 1.
 
 import (
 	"bufio"

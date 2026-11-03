@@ -180,6 +180,6 @@ mongosh --eval 'rs.initiate()'
 
 Homebrew has `mongodb-community@7.0` for macOS.
 
-A complete example is in [`examples/mongodb`](../../examples/mongodb): a `since.json` and a `setup.js` that creates the example `todo` database. Run the tests against a server with `go test -tags mongo ./...` and `SINCE_TEST_MONGO=127.0.0.1:27017`.
+A complete example is in [`examples/mongodb`](../../examples/mongodb): a `since.json` and a `setup.js` that creates the example `todo` database. Run the tests against a server with `go test ./...` and `SINCE_TEST_MONGO=127.0.0.1:27017`.
 
-**Building.** Until the MongoDB driver is part of every build, it is compiled in only with `-tags mongo`: `go build -tags mongo -o since ./cmd/since`. `make build` and the Docker image build without it, and a binary built that way answers a MongoDB configuration with `this build has no MongoDB driver; build with -tags mongo`.
+**Building.** The MongoDB driver is part of every build. `go build -o since ./cmd/since`, `make build` and the Docker image all include it. There is no build tag.

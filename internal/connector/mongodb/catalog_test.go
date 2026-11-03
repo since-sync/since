@@ -283,16 +283,6 @@ func TestLoadErrors(t *testing.T) {
 	}
 }
 
-func TestOpenWithoutDriver(t *testing.T) {
-	if open != nil {
-		t.Skip("built with the driver")
-	}
-	_, _, err := Open(context.Background(), &config.Database{}, &config.Config{})
-	if !errors.Is(err, ErrNotBuilt) {
-		t.Errorf("got %v", err)
-	}
-}
-
 func TestIDMustBeMintableByClients(t *testing.T) {
 	for typ, want := range map[string]config.Kind{
 		"objectId": config.KindUUID, "binData": config.KindUUID,
