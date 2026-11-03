@@ -88,7 +88,10 @@ func replay(t *testing.T, name string) (done [][]int, afterBatch [][][]int, open
 		if err := g.batchEnd(b.pbrt); err != nil {
 			t.Fatalf("%s: post-batch token %s: %v", name, b.pbrt, err)
 		}
-		ready := g.take(len(events) + 1)
+		var ready []group
+		for r := g.take(len(events) + 1); len(r) > 0; r = g.take(len(events) + 1) {
+			ready = append(ready, r...)
+		}
 		done = append(done, numbers(ready)...)
 		afterBatch = append(afterBatch, numbers(ready))
 	}
@@ -256,11 +259,11 @@ func TestMergeRuns(t *testing.T) {
 	if r.at != events[3].at || r.last.token != events[3].token || len(r.docs) != 2 {
 		t.Errorf("run at %v, last %s, %d documents", r.at, r.last.token, len(r.docs))
 	}
-	if second := g.take(2); len(second) != 3 {
-		t.Errorf("second run of %d groups, want 3 (documents 3, 1, 2)", len(second))
+	if second := g.take(2); len(second) != 2 {
+		t.Errorf("second run of %d groups, want 2 (documents 3 and 1)", len(second))
 	}
-	if third := g.take(2); len(third) != 1 {
-		t.Errorf("third run of %d groups, want the last complete one", len(third))
+	if third := g.take(2); len(third) != 2 {
+		t.Errorf("third run of %d groups, want the last two complete ones (documents 2 and 3)", len(third))
 	}
 	if more := g.take(2); len(more) != 0 {
 		t.Errorf("an open group was taken: %v", more)
@@ -326,9 +329,10 @@ func TestRunTxn(t *testing.T) {
 	for _, c := range txn.Changes {
 		got = append(got, fmt.Sprintf("%s %s %s %v", c.Op, c.Table, either(c.Key, c.OldKey), c.Values))
 	}
-	if want := "insert b 2 map[v:x], delete a 1 map[], delete a 2 map[]"; strings.Join(got, ", ") != want {
-		// a/2 was inserted and a/1 deleted in the transaction; a/2 is
-		// absent from the images, so it is a delete with no entry.
+	if want := "delete a 2 map[], insert b 2 map[v:x], delete a 1 map[]"; strings.Join(got, ", ") != want {
+		// a/2 was inserted in the transaction and is absent from the
+		// images (deleted later): a delete, which writes nothing for a
+		// document with no entry.
 		t.Errorf("changes %s, want %s", strings.Join(got, ", "), want)
 	}
 	if txn.FeedPosition != r.last.token || txn.CommitAt != r.last.wall || txn.XID != "" || txn.CommitAt.Location() != time.UTC {
