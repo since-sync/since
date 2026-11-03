@@ -193,9 +193,3 @@ func TestCaptureEvents(t *testing.T) {
 		})
 	})
 }
-
-// tokenData is the _data of a resume token document.
-func tokenData(tok bson.Raw) string {
-	s, _ := tok.Lookup("_data").StringValueOK()
-	return s
-}

@@ -20,9 +20,6 @@ import (
 	"github.com/since-sync/since/internal/connector/mongodb/bsonval"
 )
 
-// locksCollection holds the push lock buckets (design 8.3).
-const locksCollection = "since_locks"
-
 // streamPipeline is the change stream's pipeline on the application
 // database (design 4.2). Its $match runs on the server: an event on
 // since_changes or since_locks other than their drop or rename never
@@ -38,7 +35,7 @@ func streamPipeline(collections []string) mongo.Pipeline {
 			bson.D{{Key: "ns.coll", Value: bson.D{{Key: "$in", Value: in}}}},
 			bson.D{{Key: "to.coll", Value: bson.D{{Key: "$in", Value: in}}}},
 			bson.D{
-				{Key: "ns.coll", Value: bson.D{{Key: "$in", Value: bson.A{changes.Table, locksCollection}}}},
+				{Key: "ns.coll", Value: bson.D{{Key: "$in", Value: bson.A{changes.Table, changes.LocksCollection}}}},
 				{Key: "operationType", Value: bson.D{{Key: "$in", Value: bson.A{"drop", "rename"}}}},
 			},
 			bson.D{{Key: "operationType", Value: bson.D{{Key: "$in", Value: bson.A{"dropDatabase", "invalidate"}}}}},
@@ -372,7 +369,7 @@ type control struct {
 
 // controlOf is the event table of design 4.7.
 func controlOf(e event, configured []string) control {
-	own := func(c string) bool { return c == changes.Table || c == locksCollection }
+	own := func(c string) bool { return c == changes.Table || c == changes.LocksCollection }
 	switch e.op {
 	case "insert", "update", "replace", "delete":
 		return control{kind: ctlData}

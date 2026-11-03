@@ -11,9 +11,9 @@ import (
 )
 
 // Connector is the MongoDB implementation of connector.Connector. Its
-// catalog is complete, so check-config validates a MongoDB configuration;
-// the queries and the change stream are on the roadmap and return
-// connector.ErrNotImplemented until then.
+// catalog is complete, so check-config validates a MongoDB configuration,
+// and its change stream feeds since_changes; pull reads and push writes
+// are on the roadmap and return connector.ErrNotImplemented until then.
 type Connector struct {
 	*Catalog
 	close func() error
@@ -59,7 +59,13 @@ func (c *Connector) Begin(context.Context) (connector.Tx, error) {
 	return nil, connector.ErrNotImplemented
 }
 
-// Feed is not implemented yet: serve refuses a MongoDB configuration.
-func (c *Connector) Feed(*observe.Observer, *slog.Logger) (connector.FeedRunner, error) {
-	return nil, fmt.Errorf("since_changes feeding is not implemented for MongoDB yet: %w", connector.ErrNotImplemented)
+// Feed implements connector.Connector with the database's change stream
+// (docs/design/mongodb.md, section 4).
+func (c *Connector) Feed(obs *observe.Observer, log *slog.Logger) (connector.FeedRunner, error) {
+	if c.conn == nil {
+		return nil, fmt.Errorf("the MongoDB catalog has no connection")
+	}
+	f := NewFeed(c.Catalog, c.conn.cfg, log)
+	f.Observe = obs
+	return f, nil
 }

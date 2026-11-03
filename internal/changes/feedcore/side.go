@@ -481,6 +481,30 @@ func (c *Side) SetFeedPosition(ctx context.Context, pos, rebuild string) error {
 	return tx.Commit(ctx)
 }
 
+// MarkRebuildAt records pos as the feed position and marks a rebuild with
+// reason from pos for tables (none: every table), replacing any mark, in
+// one short write transaction: the stream resumes after pos once the
+// rebuild has run. A MongoDB feed calls it for a dropped or renamed
+// collection, whose event is pos.
+func (c *Side) MarkRebuildAt(ctx context.Context, pos, reason string, tables []string) error {
+	data, err := json.Marshal(Mark{Reason: reason, From: pos, Tables: tables})
+	if err != nil {
+		return err
+	}
+	tx, err := c.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if err := tx.SetFeedPosition(ctx, pos); err != nil {
+		return err
+	}
+	if err := tx.Set(ctx, changes.DocRebuild, data); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
 // configHash reads the per-table configuration hashes stored in
 // DocConfigHash. found is false when none is stored; the old single-hash
 // form is found with no table hashes, which makes every table count as
