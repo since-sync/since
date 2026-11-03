@@ -30,8 +30,9 @@ func (s *Store) purgeTx(ctx context.Context, owner string, limit time.Duration) 
 	tctx, cancel := context.WithTimeout(ctx, max(limit, time.Millisecond))
 	tx, err := s.Begin(tctx, owner)
 	if err != nil {
+		err = tooSlow(ctx, tctx, err)
 		cancel()
-		return nil, nil, nil, tooSlow(ctx, tctx, err)
+		return nil, nil, nil, err
 	}
 	return tx.(*writeTx), tctx, cancel, nil
 }
@@ -40,10 +41,10 @@ func (s *Store) purgeTx(ctx context.Context, owner string, limit time.Duration) 
 // ErrBatchTooSlow: MaxTimeMSExpired from the server, or the limit's
 // deadline passing on the client while ctx itself is still live.
 func tooSlow(ctx, tctx context.Context, err error) error {
-	if err == nil || ctx.Err() != nil {
+	if err == nil || ctx.Err() != nil || errors.Is(err, changes.ErrLeaseLost) || errors.Is(err, changes.ErrNotSetUp) || errors.Is(err, changes.ErrRestored) {
 		return err
 	}
-	if codeOf(err) == codeMaxTimeMSExpired || errors.Is(err, context.DeadlineExceeded) || tctx.Err() != nil {
+	if codeOf(err) == codeMaxTimeMSExpired || errors.Is(err, context.DeadlineExceeded) || errors.Is(tctx.Err(), context.DeadlineExceeded) {
 		return fmt.Errorf("%w (%v)", changes.ErrBatchTooSlow, err)
 	}
 	return err
@@ -70,9 +71,9 @@ var purgeSort = bson.D{{Key: "position", Value: 1}}
 
 // PurgeBatch implements changes.Purger. It finds the BatchRows
 // lowest-positioned deleted entries past the horizon that are older than
-// the retention, cuts them back so no position is split (the entries at
-// the highest position found are left for the next batch, unless they are
-// all there is, when every entry of that position is taken), deletes them
+// the retention, cuts them back so no position is split (the entries at a
+// position the batch would split are left for the next batch, unless they
+// are the whole batch, when every entry of that position is taken), deletes them
 // by _id and moves the horizon to the highest position deleted, in one
 // fenced transaction. The time limit cutting it off is ErrBatchTooSlow,
 // and nothing is deleted.
@@ -114,7 +115,10 @@ func (s *Store) purgeBatch(ctx context.Context, w *writeTx, o changes.PurgeOptio
 		err = cur.All(sctx, &out)
 		return out, err
 	}
-	hits, err := find(purgeFilter(horizon, o.Retention), int64(o.BatchRows))
+	// One entry past the batch tells whether the batch ends inside a
+	// position: then the entries at that position are left for the next
+	// batch, unless they are the whole batch, when all of them are taken.
+	hits, err := find(purgeFilter(horizon, o.Retention), int64(o.BatchRows)+1)
 	if err != nil {
 		return changes.PurgeBatchResult{}, w.fail(ctx, err)
 	}
@@ -124,24 +128,27 @@ func (s *Store) purgeBatch(ctx context.Context, w *writeTx, o changes.PurgeOptio
 		}
 		return changes.PurgeBatchResult{Horizon: horizon}, nil
 	}
-	top := hits[len(hits)-1].Position
-	if len(hits) == o.BatchRows {
-		cut := len(hits)
-		for cut > 0 && hits[cut-1].Position == top {
-			cut--
-		}
-		if cut > 0 {
-			hits = hits[:cut]
-			top = hits[cut-1].Position
-		} else {
-			// One position holds the whole batch: take all of it.
-			f := purgeFilter(horizon, o.Retention)
-			f[0] = bson.E{Key: "position", Value: top}
-			if hits, err = find(f, 0); err != nil {
-				return changes.PurgeBatchResult{}, w.fail(ctx, err)
+	if len(hits) > o.BatchRows {
+		top := hits[o.BatchRows-1].Position
+		split := hits[o.BatchRows].Position == top
+		hits = hits[:o.BatchRows]
+		if split {
+			cut := len(hits)
+			for cut > 0 && hits[cut-1].Position == top {
+				cut--
+			}
+			if cut > 0 {
+				hits = hits[:cut]
+			} else {
+				f := purgeFilter(horizon, o.Retention)
+				f[0] = bson.E{Key: "position", Value: top}
+				if hits, err = find(f, 0); err != nil {
+					return changes.PurgeBatchResult{}, w.fail(ctx, err)
+				}
 			}
 		}
 	}
+	top := hits[len(hits)-1].Position
 	ids := make(bson.A, len(hits))
 	for i, h := range hits {
 		ids[i] = h.ID
