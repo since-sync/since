@@ -17,6 +17,7 @@ import (
 	"github.com/lib/pq"
 
 	"github.com/since-sync/since/internal/changes"
+	"github.com/since-sync/since/internal/changes/feedcore"
 )
 
 var _ changes.Purger = (*Store)(nil)
@@ -219,6 +220,7 @@ func (f *Feed) PurgeNow(ctx context.Context) (changes.PurgeResult, error) {
 	}
 	ctx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
+	f.side.NextCause(feedcore.CauseOperatorPurge)
 	if err := f.side.Hold(ctx); err != nil {
 		return changes.PurgeResult{}, err
 	}

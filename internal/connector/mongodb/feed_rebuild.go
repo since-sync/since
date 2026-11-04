@@ -261,7 +261,7 @@ func (f *Feed) RebuildNow(ctx context.Context) (rebuild.Result, error) {
 // PurgeNow is `since purge`: one purge pass under the writer lease.
 func (f *Feed) PurgeNow(ctx context.Context) (changes.PurgeResult, error) {
 	var res changes.PurgeResult
-	err := f.holdForCommand(ctx, "", nil, func(ctx context.Context) error {
+	err := f.holdForCommand(ctx, feedcore.CauseOperatorPurge, nil, func(ctx context.Context) error {
 		var err error
 		res, err = f.side.Purge(ctx, f.cfg.Changes, f.Observe)
 		return err

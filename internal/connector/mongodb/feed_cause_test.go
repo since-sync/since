@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
@@ -170,4 +171,58 @@ func TestCauseCollectionRenamed(t *testing.T) {
 	}
 	r.waitFor("the rename away", func() bool { return r.live("training_records") == 0 })
 	requireOne(t, logs.String(), "collection_renamed", "a synced collection was dropped or renamed")
+}
+
+func TestCauseFirstAcquire(t *testing.T) {
+	r, logs := causeRun(t)
+	r.start()
+	r.settle()
+	line := requireOne(t, logs.String(), "first_acquire", "writer lease acquired")
+	if prev, gen := lineGenerations(t, line); prev != 0 || gen < 1 {
+		t.Errorf("previous generation %d, generation %d in %q", prev, gen, line)
+	}
+	if n := len(causeLines(logs.String(), "first_acquire")); n != 1 {
+		t.Errorf("%d lines with cause=first_acquire, want 1:\n%s", n, logs.String())
+	}
+}
+
+func TestCauseLeaseExpired(t *testing.T) {
+	r := newFeedRun(t, `"batchRows": 5000, "leaseSeconds": 4, "leaseRenewSeconds": 1`)
+	logs := &syncBuffer{}
+	r.log = slog.New(slog.NewTextHandler(logs, nil))
+	r.start()
+	r.settle()
+	// Another instance takes the lease over (its own lapsed, as far as the
+	// feed can tell) and then lets it run out: the feed's renewal finds the
+	// lease gone and it acquires again.
+	set := bson.D{{Key: "$set", Value: bson.D{
+		{Key: "data.owner", Value: "thief"},
+		{Key: "data.expires", Value: time.Now().Add(2 * time.Second)},
+	}}}
+	if _, err := r.db.Collection(changes.Table).UpdateOne(context.Background(), bk(changes.DocLease), set); err != nil {
+		t.Fatal(err)
+	}
+	r.waitFor("the lease taken again", func() bool { return len(causeLines(logs.String(), "lease_expired")) > 0 })
+	line := requireOne(t, logs.String(), "lease_expired", "writer lease acquired")
+	if prev, gen := lineGenerations(t, line); prev < 1 || gen <= prev {
+		t.Errorf("previous generation %d, generation %d in %q", prev, gen, line)
+	}
+}
+
+func TestCauseOperatorPurge(t *testing.T) {
+	r, logs := causeRun(t)
+	r.start()
+	r.settle()
+	r.stop()
+	// The fault wrapper hides the purge methods of the store: purge through
+	// a feed over the store itself, as `since purge` does.
+	f := NewFeed(r.cat, r.cfg, r.log)
+	f.WriteChanges(r.store, r.owner)
+	if _, err := f.PurgeNow(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	line := requireOne(t, logs.String(), "operator_purge", "writer lease acquired")
+	if prev, gen := lineGenerations(t, line); gen <= prev {
+		t.Errorf("previous generation %d, generation %d in %q", prev, gen, line)
+	}
 }

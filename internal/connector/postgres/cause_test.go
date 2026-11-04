@@ -74,3 +74,18 @@ func TestCauseOperatorRebuild(t *testing.T) {
 		t.Errorf("lease lines with cause=operator_rebuild: %q\n%s", got, logs.String())
 	}
 }
+
+func TestCauseOperatorPurge(t *testing.T) {
+	r := newChangesRun(t, 5000)
+	logs := causeLog(r)
+	r.start()
+	r.settle()
+	r.stop()
+	if _, err := r.feed.PurgeNow(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got := linesWith(logs.String(), "operator_purge", "writer lease acquired")
+	if len(got) != 1 || !strings.Contains(got[0], `"previous generation"=1`) || !strings.Contains(got[0], " generation=2 ") {
+		t.Errorf("lease lines with cause=operator_purge: %q\n%s", got, logs.String())
+	}
+}

@@ -88,6 +88,10 @@ type Side struct {
 	cause string
 	gen   int64
 	genID string
+	// lost is true from the moment the lease is found gone until the next
+	// acquisition: the cause of that one is lease_expired, unless a more
+	// specific cause was named.
+	lost bool
 }
 
 // The causes of a new generation or of a rebuild, as logged in the `cause`
@@ -109,6 +113,17 @@ const (
 	CauseTokenLost = "token_lost"
 	// CauseOperatorRebuild: `since rebuild`.
 	CauseOperatorRebuild = "operator_rebuild"
+	// CauseOperatorPurge: `since purge`.
+	CauseOperatorPurge = "operator_purge"
+	// CauseFirstAcquire: the first lease this process takes, with no
+	// other cause behind it (a start of serve, or a command that needs
+	// the lease).
+	CauseFirstAcquire = "first_acquire"
+	// CauseLeaseExpired: the lease this process held ran out or was taken
+	// by another instance (a renewal, a fenced write or a purge found it
+	// gone, or a stopped process woke to find it gone); the lease is taken
+	// again.
+	CauseLeaseExpired = "lease_expired"
 )
 
 // NextCause says why the next acquisition of the lease happens; the
@@ -211,6 +226,7 @@ func (c *Side) Lost() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.held = false
+	c.lost = true
 }
 
 // Holding reports whether the lease is held.
@@ -245,10 +261,18 @@ func (c *Side) Acquire(ctx context.Context) (changes.Lease, error) {
 			c.mu.Lock()
 			attrs := []any{"owner", lease.Owner, "generation", lease.Generation, "generation id", lease.GenerationID,
 				"previous generation", c.gen, "previous generation id", c.genID}
-			if c.cause != "" {
-				attrs = append(attrs, "cause", c.cause)
+			cause := c.cause
+			switch {
+			case cause != "":
+			case c.lost:
+				cause = CauseLeaseExpired
+			case c.gen == 0:
+				cause = CauseFirstAcquire
 			}
-			c.cause, c.gen, c.genID = "", lease.Generation, lease.GenerationID
+			if cause != "" {
+				attrs = append(attrs, "cause", cause)
+			}
+			c.cause, c.gen, c.genID, c.lost = "", lease.Generation, lease.GenerationID, false
 			c.mu.Unlock()
 			c.log.Info("writer lease acquired", attrs...)
 			return lease, nil
@@ -300,6 +324,7 @@ func (c *Side) Keep(ctx context.Context) {
 			c.log.Error("the writer lease was lost; the feed stops writing and acquires it again", "owner", c.owner)
 			c.mu.Lock()
 			c.held = false
+			c.lost = true
 			stop := c.session
 			c.mu.Unlock()
 			if stop != nil {
