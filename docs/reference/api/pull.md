@@ -157,7 +157,7 @@ Rows are always fetched as they stand, so a client may receive a value newer tha
 | `reason` | Meaning | Usual cause |
 | --- | --- | --- |
 | `purged` | The cursor is older than the retention period (90 days by default), or was held behind an in-flight change until it passed it. | A device offline for longer than the retention period. |
-| `restored` | The database was restored to a point before the cursor. | An operator restored a backup. Only cursors past the restore point get this. |
+| `restored` | The change history was rebuilt and the cursor is past the rebuilt range. | The usual cause is a database restore (a backup, a point-in-time restore or a disk snapshot); on MongoDB it is also a stream position that no longer resumes. Only cursors past the restore point get this. The device downloads again, as for every 409 reason. |
 | `scope` | The token's scope differs from the one the cursor was issued for, or the server's scope rules changed. | The user switched team or site, or the configuration changed what a scope means. |
 | `malformed` | The cursor cannot be read. | A damaged cursor, one sealed under a key the server no longer holds, or one issued before this protocol. |
 

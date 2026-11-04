@@ -193,6 +193,7 @@ func (f *Feed) WriteChanges(store changes.Store, owner string) {
 		Side: f.side, Config: f.cfg, Log: f.log,
 		Position:   recordedToken,
 		LostPrefix: historyLostReason,
+		Cause:      rebuildCause,
 		LostReason: func(pos, recorded string) string {
 			return fmt.Sprintf("%s (recorded feed position %s, new position %s)", historyLostReason, recorded, pos)
 		},
@@ -291,6 +292,9 @@ func (f *Feed) Run(ctx context.Context) error {
 			continue
 		}
 		f.Observe.ChangesSessionFailed()
+		if errors.Is(err, changes.ErrRestored) {
+			f.side.NextCause(feedcore.CauseRestoreDetected)
+		}
 		if errors.Is(err, changes.ErrLeaseLost) || errors.Is(err, changes.ErrRestored) {
 			f.side.Lost()
 		}
@@ -384,6 +388,7 @@ func (f *Feed) session(ctx context.Context) (streamed bool, err error) {
 		// A stored token that no longer resumes is what a restore looks
 		// like: give the lease up and take it again, so a new generation
 		// starts after the counter as it stands (design 4.8).
+		f.side.NextCause(feedcore.CauseTokenLost)
 		f.side.Release()
 		if err := f.side.Hold(ctx); err != nil {
 			return false, err
@@ -647,8 +652,12 @@ func (f *Feed) control(ctx context.Context, ev event) error {
 			what = "the stream was invalidated"
 		}
 		reason := fmt.Sprintf("%s (%s)", collectionGoneReason, what)
+		cause := feedcore.CauseCollectionDropped
+		if ev.op == "rename" {
+			cause = feedcore.CauseCollectionRenamed
+		}
 		f.log.Warn("a synced collection was dropped or renamed; rebuilding it before the stream resumes after the event",
-			"event", ev.op, "collection", ev.coll, "to", ev.to, "tables", tablesText(c.tables))
+			"event", ev.op, "collection", ev.coll, "to", ev.to, "tables", tablesText(c.tables), "cause", cause)
 		if err := f.side.MarkRebuildAt(ctx, ev.token, reason, c.tables); err != nil {
 			return sideErr(err)
 		}
@@ -680,10 +689,23 @@ func (f *Feed) ownDropped(ctx context.Context, ev event) error {
 		return sideErr(err)
 	}
 	feedcore.Critical(f.Observe, f.log, observe.RebuildNeeded, feedcore.RebuildNeededMessage,
-		"why", reason, "from", ev.token, "database", f.cat.db)
+		"why", reason, "cause", feedcore.CauseRestoreDetected, "from", ev.token, "database", f.cat.db)
+	f.side.NextCause(feedcore.CauseRestoreDetected)
 	f.side.Release()
 	f.progressed = time.Now()
 	return errRestart
+}
+
+// rebuildCause is the cause of a rebuild mark's reason, for the
+// rebuild-needed event: a lost position, or a replayed drop of since_changes.
+func rebuildCause(why string) string {
+	switch {
+	case strings.HasPrefix(why, historyLostReason):
+		return feedcore.CauseTokenLost
+	case strings.HasPrefix(why, restoredReason):
+		return feedcore.CauseRestoreDetected
+	}
+	return ""
 }
 
 func tablesText(tables []string) any {

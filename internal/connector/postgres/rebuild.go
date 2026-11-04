@@ -162,6 +162,7 @@ func (f *Feed) RebuildNow(ctx context.Context) (rebuild.Result, error) {
 	}
 	ctx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
+	f.side.NextCause(feedcore.CauseOperatorRebuild)
 	if err := f.side.Hold(ctx); err != nil {
 		if ctx.Err() != nil {
 			return rebuild.Result{}, rebuild.ErrInterruptedWaitingForLease

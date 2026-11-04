@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pglogrepl"
@@ -80,6 +81,12 @@ func (f *Feed) WriteChanges(store changes.Store, owner string) {
 		Side: f.side, Config: f.cfg, Log: f.log,
 		Position:   recordedLSN,
 		LostPrefix: slotAheadReason,
+		Cause: func(why string) string {
+			if strings.HasPrefix(why, slotAheadReason) {
+				return feedcore.CauseTokenLost
+			}
+			return ""
+		},
 		LostReason: func(slot, recorded string) string {
 			return fmt.Sprintf("%s (slot %s, recorded feed position %s)", slotAheadReason, slot, recorded)
 		},
@@ -179,6 +186,9 @@ func (f *Feed) Run(ctx context.Context) error {
 			return nil
 		}
 		f.Observe.ChangesSessionFailed()
+		if errors.Is(err, changes.ErrRestored) {
+			f.side.NextCause(feedcore.CauseRestoreDetected)
+		}
 		if errors.Is(err, changes.ErrLeaseLost) || errors.Is(err, changes.ErrRestored) {
 			f.side.Lost()
 		}

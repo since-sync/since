@@ -57,6 +57,9 @@ type Starter struct {
 	// was lost; every such reason starts with LostPrefix.
 	LostReason func(pos, recorded string) string
 	LostPrefix string
+	// Cause names the cause (one of the Cause constants) of the rebuild
+	// reason why, "" for none; it is logged with the rebuild-needed event.
+	Cause func(why string) string
 	// EventAttrs are added to the rebuild-needed event after its why and
 	// from (Postgres names the slot).
 	EventAttrs []any
@@ -281,7 +284,13 @@ func (s *Starter) RebuildNeeded(o *observe.Observer, why, from string, lost bool
 		return
 	}
 	s.logged = true
-	attrs := append([]any{"event", string(observe.RebuildNeeded), "why", why, "from", from}, s.EventAttrs...)
+	attrs := []any{"event", string(observe.RebuildNeeded), "why", why, "from", from}
+	if s.Cause != nil {
+		if cause := s.Cause(why); cause != "" {
+			attrs = append(attrs, "cause", cause)
+		}
+	}
+	attrs = append(attrs, s.EventAttrs...)
 	if !lost {
 		s.Log.Warn(RebuildNeededMessage, attrs...)
 		return

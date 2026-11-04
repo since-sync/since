@@ -80,6 +80,44 @@ type Side struct {
 	// lastPurge is when a purge pass last began in this process, so a
 	// session that reconnects does not purge again before the interval.
 	lastPurge time.Time
+
+	// cause is why the next acquisition happens, when the caller knows (one
+	// of the Cause constants); gen and genID are the generation this
+	// process acquired last, which the next one replaces (0 and "" before
+	// the first). All guarded by mu.
+	cause string
+	gen   int64
+	genID string
+}
+
+// The causes of a new generation or of a rebuild, as logged in the `cause`
+// attribute. The values are stable: alerting and the join of a 409
+// `restored` to the bump that caused it depend on them.
+const (
+	// CauseRestoreDetected: the position counter went back under a
+	// running writer, or the feed found its own since_changes dropped and
+	// there again.
+	CauseRestoreDetected = "restore_detected"
+	// CauseCollectionDropped and CauseCollectionRenamed: a synced
+	// collection was dropped or renamed (MongoDB); the rebuild keeps the
+	// generation.
+	CauseCollectionDropped = "collection_dropped"
+	CauseCollectionRenamed = "collection_renamed"
+	// CauseTokenLost: the recorded stream position no longer resumes (a
+	// resume token that left the oplog, a replication slot that is gone
+	// or ahead).
+	CauseTokenLost = "token_lost"
+	// CauseOperatorRebuild: `since rebuild`.
+	CauseOperatorRebuild = "operator_rebuild"
+)
+
+// NextCause says why the next acquisition of the lease happens; the
+// "writer lease acquired" line carries it as `cause`. It is used up by that
+// acquisition.
+func (c *Side) NextCause(cause string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cause = cause
 }
 
 // NewSide returns a Side that does not hold the lease yet.
@@ -204,7 +242,15 @@ func (c *Side) Acquire(ctx context.Context) (changes.Lease, error) {
 			return changes.Lease{}, fmt.Errorf("acquire the writer lease: %w", err)
 		}
 		if ok {
-			c.log.Info("writer lease acquired", "owner", lease.Owner, "generation", lease.Generation, "generation id", lease.GenerationID)
+			c.mu.Lock()
+			attrs := []any{"owner", lease.Owner, "generation", lease.Generation, "generation id", lease.GenerationID,
+				"previous generation", c.gen, "previous generation id", c.genID}
+			if c.cause != "" {
+				attrs = append(attrs, "cause", c.cause)
+			}
+			c.cause, c.gen, c.genID = "", lease.Generation, lease.GenerationID
+			c.mu.Unlock()
+			c.log.Info("writer lease acquired", attrs...)
 			return lease, nil
 		}
 		if !logged {

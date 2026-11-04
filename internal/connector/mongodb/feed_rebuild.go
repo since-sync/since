@@ -213,10 +213,11 @@ func (f *Feed) Rebuild() (running bool, startedAt time.Time, written int64) {
 }
 
 // holdForCommand takes the lease for `since rebuild` or `since purge`,
-// keeps it renewed while fn runs, and releases it after. waiting is
+// keeps it renewed while fn runs, and releases it after. cause is the
+// cause the new generation is logged with ("" for none). waiting is
 // returned when ctx ends while the lease is still awaited; nil returns
 // the wait's own error.
-func (f *Feed) holdForCommand(ctx context.Context, waiting error, fn func(ctx context.Context) error) error {
+func (f *Feed) holdForCommand(ctx context.Context, cause string, waiting error, fn func(ctx context.Context) error) error {
 	if f.side == nil {
 		return errors.New("the feed does not write since_changes")
 	}
@@ -225,6 +226,7 @@ func (f *Feed) holdForCommand(ctx context.Context, waiting error, fn func(ctx co
 	}
 	ctx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
+	f.side.NextCause(cause)
 	if err := f.side.Hold(ctx); err != nil {
 		if ctx.Err() != nil && waiting != nil {
 			return waiting
@@ -248,7 +250,7 @@ func (f *Feed) holdForCommand(ctx context.Context, waiting error, fn func(ctx co
 // another instance holds it), rebuilds since_changes and releases it.
 func (f *Feed) RebuildNow(ctx context.Context) (rebuild.Result, error) {
 	var res rebuild.Result
-	err := f.holdForCommand(ctx, rebuild.ErrInterruptedWaitingForLease, func(ctx context.Context) error {
+	err := f.holdForCommand(ctx, feedcore.CauseOperatorRebuild, rebuild.ErrInterruptedWaitingForLease, func(ctx context.Context) error {
 		var err error
 		res, err = f.runRebuild(ctx, changes.RebuildOnDemand)
 		return err
@@ -259,7 +261,7 @@ func (f *Feed) RebuildNow(ctx context.Context) (rebuild.Result, error) {
 // PurgeNow is `since purge`: one purge pass under the writer lease.
 func (f *Feed) PurgeNow(ctx context.Context) (changes.PurgeResult, error) {
 	var res changes.PurgeResult
-	err := f.holdForCommand(ctx, nil, func(ctx context.Context) error {
+	err := f.holdForCommand(ctx, "", nil, func(ctx context.Context) error {
 		var err error
 		res, err = f.side.Purge(ctx, f.cfg.Changes, f.Observe)
 		return err

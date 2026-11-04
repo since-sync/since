@@ -158,7 +158,9 @@ When the role holds `inprog` and `killAnySession`, a standby that finds the leas
 | The database restored into another replica set | Every cursor gets `409 restored` |
 | A failover that loses nothing | The stream resumes from the stored token on the new primary. No 409 |
 
-A rebuild writes only differences, in short transactions, and devices keep their cursors. Stop Since before a restore if you can. See [For the database administrator](../dba.md#mongodb).
+A rebuild writes only differences, in short transactions, and devices keep their cursors.
+
+`409 restored` means the change history was rebuilt and the cursor is past the rebuilt range. The causes on MongoDB are a database restore (the whole database, or the replica set) and a stored resume token that no longer resumes; the device procedure is the same for all of them: download again. A dropped or renamed collection also rebuilds, but only that collection, under the same generation: cursors stay valid and the collection's rows reach devices as deletes and the rows of the name that replaces it. Every new generation is logged on the `writer lease acquired` line with the `generation` and `previous generation` numbers and a `cause` (`restore_detected`, `token_lost` or `operator_rebuild`); a rebuild of one collection is logged with `cause=collection_dropped` or `collection_renamed`. A 409 can be matched to the bump that caused it by those numbers and by the time. Stop Since before a restore if you can. See [For the database administrator](../dba.md#mongodb).
 
 ## Getting a local mongod
 

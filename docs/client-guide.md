@@ -228,7 +228,7 @@ The app's data stays usable throughout. If the download is interrupted, the devi
 | `reason` | Why it happens | Note for the device |
 | --- | --- | --- |
 | `purged` | The device was offline longer than the retention period (90 days by default). | Expected for a long-idle device. Rows with unsent edits survive and are pushed first. |
-| `restored` | The server's database was restored to a point before the cursor. | Rows the restore lost are swept in step 4. Edits not yet sent are pushed as usual. |
+| `restored` | The server rebuilt its change history and the cursor is past the rebuilt range. The usual cause is a database restore to a point before the cursor; on MongoDB it is also a resume token that no longer resumes. | The procedure is unchanged: download again. Rows the restore lost are swept in step 4. Edits not yet sent are pushed as usual. |
 | `scope` | The token's scope differs from the cursor's, or the server's scope rules changed. | After a team or site switch, the old scope's rows are swept in step 4. Keep one cursor per scope. |
 | `malformed` | The cursor cannot be read (damaged, or issued before this protocol). | Same procedure; it happens once after an upgrade. |
 
