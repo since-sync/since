@@ -572,6 +572,12 @@ func (j *Journal) cycle(ctx context.Context) error {
 			return err
 		}
 	}
+	// Every cycle, not only before a copy: after a counter set back
+	// under applied_through, the positions handed out again are at or
+	// below it, so nothing moves while the copy answers for them.
+	if err := j.checkNewGenerations(ctx); err != nil {
+		return err
+	}
 	for j.copied.Load() < applied {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -729,7 +735,7 @@ func (j *Journal) verify(ctx context.Context) error {
 		err = j.reset(ctx, "the database has another identity")
 	case !ok && j.copied.Load() > 0:
 		err = j.reset(ctx, "the copy has entries but no identity")
-	case !generationsAgree(storedGens, gens):
+	case !generationsAgree(storedGens, gens, j.copied.Load()):
 		err = j.reset(ctx, "the generation rows differ from the database's")
 	}
 	if err != nil {
@@ -765,7 +771,14 @@ func readGenerations(ctx context.Context, db *sql.DB) ([]changes.Generation, err
 // database's oldest are a purged prefix and are fine; a stored generation
 // inside the database's range that the database lacks, or lists with
 // another id or start, means the database is not the one that was copied.
-func generationsAgree(stored, db []changes.Generation) bool {
+//
+// A generation the copy has not stored starts after every position handed
+// out before it, so after copied, the last position the copy holds. One
+// that starts at or below copied means the position counter went back (a
+// restore) and the positions after its start are being handed out again:
+// the copy holds entries of the lost history there and would never read
+// the new ones, since they are at or below copied_through.
+func generationsAgree(stored, db []changes.Generation, copied int64) bool {
 	if len(db) == 0 {
 		return len(stored) == 0
 	}
@@ -774,7 +787,9 @@ func generationsAgree(stored, db []changes.Generation) bool {
 	for _, g := range db {
 		byNumber[g.Number] = g
 	}
+	known := make(map[int64]bool, len(stored))
 	for _, s := range stored {
+		known[s.Number] = true
 		if s.Number < oldest {
 			continue
 		}
@@ -783,7 +798,77 @@ func generationsAgree(stored, db []changes.Generation) bool {
 			return false
 		}
 	}
+	for _, g := range db {
+		if !known[g.Number] && g.Start <= copied {
+			return false
+		}
+	}
 	return true
+}
+
+// checkNewGenerations runs on every cycle, before a copy moves
+// copied_through: a generation the copy has not stored yet is checked against copied (see
+// generationsAgree) and stored, so the check still holds once the copy
+// has moved past its start. It reads the generation rows only; verify does
+// the rest at its own interval.
+func (j *Journal) checkNewGenerations(ctx context.Context) error {
+	gens, err := j.origin.Generations(ctx)
+	if err != nil {
+		return err
+	}
+	j.mu.RLock()
+	db := j.db
+	if db == nil {
+		j.mu.RUnlock()
+		return errors.New("local journal: closed")
+	}
+	stored, err := readGenerations(ctx, db)
+	j.mu.RUnlock()
+	if err != nil {
+		return err
+	}
+	if !generationsAgree(stored, gens, j.copied.Load()) {
+		if err := j.reset(ctx, "a generation starts inside the copied positions: the position counter went back"); err != nil {
+			return err
+		}
+		// Copied again from 0, verified first.
+		return j.verify(ctx)
+	}
+	known := make(map[int64]bool, len(stored))
+	for _, s := range stored {
+		known[s.Number] = true
+	}
+	var fresh []changes.Generation
+	for _, g := range gens {
+		if !known[g.Number] {
+			fresh = append(fresh, g)
+		}
+	}
+	if len(fresh) == 0 {
+		return nil
+	}
+	return j.storeGenerations(ctx, fresh)
+}
+
+// storeGenerations records generation rows in the copy.
+func (j *Journal) storeGenerations(ctx context.Context, gens []changes.Generation) error {
+	j.mu.RLock()
+	defer j.mu.RUnlock()
+	if j.db == nil {
+		return errors.New("local journal: closed")
+	}
+	tx, err := j.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, g := range gens {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO lj_generations (number, id, start) VALUES (?, ?, ?)
+			ON CONFLICT(number) DO UPDATE SET id = excluded.id, start = excluded.start`, g.Number, g.ID, g.Start); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // writeVerified records what the copy was verified against and drops

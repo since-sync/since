@@ -434,6 +434,66 @@ func TestAnotherDatabaseOrARestoreRebuilds(t *testing.T) {
 	}
 }
 
+// TestCounterSetBackRebuilds is a restore that sets the position counter
+// back under a copy that holds the positions it hands out again: the new
+// generation starts at or below copied_through, and the writes after it
+// reuse positions the copy never reads again. applied_through does not go
+// below the copy (it stayed, or the writes outran the tailer), so only the
+// generation says so. The copy must be rebuilt; serving it would hold a
+// moved document at its old position for good.
+func TestCounterSetBackRebuilds(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		applied int64 // applied_through after the writes; 0 keeps it
+	}{
+		{"applied through stays", 0},
+		{"writes outran the tailer", 30},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := newOrigin()
+			populate(o, 20)
+			j, _ := testJournal(t, o, Options{VerifyEvery: time.Hour})
+			catchUp(t, j)
+			copied := j.CopiedThrough()
+
+			// The counter goes back to 15: generation 2 starts at 16,
+			// and document 3 moves from site_id:2 to site_id:1 at the
+			// reused position 17.
+			v := "h:reused"
+			o.mu.Lock()
+			o.gens = append(o.gens, changes.Generation{Number: 2, ID: "dddddddddddddddd", Start: 16})
+			o.mu.Unlock()
+			o.put(changes.Entry{SourceTable: "shifts", DocID: "3", Scope: "site_id:1", Version: &v, Edits: 9, Position: 17, Txn: 17})
+			o.put(changes.Entry{SourceTable: "shifts", DocID: "3", Scope: "site_id:2", Version: &v, Edits: 9, Position: 17, Txn: 17, Deleted: true})
+			if tc.applied > 0 {
+				o.setApplied(tc.applied)
+			} else {
+				o.setApplied(copied)
+			}
+			catchUp(t, j)
+			if j.Rebuilds() != 1 {
+				t.Fatalf("rebuilds after the counter went back = %d, want 1", j.Rebuilds())
+			}
+			catchUp(t, j)
+			samePulls(t, j, o, o.applied)
+
+			// A generation recorded after the copied positions, and
+			// copied past, is no reason for another rebuild.
+			o.mu.Lock()
+			o.gens = append(o.gens, changes.Generation{Number: 3, ID: "eeeeeeeeeeeeeeee", Start: o.applied + 1})
+			o.mu.Unlock()
+			o.put(changes.Entry{SourceTable: "employees", DocID: "x", Scope: "site_id:1", Version: &v, Edits: 1, Position: o.applied + 1, Txn: o.applied + 1})
+			catchUp(t, j)
+			o.put(changes.Entry{SourceTable: "employees", DocID: "y", Scope: "site_id:1", Version: &v, Edits: 1, Position: o.applied + 1, Txn: o.applied + 1})
+			catchUp(t, j)
+			if j.Rebuilds() != 1 {
+				t.Fatalf("a generation after the copy caused a rebuild: %d", j.Rebuilds())
+			}
+			samePulls(t, j, o, o.applied)
+		})
+	}
+}
+
 func TestPurgedDeletedEntriesAreTrimmed(t *testing.T) {
 	o := newOrigin()
 	populate(o, 40)
