@@ -225,6 +225,8 @@ Whatever the `reason`, the device does the same; the reason is for logs and supp
 
 The app's data stays usable throughout. If the download is interrupted, the device resumes it with the cursor it has stored, and the sweep happens only once it completes. A first sync sends no deletes, which is why the sweep is needed.
 
+The same rule covers rows that arrive in push results before a first sync has finished, for example a device that was reset and then pushed a new row. The first sync will not mention such a row if it was deleted before the sync began, so mark it with the rest and sweep it when the download completes, or hold new rows back until the first sync is done.
+
 | `reason` | Why it happens | Note for the device |
 | --- | --- | --- |
 | `purged` | The device was offline longer than the retention period (90 days by default). | Expected for a long-idle device. Rows with unsent edits survive and are pushed first. |
