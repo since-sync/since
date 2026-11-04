@@ -17,3 +17,4 @@ Start with [Getting started](getting-started.md), then read [Concepts](concepts.
 - [Configuration](reference/configuration.md): the config file and the environment.
 - [Pull and check](reference/api/pull.md), [Push](reference/api/push.md), [Row versions](reference/api/version.md): the HTTP API.
 - [PostgreSQL](connectors/postgres.md): the change feed, the replication slot and the publication.
+- [MongoDB](connectors/mongodb.md): the change stream, the role, what is supported, and a local replica set.

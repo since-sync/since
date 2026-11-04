@@ -1,0 +1,239 @@
+[
+ {
+  "events": null,
+  "pbrt": "826AE93FF70000000C2B0429296E1404"
+ },
+ {
+  "events": [
+   {
+    "_id": {
+     "_data": "826AE93FF70000000C2B042C0100296E5A100489901BF6B3AE40D699595DD7BBB98016463C6F7065726174696F6E54797065003C696E736572740046646F63756D656E744B657900461E5F6964002B02000004"
+    },
+    "operationType": "insert",
+    "clusterTime": {
+     "$timestamp": {
+      "t": 1793671159,
+      "i": 12
+     }
+    },
+    "wallTime": {
+     "$date": {
+      "$numberLong": "1793671159762"
+     }
+    },
+    "ns": {
+     "db": "since_t_ee2c8f17a848",
+     "coll": "a"
+    },
+    "documentKey": {
+     "_id": {
+      "$numberInt": "1"
+     }
+    }
+   },
+   {
+    "txnNumber": {
+     "$numberLong": "8"
+    },
+    "lsid": {
+     "id": {
+      "$binary": {
+       "base64": "HKFz7t7pTS+90ptTYkCbDQ==",
+       "subType": "04"
+      }
+     },
+     "uid": {
+      "$binary": {
+       "base64": "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
+       "subType": "00"
+      }
+     }
+    },
+    "_id": {
+     "_data": "826AE93FF70000000D2B042C0100296E5A100489901BF6B3AE40D699595DD7BBB98016463C6F7065726174696F6E54797065003C696E736572740046646F63756D656E744B657900461E5F6964002B04000004"
+    },
+    "operationType": "insert",
+    "clusterTime": {
+     "$timestamp": {
+      "t": 1793671159,
+      "i": 13
+     }
+    },
+    "wallTime": {
+     "$date": {
+      "$numberLong": "1793671159765"
+     }
+    },
+    "ns": {
+     "db": "since_t_ee2c8f17a848",
+     "coll": "a"
+    },
+    "documentKey": {
+     "_id": {
+      "$numberInt": "2"
+     }
+    }
+   },
+   {
+    "txnNumber": {
+     "$numberLong": "8"
+    },
+    "lsid": {
+     "id": {
+      "$binary": {
+       "base64": "HKFz7t7pTS+90ptTYkCbDQ==",
+       "subType": "04"
+      }
+     },
+     "uid": {
+      "$binary": {
+       "base64": "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
+       "subType": "00"
+      }
+     }
+    },
+    "_id": {
+     "_data": "826AE93FF70000000D2B042C01002B046E5A1004D99E34868106480689D3F56A16379CB3463C6F7065726174696F6E54797065003C696E736572740046646F63756D656E744B657900461E5F6964002B04000004"
+    },
+    "operationType": "insert",
+    "clusterTime": {
+     "$timestamp": {
+      "t": 1793671159,
+      "i": 13
+     }
+    },
+    "wallTime": {
+     "$date": {
+      "$numberLong": "1793671159765"
+     }
+    },
+    "ns": {
+     "db": "since_t_ee2c8f17a848",
+     "coll": "b"
+    },
+    "documentKey": {
+     "_id": {
+      "$numberInt": "2"
+     }
+    }
+   },
+   {
+    "txnNumber": {
+     "$numberLong": "8"
+    },
+    "lsid": {
+     "id": {
+      "$binary": {
+       "base64": "HKFz7t7pTS+90ptTYkCbDQ==",
+       "subType": "04"
+      }
+     },
+     "uid": {
+      "$binary": {
+       "base64": "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
+       "subType": "00"
+      }
+     }
+    },
+    "_id": {
+     "_data": "826AE93FF70000000D2B042C01002B066E5A100489901BF6B3AE40D699595DD7BBB98016463C6F7065726174696F6E54797065003C64656C6574650046646F63756D656E744B657900461E5F6964002B02000004"
+    },
+    "operationType": "delete",
+    "clusterTime": {
+     "$timestamp": {
+      "t": 1793671159,
+      "i": 13
+     }
+    },
+    "wallTime": {
+     "$date": {
+      "$numberLong": "1793671159765"
+     }
+    },
+    "ns": {
+     "db": "since_t_ee2c8f17a848",
+     "coll": "a"
+    },
+    "documentKey": {
+     "_id": {
+      "$numberInt": "1"
+     }
+    }
+   },
+   {
+    "txnNumber": {
+     "$numberLong": "9"
+    },
+    "lsid": {
+     "id": {
+      "$binary": {
+       "base64": "HKFz7t7pTS+90ptTYkCbDQ==",
+       "subType": "04"
+      }
+     },
+     "uid": {
+      "$binary": {
+       "base64": "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
+       "subType": "00"
+      }
+     }
+    },
+    "_id": {
+     "_data": "826AE93FF7000000112B042C0100296E5A1004D99E34868106480689D3F56A16379CB3463C6F7065726174696F6E54797065003C7570646174650046646F63756D656E744B657900461E5F6964002B04000004"
+    },
+    "operationType": "update",
+    "clusterTime": {
+     "$timestamp": {
+      "t": 1793671159,
+      "i": 17
+     }
+    },
+    "wallTime": {
+     "$date": {
+      "$numberLong": "1793671159767"
+     }
+    },
+    "ns": {
+     "db": "since_t_ee2c8f17a848",
+     "coll": "b"
+    },
+    "documentKey": {
+     "_id": {
+      "$numberInt": "2"
+     }
+    }
+   },
+   {
+    "_id": {
+     "_data": "826AE93FF7000000122B042C0100296E5A1004D99E34868106480689D3F56A16379CB3463C6F7065726174696F6E54797065003C696E736572740046646F63756D656E744B657900461E5F6964002B06000004"
+    },
+    "operationType": "insert",
+    "clusterTime": {
+     "$timestamp": {
+      "t": 1793671159,
+      "i": 18
+     }
+    },
+    "wallTime": {
+     "$date": {
+      "$numberLong": "1793671159769"
+     }
+    },
+    "ns": {
+     "db": "since_t_ee2c8f17a848",
+     "coll": "b"
+    },
+    "documentKey": {
+     "_id": {
+      "$numberInt": "3"
+     }
+    }
+   }
+  ],
+  "pbrt": "826AE93FF7000000122B042C0100296E5A1004D99E34868106480689D3F56A16379CB3463C6F7065726174696F6E54797065003C696E736572740046646F63756D656E744B657900461E5F6964002B06000004"
+ },
+ {
+  "events": null,
+  "pbrt": "826AE93FF7000000122B042C0100296E5A1004D99E34868106480689D3F56A16379CB3463C6F7065726174696F6E54797065003C696E736572740046646F63756D656E744B657900461E5F6964002B06000004"
+ }
+]

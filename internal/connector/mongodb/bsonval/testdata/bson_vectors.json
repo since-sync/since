@@ -1,0 +1,433 @@
+{
+ "column": "v",
+ "spec": "docs/design/mongodb.md section 7.2",
+ "vectors": [
+  {
+   "doc": "{\"v\":{\"$numberInt\":\"-32768\"}}",
+   "name": "int32 smallint range",
+   "pg": "smallint",
+   "tag": 2,
+   "version": "h:a5e83776de7a008a80f9aff92d5e39b6"
+  },
+  {
+   "doc": "{\"v\":{\"$numberInt\":\"42\"}}",
+   "name": "int32 42",
+   "pg": "integer",
+   "tag": 2,
+   "version": "h:6265564825e521a50829f3c44c15fbf7"
+  },
+  {
+   "doc": "{\"v\":{\"$numberLong\":\"42\"}}",
+   "name": "int64 42",
+   "pg": "integer",
+   "tag": 2,
+   "version": "h:6265564825e521a50829f3c44c15fbf7"
+  },
+  {
+   "doc": "{\"v\":{\"$numberLong\":\"9223372036854775807\"}}",
+   "name": "int64 max",
+   "pg": "bigint",
+   "tag": 2,
+   "version": "h:99f81a075f4b463f0c6854d3f29505d8"
+  },
+  {
+   "doc": "{\"v\":{\"$numberDecimal\":\"1\"}}",
+   "name": "decimal128 1",
+   "pg": "numeric",
+   "pgText": "1",
+   "tag": 2,
+   "version": "h:d9e3065a15a3f26de9c0fc8afda9fb82"
+  },
+  {
+   "doc": "{\"v\":{\"$numberDecimal\":\"1.0\"}}",
+   "name": "decimal128 1.0",
+   "pg": "numeric",
+   "pgText": "1.0",
+   "tag": 2,
+   "version": "h:d9e3065a15a3f26de9c0fc8afda9fb82"
+  },
+  {
+   "doc": "{\"v\":{\"$numberDecimal\":\"1.50\"}}",
+   "name": "decimal128 1.50",
+   "pg": "numeric",
+   "pgText": "1.50",
+   "tag": 3,
+   "version": "h:1c51591dfa8d13d857d6aa3f45ea1486"
+  },
+  {
+   "doc": "{\"v\":{\"$numberDecimal\":\"-0.000123\"}}",
+   "name": "decimal128 -0.000123",
+   "pg": "numeric",
+   "pgText": "-0.000123",
+   "tag": 3,
+   "version": "h:cd15b813e0d0dd70b00f1bbf48aff0a4"
+  },
+  {
+   "doc": "{\"v\":{\"$numberDecimal\":\"NaN\"}}",
+   "name": "decimal128 NaN",
+   "pg": "numeric NaN",
+   "tag": 4,
+   "version": "h:9abcb9bfe10fa950e4c8a959a1569235"
+  },
+  {
+   "doc": "{\"v\":{\"$numberDecimal\":\"Infinity\"}}",
+   "name": "decimal128 Infinity",
+   "pg": "numeric Infinity",
+   "tag": 4,
+   "version": "h:71c1634f227191f33f3f52dd9889514f"
+  },
+  {
+   "doc": "{\"v\":{\"$numberDecimal\":\"-Infinity\"}}",
+   "name": "decimal128 -Infinity",
+   "pg": "numeric -Infinity",
+   "tag": 4,
+   "version": "h:cba2056f7fe53a8eafa59b41d201c9f7"
+  },
+  {
+   "doc": "{\"v\":{\"$numberDouble\":\"0.1\"}}",
+   "name": "double 0.1",
+   "pg": "real",
+   "pgText": "0.1",
+   "tag": 3,
+   "version": "h:767c0a8fa59684dc963307288de6c49c"
+  },
+  {
+   "doc": "{\"v\":{\"$numberDouble\":\"0.1\"}}",
+   "name": "double 0.1 as double precision",
+   "pg": "double precision",
+   "pgText": "0.1",
+   "tag": 3,
+   "version": "h:767c0a8fa59684dc963307288de6c49c"
+  },
+  {
+   "doc": "{\"v\":{\"$numberDouble\":\"0.33333334\"}}",
+   "name": "double 0.33333334",
+   "pg": "real",
+   "pgText": "0.33333334",
+   "tag": 3,
+   "version": "h:d8df9a4fab530e5b80d379c0489b6bc1"
+  },
+  {
+   "doc": "{\"v\":{\"$numberDouble\":\"-0.0\"}}",
+   "name": "double -0 as real",
+   "pg": "real -0",
+   "tag": 2,
+   "version": "h:1d19afff2fcc5b25d6a7cac815a3e3f5"
+  },
+  {
+   "doc": "{\"v\":{\"$numberDouble\":\"-0.0\"}}",
+   "name": "double -0",
+   "pg": "double precision -0",
+   "tag": 2,
+   "version": "h:1d19afff2fcc5b25d6a7cac815a3e3f5"
+  },
+  {
+   "doc": "{\"v\":{\"$numberDouble\":\"0.12345678901234568\"}}",
+   "name": "double 0.12345678901234568",
+   "pg": "double precision",
+   "pgText": "0.12345678901234568",
+   "tag": 3,
+   "version": "h:b055de0f1f81baea0ab3525aafb43738"
+  },
+  {
+   "doc": "{\"v\":{\"$numberDouble\":\"100.0\"}}",
+   "name": "double 100",
+   "pg": "double precision",
+   "pgText": "100",
+   "tag": 2,
+   "version": "h:d356f412e48f6dd9c9bbed69e0dd8cb3"
+  },
+  {
+   "doc": "{\"v\":{\"$numberInt\":\"100\"}}",
+   "name": "int32 100 against double 100",
+   "pg": "double precision",
+   "pgText": "100",
+   "tag": 2,
+   "version": "h:d356f412e48f6dd9c9bbed69e0dd8cb3"
+  },
+  {
+   "doc": "{\"v\":{\"$numberDouble\":\"1.0E15\"}}",
+   "name": "double 1e15",
+   "pg": "double precision 1e15",
+   "tag": 3,
+   "version": "h:4d5aee9d3cf4f5586cd79bfbdc9013a5"
+  },
+  {
+   "doc": "{\"v\":{\"$numberDouble\":\"NaN\"}}",
+   "name": "double NaN",
+   "pg": "double precision NaN",
+   "tag": 3,
+   "version": "h:3de0ae5c29a4f60a9055c4aa91853bab"
+  },
+  {
+   "doc": "{\"v\":{\"$numberDouble\":\"Infinity\"}}",
+   "name": "double Infinity",
+   "pg": "double precision Infinity",
+   "tag": 3,
+   "version": "h:5ee6fa289b49bfad3c728499a34ed78b"
+  },
+  {
+   "doc": "{\"v\":{\"$numberDouble\":\"-Infinity\"}}",
+   "name": "double -Infinity",
+   "pg": "double precision -Infinity",
+   "tag": 3,
+   "version": "h:a29addf4cacb1acc03485a0304ce984e"
+  },
+  {
+   "doc": "{\"v\":true}",
+   "name": "bool true",
+   "pg": "boolean",
+   "pgText": "t",
+   "tag": 1,
+   "version": "h:45445f8a2c7f554b286cfae46d7ca2c5"
+  },
+  {
+   "doc": "{\"v\":false}",
+   "name": "bool false",
+   "pg": "boolean",
+   "pgText": "f",
+   "tag": 1,
+   "version": "h:1607982266b1501e5b48f235d402f327"
+  },
+  {
+   "doc": "{\"v\":\"\"}",
+   "name": "string empty",
+   "pg": "text (empty)",
+   "tag": 4,
+   "version": "h:0073db32afb3460cc1084a726c516061"
+  },
+  {
+   "doc": "{\"v\":null}",
+   "name": "null",
+   "pg": "text NULL",
+   "tag": 0,
+   "version": "h:c854c3825ebcb2830be66aaa6f0f7578"
+  },
+  {
+   "doc": "{\"v\":\"héllo\"}",
+   "name": "string héllo",
+   "pg": "text",
+   "pgText": "héllo",
+   "tag": 4,
+   "version": "h:7fb07115f8f2867d760fd13c253bddb1"
+  },
+  {
+   "doc": "{\"v\":\"Ana\"}",
+   "name": "string Ana",
+   "pg": "varchar(20)",
+   "tag": 4,
+   "version": "h:983fdaff64b59bbb22785ac5110e27b0"
+  },
+  {
+   "doc": "{\"v\":\"ab \"}",
+   "name": "string with trailing space",
+   "pg": "char(3)",
+   "tag": 4,
+   "version": "h:07f9ab22349b3d78af01550497abc691"
+  },
+  {
+   "doc": "{\"v\":{\"$symbol\":\"Ana\"}}",
+   "name": "symbol",
+   "pg": "varchar(20)",
+   "tag": 4,
+   "version": "h:983fdaff64b59bbb22785ac5110e27b0"
+  },
+  {
+   "doc": "{\"v\":{\"$binary\":{\"base64\":\"oO68mZwLTvi7bWu5vTgKEQ==\",\"subType\":\"04\"}}}",
+   "name": "uuid binData 4",
+   "pg": "uuid",
+   "tag": 4,
+   "version": "h:e21396e79c92f88486c8081fefc8e033"
+  },
+  {
+   "doc": "{\"v\":{\"$binary\":{\"base64\":\"AN5c\",\"subType\":\"00\"}}}",
+   "name": "binData 0",
+   "pg": "bytea",
+   "tag": 5,
+   "version": "h:6162a48dd2566c0e1a39407a8745bc96"
+  },
+  {
+   "doc": "{\"v\":{\"b\":{\"$numberInt\":\"1\"},\"a\":[{\"$numberDecimal\":\"1.50\"},{\"$numberInt\":\"2\"}]}}",
+   "name": "object",
+   "pg": "json",
+   "tag": 7,
+   "version": "h:4f3e74bc3a8f80df19848af5e7006ff8"
+  },
+  {
+   "doc": "{\"v\":{\"a\":null,\"b\":{\"x\":{\"$numberDecimal\":\"0.10\"},\"y\":{\"$numberDecimal\":\"12345678901234567890\"}}}}",
+   "name": "object with decimals",
+   "pg": "jsonb",
+   "tag": 7,
+   "version": "h:f395ac5d6830f3c2675d87ba475af89c"
+  },
+  {
+   "doc": "{\"v\":{\"b\":{\"y\":{\"$numberDecimal\":\"12345678901234567890\"},\"x\":{\"$numberDecimal\":\"0.1\"}},\"a\":null}}",
+   "name": "object keys reordered",
+   "pg": "jsonb (keys reordered)",
+   "tag": 7,
+   "version": "h:f395ac5d6830f3c2675d87ba475af89c"
+  },
+  {
+   "doc": "{\"v\":{\"$numberLong\":\"1234567890123456\"}}",
+   "name": "int64 above 1e15",
+   "tag": 2,
+   "version": "h:6361534e549651f1b1426ad2163c1548"
+  },
+  {
+   "doc": "{\"v\":{\"$numberInt\":\"0\"}}",
+   "name": "int32 zero",
+   "tag": 2,
+   "version": "h:1d19afff2fcc5b25d6a7cac815a3e3f5"
+  },
+  {
+   "doc": "{\"v\":{\"$numberLong\":\"-5\"}}",
+   "name": "int64 negative",
+   "tag": 2,
+   "version": "h:be12c057a489eb23057a8b71ec0ede54"
+  },
+  {
+   "doc": "{\"v\":{\"$numberDouble\":\"123456789012345.0\"}}",
+   "name": "double integral below 1e15",
+   "tag": 2,
+   "version": "h:dd84bebc9a45e35b35c1d1a5484f7508"
+  },
+  {
+   "doc": "{\"v\":{\"$numberDouble\":\"1.5\"}}",
+   "name": "double 1.5",
+   "tag": 3,
+   "version": "h:1c51591dfa8d13d857d6aa3f45ea1486"
+  },
+  {
+   "doc": "{\"v\":{\"$numberDouble\":\"1.0E22\"}}",
+   "name": "double 1e22",
+   "tag": 3,
+   "version": "h:0d150c5597f9fdbdf37f916b81096ec6"
+  },
+  {
+   "doc": "{\"v\":{\"$numberDecimal\":\"1234567890123456789012345678901234\"}}",
+   "name": "decimal128 34 digits",
+   "tag": 2,
+   "version": "h:6f9b66aa6bd17497f4c2cbeed4fbf41a"
+  },
+  {
+   "doc": "{\"v\":{\"$numberDecimal\":\"1E+3\"}}",
+   "name": "decimal128 1E+3 expanded",
+   "tag": 2,
+   "version": "h:75d5907ca56a5de1ecbf5e6bce5379dd"
+  },
+  {
+   "doc": "{\"v\":{\"$numberDecimal\":\"1.5E-7\"}}",
+   "name": "decimal128 1.5E-7 expanded",
+   "tag": 3,
+   "version": "h:6e3632d00b20dfd38228b54004ea1b8d"
+  },
+  {
+   "doc": "{\"v\":{\"$numberDecimal\":\"-12.340\"}}",
+   "name": "decimal128 negative",
+   "tag": 3,
+   "version": "h:0028f4877b02929e5bebd1aa2892266b"
+  },
+  {
+   "doc": "{\"v\":{\"$oid\":\"507f1f77bcf86cd799439011\"}}",
+   "name": "ObjectId",
+   "tag": 4,
+   "version": "h:c2a569bbead27de76501b18044f7528a"
+  },
+  {
+   "doc": "{\"v\":{\"$symbol\":\"x\"}}",
+   "name": "string symbol",
+   "tag": 4,
+   "version": "h:5d6aff8c5cca32889dd92a52a8da94c6"
+  },
+  {
+   "doc": "{\"v\":{\"$binary\":{\"base64\":\"AAECAw==\",\"subType\":\"05\"}}}",
+   "name": "binData subtype 5",
+   "tag": 5,
+   "version": "h:6591dc56381089ea12481a7103dde344"
+  },
+  {
+   "doc": "{\"v\":{\"$binary\":{\"base64\":\"\",\"subType\":\"00\"}}}",
+   "name": "binData empty",
+   "tag": 5,
+   "version": "h:7a3d4569c227428681c72f70d7e9fe8d"
+  },
+  {
+   "doc": "{\"v\":{\"$date\":{\"$numberLong\":\"1792231200123\"}}}",
+   "name": "date",
+   "tag": 6,
+   "version": "h:ceb05f921a6174aa2906c6790b0c5a4d"
+  },
+  {
+   "doc": "{\"v\":{\"$date\":{\"$numberLong\":\"1792231200000\"}}}",
+   "name": "date whole second",
+   "tag": 6,
+   "version": "h:6a022cdd869057ba8a9fe02b9bf8b1f6"
+  },
+  {
+   "doc": "{\"v\":{\"$date\":{\"$numberLong\":\"-1\"}}}",
+   "name": "date before 1970",
+   "tag": 6,
+   "version": "h:9af4bf808a6191cafc350b9f4d1de8c8"
+  },
+  {
+   "doc": "{\"v\":{\"$timestamp\":{\"t\":1700000000,\"i\":5}}}",
+   "name": "timestamp",
+   "tag": 4,
+   "version": "h:e5457082f638c43df2e49a84df00e6eb"
+  },
+  {
+   "doc": "{\"v\":{\"$regularExpression\":{\"pattern\":\"^a\",\"options\":\"i\"}}}",
+   "name": "regex",
+   "tag": 4,
+   "version": "h:aab2b0f74fa0711591786f3f6648e856"
+  },
+  {
+   "doc": "{\"v\":{\"$code\":\"x + 1\"}}",
+   "name": "javascript",
+   "tag": 4,
+   "version": "h:ef326fff8fbdd5a0f40d5d67354bd948"
+  },
+  {
+   "doc": "{\"v\":{\"$minKey\":1}}",
+   "name": "minKey",
+   "tag": 4,
+   "version": "h:16de7093e1a7bcf11103d3d4a2382ba4"
+  },
+  {
+   "doc": "{\"v\":{\"$maxKey\":1}}",
+   "name": "maxKey",
+   "tag": 4,
+   "version": "h:c888de5282b73cf73f1e16928923ad37"
+  },
+  {
+   "doc": "{\"v\":{\"$undefined\":true}}",
+   "name": "undefined",
+   "tag": 0,
+   "version": "h:c854c3825ebcb2830be66aaa6f0f7578"
+  },
+  {
+   "doc": "{\"v\":{}}",
+   "name": "empty object",
+   "tag": 7,
+   "version": "h:124f9a4b8e5a9fbb29064547973def9d"
+  },
+  {
+   "doc": "{\"v\":[]}",
+   "name": "empty array",
+   "tag": 7,
+   "version": "h:7b11a64b753390227cb825f1cec2a59f"
+  },
+  {
+   "doc": "{\"v\":[{\"$numberInt\":\"1\"},\"a\",null,true]}",
+   "name": "array of mixed",
+   "tag": 7,
+   "version": "h:0df9f0bc0155ef9f30237207f6dd3c28"
+  },
+  {
+   "doc": "{\"v\":{\"id\":{\"$oid\":\"507f1f77bcf86cd799439011\"},\"at\":{\"$date\":{\"$numberLong\":\"1792231200123\"}},\"raw\":{\"$binary\":{\"base64\":\"AAECAw==\",\"subType\":\"00\"}},\"uuid\":{\"$binary\":{\"base64\":\"oO68mZwLTvi7bWu5vTgKEQ==\",\"subType\":\"04\"}},\"n\":{\"$numberLong\":\"9007199254740993\"},\"ts\":{\"$timestamp\":{\"t\":1,\"i\":2}},\"d\":{\"$numberDouble\":\"2.5\"}}}",
+   "name": "object with typed members",
+   "tag": 7,
+   "version": "h:bf0af64d498203d1bd5b716aad0fe575"
+  }
+ ]
+}

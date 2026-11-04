@@ -43,7 +43,16 @@ const (
 	// or did not answer a read or write (unreachable, a revoked grant, a
 	// read-only server). Devices get 503 and retry.
 	SourceUnavailable Kind = "source-unavailable"
+	// UnsupportedKey: a MongoDB document's _id has a type the collection
+	// does not declare (or no key text); the feed does not move past it.
+	UnsupportedKey Kind = "unsupported-key"
 )
+
+// SnapshotWindow is the warning event of a MongoDB feed close to, or past,
+// the server's snapshot history window: its documents are read at a
+// later state than their commit (docs/design/mongodb.md 4.4). It is logged
+// at WARN and goes in the digest; it is not mailed at once.
+const SnapshotWindow = "snapshot-window"
 
 // PushOutcome is one change's result, as seen by an operator.
 type PushOutcome struct {
@@ -269,6 +278,33 @@ func (o *Observer) SlotRetained(bytes float64) {
 		return
 	}
 	o.metrics.Set("since_feed_slot_retained_bytes", bytes)
+}
+
+// FeedImageLag records how far behind the commit the MongoDB feed reads
+// the documents of the group in hand (now minus its cluster time).
+func (o *Observer) FeedImageLag(d time.Duration) {
+	if o == nil {
+		return
+	}
+	o.metrics.Set("since_feed_image_lag_seconds", d.Seconds())
+}
+
+// FeedSnapshotWindow records the server's snapshot history window
+// (minSnapshotHistoryWindowInSeconds) the image reads must stay inside.
+func (o *Observer) FeedSnapshotWindow(d time.Duration) {
+	if o == nil {
+		return
+	}
+	o.metrics.Set("since_feed_snapshot_window_seconds", d.Seconds())
+}
+
+// FeedLateImages counts documents the MongoDB feed read at the current
+// state because their commit had left the snapshot history window.
+func (o *Observer) FeedLateImages(n int) {
+	if o == nil {
+		return
+	}
+	o.metrics.Add("since_feed_late_images_total", float64(n))
 }
 
 // PushContended counts a push turned away for contention (a lost

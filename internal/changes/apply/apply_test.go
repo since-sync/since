@@ -764,9 +764,9 @@ func TestReplayReadsChildrenInBatches(t *testing.T) {
 	if _, _, err := a.Apply(context.Background(), db, txn); err != nil {
 		t.Fatal(err)
 	}
-	// Two bookkeeping reads, one lookup of the sites and one read of
-	// their children.
-	if got := db.Queries - queries; got > 4 {
+	// Two bookkeeping reads, one lookup of the sites, one read of their
+	// children and one read of the positions the failed attempt used.
+	if got := db.Queries - queries; got > 5 {
 		t.Fatalf("the replay made %d queries for %d parents", got, parents)
 	}
 	for i := range parents {
@@ -776,5 +776,77 @@ func TestReplayReadsChildrenInBatches(t *testing.T) {
 	}
 	if db.Applied != db.Counter {
 		t.Fatalf("applied %d counter %d", db.Applied, db.Counter)
+	}
+}
+
+// TestReplayOfAShorterTransaction: a feed that merges source transactions
+// (MongoDB) may, after an interrupted attempt, hand the applier a shorter
+// merge first: the replay holds only the transactions before the one whose
+// parent moved. The children that attempt moved half way (old-scope row
+// committed, live row not) must still end live under the parent.
+func TestReplayOfAShorterTransaction(t *testing.T) {
+	setup := []Change{site("s1", 42, 7, "a"), emp("e1", "s1", "x"), emp("e2", "s1", "y"), emp("e3", "s1", "z")}
+	first := []Change{site("s9", 43, 1, "other")}
+	move := []Change{update(site("s1", 42, 8, "a"))}
+	for k := 1; ; k++ {
+		db := changestest.New()
+		a := newApplier(Options{BatchRows: 2})
+		apply(t, a, db, setup...)
+		db.FailCommit = db.Commits + k
+		merged := Txn{CommitAt: commitAt, FeedPosition: "0/9", Changes: append(append([]Change{}, first...), move...)}
+		if _, _, err := a.Apply(context.Background(), db, merged); err == nil {
+			if k < 3 {
+				t.Fatalf("only %d batches: the test needs more", k-1)
+			}
+			break
+		}
+		// The replay merges less: the first source transaction alone, then the move.
+		if _, _, err := a.Apply(context.Background(), db, Txn{CommitAt: commitAt, FeedPosition: "0/8", Changes: first}); err != nil {
+			t.Fatalf("batch %d: replay of the first: %v", k, err)
+		}
+		if _, _, err := a.Apply(context.Background(), db, Txn{CommitAt: commitAt, FeedPosition: "0/9", Changes: move}); err != nil {
+			t.Fatalf("batch %d: replay of the move: %v", k, err)
+		}
+		for _, id := range []string{"e1", "e2", "e3"} {
+			e, ok := db.Live("employees", id)
+			if !ok || e.Scope != scopeB {
+				t.Fatalf("batch %d failed: %s live=%v at %q, want %q", k, id, ok, e.Scope, scopeB)
+			}
+		}
+		if db.Applied != db.Counter {
+			t.Fatalf("batch %d: applied %d counter %d", k, db.Applied, db.Counter)
+		}
+	}
+}
+
+// TestReplayOfAnInterruptedTruncate: the replay of a TRUNCATE of a scopeFk
+// child table cut short between batches finds the children the attempt
+// already deleted. They are gone with the table and must stay gone: the
+// stranded children pass is not for them.
+func TestReplayOfAnInterruptedTruncate(t *testing.T) {
+	setup := []Change{site("s1", 42, 7, "a"), emp("e1", "s1", "x"), emp("e2", "s1", "y"), emp("e3", "s1", "z"), emp("e4", "s1", "w")}
+	truncate := Txn{CommitAt: commitAt, FeedPosition: "0/9", Changes: []Change{{Table: "employees", Op: Truncate}}}
+	for k := 1; ; k++ {
+		db := changestest.New()
+		a := newApplier(Options{BatchRows: 2})
+		apply(t, a, db, setup...)
+		db.FailCommit = db.Commits + k
+		if _, _, err := a.Apply(context.Background(), db, truncate); err == nil {
+			if k < 3 {
+				t.Fatalf("only %d batches: the test needs more", k-1)
+			}
+			break
+		}
+		if _, _, err := a.Apply(context.Background(), db, truncate); err != nil {
+			t.Fatalf("batch %d: replay: %v", k, err)
+		}
+		for _, id := range []string{"e1", "e2", "e3", "e4"} {
+			if e, ok := db.Live("employees", id); ok {
+				t.Fatalf("batch %d failed: %s live at %q after its table was truncated", k, id, e.Scope)
+			}
+		}
+		if db.Applied != db.Counter {
+			t.Fatalf("batch %d: applied %d counter %d", k, db.Applied, db.Counter)
+		}
 	}
 }

@@ -542,51 +542,6 @@ func TestRebuildNowWaitsForTheLease(t *testing.T) {
 	r.checkEqualsSource()
 }
 
-// While a rebuild runs, the feed reports it and its start is the oldest
-// unapplied change; the written count only grows.
-func TestFeedRebuildProgress(t *testing.T) {
-	f := &Feed{progress: newProgress()}
-	if running, at, n := f.Rebuild(); running || !at.IsZero() || n != 0 {
-		t.Fatalf("a new feed: %v %v %d", running, at, n)
-	}
-	start := time.Now().Add(-time.Minute)
-	f.progress.rebuildStarted(start)
-	f.progress.rebuildWrote(5)
-	f.progress.rebuildWrote(7)
-	if running, at, n := f.Rebuild(); !running || !at.Equal(start) || n != 12 {
-		t.Fatalf("running: %v %v %d", running, at, n)
-	}
-	if at, ok := f.OldestUnapplied(); !ok || !at.Equal(start) {
-		t.Fatalf("oldest unapplied while rebuilding: %v %v", at, ok)
-	}
-	f.progress.rebuildEnded(rebuild.Result{Reason: "r"})
-	if running, _, n := f.Rebuild(); running || n != 12 {
-		t.Fatalf("ended: %v %d", running, n)
-	}
-	if _, ok := f.OldestUnapplied(); ok {
-		t.Fatal("nothing unapplied after the rebuild")
-	}
-	if f.lastRebuild().Reason != "r" {
-		t.Fatal("the last rebuild is not recorded")
-	}
-}
-
-func TestRebuildReason(t *testing.T) {
-	for _, c := range []struct {
-		mark *rebuildMark
-		want string
-	}{
-		{nil, ""},
-		{&rebuildMark{Reason: "lost"}, "lost"},
-		{&rebuildMark{Reason: changes.RebuildNeverFed}, changes.RebuildNeverFed},
-		{&rebuildMark{Reason: changes.RebuildConfigChanged, Tables: []string{"employees"}}, changes.RebuildConfigChanged},
-	} {
-		if got := rebuildReason(c.mark); got != c.want {
-			t.Errorf("rebuildReason(%v) = %q, want %q", c.mark, got, c.want)
-		}
-	}
-}
-
 // since rebuild stopped while it still waits for the lease writes nothing
 // and says so.
 func TestRebuildNowInterruptedWaitingForTheLease(t *testing.T) {
@@ -696,15 +651,6 @@ func TestRebuildParentScopeChangeCoversChildren(t *testing.T) {
 		t.Errorf("rebuild %+v, want employees and its scopeFk child training_records", res)
 	}
 	r.checkEqualsSource()
-}
-
-func TestMergeTables(t *testing.T) {
-	if got := mergeTables([]string{"b"}, []string{"a", "b"}, false); !slices.Equal(got, []string{"a", "b"}) {
-		t.Errorf("union = %v", got)
-	}
-	if got := mergeTables([]string{"b"}, nil, true); got != nil {
-		t.Errorf("all = %v, want nil", got)
-	}
 }
 
 // A table removed while changes.removedTables was keep leaves no trace in

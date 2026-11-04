@@ -13,8 +13,8 @@ import (
 	"time"
 
 	"github.com/since-sync/since/internal/changes"
+	"github.com/since-sync/since/internal/changes/feedcore"
 	"github.com/since-sync/since/internal/changes/rebuild"
-	"github.com/since-sync/since/internal/config"
 	"github.com/since-sync/since/internal/connector"
 )
 
@@ -122,7 +122,7 @@ func (f *Feed) rebuilder() *rebuild.Rebuilder {
 		ProbeRows:     f.cfg.Changes.ProbeRows,
 		RemovedTables: f.cfg.Changes.RemovedTables,
 		Log:           f.log,
-		Written:       f.progress.rebuildWrote,
+		Written:       f.progress.RebuildWrote,
 	})
 }
 
@@ -130,27 +130,21 @@ func (f *Feed) rebuilder() *rebuild.Rebuilder {
 // reason when no rebuild is marked. While it runs, the feed's progress
 // says so (OldestUnapplied is its start).
 func (f *Feed) runRebuild(ctx context.Context, reason string) (rebuild.Result, error) {
-	f.progress.rebuildStarted(time.Now())
+	f.progress.RebuildStarted(time.Now())
 	res, err := f.rebuilder().Run(ctx, f.side, reason, f.cfg.Hash(f.cat.tables))
-	f.progress.rebuildEnded(res)
+	f.progress.RebuildEnded(res)
 	return res, err
 }
 
 // lastRebuild is what the last rebuild of this process did.
-func (f *Feed) lastRebuild() rebuild.Result {
-	f.progress.mu.Lock()
-	defer f.progress.mu.Unlock()
-	return f.progress.lastRebuild
-}
+func (f *Feed) lastRebuild() rebuild.Result { return f.progress.LastRebuild() }
 
 // Rebuild reports the rebuild of since_changes: running is true while one
 // runs, startedAt is when it started (zero when none runs), and written
 // counts the entries every rebuild of this process has written, so it
 // only grows. The metrics read it.
 func (f *Feed) Rebuild() (running bool, startedAt time.Time, written int64) {
-	f.progress.mu.Lock()
-	defer f.progress.mu.Unlock()
-	return !f.progress.rebuildFrom.IsZero(), f.progress.rebuildFrom, f.progress.rebuildWritten
+	return f.progress.Rebuild()
 }
 
 // RebuildNow is `since rebuild`: it takes the writer lease (waiting, with
@@ -168,20 +162,21 @@ func (f *Feed) RebuildNow(ctx context.Context) (rebuild.Result, error) {
 	}
 	ctx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
-	if err := f.side.hold(ctx); err != nil {
+	f.side.NextCause(feedcore.CauseOperatorRebuild)
+	if err := f.side.Hold(ctx); err != nil {
 		if ctx.Err() != nil {
 			return rebuild.Result{}, rebuild.ErrInterruptedWaitingForLease
 		}
 		return rebuild.Result{}, err
 	}
-	defer f.side.release()
+	defer f.side.Release()
 	// The renewal ends before the release, so it never finds the lease it
 	// just gave up and reports it lost.
 	kctx, stopKeep := context.WithCancel(ctx)
 	defer stopKeep()
-	f.side.attach(stop)
-	defer f.side.attach(nil)
-	go f.side.keep(kctx)
+	f.side.Attach(stop)
+	defer f.side.Attach(nil)
+	go f.side.Keep(kctx)
 	res, err := f.runRebuild(ctx, changes.RebuildOnDemand)
 	if cause := context.Cause(ctx); errors.Is(cause, changes.ErrLeaseLost) {
 		err = cause
@@ -197,16 +192,6 @@ func (c *Connector) RebuildChanges(ctx context.Context, store changes.Store, own
 	return f.RebuildNow(ctx)
 }
 
-// rebuildReason is the rebuild a session must run before it streams: the
-// mark's reason, empty when none is marked. A configuration change has
-// marked its own rebuild by the time this is asked (changesStart).
-func rebuildReason(mark *rebuildMark) string {
-	if mark != nil {
-		return mark.Reason
-	}
-	return ""
-}
-
 // ConfigChanges says, in plain lines, what the next start of serve will
 // rebuild in since_changes because of the configuration: tables added to
 // it or changed in it (their rows are written at new positions, so every
@@ -216,52 +201,5 @@ func rebuildReason(mark *rebuildMark) string {
 // nothing; a database where since_changes is not set up yet has nothing to
 // say.
 func (c *Connector) ConfigChanges(ctx context.Context) ([]string, error) {
-	store := c.ChangeStore(c.cfg.Changes.Lease())
-	rtx, err := store.BeginRead(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer rtx.Rollback(context.WithoutCancel(ctx))
-	var stored map[string]string
-	haveStored := false
-	if data, ok, err := rtx.Get(ctx, changes.DocConfigHash); errors.Is(err, changes.ErrNotSetUp) {
-		return nil, nil
-	} else if err != nil {
-		return nil, err
-	} else if ok {
-		if stored, err = changes.DecodeConfigHash(data); err != nil {
-			return nil, err
-		}
-		haveStored = true
-	}
-	live, err := rtx.LiveTables(ctx, c.cfg.TableNames())
-	if err != nil {
-		return nil, err
-	}
-	var lines []string
-	if haveStored {
-		now := c.cfg.Hash(c.Catalog.tables)
-		changed, _ := config.ChangedTables(stored, now)
-		for _, t := range changed {
-			if _, had := stored[t]; !had && stored != nil {
-				lines = append(lines, fmt.Sprintf("table %s is new in the configuration: the next start of serve rebuilds it, writing its rows to since_changes at new positions, so every device receives them on its next pull", t))
-			} else if stored != nil {
-				lines = append(lines, fmt.Sprintf("table %s has a different synced-column or scope configuration than since_changes was written under: the next start of serve rebuilds it, and devices receive what differs", t))
-			}
-		}
-		if stored == nil {
-			lines = append(lines, "since_changes was written before configuration hashes were kept: the next start of serve rebuilds every table, and devices receive only what differs")
-		}
-	}
-	for _, t := range live {
-		if t.Live == 0 {
-			continue
-		}
-		if c.cfg.Changes.RemovedTables == config.RemovedTablesDelete {
-			lines = append(lines, fmt.Sprintf("table %s is no longer configured and has %d live entries: changes.removedTables is %q, so the next start of serve marks them deleted and every device drops its rows of it", t.Table, t.Live, config.RemovedTablesDelete))
-		} else {
-			lines = append(lines, fmt.Sprintf("table %s is no longer configured and has %d live entries: changes.removedTables is %q, so they stay in since_changes and are not sent (set it to %q to have devices drop the rows)", t.Table, t.Live, config.RemovedTablesKeep, config.RemovedTablesDelete))
-		}
-	}
-	return lines, nil
+	return feedcore.ConfigChanges(ctx, c.ChangeStore(c.cfg.Changes.Lease()), c.cfg, c.cfg.Hash(c.Catalog.tables))
 }

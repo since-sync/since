@@ -174,6 +174,11 @@ func (r *readTx) LiveTables(ctx context.Context, except []string) ([]changes.Liv
 	return r.tx.LiveTables(ctx, except)
 }
 
+func (r *readTx) EntriesAfter(ctx context.Context, after, upTo int64, limit int) ([]changes.Entry, error) {
+	r.count()
+	return r.tx.EntriesAfter(ctx, after, upTo, limit)
+}
+
 func (r *readTx) Rollback(ctx context.Context) error { return r.tx.Rollback(ctx) }
 
 // tx is a write transaction on a copy of the committed state; Commit
@@ -240,6 +245,12 @@ func (tx *tx) Get(_ context.Context, doc string) (json.RawMessage, bool, error) 
 		return json.RawMessage(fmt.Sprintf(`{"n": %d}`, tx.counter)), true, nil
 	case changes.DocAppliedThrough:
 		return json.RawMessage(fmt.Sprintf(`{"n": %d}`, tx.applied)), true, nil
+	case changes.DocFeedPosition:
+		// As the Postgres store writes it for SetFeedPosition.
+		if tx.feed != "" {
+			data, err := json.Marshal(map[string]string{"lsn": tx.feed})
+			return data, true, err
+		}
 	}
 	d, ok := tx.docs[doc]
 	return d, ok, nil
@@ -372,6 +383,25 @@ func (tx *tx) LiveKeys(_ context.Context, table string, after *string, limit int
 		}
 	}
 	slices.Sort(out)
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// EntriesAfter is changes.RangeReader: the entries in (after, upTo], by
+// position.
+func (tx *tx) EntriesAfter(_ context.Context, after, upTo int64, limit int) ([]changes.Entry, error) {
+	if err := tx.check(); err != nil {
+		return nil, err
+	}
+	var out []changes.Entry
+	for _, e := range tx.rows {
+		if e.Position > after && e.Position <= upTo {
+			out = append(out, e)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Position < out[j].Position })
 	if len(out) > limit {
 		out = out[:limit]
 	}

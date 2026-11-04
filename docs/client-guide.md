@@ -132,29 +132,32 @@ Send values in the form pull delivered them. A row pulled and pushed back unchan
 
 ### Wire forms by type
 
-| Postgres type | Arrives as | What you send back | Kotlin storage | Swift storage |
-| --- | --- | --- | --- | --- |
-| `smallint`, `integer`, `bigint` | a JSON number, every digit: `9007199254740993` | a JSON number with no fraction (a number as a string is accepted too) | `Long` | `Int64` |
-| `numeric`, `decimal` | a JSON number with every digit and its scale: `123456789012345678.91`, `1.50` | a JSON number, or a number as a string; never through a binary float | `BigDecimal` (stored as `String` in SQLite) | `Decimal`, or `String` beyond 38 digits |
-| `numeric` `NaN`, `Infinity`, `-Infinity` | the string `"NaN"`, `"Infinity"`, `"-Infinity"` | the same string | `String` alongside the number, or `BigDecimal?` plus a flag | `String` alongside the number |
-| `real`, `double precision` | a JSON number: `0.1`, `1e+15`, `4949593300000000`, `-230691010` | the same number, verbatim, never through a `Float` (a number as a string is accepted too) | `Double` | `Double` |
-| `real`, `double precision` `NaN`, `Infinity`, `-Infinity` | the string `"NaN"`, `"Infinity"`, `"-Infinity"` | the same string (JSON has no such numbers) | `Double` (`Double.NaN`, `Double.POSITIVE_INFINITY`), mapped back to the string | `Double` (`.nan`, `.infinity`), mapped back to the string |
-| `money` | text as the database prints it: `"$1,234.56"`, `"-$0.50"` | **only** the string pull delivered, unchanged | `String` | `String` |
-| `boolean` | `true`, `false` | `true` or `false` | `Boolean` | `Bool` |
-| `text`, `varchar`, `char(n)` | a string; `char(n)` keeps its trailing spaces | a string | `String` | `String` |
-| `uuid` | lowercase, hyphenated: `"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"` | a UUID string (capitals and braces are accepted) | `String` or `UUID` | `UUID` or `String` |
-| `bytea` | standard base64: `"AN5c"` | standard base64 | `ByteArray` | `Data` |
-| `date` | `"2026-10-20"` | `YYYY-MM-DD` | `LocalDate` | `String`, or `DateComponents` |
-| `date` BC, after year 9999, `infinity`, `-infinity` | the database's text: `"0044-03-15 BC"`, `"10000-01-01"`, `"infinity"` | the same string | `String` | `String` |
-| `timestamp with time zone` | RFC 3339 in UTC with `Z`: `"2026-10-20T21:30:00.123456Z"` | any RFC 3339 time; the same instant at another offset is the same value | `Instant` | `Date` (keeps microseconds only approximately: store the string too if the column is compared) |
-| `timestamp` (without time zone) | RFC 3339 with `Z`: `"2026-10-20T14:30:00.123Z"`; the column has no zone, Since reads it as UTC | any RFC 3339 time | `Instant` (or `LocalDateTime` at UTC) | `Date` |
-| `timestamp`, `timestamptz` `infinity`, `-infinity`, BC, after year 9999 | the string `"infinity"`, `"-infinity"`, or the database's text | the same string | `String` | `String` |
-| `time`, `timetz` | text: `"10:30:00.5"`, `"10:30:00+05:30"` | the string | `String` (or `LocalTime` for `time`) | `String` |
-| `interval` | text: `"1 day 02:03:04.5"` | the string | `String` | `String` |
-| `json`, `jsonb` | the JSON value itself; numbers inside exact | the JSON value | `String` holding the JSON, or a JSON tree with exact numbers | `Data` or `String` holding the JSON |
-| arrays | the database's array literal as text: `"{a,\"b c\"}"`, not a JSON array | the same literal as a string | `String` | `String` |
-| `oid` | text: `"16384"` | the string (a number is accepted) | `String` | `String` |
-| enums, `inet`, `cidr`, ranges, geometric, `xml`, any other type | the database's text: `"happy"`, `"10.0.0.1"`, `"[1,5)"` | the string; the database judges it | `String` | `String` |
+The first column names the Postgres type, the second the MongoDB type that travels the same way. A row with `none` in the second column has no MongoDB counterpart.
+
+| Postgres type | MongoDB type | Arrives as | What you send back | Kotlin storage | Swift storage |
+| --- | --- | --- | --- | --- | --- |
+| `smallint`, `integer`, `bigint` | `int32`, `int64` | a JSON number, every digit: `9007199254740993` | a JSON number with no fraction (a number as a string is accepted too) | `Long` | `Int64` |
+| `numeric`, `decimal` | `decimal128` | a JSON number with every digit and its scale: `123456789012345678.91`, `1.50` | a JSON number, or a number as a string; never through a binary float | `BigDecimal` (stored as `String` in SQLite) | `Decimal`, or `String` beyond 38 digits |
+| `numeric` `NaN`, `Infinity`, `-Infinity` | `decimal128` `NaN`, `Infinity`, `-Infinity` | the string `"NaN"`, `"Infinity"`, `"-Infinity"` | the same string | `String` alongside the number, or `BigDecimal?` plus a flag | `String` alongside the number |
+| `real`, `double precision` | `double` | a JSON number: `0.1`, `1e+15`, `4949593300000000`, `-230691010` | the same number, verbatim, never through a `Float` (a number as a string is accepted too) | `Double` | `Double` |
+| `real`, `double precision` `NaN`, `Infinity`, `-Infinity` | `double` `NaN`, `Infinity`, `-Infinity` | the string `"NaN"`, `"Infinity"`, `"-Infinity"` | the same string (JSON has no such numbers) | `Double` (`Double.NaN`, `Double.POSITIVE_INFINITY`), mapped back to the string | `Double` (`.nan`, `.infinity`), mapped back to the string |
+| `money` | none | text as the database prints it: `"$1,234.56"`, `"-$0.50"` | **only** the string pull delivered, unchanged | `String` | `String` |
+| `boolean` | `bool` | `true`, `false` | `true` or `false` | `Boolean` | `Bool` |
+| `text`, `varchar`, `char(n)` | `string` | a string; `char(n)` keeps its trailing spaces | a string | `String` | `String` |
+| `uuid` | `binData` subtype 4 | lowercase, hyphenated: `"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"` | a UUID string (capitals and braces are accepted) | `String` or `UUID` | `UUID` or `String` |
+| (no Postgres type) | `ObjectId` | 24 lowercase hex digits: `"650f1c2ab3c4d5e6f7a8b9c0"` | the 24 hex digits (capitals are accepted). The server writes an ObjectId when the field is declared `objectId` in the collection's validator, or already holds one | `String` | `String` |
+| `bytea` | `binData`, other subtypes | standard base64: `"AN5c"` | standard base64 | `ByteArray` | `Data` |
+| `date` | none (a BSON `date` is a time) | `"2026-10-20"` | `YYYY-MM-DD` | `LocalDate` | `String`, or `DateComponents` |
+| `date` BC, after year 9999, `infinity`, `-infinity` | none | the database's text: `"0044-03-15 BC"`, `"10000-01-01"`, `"infinity"` | the same string | `String` | `String` |
+| `timestamp with time zone` | `date`, to the millisecond | RFC 3339 in UTC with `Z`: `"2026-10-20T21:30:00.123456Z"` | any RFC 3339 time; the same instant at another offset is the same value | `Instant` | `Date` (keeps microseconds only approximately: store the string too if the column is compared) |
+| `timestamp` (without time zone) | `date`, to the millisecond | RFC 3339 with `Z`: `"2026-10-20T14:30:00.123Z"`; the column has no zone, Since reads it as UTC | any RFC 3339 time | `Instant` (or `LocalDateTime` at UTC) | `Date` |
+| `timestamp`, `timestamptz` `infinity`, `-infinity`, BC, after year 9999 | none | the string `"infinity"`, `"-infinity"`, or the database's text | the same string | `String` | `String` |
+| `time`, `timetz` | none | text: `"10:30:00.5"`, `"10:30:00+05:30"` | the string | `String` (or `LocalTime` for `time`) | `String` |
+| `interval` | none | text: `"1 day 02:03:04.5"` | the string | `String` | `String` |
+| `json`, `jsonb` | embedded document, array | the JSON value itself; numbers inside exact | the JSON value | `String` holding the JSON, or a JSON tree with exact numbers | `Data` or `String` holding the JSON |
+| arrays | array: arrives as a JSON array, not as text | the database's array literal as text: `"{a,\"b c\"}"`, not a JSON array | the same literal as a string | `String` | `String` |
+| `oid` | none | text: `"16384"` | the string (a number is accepted) | `String` | `String` |
+| enums, `inet`, `cidr`, ranges, geometric, `xml`, any other type | `regex`, JavaScript, internal `timestamp`, `minKey`, `maxKey`: the canonical Extended JSON text, as a string | the database's text: `"happy"`, `"10.0.0.1"`, `"[1,5)"` | the string; the database judges it | `String` | `String` |
 
 Notes:
 
@@ -166,6 +169,7 @@ Notes:
 - **Large numbers.** Many JSON parsers (JavaScript's `JSON.parse` and `response.json()`, Python's `json` for decimals, Swift's `JSONSerialization`) round numbers beyond about 15 significant digits. Use a parser that keeps them exact (`json-bigint` or `lossless-json` in JavaScript, `json.loads(..., parse_float=Decimal)` in Python, `UseNumber` in Go, `kotlinx.serialization` with `JsonPrimitive.content` into `BigDecimal`, a custom decoder that reads the raw number text in Swift). A rounded value pushed back overwrites the exact one.
 - **A JSON `null` and SQL `NULL` look the same.** In a `json` or `jsonb` column, the JSON value `null` and a SQL `NULL` both arrive as `null`, and both have the same row version. A device cannot tell them apart; pushing `null` back writes SQL `NULL` only if the column held something else.
 - **Dates are calendar days.** Parsing `"2026-10-20"` with `new Date(...)` in JavaScript makes it midnight UTC, which a phone west of UTC shows as the day before; keep it as text or parse it as a local date. Push takes `YYYY-MM-DD` only: `toISOString()` of a local midnight is the day before in UTC, so a full timestamp is refused rather than stored a day off.
+- **MongoDB.** The MongoDB column is the BSON type a value arrives from and, for pushed values, the type it is written as. See [the MongoDB connector](connectors/mongodb.md#types-and-versions) for how the server picks the type of a pushed value (the collection's validator first, then the type the field already has, then a default). Three differences matter to a client. **A missing field arrives as `null`:** a field the collection's validator declares but a document lacks, and a field present with the value `null`, look the same on the wire and have the same version, so a device cannot tell them apart. **Arrays and documents are JSON,** not Postgres array text. **int32 and int64 are one wire type:** both arrive as a JSON number, and the server writes a new number as int64 unless the validator or the stored value says otherwise.
 - A value that cannot be one of the column's values (a number for a text column, a string that is no time for a timestamp) is rejected as `malformed`, and `detail` names the column, its type and the forms it accepts.
 
 Only the columns whose values differ from the database's are written, and a row identical to the database's writes nothing.
@@ -221,10 +225,12 @@ Whatever the `reason`, the device does the same; the reason is for logs and supp
 
 The app's data stays usable throughout. If the download is interrupted, the device resumes it with the cursor it has stored, and the sweep happens only once it completes. A first sync sends no deletes, which is why the sweep is needed.
 
+The same rule covers rows that arrive in push results before a first sync has finished, for example a device that was reset and then pushed a new row. The first sync will not mention such a row if it was deleted before the sync began, so mark it with the rest and sweep it when the download completes, or hold new rows back until the first sync is done.
+
 | `reason` | Why it happens | Note for the device |
 | --- | --- | --- |
 | `purged` | The device was offline longer than the retention period (90 days by default). | Expected for a long-idle device. Rows with unsent edits survive and are pushed first. |
-| `restored` | The server's database was restored to a point before the cursor. | Rows the restore lost are swept in step 4. Edits not yet sent are pushed as usual. |
+| `restored` | The server rebuilt its change history (for example after a database restore) and the cursor is past the rebuilt range. This can arrive a second or two before the rebuild shows in the server logs. Dropping or renaming a collection does not produce it: that collection's history is rebuilt under the same generation and cursors stay valid. The usual cause is a database restore to a point before the cursor; on MongoDB it is also a resume token that no longer resumes. | The procedure is unchanged: download again. Rows the restore lost are swept in step 4. Edits not yet sent are pushed as usual. |
 | `scope` | The token's scope differs from the cursor's, or the server's scope rules changed. | After a team or site switch, the old scope's rows are swept in step 4. Keep one cursor per scope. |
 | `malformed` | The cursor cannot be read (damaged, or issued before this protocol). | Same procedure; it happens once after an upgrade. |
 

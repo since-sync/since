@@ -56,6 +56,25 @@ func finite(v any) (any, bool) {
 			return nil, false
 		}
 		return cp, true
+	case map[string]any:
+		// An embedded document (MongoDB) can hold a double NaN or
+		// infinity at any depth; Postgres json never does.
+		var cp map[string]any
+		for k, e := range x {
+			if s, ok := finite(e); ok {
+				if cp == nil {
+					cp = make(map[string]any, len(x))
+					for k2, e2 := range x {
+						cp[k2] = e2
+					}
+				}
+				cp[k] = s
+			}
+		}
+		if cp == nil {
+			return nil, false
+		}
+		return cp, true
 	default:
 		return nil, false
 	}

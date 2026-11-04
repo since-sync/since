@@ -2,8 +2,8 @@ package postgres
 
 // Housekeeping on the Postgres side (docs/design/since-changes.md, section
 // 11): the purge of deleted entries and of old generation rows, each step
-// one short transaction under the writer lease, and the loop the lease
-// holder runs between feed transactions.
+// one short transaction under the writer lease. The loop the lease holder
+// runs between feed transactions is the feed core's (feedcore.Side).
 
 import (
 	"context"
@@ -12,13 +12,12 @@ import (
 	"fmt"
 	"log/slog"
 	"strconv"
-	"sync"
 	"time"
 
 	"github.com/lib/pq"
 
 	"github.com/since-sync/since/internal/changes"
-	"github.com/since-sync/since/internal/config"
+	"github.com/since-sync/since/internal/changes/feedcore"
 )
 
 var _ changes.Purger = (*Store)(nil)
@@ -81,7 +80,7 @@ func (s *Store) PurgeBatch(ctx context.Context, owner string, o changes.PurgeOpt
 	var horizon sql.NullInt64
 	if err := w.tx.QueryRowContext(ctx, `SELECT (data->>'n')::bigint FROM `+qualifiedTable+` WHERE `+bk("$1")+` FOR UPDATE`, changes.DocPurgeHorizon).Scan(&horizon); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return changes.PurgeBatchResult{}, w.abort(changes.ErrNotSetUp)
+			return changes.PurgeBatchResult{}, w.abort(errNotSetUp)
 		}
 		return changes.PurgeBatchResult{}, w.fail(ctx, err)
 	}
@@ -142,7 +141,7 @@ func (s *Store) PurgeGenerations(ctx context.Context, owner string, limit time.D
 	var horizon sql.NullInt64
 	if err := w.tx.QueryRowContext(ctx, `SELECT (data->>'n')::bigint FROM `+qualifiedTable+` WHERE `+bk("$1"), changes.DocPurgeHorizon).Scan(&horizon); err != nil || !horizon.Valid {
 		if err == nil || errors.Is(err, sql.ErrNoRows) {
-			return 0, w.abort(changes.ErrNotSetUp)
+			return 0, w.abort(errNotSetUp)
 		}
 		return 0, w.fail(ctx, err)
 	}
@@ -198,91 +197,14 @@ func (s *Store) PurgeGenerations(ctx context.Context, owner string, limit time.D
 	return len(drop), nil
 }
 
-// purgeOptions are the purge settings of the configuration.
-func purgeOptions(c config.Changes) changes.PurgeOptions {
-	return changes.PurgeOptions{Retention: c.Retention(), BatchRows: c.BatchRows, TxLimit: c.Transaction(), BatchPause: c.PurgeBatchPause()}
-}
-
-// purgeReport feeds the purge series: the rows a batch removed and the
-// horizon after it.
-func (f *Feed) purgeReport(rows, horizon int64) {
-	f.Observe.ChangesPurged(rows, horizon)
-}
-
-// purgeNow runs one purge pass as the lease holder. The lease renewal
-// skips while a batch runs (its transaction extends the lease itself).
-func (f *Feed) purgeNow(ctx context.Context) (changes.PurgeResult, error) {
-	p, ok := f.side.store.(changes.Purger)
-	if !ok {
-		return changes.PurgeResult{}, errors.New("purge: the store cannot purge")
-	}
-	res, err := changes.RunPurge(ctx, &countedPurger{Purger: p, side: f.side}, f.side.owner, purgeOptions(f.cfg.Changes), f.log, f.purgeReport)
-	if err != nil && errors.Is(err, changes.ErrLeaseLost) {
-		f.side.lost()
-	}
-	return res, err
-}
-
-// countedPurger tells the lease renewal that a write transaction is open
-// while a purge step runs.
-type countedPurger struct {
-	changes.Purger
-	side *changeSide
-}
-
-func (c *countedPurger) PurgeBatch(ctx context.Context, owner string, o changes.PurgeOptions) (changes.PurgeBatchResult, error) {
-	c.side.open.Add(1)
-	defer c.side.open.Add(-1)
-	return c.Purger.PurgeBatch(ctx, owner, o)
-}
-
-func (c *countedPurger) PurgeGenerations(ctx context.Context, owner string, limit time.Duration) (int, error) {
-	c.side.open.Add(1)
-	defer c.side.open.Add(-1)
-	return c.Purger.PurgeGenerations(ctx, owner, limit)
-}
-
-// startHousekeeping runs the purge loop for the life of a feed session:
-// a pass at once when none ran in the last interval (a reconnect does not
-// purge again), then one every changes.purgeIntervalMinutes. It runs under
-// the lease the session holds; its transactions queue on the lease row's
-// lock like any feed transaction, so they run between the feed's. The
-// returned function stops the loop and waits for the batch in progress.
+// startHousekeeping runs the feed core's purge loop for the life of a
+// feed session (feedcore.Side.Housekeeping). The returned function stops
+// the loop and waits for the batch in progress.
 func (f *Feed) startHousekeeping(ctx context.Context) (stop func()) {
 	if f.side == nil {
 		return func() {}
 	}
-	if _, ok := f.side.store.(changes.Purger); !ok {
-		return func() {}
-	}
-	hctx, cancel := context.WithCancel(ctx)
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		interval := f.cfg.Changes.PurgeInterval()
-		wait := time.Until(f.side.lastPurged().Add(interval))
-		for {
-			if wait > 0 {
-				select {
-				case <-hctx.Done():
-					return
-				case <-time.After(wait):
-				}
-			}
-			f.side.purged(time.Now())
-			if _, err := f.purgeNow(hctx); err != nil && hctx.Err() == nil {
-				// The next pass tries again; a lost lease ends the
-				// session through the renewal.
-				f.log.Warn("purge failed; trying again at the next interval", "err", redact(err))
-			}
-			wait = interval
-		}
-	}()
-	return func() {
-		cancel()
-		wg.Wait()
-	}
+	return f.side.Housekeeping(ctx, f.cfg.Changes, f.Observe)
 }
 
 // PurgeNow is `since purge`: it takes the writer lease (waiting, with a
@@ -298,16 +220,17 @@ func (f *Feed) PurgeNow(ctx context.Context) (changes.PurgeResult, error) {
 	}
 	ctx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
-	if err := f.side.hold(ctx); err != nil {
+	f.side.NextCause(feedcore.CauseOperatorPurge)
+	if err := f.side.Hold(ctx); err != nil {
 		return changes.PurgeResult{}, err
 	}
-	defer f.side.release()
+	defer f.side.Release()
 	kctx, stopKeep := context.WithCancel(ctx)
 	defer stopKeep()
-	f.side.attach(stop)
-	defer f.side.attach(nil)
-	go f.side.keep(kctx)
-	res, err := f.purgeNow(ctx)
+	f.side.Attach(stop)
+	defer f.side.Attach(nil)
+	go f.side.Keep(kctx)
+	res, err := f.side.Purge(ctx, f.cfg.Changes, f.Observe)
 	if cause := context.Cause(ctx); errors.Is(cause, changes.ErrLeaseLost) {
 		err = cause
 	}

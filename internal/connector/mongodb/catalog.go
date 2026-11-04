@@ -8,10 +8,11 @@ package mongodb
 import (
 	"context"
 	"fmt"
-	"sort"
 	"strings"
 
+	"github.com/since-sync/since/internal/changes"
 	"github.com/since-sync/since/internal/config"
+	"github.com/since-sync/since/internal/connector/mongodb/bsonval"
 )
 
 // Source is what the catalog needs from a MongoDB deployment. The real
@@ -26,11 +27,81 @@ type Source interface {
 	Topology(ctx context.Context) (Topology, error)
 	// Privileges lists the authenticated user's effective privileges.
 	Privileges(ctx context.Context) ([]Privilege, error)
+	// Settings reads the server settings and the oplog window check-config
+	// reports. A role without clusterMonitor gets Readable false, not an
+	// error.
+	Settings(ctx context.Context) (Settings, error)
+	// Since describes since_changes and since_locks as the server holds
+	// them: the indexes of since_changes, the bookkeeping documents present
+	// and the number of lock buckets. Called only when since_changes exists.
+	Since(ctx context.Context) (SinceInfo, error)
+	// OtherIDType probes a collection for a document whose _id is not of
+	// the declared type and names the type of the first it finds, or
+	// returns "" for none. The probe is time bounded; a timeout is an
+	// error.
+	OtherIDType(ctx context.Context, collection string, declared bsonval.IDType) (string, error)
+	// MissingParents counts, among at most limit documents of child whose
+	// field is set, those whose value names no document of parent. parentID
+	// is the _id type of parent.
+	MissingParents(ctx context.Context, child, field, parent string, parentID bsonval.IDType, limit int64) (MissingResult, error)
+}
+
+// Settings are the server settings check-config reads with clusterMonitor.
+type Settings struct {
+	// Readable is false when the role may not read them; every other field
+	// is then empty.
+	Readable bool
+	// TransactionLifetimeSeconds is transactionLifetimeLimitSeconds.
+	TransactionLifetimeSeconds int
+	// SnapshotWindowSeconds is minSnapshotHistoryWindowInSeconds.
+	SnapshotWindowSeconds int
+	// FCV is the featureCompatibilityVersion, such as "7.0".
+	FCV string
+	// OplogHours is the span the oplog holds, in hours; 0 when the oplog
+	// could not be read.
+	OplogHours float64
+	// ChangesShare is the share of recent oplog entries written to
+	// since_changes, from 0 to 1; negative when unknown.
+	ChangesShare float64
+}
+
+// IndexSpec is one index as the server reports it.
+type IndexSpec struct {
+	Name string
+	// Keys are the indexed fields in order: "field" for ascending, and
+	// "field:-1" or "field:text" for any other kind.
+	Keys   []string
+	Unique bool
+	// Partial is the partial filter as compact JSON, empty for none.
+	Partial string
+	// Collation is the index's collation locale, empty for the default.
+	Collation string
+}
+
+// SinceInfo describes the collections Since owns.
+type SinceInfo struct {
+	Indexes []IndexSpec
+	// Seeds are the doc_ids of the bookkeeping documents present.
+	Seeds []string
+	// Buckets is how many lock bucket documents since_locks holds.
+	Buckets int64
+}
+
+// MissingResult is the outcome of a missing-parent count.
+type MissingResult struct {
+	Checked, Missing int64
 }
 
 // Collection is one collection and its optional $jsonSchema validator.
 type Collection struct {
 	Name string
+	// Kind is "collection", "view" or "timeseries"; empty means collection.
+	Kind string
+	// Capped is true for a capped collection.
+	Capped bool
+	// Collation is the collection's default collation locale; empty or
+	// "simple" is the binary collation.
+	Collation string
 	// Schema is the $jsonSchema document, or nil when the collection has no
 	// validator. Only top-level "properties" and "bsonType" are read.
 	Schema map[string]any
@@ -44,44 +115,77 @@ type Topology struct {
 	Mongos bool
 	// Version is the server version, for messages.
 	Version string
+	// Service names a wire-compatible service that is not MongoDB (Amazon
+	// DocumentDB, Azure Cosmos DB for MongoDB) when the server identifies
+	// as one; empty for MongoDB.
+	Service string
 }
 
 // Privilege is one entry of connectionStatus.authenticatedUserPrivileges.
 type Privilege struct {
 	DB         string
 	Collection string // empty means every collection in DB
-	Actions    []string
+	// Cluster marks a cluster-wide privilege (inprog, killAnySession).
+	Cluster bool
+	Actions []string
 }
 
 // Catalog answers config.Catalog for one database.
 type Catalog struct {
 	db          string
 	user        string
+	cfg         *config.Config
+	src         Source
 	tables      map[string]config.TableInfo
 	noValidator []string
 	topology    Topology
 	privileges  []Privilege
+	settings    Settings
+
+	// colls are the database's collections by name, since holds what the
+	// server says of since_changes and since_locks (valid when
+	// colls[changes.Table] exists).
+	colls map[string]Collection
+	since SinceInfo
+	// otherID is, by configured collection, the type of a document found
+	// whose _id is not the declared one; idProbeErr is why a probe could
+	// not tell.
+	otherID    map[string]string
+	idProbeErr map[string]error
+	// params are the query parameters of the connection URL.
+	params map[string]string
+
+	// conn is the open connection the driver build sets (driver.go); nil
+	// for a catalog loaded from a fake Source.
+	conn *catalogConn
 }
+
+// SetURLParams gives the catalog the query parameters of the connection
+// URL, which check-config reads for the read preference, the read concern
+// and the write concern (design 10.1).
+func (c *Catalog) SetURLParams(params map[string]string) { c.params = params }
 
 // Load introspects the configured collections through src.
 func Load(ctx context.Context, src Source, dbName, user string, cfg *config.Config) (*Catalog, error) {
-	c := &Catalog{db: dbName, user: user, tables: map[string]config.TableInfo{}}
+	c := &Catalog{db: dbName, user: user, cfg: cfg, src: src, tables: map[string]config.TableInfo{},
+		colls: map[string]Collection{}, otherID: map[string]string{}, idProbeErr: map[string]error{}}
 
 	colls, err := src.Collections(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("listing collections: %w", err)
 	}
-	byName := map[string]Collection{}
 	for _, col := range colls {
-		byName[col.Name] = col
+		c.colls[col.Name] = col
 	}
 
 	for _, name := range cfg.TableNames() {
-		col, ok := byName[name]
+		col, ok := c.colls[name]
 		if !ok {
 			continue
 		}
-		info := config.TableInfo{PrimaryKey: []string{"_id"}}
+		// A document may hold fields its validator does not declare, and
+		// pull sends them (design 7.2): push writes them too.
+		info := config.TableInfo{PrimaryKey: []string{"_id"}, OpenColumns: true}
 		if col.Schema == nil {
 			info.ColumnsUnknown = true
 			info.Columns = map[string]config.Column{"_id": {Kind: config.KindUUID, Type: "objectId"}}
@@ -103,6 +207,34 @@ func Load(ctx context.Context, src Source, dbName, user string, cfg *config.Conf
 	if c.privileges, err = src.Privileges(ctx); err != nil {
 		return nil, fmt.Errorf("connectionStatus: %w", err)
 	}
+	if c.settings, err = src.Settings(ctx); err != nil {
+		return nil, fmt.Errorf("server settings: %w", err)
+	}
+	if _, ok := c.colls[changes.Table]; ok {
+		if c.since, err = src.Since(ctx); err != nil {
+			return nil, fmt.Errorf("reading %s: %w", changes.Table, err)
+		}
+	}
+	// The _id probe of design 7.1: one time bounded query per collection of
+	// a usable kind with a supported declared type.
+	for _, name := range cfg.TableNames() {
+		col, ok := c.colls[name]
+		if !ok || (col.Kind != "" && col.Kind != "collection") {
+			continue
+		}
+		want, err := bsonval.IDTypeOf(c.tables[name].Columns["_id"].Type)
+		if err != nil {
+			continue
+		}
+		found, err := src.OtherIDType(ctx, name, want)
+		if err != nil {
+			c.idProbeErr[name] = err
+			continue
+		}
+		if found != "" {
+			c.otherID[name] = found
+		}
+	}
 	return c, nil
 }
 
@@ -115,38 +247,6 @@ func (c *Catalog) Table(name string) (config.TableInfo, bool) {
 // DeclaresForeignKeys implements config.Catalog. MongoDB has no foreign-key
 // constraints; scopeFk is taken on the file's word.
 func (c *Catalog) DeclaresForeignKeys() bool { return false }
-
-// ChangeFeed implements config.Catalog. Change streams need a replica set
-// or a mongos, and the user needs changeStream and find on the database.
-func (c *Catalog) ChangeFeed() error {
-	if c.topology.SetName == "" && !c.topology.Mongos {
-		return fmt.Errorf("change streams need a replica set; start mongod with --replSet rs0 and run rs.initiate() (a single node is enough)")
-	}
-	if !c.has("changeStream") || !c.has("find") {
-		return fmt.Errorf("user %q lacks changeStream or find on database %q; grant the read role: db.grantRolesToUser(%q, [{ role: \"read\", db: %q }])", c.user, c.db, c.user, c.db)
-	}
-	return nil
-}
-
-// CanWrite implements config.Catalog.
-func (c *Catalog) CanWrite(collection string) bool {
-	return c.hasOn(collection, "insert") && c.hasOn(collection, "update") && c.hasOn(collection, "remove")
-}
-
-// Warnings implements config.Warner: collections with no validator accept
-// any document, so nothing checks what clients push.
-func (c *Catalog) Warnings() []config.Warning {
-	var ws []config.Warning
-	sort.Strings(c.noValidator)
-	for _, name := range c.noValidator {
-		ws = append(ws, config.Warning{
-			Table:   name,
-			Message: "collection has no $jsonSchema validator; nothing checks the shape of documents clients push, and misspelled scope or exclude fields cannot be detected",
-			Fix:     fmt.Sprintf(`db.runCommand({ collMod: %q, validator: { $jsonSchema: { bsonType: "object", required: [...], properties: {...} } } })`, name),
-		})
-	}
-	return ws
-}
 
 // IndexStatement renders the createIndex call an operator can paste.
 func IndexStatement(collection string, keys []string) string {
@@ -166,27 +266,6 @@ func quoteKey(k string) string {
 	return k
 }
 
-// has reports whether the user holds the action on the whole database or
-// on any of its collections (enough for changeStream/find on the stream).
-func (c *Catalog) has(action string) bool {
-	for _, p := range c.privileges {
-		if (p.DB == c.db || p.DB == "") && contains(p.Actions, action) {
-			return true
-		}
-	}
-	return false
-}
-
-func (c *Catalog) hasOn(collection, action string) bool {
-	for _, p := range c.privileges {
-		if (p.DB == c.db || p.DB == "") && (p.Collection == "" || p.Collection == collection) && contains(p.Actions, action) {
-			return true
-		}
-	}
-	return false
-}
-
-// columnsFromSchema reads top-level properties and their bsonType. A
 // property with no bsonType, or a union, is KindUnknown.
 func columnsFromSchema(schema map[string]any) map[string]config.Column {
 	cols := map[string]config.Column{"_id": {Kind: config.KindUUID, Type: "objectId"}}

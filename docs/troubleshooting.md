@@ -16,20 +16,21 @@ Problems by where they show up: `check-config`, server startup, the server log, 
 | `database: SQLSTATE 28P01: password authentication failed for user ...` (the password is wrong) | The server was reached but refused the login. Check `SYNC_DB_USER` and `SYNC_DB_PASSWORD` (or the user and password in `DATABASE_URL`), including quoting and trailing spaces or newlines in a secret file. To set the password: `ALTER ROLE since PASSWORD '...';`. Test the same login with `psql`. |
 | `database: SQLSTATE 3D000: database ... does not exist` (the database is missing) | The server is fine but has no database of that name. Check `SYNC_DB_NAME` for a typo, and that it is the right server. Create it with `createdb NAME` if it is new, then apply `since setup`. |
 | `database: dial tcp HOST:PORT: connect: connection refused` or a timeout (the host cannot be reached) | Nothing answered at that host and port. Check `SYNC_DB_HOST` and `SYNC_DB_PORT` (default 5432), that Postgres is running and listens on that address (`listen_addresses`), and that a firewall, security group or `pg_hba.conf` lets the Since host in. Test with `psql -h HOST -p PORT`. |
-| `serve supports postgres today; ... is catalog-only` | Only PostgreSQL can be served yet. `check-config` can validate a MongoDB setup. |
+| `database: cannot reach MongoDB at HOST: ...` or a server selection timeout | Nothing answered at that host and port, or a replica set member name in the URL cannot be resolved from the Since host. Check `SYNC_DB_HOST` and `SYNC_DB_PORT` (default 27017), `SYNC_DB_TLS`, and the firewall. For a replica set the host must be reachable by the member names the set reports. |
+| `database: ... Authentication failed` | The user, password or `authSource` is wrong. Since logs in against the `admin` database; check `SYNC_DB_USER` and `SYNC_DB_PASSWORD` and that the user exists there. |
 
 ### Tables and keys
 
 | Message | Fix |
 | --- | --- |
-| `table does not exist in the configured schema` | Check the name, and the schema: top-level `schema` in the file, else `SYNC_DB_SCHEMA`, else `public`. |
+| `table does not exist in the configured schema` | Check the name, and the schema: top-level `schema` in the file, else `SYNC_DB_SCHEMA`, else `public`. On MongoDB the message is `collection does not exist in the database "NAME"`: check the collection name and `SYNC_DB_NAME`. |
 | `primary key "id" is integer; Since requires a single-column UUID primary key on every table devices write` | Devices mint keys offline, so keys must be UUIDs where they create rows. If devices only read the table, set `writable: false` and keep the key. Otherwise see [Migrating to UUID keys](#migrating-to-uuid-keys). |
 | `primary key is composite (...)` | Add a single `uuid` key column and make the old key a unique constraint. |
 | `table has no primary key; Since requires a single-column UUID primary key on every table devices write` | Add one: `ALTER TABLE t ADD COLUMN id uuid PRIMARY KEY DEFAULT gen_random_uuid();` (existing rows get an id as the column is added). If devices only read the table, set `writable: false` instead; a key is still needed. |
 | `exclude: column "..." does not exist; a misspelled exclusion would leak the column` | Fix the spelling. An exclusion that names nothing would let the real column sync. |
 | `declare scope columns (scopes) or a one-hop foreign key to a scoped table (scopeFk), or set defaults.scopes` | Every table needs a way to know whose rows are whose. |
 | `scopeFk.<col>: column has no foreign-key constraint` | Declare the foreign key in the database, or point `scopeFk` at a table that does. |
-| `the database role cannot write to this table; grant INSERT, UPDATE or set writable: false` | Only in `pull-push` mode, only for writable tables. |
+| `the database role cannot write to this table; grant INSERT, UPDATE or set writable: false` | Only in `pull-push` mode, only for writable tables. On MongoDB the fix names the `insert` and `update` privileges and prints the `grantPrivilegesToRole` call. |
 | `conflictResolution.timestamp: required: latest is the default strategy` | In `pull-push` mode a writable table uses `latest` unless it says otherwise, and `latest` compares a timestamp column. Name it (`"timestamp": "updated_at"`, in the table or in `defaults`), or set `"client"` or `"create-only"`. See [Conflict resolution](reference/configuration.md#conflict-resolution). |
 | `conflictResolution.strategy: "server" was replaced` | The `server` strategy was removed. Use `latest` (the later timestamp wins), `client`, or `create-only` (devices never change existing rows). |
 | `conflictResolution.columns: per-column rules were removed` | The table's strategy decides the whole row. Delete the setting. |
@@ -50,6 +51,35 @@ Problems by where they show up: `check-config`, server startup, the server log, 
 | `the database role cannot use schema ...` / `cannot read this table` | Since's role lacks `USAGE` on the schema or `SELECT` on the table; every pull of it would fail. Run the `GRANT` statement in the message. |
 | `publication ... filters rows of ...` / `does not publish every column of ...` | Since needs every row and column of a synced table. Remove the `WHERE` clause or column list. Use `exclude` to keep columns off devices. |
 | `partitioned table(s) ... are not supported by the feed yet` | Configure the partitions as tables, or wait for partitioned-table support. |
+
+### Change feed (MongoDB)
+
+| Message | Fix |
+| --- | --- |
+| `change streams need a replica set; start mongod with --replSet rs0 and run rs.initiate() (a single node is enough)` | A standalone `mongod` has no change streams or transactions. Start it with `--replSet` and run `rs.initiate()` once. See [Getting a local mongod](connectors/mongodb.md#getting-a-local-mongod). |
+| `this is a mongos router: sharded clusters are not supported` | Connect to a replica set. Sharded clusters are not supported. |
+| `MongoDB 6.0.14 is older than 7.0, the oldest version Since supports` | Upgrade to MongoDB 7.0 or later. |
+| `the server is Amazon DocumentDB, which is not supported` (or Azure Cosmos DB for MongoDB) | They differ from MongoDB in snapshot reads, transactions and change streams. Use MongoDB 7.0 or later. |
+| `featureCompatibilityVersion is 6.0; Since needs 7.0 or later` | After every member runs 7.0, run `db.adminCommand({setFeatureCompatibilityVersion: "7.0", confirm: true})`. |
+| `user "since" lacks changeStream, find, ... on database "app"` | Apply the `since setup` script with `-role`, or run the `grantPrivilegesToRole` call in the message. |
+| `collection since_changes does not exist; run `since setup` and apply the script it prints with mongosh` (also `since_locks`) | Run `since setup -role NAME > since-setup.js` and apply it with `mongosh` as an administrator. |
+| `index since_changes_... is missing` / `index ... differs from what Since needs` | Someone changed an index. Run the `dropIndex` call in the message if it names one, then apply the setup script again. |
+| `since_changes has the collation "en"; it must have the simple (binary) collation` | The collection was created by hand. If the feed has never run, drop it and apply the setup script. If it holds data, do not drop it: its bookkeeping documents (the position counter, the generations, the identity) cannot be rebuilt, and dropping them makes every device download again. Restore it from a backup instead. |
+| `the bookkeeping document(s) ... are missing from since_changes` or `since_locks holds N of 4096 lock bucket documents` | Apply the setup script again. It only adds. |
+| `the role lacks find, insert, update, remove on since_changes` (or `since_locks`) | Run the `grantPrivilegesToRole` call in the message, or apply the setup script with `-role`. |
+| `collection does not exist in the database "app"` | Check the collection name and `SYNC_DB_NAME`. |
+| `is a view; change streams cannot follow a view` / `is a time-series collection` | Configure a real collection. For a view, the collection it reads. |
+| `is a capped collection that devices write` | Set `writable: false`, or use an uncapped collection. |
+| `_id type "double" is not supported; use objectId, binData (UUID), string, int or long` | Declare a supported `_id` type in the validator, or change the data. |
+| `has a document with an _id of type string, but the collection's _id type is objectId; mixed _id types ...` | One `_id` type per collection. Fix or remove the documents named, or declare their type in the validator. If a document like that appears while the server runs, the feed stops with a critical event naming the collection and the type, and does not move past it. |
+| `scope "a.b" is below the top level` / `scopeFk "a.b" is below the top level` | Scope fields are top-level fields. Add a top-level field that carries the value. |
+| `changes.transactionSeconds (60) is not below the server's transactionLifetimeLimitSeconds (60)` (also `push.transactionSeconds`) | Lower the Since setting. The server would end the transaction first. |
+| `the connection URL sets readPreference=...; Since reads from the primary only` | Remove `readPreference` from `DATABASE_URL`, or set it to `primary`. |
+| Warning `ignored on MongoDB: ...` | `schema`, `feed.publication`, `feed.slot` and `push.lockTimeoutSeconds` do nothing on MongoDB. Remove them to silence it. |
+| Warning `the role cannot insert into since_locks: ... up to 10 seconds late` | Run the `grantPrivilegesToRole` call in the message. Without it a change can reach devices up to about 10 seconds late while the source is quiet. |
+| Warning `not readable with this role` (server settings) | Optional. Grant `clusterMonitor` to let `check-config` read the oplog window and the transaction and snapshot settings. |
+| Warning `the oplog holds about N hours of writes` | Since roughly doubles the oplog volume. Raise the oplog to 24 hours or more. See [the DBA page](dba.md#the-write-cost). |
+| Warning `N of M documents checked have a parent in ... that no longer exists` | Documents whose parent was deleted. They have no scope, so no device receives them. Delete or fix them in your application; MongoDB cannot prevent them. |
 
 ### Local journal
 
@@ -77,6 +107,9 @@ The key set URL is fetched when the first token arrives, not at startup. If it i
 | `since_changes needs a rebuild: it is rebuilt now, before the feed resumes, and devices keep their cursors` (`rebuild-needed`) | The feed position was lost or cannot be trusted: a first start, a dropped or invalidated slot, a restore, or a changed sync configuration. `why` says which. | Nothing. Since compares every synced row with its entry and writes the differences; the next lines are `since_changes rebuild started` and `finished`. If it is interrupted, the next start or `since rebuild` finishes it. If it was not expected, find out why the slot or the database changed. |
 | `replication slot ahead of recorded feed position, possibly a restore; starting a new generation and rebuilding from tables` | The slot is ahead of what `since_changes` recorded. Expected after a restore of the database. | None. Devices past the restore point get `409 restored` and download again. |
 | `dropped invalidated replication slot` | Postgres removed the slot's WAL (`max_slot_wal_keep_size`). Since recreates the slot and rebuilds. | Find out what held the slot back (a stopped Since, a long transaction); see [the slot](connectors/postgres.md#the-slot). |
+| `change stream history lost: the recorded resume token no longer resumes, possibly a restore; starting a new generation and rebuilding from collections` (MongoDB) | The feed's stored position has left the oplog, or the replica set was restored or moved. Devices past a restore point get `409 restored`; others keep their cursors. | None. If it happens without a restore, the oplog is too short: see [the DBA page](dba.md#the-write-cost). |
+| `a synced collection was dropped or renamed` (MongoDB) | A drop or rename of a synced collection, or of the database. Since rebuilds what it touched. | None. |
+| `snapshot-window` event (MongoDB) | The feed is further behind than `minSnapshotHistoryWindowInSeconds`, or close to it. Until it catches up it reads the current state of documents instead of their state at commit time. | Find out why the feed is behind (a burst, a long outage). Raise `minSnapshotHistoryWindowInSeconds` if it will happen again. See [the DBA page](dba.md#the-write-cost). |
 | `the writer lease was lost; the feed stops writing and acquires it again` | Another instance took the lease, or this one could not renew it in time. This instance keeps serving and acquires the lease again. | None. If it repeats, check the database's load and `changes.leaseSeconds`. |
 | `waiting for the writer lease, which another instance (such as a running serve) holds` | A standby instance. Expected during a rolling update. | None. |
 | `the replication slot is held by an earlier Since walsender; ending it, because this instance holds the writer lease` | A walsender of an earlier Since process outlived it (a stopped container, a dropped network) and held the slot. This instance holds the writer lease, so the stale one was ended with `pg_terminate_backend` and replication starts. | None. |
@@ -118,7 +151,7 @@ Decode the token with any JWT debugger to compare its claims with the config.
 | A pull with no rows | The token's scope matches no rows, or the table's scope columns are NULL for those rows. | Compare the token's `scope` with the scope columns. A token for `team_id:red` sees only rows whose `team_id` is `red`. |
 | A table missing from pulls | The token lacks a dimension the table is scoped by. A table scoped by `tenant_id` and `site_id` needs both in the token. | Add the dimension to the token, or narrow the table's `scopes`. |
 | `409` with `detail` `purged` | The device was offline longer than `changes.retentionDays`: its cursor is below the purge horizon. | Normal: the device pushes, downloads again and drops what it did not receive. If it happens often, raise `changes.retentionDays` above your longest offline period. |
-| `409` `restored` | The device's cursor is from a generation Since does not know, or lies past what the generation recorded: the database was restored to an earlier point. Only devices past the restore point get it. | Normal after a restore. If no restore happened, check that the device is talking to the right server and database. |
+| `409` `restored` | The device's cursor is from a generation Since does not know, or lies past what the generation recorded: the change history was rebuilt (for example after a database restore) and the cursor is past the rebuilt range, which can show a second or two before the rebuild appears in the server logs; usually because the database was restored to an earlier point (the log line `writer lease acquired` with `cause=restore_detected` or `cause=token_lost` marks the bump). Only devices past the restore point get it. | Normal after a restore. If no restore happened, check that the device is talking to the right server and database. |
 | `409` `scope` | The token's scope changed since the cursor was issued. | Normal: the device downloads its new scope. |
 | `409` `malformed` | The cursor cannot be read: it is from a version before `since_changes`, or was altered. | Normal once after an upgrade from the old design; the device downloads again. |
 | `415` `unsupported-encoding` on push | The body was compressed with something other than zstd or gzip. | Send `Content-Encoding: zstd`, `gzip`, or an uncompressed body. |

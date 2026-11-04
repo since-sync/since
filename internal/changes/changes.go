@@ -154,7 +154,7 @@ var (
 	// ErrNotSetUp is returned when the since schema, the table or its
 	// bookkeeping rows are missing. The fix is to run `since setup` and
 	// apply its output.
-	ErrNotSetUp = errors.New("changes: the since_changes table is not set up; run `since setup | psql` as a database administrator")
+	ErrNotSetUp = errors.New("changes: the since_changes table is not set up; run `since setup` and apply its output as a database administrator")
 	// ErrRestored is returned when the position counter in the database is
 	// lower than the highest position this process has seen committed: the
 	// database went back to an earlier point under a running writer. The
@@ -163,6 +163,12 @@ var (
 	// returns it has already rolled back. It is the second line of
 	// defence; the generation id in every cursor is the first.
 	ErrRestored = errors.New("changes: the position counter went back; the database was restored, acquire the lease again")
+	// ErrSnapshotTooOld is a read of a ReadTx whose snapshot the database
+	// no longer holds: the read ran past the history window a snapshot
+	// can be read in (MongoDB's minSnapshotHistoryWindowInSeconds). Nothing
+	// was read; pull answers it as a waiting page and the device asks
+	// again. Postgres never returns it.
+	ErrSnapshotTooOld = errors.New("changes: the read snapshot is older than the database keeps")
 	// ErrStalePlan is returned by WriteTx.CheckPlan when the position
 	// counter or applied_through no longer equal what a plan read: another
 	// writer moved them, or an earlier attempt committed part of the same
@@ -170,6 +176,21 @@ var (
 	// again. A WriteTx that returns it has already rolled back.
 	ErrStalePlan = errors.New("changes: since_changes moved after the plan read it; plan again")
 )
+
+// notSetUp is ErrNotSetUp with the instruction of one database.
+type notSetUp struct{ msg string }
+
+func (e *notSetUp) Error() string { return e.msg }
+
+// Is makes the error match ErrNotSetUp.
+func (e *notSetUp) Is(target error) bool { return target == ErrNotSetUp }
+
+// NotSetUp returns an error that matches ErrNotSetUp (errors.Is) and says
+// what to run for one database: how = "run `since setup | psql` as a
+// database administrator". Each connector keeps one.
+func NotSetUp(how string) error {
+	return &notSetUp{msg: "changes: the since_changes table is not set up; " + how}
+}
 
 // Lease is the writer lease as the holder sees it after acquiring it.
 type Lease struct {
@@ -411,6 +432,15 @@ func EncodeConfigHash(hashes map[string]string) (json.RawMessage, error) {
 type ReadTx interface {
 	Reader
 	Rollback(ctx context.Context) error
+}
+
+// RangeReader is what a ReadTx may also answer: at most limit entries
+// with a position in (after, upTo], ordered by position, of every scope
+// and deleted ones too, in the transaction's own snapshot. The applier
+// asks it on a replay for the positions an interrupted attempt handed out
+// (between applied_through and the counter).
+type RangeReader interface {
+	EntriesAfter(ctx context.Context, after, upTo int64, limit int) ([]Entry, error)
 }
 
 // EntryCounter is what a ReadTx may also answer: how many live entries lie

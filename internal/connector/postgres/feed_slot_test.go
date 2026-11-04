@@ -154,8 +154,8 @@ func TestSlotHeldByAnotherToolIsNotTerminated(t *testing.T) {
 func TestWokenHolderChecksItsLeaseAndCannotWrite(t *testing.T) {
 	r := newChangesRunWith(t, `"leaseSeconds": 2, "leaseRenewSeconds": 1`)
 	ctx := context.Background()
-	side := &changeSide{store: r.pg, owner: "old-holder", lease: 2 * time.Second, renew: time.Second, txLimit: time.Minute, log: quietLog()}
-	if err := side.hold(ctx); err != nil {
+	side := newSide(r.pg, "old-holder", 2*time.Second, time.Second, time.Minute, quietLog())
+	if err := side.Hold(ctx); err != nil {
 		t.Fatal(err)
 	}
 	first, err := r.pg.Generations(ctx)
@@ -168,8 +168,8 @@ func TestWokenHolderChecksItsLeaseAndCannotWrite(t *testing.T) {
 	if _, err := side.Begin(ctx); err == nil || !strings.Contains(err.Error(), "lease") {
 		t.Fatalf("a write transaction under an expired lease: %v", err)
 	}
-	other := &changeSide{store: r.pg, owner: "new-holder", lease: 2 * time.Second, renew: time.Second, txLimit: time.Minute, log: quietLog()}
-	if err := other.hold(ctx); err != nil {
+	other := newSide(r.pg, "new-holder", 2*time.Second, time.Second, time.Minute, quietLog())
+	if err := other.Hold(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := side.Begin(ctx); err == nil {
@@ -178,11 +178,11 @@ func TestWokenHolderChecksItsLeaseAndCannotWrite(t *testing.T) {
 	// It still believes it holds the lease (held is true); the check
 	// before reconnecting finds out. The new holder releases, and the old
 	// one acquires again, as a new generation.
-	if !side.holding() {
+	if !side.Holding() {
 		t.Fatal("test setup: the old holder should still believe it holds the lease")
 	}
-	other.release()
-	if err := side.hold(ctx); err != nil {
+	other.Release()
+	if err := side.Hold(ctx); err != nil {
 		t.Fatal(err)
 	}
 	after, _ := r.pg.Generations(ctx)

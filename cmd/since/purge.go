@@ -22,8 +22,7 @@ import (
 	"github.com/since-sync/since/internal/connector"
 )
 
-// changePurger is a connector that can purge since_changes. The Postgres
-// connector is the only one today.
+// changePurger is a connector that can purge since_changes.
 type changePurger interface {
 	PurgeChanges(ctx context.Context, store changes.Store, owner string, log *slog.Logger) (changes.PurgeResult, error)
 }

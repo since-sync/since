@@ -4,19 +4,23 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sync"
 
 	"github.com/since-sync/since/internal/config"
 	"github.com/since-sync/since/internal/connector"
 	"github.com/since-sync/since/internal/observe"
 )
 
-// Connector is the MongoDB implementation of connector.Connector. Its
-// catalog is complete, so check-config validates a MongoDB configuration;
-// the queries and the change stream are on the roadmap and return
-// connector.ErrNotImplemented until then.
+// Connector is the MongoDB implementation of connector.Connector: the
+// catalog check-config validates, the change stream that feeds
+// since_changes, pull's reads in the pull's snapshot (read.go) and push's
+// transactions (write.go).
 type Connector struct {
 	*Catalog
 	close func() error
+
+	shapeOnce sync.Once
+	shape     *shapes
 }
 
 var (
@@ -42,24 +46,16 @@ func (c *Connector) IndexStatement(collection string, keys []string) string {
 	return IndexStatement(collection, keys)
 }
 
-// FromWire implements connector.WireDecoder. Push is not implemented for
-// MongoDB yet; until it is, values pass through as sent.
-func (c *Connector) FromWire(v any, _ config.Column) (any, error) { return v, nil }
-
 // Close implements connector.Connector.
 func (c *Connector) Close() error { return c.close() }
 
-// Fetch is not implemented yet.
-func (c *Connector) Fetch(context.Context, string, []string) ([]connector.Row, error) {
-	return nil, connector.ErrNotImplemented
-}
-
-// Begin is not implemented yet.
-func (c *Connector) Begin(context.Context) (connector.Tx, error) {
-	return nil, connector.ErrNotImplemented
-}
-
-// Feed is not implemented yet: serve refuses a MongoDB configuration.
-func (c *Connector) Feed(*observe.Observer, *slog.Logger) (connector.FeedRunner, error) {
-	return nil, fmt.Errorf("since_changes feeding is not implemented for MongoDB yet: %w", connector.ErrNotImplemented)
+// Feed implements connector.Connector with the database's change stream
+// (docs/design/mongodb.md, section 4).
+func (c *Connector) Feed(obs *observe.Observer, log *slog.Logger) (connector.FeedRunner, error) {
+	if c.conn == nil {
+		return nil, fmt.Errorf("the MongoDB catalog has no connection")
+	}
+	f := NewFeed(c.Catalog, c.conn.cfg, log)
+	f.Observe = obs
+	return f, nil
 }

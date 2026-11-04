@@ -6,7 +6,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/since-sync/since/internal/changes"
 	"github.com/since-sync/since/internal/config"
+	"github.com/since-sync/since/internal/connector/mongodb/bsonval"
 )
 
 type fakeSource struct {
@@ -15,6 +17,15 @@ type fakeSource struct {
 	topo    Topology
 	privs   []Privilege
 	err     error
+
+	settings Settings
+	since    SinceInfo
+	// other is, by collection, the type of a document whose _id is not the
+	// declared one; otherErr makes the probe fail.
+	other    map[string]string
+	otherErr map[string]error
+	// missing is, by child collection, the missing-parent count.
+	missing map[string]MissingResult
 }
 
 func (f fakeSource) Collections(context.Context) ([]Collection, error) { return f.colls, f.err }
@@ -23,6 +34,14 @@ func (f fakeSource) Indexes(_ context.Context, c string) ([][]string, error) {
 }
 func (f fakeSource) Topology(context.Context) (Topology, error)      { return f.topo, nil }
 func (f fakeSource) Privileges(context.Context) ([]Privilege, error) { return f.privs, nil }
+func (f fakeSource) Settings(context.Context) (Settings, error)      { return f.settings, nil }
+func (f fakeSource) Since(context.Context) (SinceInfo, error)        { return f.since, nil }
+func (f fakeSource) OtherIDType(_ context.Context, c string, _ bsonval.IDType) (string, error) {
+	return f.other[c], f.otherErr[c]
+}
+func (f fakeSource) MissingParents(_ context.Context, child, _, _ string, _ bsonval.IDType, _ int64) (MissingResult, error) {
+	return f.missing[child], nil
+}
 
 func employeesSchema() map[string]any {
 	return map[string]any{
@@ -42,21 +61,43 @@ func employeesSchema() map[string]any {
 	}
 }
 
+// goodSettings are the settings of a role with clusterMonitor on a default
+// server.
+func goodSettings() Settings {
+	return Settings{Readable: true, TransactionLifetimeSeconds: 60, SnapshotWindowSeconds: 300, FCV: "7.0", OplogHours: 48, ChangesShare: -1}
+}
+
+// goodSince is since_changes and since_locks as setup leaves them.
+func goodSince() SinceInfo {
+	var si SinceInfo
+	for _, d := range changes.MongoIndexes {
+		spec := IndexSpec{Name: d.Name, Keys: d.Keys, Unique: d.Unique, Partial: d.PartialJSON}
+		si.Indexes = append(si.Indexes, spec)
+	}
+	si.Seeds = append(si.Seeds, changes.MongoSeedDocs...)
+	si.Buckets = changes.LockBuckets
+	return si
+}
+
 func goodSource() fakeSource {
 	return fakeSource{
 		colls: []Collection{
 			{Name: "employees", Schema: employeesSchema()},
 			{Name: "training_records"}, // no validator
 			{Name: "shift_types"},
+			{Name: changes.Table, Collation: "simple"},
+			{Name: changes.LocksCollection, Collation: "simple"},
 		},
 		indexes: map[string][][]string{
 			"employees":        {{"_id"}, {"tenant_id", "site_id"}},
 			"training_records": {{"_id"}},
 			"shift_types":      {{"_id"}, {"tenant_id"}},
 		},
-		topo: Topology{SetName: "rs0", Version: "8.0.4"},
+		topo:     Topology{SetName: "rs0", Version: "8.0.4"},
+		settings: goodSettings(),
+		since:    goodSince(),
 		privs: []Privilege{
-			{DB: "app", Actions: []string{"find", "changeStream", "insert", "update", "remove"}},
+			{DB: "app", Actions: []string{"find", "changeStream", "listCollections", "listIndexes", "insert", "update", "remove"}},
 		},
 	}
 }
@@ -170,10 +211,10 @@ func TestKnownColumnsAreChecked(t *testing.T) {
 
 func TestMissingCollection(t *testing.T) {
 	src := goodSource()
-	src.colls = src.colls[:1]
+	src.colls = append(src.colls[:1:1], src.colls[3:]...)
 	cat, cfg := load(t, src, cfgSrc)
 	_, err := cfg.ValidateCatalog(cat, IndexStatement)
-	if err == nil || !strings.Contains(err.Error(), "tables.training_records: table does not exist") {
+	if err == nil || !strings.Contains(err.Error(), "tables.training_records: collection does not exist") {
 		t.Errorf("got %v", err)
 	}
 }
@@ -187,19 +228,11 @@ func TestChangeFeed(t *testing.T) {
 			t.Errorf("got %v", err)
 		}
 	})
-	t.Run("mongos", func(t *testing.T) {
-		src := goodSource()
-		src.topo = Topology{Mongos: true}
-		cat, _ := load(t, src, cfgSrc)
-		if err := cat.ChangeFeed(); err != nil {
-			t.Errorf("mongos should pass: %v", err)
-		}
-	})
 	t.Run("no changeStream privilege", func(t *testing.T) {
 		src := goodSource()
 		src.privs = []Privilege{{DB: "app", Actions: []string{"find"}}}
 		cat, _ := load(t, src, cfgSrc)
-		if err := cat.ChangeFeed(); err == nil || !strings.Contains(err.Error(), "grantRolesToUser") {
+		if err := cat.ChangeFeed(); err == nil || !strings.Contains(err.Error(), "grantPrivilegesToRole") {
 			t.Errorf("got %v", err)
 		}
 	})
@@ -218,7 +251,7 @@ func TestCanWrite(t *testing.T) {
 	src.privs = []Privilege{
 		{DB: "app", Actions: []string{"find", "changeStream"}},
 		{DB: "app", Collection: "employees", Actions: []string{"insert", "update", "remove"}},
-		{DB: "app", Collection: "training_records", Actions: []string{"insert", "update"}}, // no remove
+		{DB: "app", Collection: "training_records", Actions: []string{"insert"}}, // no update
 	}
 	cat, cfg := load(t, src, cfgSrc)
 	if !cat.CanWrite("employees") || cat.CanWrite("training_records") || cat.CanWrite("shift_types") {
@@ -246,16 +279,6 @@ func TestLoadErrors(t *testing.T) {
 	cfg, _ := config.Parse([]byte(cfgSrc), config.Resolver{})
 	_, err := Load(context.Background(), fakeSource{err: errors.New("unauthorized")}, "app", "u", cfg)
 	if err == nil || !strings.Contains(err.Error(), "listing collections: unauthorized") {
-		t.Errorf("got %v", err)
-	}
-}
-
-func TestOpenWithoutDriver(t *testing.T) {
-	if open != nil {
-		t.Skip("built with the driver")
-	}
-	_, _, err := Open(context.Background(), &config.Database{}, &config.Config{})
-	if !errors.Is(err, ErrNotBuilt) {
 		t.Errorf("got %v", err)
 	}
 }

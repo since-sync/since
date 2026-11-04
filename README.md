@@ -60,11 +60,18 @@ A whole configuration can be this small:
 | [API reference](docs/reference/api/) | [Pull and check](docs/reference/api/pull.md), [push](docs/reference/api/push.md), [row versions](docs/reference/api/version.md). |
 | [Deployment](docs/deployment.md) | Docker, Kubernetes, systemd, the journal, monitoring and alerts. |
 | [PostgreSQL](docs/connectors/postgres.md) | How the change feed works and what it needs. |
+| [MongoDB](docs/connectors/mongodb.md) | What it needs, the role, what is and is not supported, and how to get a local replica set. |
 | [Troubleshooting](docs/troubleshooting.md) | Every error message, its cause and its fix. |
 
 ## Requirements
 
-- **PostgreSQL** with logical replication (`wal_level = logical`). Tested on 16 and 17. MongoDB, MySQL and SQL Server are planned.
+- **A database Since can follow:**
+
+  | Database | Status |
+  | --- | --- |
+  | PostgreSQL | Works. Logical replication (`wal_level = logical`). Tested on 16 and 17. |
+  | MongoDB | Works, with limits. A replica set (a single node is enough), version 7.0 or later; 8.0 runs in a non-blocking test job and is not yet listed as supported. Not supported: standalone servers, sharded clusters, views, time-series collections, and a writable collection whose `_id` is not an ObjectId or a UUID. See [the MongoDB page](docs/connectors/mongodb.md). |
+  | MySQL, SQL Server | Planned. |
 - **A UUID primary key on every table devices write.** Devices create rows offline and mint their keys. [Migrating an integer key](docs/troubleshooting.md#migrating-to-uuid-keys) keeps the integer for existing code. Tables devices only read (`writable: false`) keep any single-column key, and a reference table every device receives in full (statuses, units) is declared with `"scopes": false`.
 - **A JWT issuer** you already use, or a shared secret for internal services.
 - **Persistent local or block storage** for the journal.

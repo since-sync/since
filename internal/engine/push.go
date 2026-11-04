@@ -104,6 +104,10 @@ type Pusher struct {
 	// wire converts a pushed value to the form the connector reads the
 	// column in, so push compares like with like.
 	wire connector.WireDecoder
+	// stored is wire when it also takes the stored row into account: the
+	// value written and the value compared are then two forms of one
+	// value, and a value is converted again once its row has been read.
+	stored connector.StoredWireDecoder
 	// inflight bounds the pushes in progress (push.maxConcurrent): a push
 	// that finds it full is answered busy at once rather than queued.
 	inflight chan struct{}
@@ -123,8 +127,10 @@ func NewPusher(cfg *config.Config, tables map[string]config.TableInfo, w connect
 	if n <= 0 {
 		n = config.DefaultPushMaxConcurrent(cfg.Connections.WriteOr())
 	}
-	return &Pusher{cfg: cfg, tables: tables, writer: w, MaxChanges: 500, rank: cfg.FKRanks(tables), wire: wireDecoder(w, r),
+	p := &Pusher{cfg: cfg, tables: tables, writer: w, MaxChanges: 500, rank: cfg.FKRanks(tables), wire: wireDecoder(w, r),
 		inflight: make(chan struct{}, n), RetryDelay: defaultRetryDelay}
+	p.stored, _ = p.wire.(connector.StoredWireDecoder)
+	return p
 }
 
 // defaultRetryDelay is 20 to 100 ms.
@@ -331,11 +337,55 @@ func (p *Pusher) Push(ctx context.Context, set scope.Set, changes []PushChange) 
 		}
 	}
 	if bw, ok := p.writer.(connector.BatchWriter); ok {
-		return withRetry(ctx, p, func() ([]Result, error) { return p.pushBatch(ctx, bw, set, changes) })
+		return p.pushBatches(ctx, bw, set, changes)
 	}
+	return p.pushEach(ctx, set, changes, nil)
+}
+
+// abortedWrite is a push transaction the database aborted because it
+// refused one write (connector.WriteAbortedError): idx is the change, res
+// its final result.
+type abortedWrite struct {
+	idx int
+	res Result
+}
+
+func (e *abortedWrite) Error() string { return "a refused write aborted the push transaction" }
+
+// pushBatches runs a push in one transaction. On a database where a
+// refused write aborts the whole transaction (docs/design/mongodb.md 8.4)
+// the refused change is recorded as rejected and the push runs again
+// without it, as a fresh transaction that reads and decides every other
+// change again; after a second abort the rest run one transaction per
+// change. A push with no refusal is one transaction.
+func (p *Pusher) pushBatches(ctx context.Context, bw connector.BatchWriter, set scope.Set, changes []PushChange) ([]Result, error) {
+	var refused map[int]Result
+	for {
+		out, err := withRetry(ctx, p, func() ([]Result, error) { return p.pushBatch(ctx, bw, set, changes, refused) })
+		var ab *abortedWrite
+		if !errors.As(err, &ab) {
+			return out, err
+		}
+		if refused == nil {
+			refused = map[int]Result{}
+		}
+		refused[ab.idx] = ab.res
+		if len(refused) >= 2 {
+			return p.pushEach(ctx, set, changes, refused)
+		}
+	}
+}
+
+// pushEach applies the changes one transaction each, in the order they are
+// decided; done holds the results of changes already decided.
+func (p *Pusher) pushEach(ctx context.Context, set scope.Set, changes []PushChange, done map[int]Result) ([]Result, error) {
 	out := make([]Result, len(changes))
 	for _, i := range p.order(changes) {
 		c := changes[i]
+		if r, ok := done[i]; ok {
+			out[i] = r
+			continue
+		}
 		if i >= p.MaxChanges {
 			out[i] = Result{Table: c.Table, Key: c.Key, Status: Rejected, Reason: ReasonTooMany,
 				Detail: fmt.Sprintf("over the limit of %d changes per request", p.MaxChanges)}
@@ -355,10 +405,17 @@ func (p *Pusher) Push(ctx context.Context, set scope.Set, changes []PushChange) 
 // change is decided in memory in order, and the writes go to the database
 // together. A change to a row an earlier change in the same push already
 // wrote is decided after that write lands, against the row it produced.
-func (p *Pusher) pushBatch(ctx context.Context, bw connector.BatchWriter, set scope.Set, changes []PushChange) ([]Result, error) {
+//
+// refused holds the changes an earlier attempt's database refused: their
+// results stand and they are left out.
+func (p *Pusher) pushBatch(ctx context.Context, bw connector.BatchWriter, set scope.Set, changes []PushChange, refused map[int]Result) ([]Result, error) {
 	out := make([]Result, len(changes))
 	var todo []prepared
 	for i, c := range changes {
+		if r, ok := refused[i]; ok {
+			out[i] = r
+			continue
+		}
 		if i >= p.MaxChanges {
 			out[i] = Result{Table: c.Table, Key: c.Key, Status: Rejected, Reason: ReasonTooMany,
 				Detail: fmt.Sprintf("over the limit of %d changes per request", p.MaxChanges)}
@@ -441,6 +498,12 @@ func (p *Pusher) pushBatch(ctx context.Context, bw connector.BatchWriter, set sc
 		}
 		results, err := b.Apply(ctx, writes)
 		if err != nil {
+			var ae *connector.WriteAbortedError
+			if errors.As(err, &ae) && ae.Index >= 0 && ae.Index < len(pending) {
+				if res, final := writeError(pending[ae.Index].res, ae.Err); final {
+					return &abortedWrite{idx: pending[ae.Index].idx, res: res}
+				}
+			}
 			return err
 		}
 		for i, q := range pending {
@@ -534,7 +597,7 @@ func (p *Pusher) pushBatch(ctx context.Context, bw connector.BatchWriter, set sc
 		}
 		if mustFlush {
 			if err := flush(); err != nil {
-				return nil, unavailable(err)
+				return nil, flushErr(err)
 			}
 		}
 		current, exists := rows[pr.c.Table][pr.key]
@@ -551,7 +614,7 @@ func (p *Pusher) pushBatch(ctx context.Context, bw connector.BatchWriter, set sc
 		dirty[id] = true
 	}
 	if err := flush(); err != nil {
-		return nil, unavailable(err)
+		return nil, flushErr(err)
 	}
 	if err := b.Commit(ctx); err != nil {
 		// The commit may or may not have landed. Either way the device
@@ -560,6 +623,17 @@ func (p *Pusher) pushBatch(ctx context.Context, bw connector.BatchWriter, set sc
 		return nil, unavailable(err)
 	}
 	return out, nil
+}
+
+// flushErr is a failed flush as pushBatch returns it: an aborted
+// transaction as it is, for pushBatches to run again; anything else
+// unavailable.
+func flushErr(err error) error {
+	var ab *abortedWrite
+	if errors.As(err, &ab) {
+		return err
+	}
+	return unavailable(err)
 }
 
 func sortedTableNames(m map[string][]string) []string {
@@ -580,6 +654,10 @@ type prepared struct {
 	key    string
 	values map[string]any
 	res    Result
+	// sent and write are set with a StoredWireDecoder: the values as the
+	// request carried them, converted again once the row has been read,
+	// and the values to write, of which values holds the compared form.
+	sent, write map[string]any
 }
 
 // prepare checks a change against the config and the catalog alone. It
@@ -604,8 +682,12 @@ func (p *Pusher) prepare(c PushChange) (prepared, *Result) {
 		return fail(reject(res, ReasonMalformed, "values is required and must not be empty"))
 	}
 	values := make(map[string]any, len(c.Values))
+	var sent, write map[string]any
+	if p.stored != nil {
+		sent, write = make(map[string]any, len(c.Values)), make(map[string]any, len(c.Values))
+	}
 	for col, v := range c.Values {
-		if _, exists := info.Columns[col]; !exists && !info.ColumnsUnknown {
+		if _, exists := info.Columns[col]; !exists && !info.ColumnsUnknown && !info.OpenColumns {
 			return fail(reject(res, ReasonMalformed, fmt.Sprintf("column %q does not exist", col)))
 		}
 		if t.Excluded(col) {
@@ -618,6 +700,14 @@ func (p *Pusher) prepare(c PushChange) (prepared, *Result) {
 			}
 			continue
 		}
+		if p.stored != nil {
+			w, r, err := p.stored.FromWireAs(v, col, info.Columns[col], nil)
+			if err != nil {
+				return fail(reject(res, ReasonMalformed, fmt.Sprintf("column %q is %v", col, err)))
+			}
+			sent[col], write[col], values[col] = v, w, r
+			continue
+		}
 		if v, err = p.wire.FromWire(v, info.Columns[col]); err != nil {
 			return fail(reject(res, ReasonMalformed, fmt.Sprintf("column %q is %v", col, err)))
 		}
@@ -627,7 +717,7 @@ func (p *Pusher) prepare(c PushChange) (prepared, *Result) {
 	if !p.cfg.PushEnabled() || !t.IsWritable() {
 		return fail(reject(res, ReasonReadOnly, "table does not accept client writes"))
 	}
-	return prepared{t: t, c: c, key: key, values: values, res: res}, nil
+	return prepared{t: t, c: c, key: key, values: values, res: res, sent: sent, write: write}, nil
 }
 
 // one applies a single change in its own transaction, for connectors that
@@ -733,6 +823,9 @@ func (p *Pusher) decide(ctx context.Context, set scope.Set, pr prepared, current
 		}
 		row := make(map[string]any, len(values)+1)
 		for col, v := range values {
+			if pr.write != nil {
+				v = pr.write[col]
+			}
 			row[col] = v
 		}
 		row[pk] = key
@@ -748,6 +841,20 @@ func (p *Pusher) decide(ctx context.Context, set scope.Set, pr prepared, current
 	}
 	if !inScope {
 		return reject(res, ReasonScope, "row is outside the token's scope"), nil, nil
+	}
+
+	// A connector whose stored values carry their types converts what was
+	// sent again, now that the row is known (a stored date stays a date).
+	write := pr.write
+	if p.stored != nil {
+		values, write = make(map[string]any, len(pr.sent)), make(map[string]any, len(pr.sent))
+		for col, v := range pr.sent {
+			w, r, err := p.stored.FromWireAs(v, col, info.Columns[col], &current)
+			if err != nil {
+				return reject(res, ReasonMalformed, fmt.Sprintf("column %q is %v", col, err)), nil, nil
+			}
+			values[col], write[col] = r, w
+		}
 	}
 
 	// Columns that already hold the device's value need nothing.
@@ -802,6 +909,11 @@ func (p *Pusher) decide(ctx context.Context, set scope.Set, pr prepared, current
 		return reject(res, ReasonReadOnly, readOnlyDetail(protected)), nil, nil
 	}
 	res.Status, res.Applied = Applied, sortedKeys(changed)
+	if write != nil {
+		for col := range changed {
+			changed[col] = write[col]
+		}
+	}
 	return res, &connector.Write{Table: c.Table, Key: key, Values: changed}, nil
 }
 

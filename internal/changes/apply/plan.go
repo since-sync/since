@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/since-sync/since/internal/changes"
@@ -139,7 +140,10 @@ func (p *planner) plan(ctx context.Context) error {
 	if err := p.rescopeChildren(ctx); err != nil {
 		return err
 	}
-	return p.finalChildren(ctx)
+	if err := p.finalChildren(ctx); err != nil {
+		return err
+	}
+	return p.strandedChildren(ctx)
 }
 
 // detectReplay sets replay when positions were handed out beyond
@@ -355,6 +359,117 @@ func (p *planner) rescopeChildren(ctx context.Context) error {
 			p.add(&doc{ref: r, orig: orig, seq: d.seq,
 				final: state{live: true, scope: to, version: adjusted.Version, parent: adjusted.Parent}})
 		}
+	}
+	return nil
+}
+
+// strandedChildren gives, on a replay, a live row back to every scopeFk
+// child that the interrupted attempt moved half way (its old-scope row
+// committed above applied_through, its live row did not) and that this
+// transaction does not reach through a parent. A feed that merges source
+// transactions (MongoDB) may replay a shorter merge than the attempt it
+// replays: the parent that moved is then in a later transaction, which no
+// longer counts as a replay once this one moves applied_through past the
+// stranded positions, and the children would stay without a live entry.
+// The child takes its parent's scope as it stands after this transaction,
+// or none; the parent's own transaction moves it on as usual when it is
+// applied. A child the attempt deleted itself is deleted again by its own
+// transaction. A child of a table the transaction truncates stays gone.
+// Stores that cannot read entries by position skip this.
+func (p *planner) strandedChildren(ctx context.Context) error {
+	rr, ok := p.read.(changes.RangeReader)
+	if !p.replay || !ok {
+		return nil
+	}
+	stranded := map[ref]changes.Entry{}
+	for after := p.applied; after < p.position; {
+		list, err := rr.EntriesAfter(ctx, after, p.position, p.a.opts.BatchRows)
+		if err != nil {
+			return err
+		}
+		if len(list) == 0 {
+			break
+		}
+		for _, e := range list {
+			after = max(after, e.Position)
+			if !e.Deleted || e.Parent == nil {
+				continue
+			}
+			if _, _, fk := p.a.cfg.Tables[e.SourceTable].Fk(); !fk {
+				continue
+			}
+			// A table this transaction truncates is gone, and so are
+			// the children the attempt deleted with it.
+			if _, gone := p.truncated[e.SourceTable]; gone {
+				continue
+			}
+			r := ref{e.SourceTable, e.DocID}
+			if _, ok := p.docs[r]; ok {
+				continue
+			}
+			if cur, ok := stranded[r]; !ok || e.Position > cur.Position {
+				stranded[r] = e
+			}
+		}
+	}
+	if len(stranded) == 0 {
+		return nil
+	}
+	byTable := map[string][]string{}
+	for r := range stranded {
+		byTable[r.table] = append(byTable[r.table], r.doc)
+	}
+	parents := map[string][]string{}
+	for _, table := range sortedKeys(byTable) {
+		ids := byTable[table]
+		slices.Sort(ids)
+		live, err := p.lookup(ctx, table, ids)
+		if err != nil {
+			return err
+		}
+		_, parent, _ := p.a.cfg.Tables[table].Fk()
+		for _, id := range ids {
+			r := ref{table, id}
+			if _, ok := live[id]; ok {
+				delete(stranded, r)
+				continue
+			}
+			if _, ok := p.docs[ref{parent, *stranded[r].Parent}]; !ok {
+				parents[parent] = append(parents[parent], *stranded[r].Parent)
+			}
+		}
+	}
+	found := map[ref]*changes.Entry{}
+	for _, table := range sortedKeys(parents) {
+		ids := slices.Compact(slices.Sorted(slices.Values(parents[table])))
+		got, err := p.lookup(ctx, table, ids)
+		if err != nil {
+			return err
+		}
+		for id, e := range got {
+			found[ref{table, id}] = p.adjust(e)
+		}
+	}
+	refs := slices.SortedFunc(maps.Keys(stranded), func(a, b ref) int {
+		if c := strings.Compare(a.table, b.table); c != 0 {
+			return c
+		}
+		return strings.Compare(a.doc, b.doc)
+	})
+	seq := len(p.order)
+	for _, r := range refs {
+		e := stranded[r]
+		_, parent, _ := p.a.cfg.Tables[r.table].Fk()
+		to := changes.ScopeNone
+		pr := ref{parent, *e.Parent}
+		if pd, ok := p.docs[pr]; ok {
+			if pd.final.live {
+				to = pd.final.scope
+			}
+		} else if pe := found[pr]; pe != nil {
+			to = pe.Scope
+		}
+		p.add(&doc{ref: r, seq: seq, final: state{live: true, scope: to, version: e.Version, parent: e.Parent}})
 	}
 	return nil
 }

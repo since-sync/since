@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -72,7 +73,7 @@ func usage() {
 Commands:
   serve          Start the sync server
   check-config   Validate configuration and database setup, then exit
-  setup          Print the SQL that prepares the database (never connects)
+  setup          Print the SQL (Postgres) or the mongosh script (MongoDB) that prepares the database (never connects)
   rebuild        Make since_changes equal to the synced tables now
   purge          Purge old deleted entries from since_changes now
   schema         Print the JSON Schema for the config file
@@ -363,8 +364,11 @@ func run(log *slog.Logger, why *exitReason, cfg *config.Config, db *config.Datab
 	if err != nil {
 		return err
 	}
-	log.Info("since listening", "addr", ln.Addr().String(), "mode", cfg.Mode, "tables", len(cfg.Tables), "db", describeDB(cfg, db),
-		"slot", cfg.Feed.Slot, "publication", cfg.Feed.Publication)
+	listening := []any{"addr", ln.Addr().String(), "mode", cfg.Mode, "tables", len(cfg.Tables), "db", describeDB(cfg, db)}
+	if db.Type == config.Postgres {
+		listening = append(listening, "slot", cfg.Feed.Slot, "publication", cfg.Feed.Publication)
+	}
+	log.Info("since listening", listening...)
 	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		why.set("http server: " + err.Error())
 		return err
@@ -456,10 +460,11 @@ func checkConfig(args []string) {
 	fmt.Printf("config %s: ok\n", *configPath)
 	fmt.Printf("  mode: %s\n", cfg.Mode)
 	fmt.Printf("  auth: issuer %s, scope claim %q, %s\n", cfg.Auth.Issuer, cfg.Auth.ScopeClaim, describeAudience(cfg.Auth.Audience))
-	fmt.Printf("  feed: publication %s, slot %s\n", cfg.Feed.Publication, cfg.Feed.Slot)
-	fmt.Printf("  changes: %s\n", describeChanges(cfg.Changes))
+	mongo := db != nil && db.Type == config.MongoDB
+	fmt.Printf("  feed: %s\n", describeFeed(cfg.Feed, mongo))
+	fmt.Printf("  changes: %s\n", describeChanges(cfg.Changes, mongo))
 	if cfg.PushEnabled() {
-		fmt.Printf("  push: %s\n", describePush(cfg.Push))
+		fmt.Printf("  push: %s\n", describePush(cfg.Push, mongo))
 	}
 	if e := cfg.Alerts.Email; e != nil {
 		fmt.Printf("  alerts: email to %s, digest every %d minutes (send a test with since alert-test)\n", strings.Join(e.To, ", "), e.DigestMinutes)
@@ -522,7 +527,7 @@ func checkConfig(args []string) {
 }
 
 // stateDescriber is a connector that can describe the state of
-// since_changes in one line. The Postgres connector is the only one today.
+// since_changes in one line.
 type stateDescriber interface {
 	ChangesState(ctx context.Context) (string, error)
 }
@@ -556,8 +561,7 @@ func printChangesState(cfg *config.Config, db *config.Database) {
 }
 
 // configChanger is a connector that can say what the next start of serve
-// rebuilds because the configuration changed. The Postgres connector is
-// the only one today.
+// rebuilds because the configuration changed.
 type configChanger interface {
 	ConfigChanges(ctx context.Context) ([]string, error)
 }
@@ -644,21 +648,56 @@ func catalogCheckTables(cfg *config.Config, db *config.Database, scan bool) ([]c
 	return w, conn.Tables(), err
 }
 
+// describeFeed renders the feed section on one line for check-config
+// output: the Postgres objects, or the MongoDB stream's timing.
+func describeFeed(f config.Feed, mongo bool) string {
+	if mongo {
+		return fmt.Sprintf("change stream, waits up to %d ms for news, reports every %d s", f.MaxAwaitMillis, f.StatusSeconds)
+	}
+	return fmt.Sprintf("publication %s, slot %s", f.Publication, f.Slot)
+}
+
 // describeChanges renders the changes section on one line for check-config
 // output: where the table is and the values that tune it.
-func describeChanges(c config.Changes) string {
+func describeChanges(c config.Changes, mongo bool) string {
 	journal := "local journal off"
 	if c.LocalJournal.Enabled() {
 		journal = "local journal " + c.LocalJournal.Path
 	}
-	return fmt.Sprintf("table %s.%s, retention %dd, batches of %d rows, lease %ds renewed every %ds, %s",
-		changes.Schema, changes.Table, c.RetentionDays, c.BatchRows, c.LeaseSeconds, c.LeaseRenewSeconds, journal)
+	where := fmt.Sprintf("table %s.%s", changes.Schema, changes.Table)
+	if mongo {
+		where = "collection " + changes.Table
+	}
+	return fmt.Sprintf("%s, retention %dd, batches of %d rows, lease %ds renewed every %ds, %s",
+		where, c.RetentionDays, c.BatchRows, c.LeaseSeconds, c.LeaseRenewSeconds, journal)
 }
 
 // describePush renders the push limits on one line for check-config output.
-func describePush(p config.Push) string {
+func describePush(p config.Push, mongo bool) string {
+	if mongo {
+		// Transactions do not wait for document locks; they conflict at once.
+		return fmt.Sprintf("%ds per transaction, %d in flight at most (more are answered 503 busy)", p.TransactionSeconds, p.MaxConcurrent)
+	}
 	return fmt.Sprintf("waits at most %ds for a locked row, %ds per transaction, %d in flight at most (more are answered 503 busy)",
 		p.LockTimeoutSeconds, p.TransactionSeconds, p.MaxConcurrent)
+}
+
+// defaultMongoPoolSize is the MongoDB driver's default maxPoolSize.
+const defaultMongoPoolSize = 100
+
+// applyDatabaseDefaults sets the defaults that depend on the database
+// type. On MongoDB push.maxConcurrent defaults from the driver's pool size
+// (maxPoolSize, 100 unless the URL sets it) minus 2, not from
+// connections.write, which only Postgres reads.
+func applyDatabaseDefaults(cfg *config.Config, db *config.Database) {
+	if cfg == nil || db == nil || db.Type != config.MongoDB || cfg.Push.MaxConcurrentSet {
+		return
+	}
+	pool := defaultMongoPoolSize
+	if v, err := strconv.Atoi(db.Params["maxPoolSize"]); err == nil && v > 0 {
+		pool = v
+	}
+	cfg.Push.MaxConcurrent = min(max(1, pool-2), config.MaxPushConcurrent)
 }
 
 // describeResolution renders a strategy on one line for check-config
@@ -708,6 +747,9 @@ func load(configPath string) (*config.Config, *config.Database, bool) {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "since: %v\n", err)
 		ok = false
+	}
+	if ok {
+		applyDatabaseDefaults(cfg, db)
 	}
 	return cfg, db, ok
 }

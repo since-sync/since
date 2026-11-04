@@ -2,7 +2,7 @@
 
 Builds design draft 4. MongoDB and SQL Server follow as their own plans once Postgres passes every gate below. Each step ends with its tests green and a commit; nothing moves on with a red test.
 
-**Beta gate after every step.** When a step's own tests are green and committed, the beta testers (the DBA and the chaos tester; the startup developer through step 4) test that step's build against their own databases. Their findings go to the advisory panel (one combined review from step 4's fix round on), which weighs each one and the proposed fix against the design; agreed fixes are made and retested before the next step starts. Each step's beta findings and fixes are recorded in [the log](since-changes-log.md).
+**Beta gate after every step.** When a step's own tests are green and committed, the beta testers (the DBA and the chaos beta tester; the startup developer through step 4) test that step's build against their own databases. Their findings go to the advisory panel (one combined review from step 4's fix round on), which weighs each one and the proposed fix against the design; agreed fixes are made and retested before the next step starts. Each step's beta findings and fixes are recorded in [the log](since-changes-log.md).
 
 ## Defaults (all configuration)
 
@@ -115,15 +115,15 @@ Concepts (the "no extra tables" promise changes), getting started, the client gu
 
 Every one must pass before Postgres is called done:
 
-1. **Model-based chaos run.** The chaos tester's harness rebuilt for the new design: random inserts, updates, deletes, key changes, scope and parent moves, TRUNCATE, large TOAST rows, 50 devices syncing at random with random page sizes, Since killed at random, the slot dropped, a long open transaction. Pass, over every seed:
+1. **Model-based chaos run.** The chaos beta tester's harness rebuilt for the new design: random inserts, updates, deletes, key changes, scope and parent moves, TRUNCATE, large TOAST rows, 50 devices syncing at random with random page sizes, Since killed at random, the slot dropped, a long open transaction. Pass, over every seed:
    - every device equals its scope query, key and version;
    - no row outside the token's scope is ever delivered;
    - every page applies with foreign keys deferred;
    - zero 409s other than the four reasons.
-2. **The testers' earlier scenarios**, replayed: all end with each device equal to the database.
+2. **The beta testers' earlier scenarios**, replayed: all end with each device equal to the database.
 3. **Load.** pgbench on synced tables with and without Since: app p99 write latency changes by under 2%, extra WAL per write measured and published, feed lag p99 under 5 seconds at the target rate, `since_changes` bloat bounded after 24 hours.
 4. **Fan-out.** A parent with 1M children moved while devices pull at page size 7: pages apply, memory bounded, no device ever holds the moved parent without all its children.
-5. **Beta retest.** The startup developer, the DBA and the chaos tester rerun against the build.
+5. **Beta retest.** The startup developer, the DBA and the chaos beta tester rerun against the build.
 
 ## Decided
 

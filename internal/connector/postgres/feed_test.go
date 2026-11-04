@@ -169,7 +169,7 @@ func fakeDialRun(t *testing.T, errs []error) []time.Duration {
 	f := NewFeed(nil, cfg, &config.Database{}, nil, quietLog())
 	// A store that grants the lease at once; the dial fails before any
 	// session reaches it.
-	f.side = &changeSide{store: &leaseStore{free: true, renewOK: true}, owner: "me", lease: time.Minute, renew: time.Hour, txLimit: time.Hour, log: quietLog()}
+	f.side = newSide(&leaseStore{free: true, renewOK: true}, "me", time.Minute, time.Hour, time.Hour, quietLog())
 	f.DownAlert = time.Hour
 	f.StatusInterval = time.Hour
 	ctx, cancel := context.WithCancel(context.Background())

@@ -169,7 +169,7 @@
       }
     },
     "feed": {
-      "description": "Change-feed objects on the source database. Postgres only.",
+      "description": "How the change feed follows the source database. publication and slot are Postgres only and MongoDB ignores them; maxAwaitMillis is MongoDB only and Postgres ignores it.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -191,6 +191,20 @@
           "maximum": 3600,
           "default": 30,
           "description": "The longest the feed waits between attempts to reconnect after the connection is lost."
+        },
+        "maxAwaitMillis": {
+          "type": "integer",
+          "minimum": 50,
+          "maximum": 10000,
+          "default": 500,
+          "description": "MongoDB only. How long an idle change stream waits for news before it answers, in milliseconds. It sets how late the last group before an idle period is applied."
+        },
+        "statusSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600,
+          "default": 10,
+          "description": "How often the feed reports its position while the source is idle, in seconds. On Postgres it is the standby status interval; on MongoDB it paces recording an idle stream's resume token."
         }
       }
     },
@@ -225,7 +239,7 @@
           "minimum": 1,
           "maximum": 3600,
           "default": 5,
-          "description": "The longest a push waits for a row lock another transaction holds. Past it the push is answered 503 with detail locked."
+          "description": "The longest a push waits for a row lock another transaction holds. Past it the push is answered 503 with detail locked. MongoDB ignores it: transactions do not wait for document locks there, they conflict at once."
         },
         "transactionSeconds": {
           "type": "integer",
