@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -235,9 +236,6 @@ func (t *pushTx) write(ctx context.Context, w connector.Write) (connector.Row, e
 	if err != nil {
 		return connector.Row{}, errBadKey{&connector.ConstraintError{Constraint: "_id", Detail: err.Error(), LogDetail: err.Error()}}
 	}
-	octx, cancel := t.op(ctx)
-	defer cancel()
-	coll := t.db.Collection(w.Table)
 	names := make([]string, 0, len(w.Values))
 	for k := range w.Values {
 		if k != "_id" {
@@ -245,6 +243,14 @@ func (t *pushTx) write(ctx context.Context, w connector.Write) (connector.Row, e
 		}
 	}
 	sort.Strings(names)
+	for _, k := range names {
+		if err := fieldName(k); err != nil {
+			return connector.Row{}, errBadKey{err}
+		}
+	}
+	octx, cancel := t.op(ctx)
+	defer cancel()
+	coll := t.db.Collection(w.Table)
 	fields := make(bson.D, 0, len(names)+1)
 	for _, k := range names {
 		fields = append(fields, bson.E{Key: k, Value: w.Values[k]})
@@ -301,6 +307,26 @@ func (t *pushTx) mustExist(ctx context.Context, table string) error {
 	}
 	t.present[table] = true
 	return nil
+}
+
+// fieldName refuses a pushed field name MongoDB would not take as one
+// top-level field: a dot makes it a path into another field (a.b sets
+// inside a, which may be excluded from sync), a leading dollar sign an
+// operator, and an empty name is no field. It is a ConstraintError the
+// database never saw.
+func fieldName(name string) error {
+	var why string
+	switch {
+	case name == "":
+		why = "a field name must not be empty"
+	case strings.HasPrefix(name, "$"):
+		why = "a field name must not start with $"
+	case strings.Contains(name, "."):
+		why = "a field name must not contain a dot"
+	default:
+		return nil
+	}
+	return &connector.ConstraintError{Constraint: "field name", Detail: why, LogDetail: fmt.Sprintf("%s: %q", why, name)}
 }
 
 // errBadKey is a refusal decided before the database was asked: the

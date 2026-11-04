@@ -38,7 +38,7 @@ const pushTestCfg = `{
     "work_orders": { "scopes": { "tenant_id": true, "site_id": true }, "conflictResolution": %s },
     "employees": { "scopes": { "tenant_id": true, "site_id": true }, "exclude": ["password_hash"],
                    "conflictResolution": "client" },
-    "training_records": { "scopeFk": { "employee_id": "employees" }, "conflictResolution": "client" }
+    "training_records": { "scopeFk": { "employee_id": "employees" }, "exclude": ["private"], "conflictResolution": "client" }
   }
 }`
 
@@ -663,6 +663,64 @@ func TestPushUndeclaredFieldWithValidator(t *testing.T) {
 				t.Errorf("badge %v", raw)
 			}
 		})
+	}
+}
+
+// A pushed field name MongoDB reads as a path or an operator (a dot, a
+// leading dollar sign) or an empty one is refused before the write is
+// built: private.flag would $set inside the excluded private, a dotted
+// name on an insert would make a nested document. The change is rejected
+// as a constraint, nothing is written, and the push goes on.
+func TestPushRefusesPathFieldNames(t *testing.T) {
+	w := newPushWorld(t, `"client"`)
+	site7 := mustScope(t, "tenant_id:42", "site_id:7")
+	emp := oid(7200)
+	w.insert("employees", bson.D{{Key: "_id", Value: emp}, {Key: "tenant_id", Value: int32(42)}, {Key: "site_id", Value: int32(7)}, {Key: "first_name", Value: "Ann"}})
+	_, ev, _ := w.stored("employees", emp.Hex())
+	w.entry("employees", emp.Hex(), scope7, ev, false)
+	n := 7200
+	for _, path := range []string{"batched", "sequential"} {
+		for _, name := range []string{"private.flag", "course.y", "$where", ""} {
+			t.Run(path+"/"+name, func(t *testing.T) {
+				w.t = t
+				n += 3
+				id, fresh, other := oid(n), oid(n+1), oid(n+2)
+				w.insert("training_records", bson.D{{Key: "_id", Value: id}, {Key: "employee_id", Value: emp}, {Key: "course", Value: "c1"},
+					{Key: "private", Value: bson.D{{Key: "flag", Value: false}}}})
+				row, v, _ := w.stored("training_records", id.Hex())
+				if _, leaked := row["private"]; leaked {
+					t.Fatalf("the excluded field was read: %v", row)
+				}
+				w.entry("training_records", id.Hex(), scope7, v, false)
+				values := wireRoundTrip(t, engine.Wire(row))
+				values["course"] = "c2"
+				values[name] = true
+				res := w.push(path, site7,
+					engine.PushChange{Table: "training_records", Key: map[string]any{"_id": id.Hex()}, Version: v, Values: values},
+					engine.PushChange{Table: "training_records", Key: map[string]any{"_id": fresh.Hex()},
+						Values: map[string]any{"employee_id": emp.Hex(), "course": "c3", name: true}},
+					engine.PushChange{Table: "training_records", Key: map[string]any{"_id": other.Hex()},
+						Values: map[string]any{"employee_id": emp.Hex(), "course": "c4"}})
+				for i, r := range res[:2] {
+					if r.Status != engine.Rejected || r.Reason != engine.ReasonConstraint {
+						t.Errorf("change %d with field %q: %+v, want rejected as a constraint", i, name, r)
+					}
+				}
+				if res[2].Status != engine.Applied {
+					t.Errorf("the change after them: %+v", res[2])
+				}
+				raw := w.raw("training_records", id)
+				if b, ok := raw.Lookup("private", "flag").BooleanOK(); !ok || b {
+					t.Errorf("private is %v", raw.Lookup("private"))
+				}
+				if s, _ := raw.Lookup("course").StringValueOK(); s != "c1" {
+					t.Errorf("the refused update was written: %v", raw)
+				}
+				if err := w.db.Collection("training_records").FindOne(w.ctx, bson.D{{Key: "_id", Value: fresh}}).Err(); !errors.Is(err, mongo.ErrNoDocuments) {
+					t.Errorf("the refused insert was written: %v", err)
+				}
+			})
+		}
 	}
 }
 
