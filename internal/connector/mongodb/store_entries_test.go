@@ -22,6 +22,7 @@ var (
 	_ local.Origin           = (*Store)(nil)
 	_ engine.KeyColumnSource = (*Store)(nil)
 	_ changes.EntryCounter   = (*readTx)(nil)
+	_ changes.RangeReader    = (*readTx)(nil)
 	_ changes.Purger         = (*Store)(nil)
 	_ interface {
 		ChangesState(context.Context) (string, error)
@@ -571,6 +572,93 @@ func TestStoreWithApplier(t *testing.T) {
 				}
 				return nil
 			})
+		})
+	}
+}
+
+// failingSource fails the commit of its n-th write transaction (counting
+// from 1), as a WriteConflict or a killed process would.
+type failingSource struct {
+	ownerSource
+	commits, n *int
+}
+
+var errReplayCommit = errors.New("injected commit failure")
+
+func (f failingSource) Begin(ctx context.Context) (changes.WriteTx, error) {
+	tx, err := f.ownerSource.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return failingTx{tx, f}, nil
+}
+
+type failingTx struct {
+	changes.WriteTx
+	f failingSource
+}
+
+func (t failingTx) Commit(ctx context.Context) error {
+	*t.f.commits++
+	if *t.f.commits == *t.f.n {
+		t.WriteTx.Rollback(ctx)
+		return errReplayCommit
+	}
+	return t.WriteTx.Commit(ctx)
+}
+
+// The feed merges source transactions, so the replay of an interrupted
+// attempt may be a shorter merge: here the attempt merged an unrelated
+// insert with a parent move whose children it moved half way, and the
+// replay applies the insert alone, then the move. The children must end
+// live under the parent's new scope.
+func TestStoreReplayOfAShorterMerge(t *testing.T) {
+	cfg := &config.Config{Tables: map[string]config.Table{
+		"sites":     {Scopes: map[string]bool{"tenant_id": true}},
+		"employees": {ScopeFk: map[string]string{"site_id": "sites"}},
+	}}
+	site := func(id string, op apply.Op, tenant int64) apply.Change {
+		return apply.Change{Table: "sites", Op: op, Key: id, Values: map[string]any{"id": id, "tenant_id": tenant}}
+	}
+	emp := func(id string) apply.Change {
+		return apply.Change{Table: "employees", Op: apply.Insert, Key: id, Values: map[string]any{"id": id, "site_id": "s1"}}
+	}
+	other := []apply.Change{site("s9", apply.Insert, 9)}
+	move := []apply.Change{site("s1", apply.Update, 2)}
+	ctx := context.Background()
+	for k := 1; ; k++ {
+		s, _ := entryStore(t)
+		a := apply.New(cfg, nil, apply.Options{BatchRows: 2})
+		src := ownerSource{s, "w"}
+		if _, _, err := a.Apply(ctx, src, apply.Txn{Changes: []apply.Change{site("s1", apply.Insert, 1), emp("e1"), emp("e2"), emp("e3")}, CommitAt: at, FeedPosition: testToken}); err != nil {
+			t.Fatal(err)
+		}
+		commits, n := 0, k
+		merged := apply.Txn{Changes: append(append([]apply.Change{}, other...), move...), CommitAt: at, FeedPosition: testToken}
+		if _, _, err := a.Apply(ctx, failingSource{src, &commits, &n}, merged); err == nil {
+			if k < 3 {
+				t.Fatalf("only %d write transactions: the test needs more", k-1)
+			}
+			break
+		} else if !errors.Is(err, errReplayCommit) {
+			t.Fatal(err)
+		}
+		for _, list := range [][]apply.Change{other, move} {
+			if _, _, err := a.Apply(ctx, src, apply.Txn{Changes: list, CommitAt: at, FeedPosition: testToken}); err != nil {
+				t.Fatalf("commit %d failed: replay: %v", k, err)
+			}
+		}
+		inTx(t, s, func(tx changes.WriteTx) error {
+			got, err := tx.Lookup(ctx, "employees", []string{"e1", "e2", "e3"})
+			if err != nil {
+				return err
+			}
+			for _, id := range []string{"e1", "e2", "e3"} {
+				if e, ok := got[id]; !ok || e.Scope != "tenant_id:2" {
+					return fmt.Errorf("commit %d failed: %s live=%v at %q, want tenant_id:2", k, id, ok, e.Scope)
+				}
+			}
+			return nil
 		})
 	}
 }

@@ -434,6 +434,15 @@ type ReadTx interface {
 	Rollback(ctx context.Context) error
 }
 
+// RangeReader is what a ReadTx may also answer: at most limit entries
+// with a position in (after, upTo], ordered by position, of every scope
+// and deleted ones too, in the transaction's own snapshot. The applier
+// asks it on a replay for the positions an interrupted attempt handed out
+// (between applied_through and the counter).
+type RangeReader interface {
+	EntriesAfter(ctx context.Context, after, upTo int64, limit int) ([]Entry, error)
+}
+
 // EntryCounter is what a ReadTx may also answer: how many live entries lie
 // within scopes up to upTo, counted at most to limit+1, in the
 // transaction's own snapshot and on its own connection, under a statement

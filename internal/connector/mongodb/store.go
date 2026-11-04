@@ -769,6 +769,22 @@ func (r *readTx) Children(ctx context.Context, childTable string, parentKeys []s
 	return out, err
 }
 
+// EntriesAfter implements changes.RangeReader in the read's snapshot.
+func (r *readTx) EntriesAfter(ctx context.Context, after, upTo int64, limit int) ([]changes.Entry, error) {
+	if r.done {
+		return nil, errTxDone
+	}
+	if limit < 1 || upTo <= after {
+		return nil, nil
+	}
+	var out []changes.Entry
+	err := r.read(ctx, func(ctx context.Context) (err error) {
+		out, err = findEntries(ctx, r.s.rc(), entriesAfterFilter(after, upTo), options.Find().SetSort(entriesAfterSort).SetLimit(int64(limit)))
+		return err
+	})
+	return out, err
+}
+
 func (r *readTx) LiveKeys(ctx context.Context, table string, after *string, limit int) ([]string, error) {
 	if r.done {
 		return nil, errTxDone
