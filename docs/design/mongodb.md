@@ -1,6 +1,6 @@
 # MongoDB sync: design (v0.2)
 
-Status: design round, for review. Nothing here is built. It gives MongoDB what the Postgres implementation of [since_changes](since-changes.md) as released in v0.1.0 gives: the same sync semantics on replica sets of 7.0 or later, with the limits below. It uses the lessons of the [build log](since-changes-log.md), without changing the [wire protocol](spec-wire.md), the [device contract](spec-device.md) or the [version encoding](spec-version.md).
+Status: built in v0.2.0; this is the design it was built to. It gives MongoDB what the Postgres implementation of [since_changes](since-changes.md) as released in v0.1.0 gives: the same sync semantics on replica sets of 7.0 or later, with the limits below. It uses the lessons of the [build log](since-changes-log.md), without changing the [wire protocol](spec-wire.md), the [device contract](spec-device.md) or the [version encoding](spec-version.md).
 
 Since stays a transport: it validates no data and runs no business rules. Every decision below is about moving documents correctly, never about judging them.
 
@@ -33,7 +33,7 @@ Since stays a transport: it validates no data and runs no business rules. Every 
 | `_id` that is an embedded document, an array, a double, a decimal, a date or a regex; mixed `_id` types in one collection | One `_id` type per collection gives one key text and one sort order (section 7.1). | check-config error for a declared type or a document of another type; the rebuild scanner and the feed stop loudly on one (section 13, decision 6) |
 | Scope fields or `scopeFk` fields below the top level (`a.b`) | The catalog and the scope keys are top-level only, as columns are on Postgres. | check-config error |
 | Client-side field level or queryable encryption on synced fields | Randomized ciphertext changes on every write, so versions never settle. | Not detected; documented |
-| MongoDB before 7.0 | 6.0 reached end of life in 2025; CI runs 7.0 as the gating job and 8.0 as a non-blocking job (8.0 did not start on the CI kernel, build log step 13); 8.0 is listed as supported once that job and a tester run are green. | check-config error naming the version |
+| MongoDB before 7.0 | 6.0 reached end of life in 2025; CI runs 7.0 as the gating job and 8.0 as a non-blocking job (8.0 did not start on the CI kernel, build log step 13); 8.0 is listed as supported once that job and a chaos run are green. | check-config error naming the version |
 | Wire-compatible services (Amazon DocumentDB, Azure Cosmos DB for MongoDB) | They differ in snapshot reads, transactions and change streams. | check-config error when `hello` or `buildInfo` identifies them; otherwise undefined |
 
 ## 2. since_changes on MongoDB
@@ -486,7 +486,7 @@ A new section in `docs/dba.md` and a new `docs/connectors/mongodb.md`: what Sinc
 | Load | `SINCE_TEST_MONGO` | Throughput of the single counter: write transactions per second each taking positions, with `w: majority`, on one and three members, against the Postgres applier figures (125 to 250 per second); merged groups under a non-transactional burst; purge of 2M deleted entries in batches with application writes running (worst transaction, oplog volume, application latency); the query plans of page selection, `Lookup`, `Children`, purge and the count asserted to use the indexes of 2.3 |
 | Pull and push | `SINCE_TEST_MONGO` | The connector-neutral HTTP harness of the Postgres e2e tests, made to take a connector: SQLite devices with deferred foreign keys at page sizes 1, 7 and default under churn, every device equal to the source; each 409 reason; waiting page; totalPages and its timeout path; the push decision table for three strategies on both paths; a duplicate key and a validator refusal inside a batch (others applied, one rejected, one rerun), three refusals (per-change fallback); `WriteConflict`, `MaxTimeMSExpired` and an unknown commit result injected with the `failCommand` fail point; every BSON vector pulled and pushed back unchanged gives `applied` and no change event |
 | Restore | `SINCE_TEST_MONGO`, database tools | 9.2 with `mongodump`/`mongorestore` and `rs.stepDown()` |
-| Testers | a replica set | The chaos model run, handovers with a killed writer, lost history under load, the first sync and the purge load of step 7, both `removedTables` modes with a kill in the middle |
+| Chaos and fault runs | a replica set | The chaos model run, handovers with a killed writer, lost history under load, the first sync and the purge load of step 7, both `removedTables` modes with a kill in the middle |
 
 Every task starts with its failing test: the test is committed first and shown failing for the expected reason, then the code.
 
@@ -496,27 +496,26 @@ Every task starts with its failing test: the test is committed first and shown f
 - **CI on 8.0, now:** a second job, identical but `mongo:8`, marked `continue-on-error` (non-blocking), with the container log printed when the server fails to start (build log step 13). It becomes gating when it is green on the runner kernel. The fault-injection layer runs in a third job with three members.
 - **Docker locally**: `docker run -d -p 27017:27017 mongo:7 mongod --replSet rs0 --bind_ip_all --setParameter enableTestCommands=1`.
 - **Without Docker**: a plain `mongod` binary. The test helper (`mongotest.Start`) needs no mongosh: when `hello` shows no set name it runs `replSetInitiate` itself through the driver (`directConnection=true`) and creates the fixture users and collections that `init.js` creates. A developer runs `mongod --replSet rs0 --dbpath $DIR --port 27017 --bind_ip 127.0.0.1 --setParameter enableTestCommands=1 --fork --logpath $DIR/log` from any 7.0 binary: the mongodb.com tarball, Homebrew `mongodb-community@7.0` on macOS, or conda-forge.
-- **This sandbox** (checked with `which mongod docker`): no `mongod`; the Docker CLI is present but no daemon is running; `fastdl.mongodb.org` and `repo.mongodb.org` are refused by the proxy; `conda.anaconda.org` is reachable and conda-forge has `mongodb-7.0.34` for linux-64. The route here is `micromamba create -p $DIR -c conda-forge mongodb=7.0` (micromamba itself comes from conda-forge's `micromamba` package), then the `mongod` line above. Task 6 adds `dev/mongo/local.sh` doing exactly this, and tester briefs point to it.
 
 ## 12. Work breakdown
 
-Six tasks in dependency order. Task 1's conformance suite lands first, so task 3 is developed against it from its first commit. Task 2 (codec and vectors) runs in parallel with task 1 and gates tasks 4 and 5: neither starts until the vectors and the parity test are merged, because both hash and convert through it. "Opus" marks the correctness-sensitive ones: they touch the lease fence, the counter, the feed's grouping and positions, or the push decision path, where a mistake loses or resurrects rows silently.
+Six tasks in dependency order. Task 1's conformance suite lands first, so task 3 is developed against it from its first commit. Task 2 (codec and vectors) runs in parallel with task 1 and gates tasks 4 and 5: neither starts until the vectors and the parity test are merged, because both hash and convert through it. Tasks 1, 3, 4 and 5 are correctness-sensitive: they touch the lease fence, the counter, the feed's grouping or the push decision, where a mistake loses or resurrects rows silently.
 
-### Task 1: Neutral feed core and store conformance suite (Opus)
+### Task 1: Neutral feed core and store conformance suite
 
 - Move from `internal/connector/postgres` into `internal/changes/feedcore`, without behaviour change: the lease keeper (`changeSide`: acquire once per process, renew, skip renew during a write transaction, Extend at half a lease, release), `changesStart` with the rebuild mark, configuration hashes and `removedTables` logic, `catchUpApplied`, housekeeping start, the rebuild-needed event and the progress gauges. The connector supplies `StreamStart(ctx) (pos string, lost bool, err error)` (Postgres computes `lost` as "slot ahead of the recorded position").
 - `cmd/since`: `changeStorer.ChangeStore` returns `changes.Store`, not `*postgres.Store`.
 - Move the Postgres store tests into `internal/changes/storetest.Run(t, Harness)`; `Harness` opens a store, sets the counter back, cuts a writer off and kills a transaction. This part is merged first, on its own, before the feed-core move.
 - Failing test first: `feedcore` tests against `changestest` for each `changesStart` case (ported from the Postgres feed tests), red until the move. Gate: the full Postgres suite green, unchanged.
 
-### Task 2: BSON value codec and parity vectors (Sonnet)
+### Task 2: BSON value codec and parity vectors
 
 - `internal/connector/mongodb/bsonval`: `KeyText(v) (string, error)`, `ParseKey(t IDType, text) (any, error)`, `Row(doc bson.Raw, fields Fields) version.Row` (section 7.2, with declared-but-absent fields as nil), `ToWire(v) any`, `FromWire(v any, col config.Column, stored *bson.RawValue) (any, error)`, `ScopeText(v) string`.
 - `testdata/bson_vectors.json` and the parity test by vector name; `FromWire` cases for the three rules of 7.4, including the int64/double default; the missing-equals-null rule. No server needed.
 - `testdata/errors.json` and the error mapping (8.5) as a pure function `classify(err) error`, so task 5 only wires it.
 - Failing test first: the parity test referencing the Postgres vectors.
 
-### Task 3: MongoDB change store and setup (Opus; needs 1)
+### Task 3: MongoDB change store and setup (needs 1)
 
 - `internal/connector/mongodb/store.go`: `changes.Store`, `ReadTx` (snapshot session), `WriteTx` (fence on owner and generation, counter in the same transaction, 3.2 and 2.4), `changes.PageSource`, `changes.EntryCounter`, `changes.Purger` (9.1), `local.Origin`, `engine.KeyColumnSource`, `(*Catalog).ChangeStore(leaseTTL) changes.Store`, `ChangesState`; identity with the replica set name (3.4); the optional `killSessions` takeover (3.5).
 - The indexes of 2.3 (position, row key, live, scope, parent) with their plans asserted, and `since_changes` purge on MongoDB with its timeout and halving.
@@ -524,20 +523,20 @@ Six tasks in dependency order. Task 1's conformance suite lands first, so task 3
 - The single-counter load test of 11.1.
 - Failing test first: `storetest.Run` against MongoDB, plus the setup golden file and its idempotence on a throwaway database.
 
-### Task 4: Change stream feed and rebuild scanner (Opus; needs 1, 2, 3)
+### Task 4: Change stream feed and rebuild scanner (needs 1, 2, 3)
 
 - `internal/connector/mongodb/feed.go`: stream (4.2), grouping, completion and merging (4.3), images at commit time and the fallback (4.4), token recording (4.6), the event table (4.7), lost history (4.8), the rebuild's T0 (5); `ScanTable` and `Exists`; `(*Connector).Feed` returning a runner with `WriteChanges`, `RebuildChanges`, `PurgeChanges`, `ConfigChanges` and the gauges serve reads.
 - The history window handling (4.4: gauges, `snapshot-window` event, coalescing fallback) and the restore signal of 4.8; the feed's fault-injection tests (stepdown, killed primary, killed writer, rollover).
 - Failing test first: the recorded-event grouping fixtures (unit, including the multi-`applyOps` transaction and the idle token), then the feed rules on a fixture database.
 
-### Task 5: Pull reads and push writes (Opus for the engine change; needs 2, 3)
+### Task 5: Pull reads and push writes (needs 2, 3)
 
 - `Fetch` in the pull's snapshot; `Begin`/`Tx` and `BeginBatch`/`Batch` (8.2); the push lock buckets (8.3); the error wrapper with `SQLState()` over task 2's `classify` (8.5).
 - Engine: `connector.WriteAbortedError` and the rerun then per-change fallback (8.4); `connector.StoredWireDecoder` (7.4).
 - Push fault-injection tests: stepdown and killed primary mid-push, `failCommand` for each class of 8.5.
 - Failing test first: the push decision table on MongoDB, two pushes racing on one parent (red until 8.3), and a refusal inside a batch (red until 8.4).
 
-### Task 6: check-config, serve, docs, CI and local mongod (Sonnet; needs 3, 4, 5)
+### Task 6: check-config, serve, docs, CI and local mongod (needs 3, 4, 5)
 
 - check-config (10.4), the catalog's refusal of `mongos` and relaxed `CanWrite`; serve accepts MongoDB; the configuration keys (10.1) in `schema.json` and the reference.
 - `docs/connectors/mongodb.md`, the DBA section (10.6), client guide MongoDB wire column, troubleshooting lines; remove "serve supports postgres today".
@@ -555,7 +554,7 @@ Six tasks in dependency order. Task 1's conformance suite lands first, so task 3
 | 4 | 6 | the runner methods `cmd/since` type-asserts (`changeFeeder`, `changeRebuilder`, `changePurger`, `stateDescriber`, `configChanger`) |
 | 5 | 6 | `connector.Connector` complete for MongoDB |
 
-## 13. Decisions (open questions settled by the panel)
+## 13. Decisions
 
 1. **Identity.** The replica set name joined with the random `identity` document seeded by setup (3.4). No extra privilege. Restores are caught by the generation ids, the counter guard (2.5) and a stored resume token that no longer resumes (4.8); a restore into another set by the name.
 2. **Driver dependency.** Pin `go.mongodb.org/mongo-driver/v2` in `go.mod` (reproducible and reviewable) instead of `go get @latest` in CI; the `-tags mongo` build tag was used during v0.2 development and dropped before the release, so every binary serves MongoDB.
@@ -565,4 +564,4 @@ Six tasks in dependency order. Task 1's conformance suite lands first, so task 3
 6. **Mixed `_id` types.** Unsupported in v0.2, and never silent: check-config probes for them and errors, the rebuild scanner stops with an error, and the feed raises a critical event and does not move past the group (7.1).
 7. **Missing fields.** Hashed and sent as null; missing and null hash the same, for declared and undeclared fields alike (7.2), and the client guide says so. Adding a property to a validator rebuilds that collection once.
 8. **Takeover after a crash inside a transaction.** Bounded by `transactionLifetimeLimitSeconds` (default 60), accepted and documented; no request to lower a cluster-wide setting. When the role holds the optional `inprog` and `killAnySession`, the standby ends the dead writer's `since-feed` session with `killSessions` (3.5). Required and optional privileges are listed in 10.3.
-9. **MongoDB 8.0.** A non-blocking CI job on `mongo:8` from the start (11.2); 7.0 is the minimum, and 8.0 is listed as supported once that job and a tester run are green.
+9. **MongoDB 8.0.** A non-blocking CI job on `mongo:8` from the start (11.2); 7.0 is the minimum, and 8.0 is listed as supported once that job and a chaos run are green.

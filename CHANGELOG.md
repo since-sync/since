@@ -2,7 +2,7 @@
 
 All notable changes to Since are listed here. The format follows Keep a Changelog.
 
-## [0.2.0] - 2026-11-03 (not tagged yet)
+## [0.2.0] - 2026-11-03
 
 ### Added
 - MongoDB as a source: the same sync semantics as Postgres, on replica sets of 7.0 or later. A database-level change stream fills `since_changes`; push runs in a transaction with lock buckets in `since_locks`. Each committed row version is delivered at least once and applied idempotently.

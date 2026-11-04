@@ -1,6 +1,6 @@
 # Release notes: v0.2.0
 
-Date: 2026-11-03 (not tagged yet). These notes are for an operator and for an app developer.
+Date: 2026-11-03. These notes are for an operator and for an app developer.
 
 ## What is new: MongoDB
 

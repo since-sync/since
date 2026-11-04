@@ -182,6 +182,8 @@ Since asks for no change to that cluster-wide setting. Give the role `inprog` an
 
 A push is one multi-document transaction with `w: majority`. There are no row locks to wait on: a concurrent write to the same document makes one transaction fail with a write conflict, which Since retries once and then answers `503` with `detail: contended`. A transaction that waited past the server's lock limit, or ran past `push.transactionSeconds`, is `503` with `detail: locked`. `push.lockTimeoutSeconds` does nothing on MongoDB.
 
+**A dropped or renamed collection.** A push never creates a collection, and never answers `gone` for a document of one that is missing: an insert, an edit or a version check against a synced collection that was dropped or renamed away fails the push with `503` and an error naming the collection, since a collection created by an insert would lack its validator and indexes, and a device told `gone` drops a row no pull brings back once the collection is renamed back. Rename it back or create it again as it was; devices send the push again. The check runs outside the push's transaction, so a drop or rename in the moment between the check and the write is not caught.
+
 **There is no share lock on parents.** The section "The share lock a push takes" above does not apply: an office update of a parent never waits for a push. Instead, pushes serialize on the `since_locks` documents, so two Since pushes cannot race on a parent. The protection against write skew covers only Since pushes: against your application's own transactions the guarantee is weaker, and the connector page states exactly what happens when an application deletes or moves a parent in the same few milliseconds as a push touches its children. `check-config` counts `scopeFk` children whose parent is missing and warns.
 
 ### Purge
@@ -196,11 +198,14 @@ Deleted entries older than `changes.retentionDays` are purged by the lease holde
 | A restore with Since stopped | The stored resume token is older. It resumes if it is still in the oplog (replaying the restore's drops as above), otherwise Since rebuilds. Same result |
 | A file system snapshot or point-in-time restore of the replica set | The oplog is new, so the stored token no longer resumes. Taken as a restore: new generation, rebuild. Same result |
 | The database restored into another replica set | The replica set name in the identity differs: every cursor gets `409 restored` |
+| A restore of `since_changes` from a `mongodump` taken while Since was writing, without `--oplog` | Handled. Such a dump reads document by document, so it can hold entries and an `applied_through` above its position counter. Since moves the counter past the highest of them when it next takes the writer lease (at once when the restore is under a running writer, else at start), logs it, and starts the new generation above them, so no position is handed out twice. Cursors past the restored entries get `409 restored` |
 | A failover that loses nothing | The stream resumes from the stored token on the new primary. Generations are unchanged. No 409 |
 
 Writes that were not majority-committed and were rolled back on the old primary were never in the stream or in `since_changes`.
 
 A primary-secondary-arbiter set with a secondary down cannot acknowledge majority writes. The feed and pushes stop (change streams stop too). This is documented and not worked around.
+
+**Replays.** The feed merges consecutive source transactions into one write transaction, written in batches. When one fails between batches, the replay may merge fewer, so it reads the entries the failed attempt wrote and gives every `scopeFk` child it left with only a deleted entry a live row under its parent's current scope. That read comes in pages of `batchRows`, but what it collects is not bounded by them: it is at most the entries of one interrupted write transaction. Children of a collection the transaction emptied stay deleted.
 
 ### What to watch
 
