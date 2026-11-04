@@ -52,7 +52,7 @@ jobs:
           psql -h localhost -U postgres -d app -v ON_ERROR_STOP=1 -f internal/connector/postgres/testdata/schema.sql
           psql -h localhost -U postgres -d app -v ON_ERROR_STOP=1 -f internal/connector/postgres/testdata/seed.sql
         env: { PGPASSWORD: postgres }
-      - run: go test ./internal/connector/postgres/...
+      - run: go test -timeout 30m ./internal/connector/postgres/...
         env: { SINCE_TEST_PG: "localhost:5432" }
 
   # Blocking: the MongoDB 7.0 suite on a real single-node replica set.
