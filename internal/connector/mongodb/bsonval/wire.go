@@ -255,11 +255,10 @@ func toInteger(t string, v any) (any, error) {
 	}
 	n, err := strconv.ParseInt(text, 10, 64)
 	if err != nil {
-		f, ferr := strconv.ParseFloat(text, 64)
-		if ferr != nil || f != math.Trunc(f) || math.Abs(f) >= 1<<53 {
+		var ok bool
+		if n, ok = exactInteger(text); !ok {
 			return nil, wireErr(t, "a whole number that fits")
 		}
-		n = int64(f)
 	}
 	if t == "int" {
 		if n < math.MinInt32 || n > math.MaxInt32 {
@@ -268,6 +267,64 @@ func toInteger(t string, v any) (any, error) {
 		return int32(n), nil
 	}
 	return n, nil
+}
+
+// exactInteger reads a number written with a fraction or an exponent
+// exactly, digit by digit, never through a float: 1.0000000000000001 is
+// not a whole number, though it rounds to one as a double. Its value must
+// be whole and below 2^53 in magnitude, the range where such a number
+// means one integer whatever reads it.
+func exactInteger(text string) (int64, bool) {
+	s := text
+	neg := strings.HasPrefix(s, "-")
+	if neg {
+		s = s[1:]
+	}
+	exp := 0
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		e, err := strconv.Atoi(strings.TrimPrefix(s[i+1:], "+"))
+		if err != nil {
+			// An exponent beyond int: zero digits are zero, any others
+			// are not a whole number that fits.
+			e = math.MaxInt32
+			if strings.HasPrefix(s[i+1:], "-") {
+				e = math.MinInt32
+			}
+		}
+		exp, s = e, s[:i]
+	}
+	whole, frac, _ := strings.Cut(s, ".")
+	if whole == "" && frac == "" || !allDigits(whole) || !allDigits(frac) {
+		return 0, false
+	}
+	digits := strings.TrimLeft(whole+frac, "0")
+	if digits == "" {
+		return 0, true
+	}
+	trimmed := strings.TrimRight(digits, "0")
+	exp += len(digits) - len(trimmed) - len(frac)
+	digits = trimmed
+	// 2^53 has 16 digits: anything longer is past it.
+	if exp < 0 || exp > 16 || len(digits)+exp > 16 {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(digits+strings.Repeat("0", exp), 10, 64)
+	if err != nil || n >= 1<<53 {
+		return 0, false
+	}
+	if neg {
+		n = -n
+	}
+	return n, true
+}
+
+func allDigits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func toDouble(v any) (any, error) {
