@@ -30,7 +30,8 @@ See [the MongoDB connector page](connectors/mongodb.md). It covers setup (`since
 - The idle write that keeps the stream moving is a no-op upsert into `since_locks`. It needs write access to that collection. Without it, changes can reach devices up to about 10 seconds late while the source is quiet.
 - A standby that never held the writer lease can serve a device that was installed while a table was not configured, if that table is configured again later. That device misses the rows of the table until it downloads again.
 - A collection dropped or renamed in the moment between a push's existence check and its write is not caught. A collection that is already missing when the push starts gives a 503, and the device sends the push again once the collection is back.
-- If the counter document in `since_changes` is reset backwards by hand, the first sync can stall until the counter moves past its old value.
+- A restore of `since_changes` from a `mongodump` taken while Since was writing (without `--oplog`) can leave entries and `applied_through` above the position counter, as can a counter reset backwards by hand. Since moves the counter past them when it next takes the writer lease, so no position is reused; cursors past the restored entries get `409 restored`.
+- After a write transaction of the feed fails between batches, its replay reads the entries the failed attempt wrote and keeps the stranded children among them in memory at once, not bounded by `batchRows`. That is at most one interrupted write transaction in size.
 - Log noise: a `WriteConflict` on the first purge, and `change stream event without a resume token` after a rebuild. Both are known and do not stop the feed.
 
 ## What was tested

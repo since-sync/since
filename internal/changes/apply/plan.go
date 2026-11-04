@@ -374,7 +374,8 @@ func (p *planner) rescopeChildren(ctx context.Context) error {
 // The child takes its parent's scope as it stands after this transaction,
 // or none; the parent's own transaction moves it on as usual when it is
 // applied. A child the attempt deleted itself is deleted again by its own
-// transaction. Stores that cannot read entries by position skip this.
+// transaction. A child of a table the transaction truncates stays gone.
+// Stores that cannot read entries by position skip this.
 func (p *planner) strandedChildren(ctx context.Context) error {
 	rr, ok := p.read.(changes.RangeReader)
 	if !p.replay || !ok {
@@ -395,6 +396,11 @@ func (p *planner) strandedChildren(ctx context.Context) error {
 				continue
 			}
 			if _, _, fk := p.a.cfg.Tables[e.SourceTable].Fk(); !fk {
+				continue
+			}
+			// A table this transaction truncates is gone, and so are
+			// the children the attempt deleted with it.
+			if _, gone := p.truncated[e.SourceTable]; gone {
 				continue
 			}
 			r := ref{e.SourceTable, e.DocID}

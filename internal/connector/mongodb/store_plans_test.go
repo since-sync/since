@@ -132,6 +132,7 @@ func TestStorePlans(t *testing.T) {
 		{"live keys", find(liveKeysFilter("employees", strp("d01000")), bson.D{{Key: "doc_id", Value: 1}}, 100, bson.D{{Key: "_id", Value: 0}, {Key: "doc_id", Value: 1}}), changes.IndexLive, true, true},
 		{"entries after", find(entriesAfterFilter(1000, 2000), entriesAfterSort, 500, nil), changes.IndexPosition, true, false},
 		{"purge", find(purgeFilter(1000, 24*time.Hour), purgeSort, 500, bson.D{{Key: "_id", Value: 1}, {Key: "position", Value: 1}}), changes.IndexPosition, true, false},
+		{"top entry", find(topEntryFilter(1000), topEntrySort, 1, bson.D{{Key: "_id", Value: 0}, {Key: "position", Value: 1}}), changes.IndexPosition, true, false},
 		{"bookkeeping document", find(bk(changes.DocPosition), nil, 1, nil), changes.IndexPrimaryKey, false, false},
 		{"generations", find(generationDocs(), bson.D{{Key: "doc_id", Value: 1}}, 0, nil), changes.IndexPrimaryKey, true, false},
 	} {

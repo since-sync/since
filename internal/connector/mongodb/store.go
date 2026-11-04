@@ -393,6 +393,20 @@ func (s *Store) acquire(ctx context.Context, owner string, ttl time.Duration, id
 	if err != nil {
 		return changes.Lease{}, false, err
 	}
+	// A restore of a dump taken while Since was writing (mongodump without
+	// --oplog reads document by document) can hold entries and an
+	// applied_through above the counter. The counter moves up past them
+	// here, so no position is handed out twice.
+	if top, err := positionsInUse(sctx, coll, pos); err != nil {
+		return changes.Lease{}, false, err
+	} else if top > pos {
+		if _, err := coll.UpdateOne(sctx, bk(changes.DocPosition), bson.D{{Key: "$set", Value: bson.D{{Key: "data.n", Value: top}}}}); err != nil {
+			return changes.Lease{}, false, storeErr(err)
+		}
+		s.log().Warn("since_changes holds positions above its counter, as a restore of a dump taken while Since was writing leaves it; the counter moves past them",
+			"counter", pos, "to", top, "database", s.write.Name())
+		pos = top
+	}
 	gen := got.Data.Generation
 	res, err := coll.UpdateOne(sctx, bk(changes.GenerationDoc(gen)), mongo.Pipeline{{{Key: "$set", Value: bson.D{{Key: "data", Value: bson.D{
 		{Key: "start", Value: pos + 1},
@@ -1344,4 +1358,36 @@ func getDoc(ctx context.Context, coll *mongo.Collection, docID string) (json.Raw
 		return nil, false, storeErr(err)
 	}
 	return dataJSON(d.Data), true, nil
+}
+
+// topEntryFilter is the entries above pos, on since_changes_position_idx
+// (sorted down, the first is the highest).
+func topEntryFilter(pos int64) bson.D {
+	return bson.D{{Key: "position", Value: bson.D{{Key: "$gt", Value: pos}}},
+		{Key: "source_table", Value: bson.D{{Key: "$ne", Value: changes.Bookkeeping}}}}
+}
+
+var topEntrySort = bson.D{{Key: "position", Value: -1}, {Key: "scope", Value: -1}, {Key: "doc_id", Value: -1}}
+
+// positionsInUse is the highest of pos, applied_through and every entry's
+// position, read on ctx.
+func positionsInUse(ctx context.Context, coll *mongo.Collection, pos int64) (int64, error) {
+	applied, err := counter(ctx, coll, changes.DocAppliedThrough)
+	if err != nil {
+		return 0, err
+	}
+	top := max(pos, applied)
+	var e struct {
+		Position int64 `bson:"position"`
+	}
+	err = coll.FindOne(ctx, topEntryFilter(top), options.FindOne().SetSort(topEntrySort).
+		SetProjection(bson.D{{Key: "_id", Value: 0}, {Key: "position", Value: 1}})).Decode(&e)
+	switch {
+	case errors.Is(err, mongo.ErrNoDocuments):
+	case err != nil:
+		return 0, storeErr(err)
+	default:
+		top = max(top, e.Position)
+	}
+	return top, nil
 }

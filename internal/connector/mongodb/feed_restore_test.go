@@ -168,3 +168,78 @@ func TestFeedWholeDatabaseRestore(t *testing.T) {
 		})
 	}
 }
+
+// TestFeedCounterBehindEntries: a live mongodump of since_changes without
+// --oplog scans documents one by one, so its restore can hold entries and
+// an applied_through above the position counter. The guard trips and the
+// new generation must start above every entry and applied_through: no
+// position is handed out twice, and a device that pulled before, and
+// starts over if it is turned away, gets the later deletes.
+func TestFeedCounterBehindEntries(t *testing.T) {
+	for _, restart := range []bool{true, false} {
+		name := "running"
+		if restart {
+			name = "restarted"
+		}
+		t.Run(name, func(t *testing.T) { counterBehindEntries(t, restart) })
+	}
+}
+
+func counterBehindEntries(t *testing.T, restart bool) {
+	r := newFeedRun(t, `"batchRows": 5000`)
+	r.start()
+	for i := 0; i < 20; i++ {
+		r.insert("shift_types", bson.D{{Key: "_id", Value: oid(900 + i)}, {Key: "tenant_id", Value: int32(42)}, {Key: "name", Value: "late"}})
+	}
+	r.settle()
+	p := newPullSide(r)
+	set := mustScope(t, "tenant_id:42", "site_id:7")
+	pages := p.pages(t, set, "", 0)
+	cursor := pages[len(pages)-1].Cursor
+	top, applied := r.counters()
+
+	// The counter as the dump took it, before the last entries.
+	ctx := context.Background()
+	if _, err := r.db.Collection(changes.Table).UpdateOne(ctx, bk(changes.DocPosition), bson.D{{Key: "$set", Value: bson.D{{Key: "data.n", Value: top - 15}}}}); err != nil {
+		t.Fatal(err)
+	}
+	r.fault.mu.Lock()
+	r.fault.applied = nil
+	r.fault.mu.Unlock()
+	if restart {
+		r.restart(false)
+	}
+	for i := 0; i < 5; i++ {
+		r.remove("shift_types", oid(900+i))
+	}
+	r.settle()
+	n := r.count(bson.D{{Key: "source_table", Value: "shift_types"}, {Key: "deleted", Value: true}, {Key: "position", Value: bson.D{{Key: "$lte", Value: max(top, applied)}}}, {Key: "doc_id", Value: bson.D{{Key: "$in", Value: bson.A{uid(900), uid(901), uid(902), uid(903), uid(904)}}}}})
+	if n != 0 {
+		t.Errorf("%d deletes written at positions up to %d, at or below the entries already there", n, max(top, applied))
+	}
+
+	// The device: on, or over again after a 409.
+	_, err := p.puller.Pull(ctx, set, cursor, 0)
+	var ce *engine.CursorError
+	switch {
+	case errors.As(err, &ce) && ce.Reason == changes.ReasonRestored:
+		pages = p.pages(t, set, "", 0)
+	case err != nil:
+		t.Fatalf("pull after the restore: %v", err)
+	default:
+		pages = p.pages(t, set, cursor, 0)
+	}
+	cursor = pages[len(pages)-1].Cursor
+	for i := 5; i < 10; i++ {
+		r.remove("shift_types", oid(900+i))
+	}
+	r.settle()
+	got := collect(p.pages(t, set, cursor, 0))
+	for i := 5; i < 10; i++ {
+		if c := got["shift_types/"+uid(900+i)]; c.op != "delete" {
+			t.Errorf("shift type %d deleted after the restore: pulled %+v, want a delete", 900+i, c)
+		}
+	}
+	r.checkEqualsSource()
+	r.checkInvariants()
+}

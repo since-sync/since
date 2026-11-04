@@ -148,11 +148,14 @@ The cost is WiredTiger cache and disk for the extra history. Size it to the long
 
 When the role holds `inprog` and `killAnySession`, a standby that finds the lease expired looks up the dead writer's open transaction and ends its session with `killSessions`. It matches only sessions whose application name is `since-feed <database>`, so it never touches another session and two deployments on one cluster never match each other. Without those privileges it waits, and logs once why.
 
+**Replays.** The feed merges consecutive source transactions into one write transaction, written in batches. When one fails between batches, the replay may merge fewer, so it reads the entries the failed attempt wrote and gives every `scopeFk` child it left with only a deleted entry a live row under its parent's current scope. That read comes in pages of `batchRows`, but what it collects is not bounded by them: it is at most the entries of one interrupted write transaction. Children of a collection the transaction emptied stay deleted.
+
 ## Restores and failovers
 
 | Scenario | Result for devices |
 | --- | --- |
 | `mongorestore --drop` of the database while Since runs, `since_changes` included | Cursors past the restore point get `409 restored`. Others see nothing. The stream replays the restore's own drop of `since_changes` from the restored feed position, finds `since_changes` there again and takes it as a restore: new generation, rebuild |
+| A restore of `since_changes` from a `mongodump` taken while Since was writing, without `--oplog` | Handled. Such a dump reads document by document, so it can hold entries and an `applied_through` above its position counter. Since moves the counter past the highest of them when it next takes the writer lease (at once when the restore is under a running writer, else at start), logs it, and starts the new generation above them, so no position is handed out twice. Cursors past the restored entries get `409 restored` |
 | A restore with Since stopped | The stored resume token is older. Since resumes if it is still in the oplog, otherwise it rebuilds. Same result |
 | A file system snapshot or point-in-time restore of the replica set | The stored token no longer resumes. Taken as a restore: new generation, rebuild |
 | The database restored into another replica set | Every cursor gets `409 restored` |
