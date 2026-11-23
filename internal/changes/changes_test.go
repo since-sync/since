@@ -93,7 +93,7 @@ func TestSetupSQLPieces(t *testing.T) {
 		"EXCEPTION WHEN duplicate_object THEN NULL;",
 		"puballtables",
 		`(1) stop Since; (2) run DROP PUBLICATION "pub"; (3) run this script again.`,
-		"It adds; it never removes",
+		"Running it again is safe",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("setup SQL is missing %q", want)

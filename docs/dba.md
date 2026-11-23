@@ -4,7 +4,7 @@ What Since adds to your database, what it needs, and what it costs to run. Every
 
 ## What Since adds
 
-Exactly one table, `since.since_changes`, in a schema called `since`. Since owns everything in it. Nothing is added to your tables or your documents: no triggers, no columns, no changes to your application's transactions, and no `REPLICA IDENTITY FULL` (the default identity is enough, because a delete needs only the key).
+Exactly one table, `since.since_changes`, in a schema called `since`. Since owns everything in it. It is fed from the database's own change stream, so every committed change to a synced table reaches devices, whoever or whatever made it: your application, a batch job, an import, a trigger, or a DBA fixing a row by hand. There is no way to change a synced row without devices in its scope receiving it. Nothing is added to your tables or your documents: no triggers, no columns, no changes to your application's transactions, and no `REPLICA IDENTITY FULL` (the default identity is enough, because a delete needs only the key).
 
 The table holds one row per synced document, updated in place, plus a few bookkeeping rows (`source_table = '~since'`): the feed position, the position counter, the point up to which changes are visible to devices, the purge horizon, the generations, the writer lease and a hash of the sync configuration. Those rows cannot be rebuilt from your tables. Do not edit or delete them by hand, and include the table in your backups like any other.
 
