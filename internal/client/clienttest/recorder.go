@@ -55,7 +55,10 @@ type Fixture struct {
 	Start json.RawMessage `json:"start,omitempty"`
 	// Random holds the values the core drew for jitter and the start-up
 	// delay, in order, so a runner feeds the same ones.
-	Random    []float64         `json:"random,omitempty"`
+	Random []float64 `json:"random,omitempty"`
+	// Waits are the fake-clock waits the core asked for, in order, in
+	// milliseconds, including the start-up delay and Retry-After waits.
+	Waits     []int64           `json:"waits,omitempty"`
 	Exchanges []FixtureExchange `json:"exchanges"`
 	// Hooks and Events are the expected traces, in order.
 	Hooks  []json.RawMessage `json:"hooks,omitempty"`
@@ -278,7 +281,3 @@ func SameCodings(a, b string) bool {
 	}
 	return true
 }
-
-// TODO(clienttest): a Go replay runner (serve a Fixture, fail on any request
-// that differs by the rules above, compare the hook trace) once the core's
-// recording host exists.

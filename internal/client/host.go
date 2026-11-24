@@ -40,6 +40,9 @@ type State struct {
 	// host does not keep it; the core then discards staging and resumes from
 	// Cursor.
 	Staged string
+	// StagedCount is the number of entries held in staging, so the staging
+	// limit still counts them after a restart. Read only when Staged is set.
+	StagedCount int
 }
 
 // Change is a pulled change, as the server sent it.

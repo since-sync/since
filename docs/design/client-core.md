@@ -167,6 +167,8 @@ type Outcome struct {
 }
 ```
 
+Two fields serve staging that resumes across restarts (section 10, item 6): on kind `stage`, `Batch.Cursor` is the page's cursor, which the host stores with the staged entries in the same transaction, and `Load` reports it back as `State.Staged` (with `State.StagedCount`, the number of staged entries) so the next pass continues from it instead of discarding staging. A host that does not keep the staged cursor leaves `State.Staged` empty; the core then discards staging and resumes from `State.Cursor`, which stays correct.
+
 ### 2.2 The four storage rules, as the host's obligations
 
 **Rule 1: apply a page and store the cursor in one transaction.** On `Apply` kind `commit`, in one local transaction, with foreign key checks deferred to its commit (SQLite: `PRAGMA defer_foreign_keys = ON`; Room: `deferred = true` on each `@ForeignKey`):

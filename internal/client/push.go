@@ -30,6 +30,15 @@ func (c *Client) pushStep(ctx context.Context) (bool, error) {
 		}
 		outcomes, err := c.sendRows(ctx, page.Rows)
 		if err != nil {
+			// A split push may have had some halves answered before another
+			// failed: record those first, with no resume point, because rows
+			// of this page are still unsent.
+			if len(outcomes) > 0 {
+				pushed = true
+				if serr := c.settleOutcomes(ctx, outcomes, ""); serr != nil {
+					return pushed, serr
+				}
+			}
 			var he *HTTPError
 			if errors.As(err, &he) && he.Status == 403 && he.Detail != "replication-tier" {
 				c.host.Event(Event{Kind: EventPushRefused, Detail: he.Detail})
@@ -38,22 +47,31 @@ func (c *Client) pushStep(ctx context.Context) (bool, error) {
 			return pushed, c.endOnHTTP(err)
 		}
 		pushed = true
-		if err := c.settleRetry(ctx, outcomes, page.Next); err != nil {
+		if err := c.settleOutcomes(ctx, outcomes, page.Next); err != nil {
 			return pushed, err
-		}
-		for i := range outcomes {
-			o := outcomes[i]
-			switch o.Status {
-			case StatusConflict:
-				c.host.Event(Event{Kind: EventConflict, Outcome: &o})
-			case StatusRejected:
-				c.host.Event(Event{Kind: EventRejected, Outcome: &o, Reason: o.Reason, Detail: o.Detail})
-			case StatusGone:
-				c.host.Event(Event{Kind: EventGone, Outcome: &o})
-			}
 		}
 		after = page.Next
 	}
+}
+
+// settleOutcomes records one response and then emits an event for each
+// outcome that needs one, once, after Settle returns without error.
+func (c *Client) settleOutcomes(ctx context.Context, outcomes []Outcome, next string) error {
+	if err := c.settleRetry(ctx, outcomes, next); err != nil {
+		return err
+	}
+	for i := range outcomes {
+		o := outcomes[i]
+		switch o.Status {
+		case StatusConflict:
+			c.host.Event(Event{Kind: EventConflict, Outcome: &o})
+		case StatusRejected:
+			c.host.Event(Event{Kind: EventRejected, Outcome: &o, Reason: o.Reason, Detail: o.Detail})
+		case StatusGone:
+			c.host.Event(Event{Kind: EventGone, Outcome: &o})
+		}
+	}
+	return nil
 }
 
 // settleRetry records a response, retrying a failed Settle like Apply.
@@ -103,11 +121,11 @@ func (c *Client) sendRows(ctx context.Context, rows []Local) ([]Outcome, error) 
 		half := len(rows) / 2
 		a, err := c.sendRows(ctx, rows[:half])
 		if err != nil {
-			return nil, err
+			return a, err // a holds any answered part of the first half
 		}
 		b, err := c.sendRows(ctx, rows[half:])
 		if err != nil {
-			return a, err // TODO(c1-a): settle a's outcomes before ending the cycle
+			return a, err // the caller settles a before reporting err
 		}
 		return append(a, b...), nil
 	}

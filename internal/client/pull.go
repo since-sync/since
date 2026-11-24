@@ -9,10 +9,10 @@ func (c *Client) pullPass(ctx context.Context, st State) error {
 	staged := false
 	count := 0 // staged entries this pass
 	if st.Staged != "" {
-		// Continue the interrupted pass from the stored staged cursor.
-		// TODO(c1-a): the host does not report how many entries it holds, so
-		// the staging limit counts only what this pass adds.
-		cursor, staged = st.Staged, true
+		// Continue the interrupted pass from the stored staged cursor. The
+		// host reports how many entries staging holds through Load, so the
+		// staging limit counts them as if this pass had staged them.
+		cursor, staged, count = st.Staged, true, st.StagedCount
 	} else if err := c.applyRetry(ctx, Batch{Kind: KindDiscard}); err != nil {
 		return err
 	}
