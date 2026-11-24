@@ -74,7 +74,7 @@ A table removed from the server's configuration still has its deletes sent, so a
 
 A group is one source transaction's changes in the token's scope: a parent moved with all its children, an order and its lines. A page may end part way through one; it then carries `openGroup: true`. `limit` stays the client's choice and the server never exceeds it to finish a group.
 
-A protocol 3 client keeps the changes of every page of a pull pass in a hidden staging area (a staging table in the device database), not in the tables the app reads, across group closes. When a page arrives that closes its group and has `more: false` (the pass is caught up: the end of the feed as the server reported it), it applies staging and that page in one local transaction with foreign keys deferred, empties staging and stores that page's cursor. So the stored cursor only sits where the device has applied, and the app's tables only move to states the source held. On a restart, or any pull loop that was interrupted, staging is emptied and the pull resumes from the stored cursor. A pass that fits in one page is applied exactly as before.
+A protocol 3 client keeps the changes of every page of a pull pass in a hidden staging area (a staging table in the device database), not in the tables the app reads, across group closes. When a page arrives that closes its group and has `more: false` (the pass is caught up: the end of the feed as the server reported it), it applies staging and that page in one local transaction with foreign keys deferred, empties staging and stores that page's cursor. So the stored cursor only sits where the device has applied, and the app's tables only move to states the source held. Each staged page's cursor is stored as the staged cursor, in the same local transaction that adds the page to staging; the stored cursor does not move until the caught-up apply, which clears both. On a restart, or any pull loop that was interrupted, the pull resumes from the staged cursor with staging as it is, so a long first sync is not started again; a device with no staged cursor pulls from the stored cursor. A client that instead empties staging and resumes from the stored cursor is still correct, only slower. A 409 empties staging and the staged cursor. A pass that fits in one page is applied exactly as before.
 
 Why the head and not each group close: the server keeps one entry per row, at the latest transaction that touched it. A later transaction that rewrites some children of a moved parent takes those children out of the earlier group, so that group can close with the parent and only some of its children. The full set is only certain at a caught-up point.
 
@@ -137,6 +137,8 @@ A pull with an empty cursor is a first sync. The server sends every row the toke
 
 A page is consistent as a whole, not row by row: it can delete a lookup row in the same page as the rows that stopped referring to it. A device that enforces foreign keys locally (Room does by default) must apply each page in one transaction with the checks deferred to its commit: in SQLite, `PRAGMA defer_foreign_keys = ON` at the start of the transaction; in Room, `deferred = true` on each `@ForeignKey`. See the [client guide](../../client-guide.md#pull).
 
+A pending row (a local change not yet pushed) is never overwritten or deleted by a pull, with one exception: a pending row that still references a row the page deletes. It cannot stay, because the deferred foreign key would fail the commit at every retry, and it cannot be pushed, because its parent is gone on the server. The client moves its values to its rejected list with reason `parent-deleted` and deletes it with the parent, in the same transaction, and tells the app as for a `rejected` push result. A local foreign key with `ON DELETE SET NULL` or `CASCADE` resolves itself.
+
 Rows are always fetched as they stand, so a client may receive a value newer than the change that triggered it. That is intended.
 
 ## Errors
@@ -166,8 +168,7 @@ The device does the same for every reason: push what is pending, mark every sync
 ## Client loop
 
 ```
-empty staging
-cursor = stored cursor or ""
+cursor = staged cursor or stored cursor or ""
 loop:
   push pending rows
   if cursor != "" and not check(cursor).hasChanges: sleep; continue
@@ -176,8 +177,11 @@ loop:
   caughtUp = not page.openGroup and not page.more
   if not caughtUp and not fallback and staging + page.changes > stagingLimit: fallback = true; synced = false
   if not caughtUp and (not fallback or (page.openGroup and staging + page.changes <= stagingLimit)):
-    add page.changes to staging; cursor = page.cursor; synced = false; continue
-  apply staging and page.changes, empty staging, store page.cursor, in one local transaction
+    add page.changes to staging and store page.cursor as the staged cursor, in one local transaction
+    cursor = page.cursor; synced = false; continue
+  apply staging and page.changes (a pending child of a deleted parent goes to the rejected list,
+    reason parent-deleted, and is deleted), empty staging and the staged cursor, store page.cursor,
+    in one local transaction
   if caughtUp: synced = true; fallback = false
   cursor = page.cursor
   if page.more: continue immediately
