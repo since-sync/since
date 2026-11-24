@@ -301,7 +301,7 @@ Why suppression and not only a no-op push: for a `latest` or `create-only` table
 
 - `applied` and `conflict`: `Version` is recorded as the row's parent version; the returned row (`row` or `current`) is written through the apply path when not edited in flight, which also takes in a value the parent's database filled in or rounded, so the next live hash matches.
 - `gone`: the child row is deleted (a hard delete in the child, which its own devices then receive as a delete), and its `replicate_rows` row removed.
-- `rejected`: the sent values go to `since.replicate_rejected (source_table, doc_id, rev, values, reason, detail, at)`, unique on `(source_table, doc_id, rev)`, written with `ON CONFLICT DO NOTHING`, so a second delivery of the same result adds nothing; they are logged and reported by email like a push problem. What happens to the child's row is an owner decision (section 10).
+- `rejected`: the sent values go to `since.replicate_rejected (source_table, doc_id, rev, values, reason, detail, at)`, unique on `(source_table, doc_id, rev)`, written with `ON CONFLICT DO NOTHING`, so a second delivery of the same result adds nothing; they are logged and reported by email like a push problem. The child's row is restored to the parent's values (section 10, item 5).
 
 ### 3.6 Scopes
 
