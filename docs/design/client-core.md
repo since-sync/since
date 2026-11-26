@@ -155,8 +155,9 @@ type Local struct { // one pending row
 }
 
 type PendingPage struct {
-    Rows []Local
-    Next string // the host's resume point after the last row; "" when Rows is empty
+    Rows   []Local
+    Next   string   // the host's resume point after the last row; "" when Rows is empty
+    Tables []string // the table dependency order, parents first; the core sorts Rows by it before sending
 }
 
 type Outcome struct {
@@ -213,7 +214,7 @@ The host still tells the core that something changed, by calling `Sync` (debounc
 
 - Returns at most `max` (500) pending rows following the resume point `after` (`""` for the start), in the host's own stable order, and `Next`, the resume point after the last row returned (or after the last row examined, when the host skipped rows that turned out not to be pending). A page with no rows ends the push step; if its `Next` is not empty, the core still calls `Settle` with no outcomes and that `Next`, so a host that keeps a resume point can store it.
 - The core calls it at most once per cycle from `""`, and then with each `Next`, only after the previous page is settled. A row edited during the cycle may come back later in the same cycle or wait for the next one; both are correct.
-- Order: rows of tables whose relation the database declares need no order (the server writes parents first). For relations enforced only in application code, the host returns a new parent before, or in the same page as, its new children.
+- Order: the host reports the table dependency order in `Tables`, parents first, and the core sorts each page by it before sending, so a page split into halves never sends a child before its parent. Within one table the page's own order is kept; a table that points at itself must be returned parent first by the host. A new parent and its new children belong in the same page when the host can manage it.
 - `Values` must hold every value the row has, each exactly as it arrived from the server unless the user edited it (the rule of the [client guide](../client-guide.md#push)), and the timestamp column of a `latest` table, set by the app's single write helper.
 
 ### 2.4 Settle

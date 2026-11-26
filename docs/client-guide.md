@@ -65,7 +65,7 @@ async pullAll(): Promise<void> {
 }
 ```
 
-Apply what you pulled and store its cursor **in one local transaction** (staged pages with the page that catches the pass up; see [Groups](#groups)). If the app is killed halfway, neither the rows nor the cursor moved, and the same pages are pulled again. Applying a row twice is harmless. Send `Since-Protocol: 3` on every request. `limit` is optional: left out it defaults to the server's `pull.maxRows` (2000), a value from 1 to that is honoured, a larger one is capped without an error, and `0`, a negative or a non-integer value is `400`.
+Apply what you pulled and store its cursor **in one local transaction** (staged pages with the page that catches the pass up; see [Groups](#groups)). If the app is killed halfway, neither the rows nor the cursor moved; the staged pages and their cursor are kept, and the pass continues from them. Applying a row twice is harmless. Send `Since-Protocol: 3` on every request. `limit` is optional: left out it defaults to the server's `pull.maxRows` (2000), a value from 1 to that is honoured, a larger one is capped without an error, and `0`, a negative or a non-integer value is `400`.
 
 - **Defer foreign keys to the page's commit.** If your local schema enforces foreign keys, run the whole page with the checks deferred to the end of its transaction: in SQLite, `PRAGMA defer_foreign_keys = ON` at its start; in Room, `deferred = true` on each `@ForeignKey`. This is required: a page is complete as a whole, not row by row (a lookup row deleted in the same page as the rows that stopped referring to it, for example). See [Applying a page](reference/api/pull.md#applying-a-page).
 - **`upsert`** is the row as it stands now. Store the row and its `version`. If the user has an edit to that row not yet acknowledged, keep the local row: the push sends it and the table's strategy decides.
@@ -225,7 +225,7 @@ Whatever the `reason`, the device does the same; the reason is for logs and supp
 
 The app's data stays usable throughout. If the download is interrupted, the device resumes it with the cursor it has stored, and the sweep happens only once it completes. A first sync sends no deletes, which is why the sweep is needed.
 
-The same rule covers rows that arrive in push results before a first sync has finished, for example a device that was reset and then pushed a new row. The first sync will not mention such a row if it was deleted before the sync began, so mark it with the rest and sweep it when the download completes, or hold new rows back until the first sync is done.
+The same rule covers rows that arrive in push results before a first sync has finished, for example a device that was reset and then pushed a new row. The first sync will not mention such a row if it was deleted before the sync began, so either hold new rows back until the first sync is done, or, when such a row is pushed during the sync, unmark it as its push result is stored so the sweep leaves it alone.
 
 | `reason` | Why it happens | Note for the device |
 | --- | --- | --- |
@@ -248,7 +248,7 @@ Send `Accept-Encoding: zstd, gzip` if your HTTP stack can decode zstd, and `gzip
 
 - [ ] Every table the app writes has a UUID primary key, minted on the device for new rows.
 - [ ] Pull pages and their cursor are applied in one local transaction, with foreign keys deferred to its commit.
-- [ ] Pages go to staging until a page with `openGroup: false` and `more: false` applies the pass; staging is emptied at start; the client has a staging limit (default 5,000,000, not lowered), falls back past it, and exposes `synced` and `stagingOverflows`; progress, if shown, counts pages itself and treats `totalPages` as an estimate only; the app shows a syncing state while `synced` is false and never reads an empty first sync as "no data".
+- [ ] Pages go to staging until a page with `openGroup: false` and `more: false` applies the pass; staging and its cursor are kept across restarts and the pass resumes from them; the client has a staging limit (default 5,000,000, not lowered), falls back past it, and exposes `synced` and `stagingOverflows`; progress, if shown, counts pages itself and treats `totalPages` as an estimate only; the app shows a syncing state while `synced` is false and never reads an empty first sync as "no data".
 - [ ] The cursor is stored as given, never parsed, and `version` is stored per row and sent back on push.
 - [ ] Sync pushes first, then pulls.
 - [ ] Every local write sets the timestamp column, from one helper, for `latest` tables.
