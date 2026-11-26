@@ -514,9 +514,10 @@ export class Client {
   // Runs the 409 flow of design section 1.5, starting from the 409 answer he:
   //
   //  1. one resync-required event with the reason;
-  //  2. apply begin-resync: the host marks every synced row, empties its
+  //  2. push everything pending (the device contract's order): edits made
+  //     since the cycle's push go out before any row is marked;
+  //  3. apply begin-resync: the host marks every synced row, empties its
   //     cursor and staging, and stores the resync flag;
-  //  3. push everything pending;
   //  4. pull from the empty cursor as an ordinary pass, whose caught-up
   //     commit carries sweep.
   //
@@ -533,8 +534,8 @@ export class Client {
       this.setSynced(false);
       this.setProgress({ pagesDone: 0, pagesTotal: 0, capped: false });
       this.host.event({ kind: EventResyncRequired, reason: he.reason, detail: he.detail });
-      await this.applyRetry(signal, emptyBatch(KindBeginResync));
       await this.pushStep(signal);
+      await this.applyRetry(signal, emptyBatch(KindBeginResync));
       // What begin-resync stored: no cursor, no staging, the flag set.
       try {
         await this.pullPass(signal, { cursor: "", resyncing: true, staged: "", stagedCount: 0 });
@@ -556,6 +557,5 @@ function errorText(err: unknown): string {
   return err === undefined ? "" : String(err);
 }
 
-// TODO(sdk-ts): tests. Port internal/client/cycle_test.go and retry_test.go,
-// and run the conformance fixtures from internal/client/testdata against this
-// core on a fake clock with recorded draws.
+// TODO(sdk-ts): tests. Port internal/client/cycle_test.go and retry_test.go.
+// The conformance fixtures run from test/conformance.test.ts.

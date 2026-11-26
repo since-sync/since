@@ -5,8 +5,10 @@
 
 import type { Recorder } from "./retry.js";
 
-// A column value exactly as it came off the wire. Numbers a double cannot
-// hold exactly arrive as their source text (see parseExact in transport.ts).
+// A column value exactly as it came off the wire. A number whose text a
+// double does not give back unchanged arrives as a JSON.rawJSON value (or as
+// its source text where the platform has no JSON.rawJSON); see parseExact in
+// transport.ts.
 // The core never reads or changes a value, so a row pulled and pushed back
 // unchanged writes nothing.
 export type Value = unknown;

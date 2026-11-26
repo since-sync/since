@@ -8,9 +8,11 @@
   "types": "dist/index.d.ts",
   "scripts": {
     "check": "tsc --noEmit",
-    "build": "tsc"
+    "build": "tsc",
+    "test": "tsc -p tsconfig.test.json && node --test build-test/test/*.test.js"
   },
   "devDependencies": {
+    "@types/node": "^22.10.2",
     "typescript": "5.7.3"
   }
 }

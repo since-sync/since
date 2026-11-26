@@ -417,3 +417,12 @@ Tracked here so none is lost at the merge. Each is either a measurement still to
 - Two review findings on the pull request fixed with tests: pushed field names that are paths or operators are refused, and integer detection reads the decimal text exactly.
 - Seed 71 and seed 72 differences in the three-member runs were taken to the advisory panel with captures. The seed 71 row was a harness defect (a device reset and then pushed before its first sync finished, and the harness only sweeps after a 409; a first sync sends no deletes by contract). The seed 72 rows were rows with unsent local edits after a given-up push; the harness checkpoint now pushes until nothing is pending; the cause of the left-pending push is not proven and three reruns did not reproduce it. The client guide now says that rows received in push results before a first sync finishes need the mark-and-sweep.
 - The 13 `restored` answers of an earlier run stay unexplained after three old and three final runs gave none. Restored counts of the final code are in the release notes; none was unmatched.
+
+## Client core, round C1 (in progress on feature/client-core)
+
+Decisions:
+- The resync order is the client guide's: push pending first, then mark, pull from scratch, sweep. The design document's section 1.5 was corrected to match; one conformance fixture was re-recorded.
+- Rows that Settle stores while a resync is in progress (applied, conflict, rejected with the server's row restored) are unmarked in the same Settle transaction, so an interrupted resync that used fallback commits never sweeps a row the server still has. The alternative, forbidding fallback commits during a resync, would make a large resync impossible on a device with a small staging limit.
+- A split push keeps every child after its parent across the halves, which are sent in order; the first C1 review found the position-based split could send a child first and have it rejected and deleted locally.
+- Open for C2: how the TypeScript SDK surfaces row values to app code. The Go core keeps values as raw JSON text so exact number text survives a round trip; the first TypeScript port uses JSON.rawJSON where the runtime has it and strings elsewhere, which changes the value type an app sees. The decision (raw text, parsed values, or both side by side) is taken in the C2 round before the SDK is published.
+

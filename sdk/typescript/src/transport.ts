@@ -103,12 +103,18 @@ export interface PushAnswer {
   results: PushResult[];
 }
 
-// parseExact is JSON.parse that keeps every digit: a number a double cannot
-// hold exactly (a bigint past 2^53, a numeric with many digits) is kept as
-// its source text. Pushed back, the server reads the string as the same
-// number, so a rounded value never overwrites the exact one. Needs a runtime
-// with JSON.parse source text access (Node 22, current browsers); without it
-// numbers parse as plain JSON.parse does.
+// rawJSON is the platform's JSON.rawJSON where it has one (Node 22, current
+// browsers): a value JSON.stringify writes out as the given text.
+const rawJSON = (JSON as unknown as { rawJSON?: (text: string) => unknown }).rawJSON;
+
+// parseExact is JSON.parse that keeps every number's text: a number whose
+// text a double does not give back unchanged (a bigint past 2^53, a numeric
+// with many digits, 1.50) is kept as a raw JSON value made by JSON.rawJSON,
+// so it is written back as the very same number text, as the Go core keeps
+// the raw bytes. A runtime without JSON.rawJSON keeps the source text as a
+// string instead; pushed back, the server reads the string as the same
+// number. Needs JSON.parse source text access; without it numbers parse as
+// plain JSON.parse does.
 export function parseExact(text: string): unknown {
   return JSON.parse(text, function (
     this: unknown,
@@ -117,14 +123,14 @@ export function parseExact(text: string): unknown {
     ctx?: { source?: string },
   ) {
     if (typeof value === "number" && ctx?.source !== undefined && String(value) !== ctx.source) {
-      return ctx.source;
+      return rawJSON ? rawJSON(ctx.source) : ctx.source;
     }
     return value;
   } as (this: unknown, key: string, value: unknown) => unknown);
 }
 
 // encodePush builds the uncompressed body for rows. Values pass through
-// untouched; a value kept as source text goes out as that text in a string.
+// untouched; a value kept exact goes out as its source text.
 export function encodePush(rows: Local[]): Uint8Array {
   const changes: PushChange[] = rows.map((r) => {
     const c: PushChange = { table: r.table, key: r.key, values: r.values };
