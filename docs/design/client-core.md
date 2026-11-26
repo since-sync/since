@@ -357,11 +357,13 @@ Each SDK has two layers. The core is the port of the Go client core: timer-free 
 
 | The scheduler does, by default | The app may change |
 | --- | --- |
-| Syncs on construction, on connectivity regained, on return to foreground, after local edits (debounced 2 s), and every `intervalSeconds` (default 60) while online and in the foreground | `intervalSeconds`; `autoSync: false` to drive `sync()` by hand |
+| Syncs on construction, on connectivity regained, on return to foreground, after local edits (debounced 2 s), and every `intervalSeconds` (default 10) while online and in the foreground; each interval tick is a `check` request first and a `pull` only when the check reports changes, so the poll costs one tiny request | `intervalSeconds`; `autoSync: false` to drive `sync()` by hand |
 | Watches connectivity through one small interface with a platform implementation: NetInfo on React Native, the `online` event in browsers, ConnectivityManager on Android, NWPathMonitor on iOS | Supply its own watcher |
 | Does not sync on a metered network unless `syncOnMetered: true`; does not start a cycle below the platform's low-battery threshold unless `syncOnLowBattery: true` | Both options |
 | Runs one cycle at a time; a trigger during a cycle queues one more (1.8); backoff from the core is respected, so a reconnect does not bypass a `Retry-After` | Nothing |
 | Background: registers nothing itself; exposes `syncOnce()` for the app's WorkManager or BGTaskScheduler task, with the task's deadline as the cancellation | Whether to schedule background work at all |
+
+Owner decision 2026-11-26: polling, not a server hint channel. The push side is immediate (debounced); the pull side polls with `check`. A server-sent hint stays a later roadmap item and would only shorten the interval, not replace the poll.
 
 The core still decides push before pull, resume, staging and fallback, retries, compression, headers and token refresh (sections 1 and 2); the app still supplies the token, the hooks and the event listener (2.6). Service discovery (finding a server on the local network) is out: the server URL is given at construction.
 
