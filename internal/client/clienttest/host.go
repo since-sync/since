@@ -204,6 +204,14 @@ func (h *RecordingHost) Apply(_ context.Context, b client.Batch) ([]client.Local
 	return dropped, nil
 }
 
+// unmarkWhileResyncing unmarks a row Settle stored, so the sweep of a resync
+// that is still running keeps it.
+func (h *RecordingHost) unmarkWhileResyncing(table, id string) {
+	if h.State.Resyncing {
+		h.mark(table, id, false)
+	}
+}
+
 func (h *RecordingHost) mark(table, id string, on bool) {
 	if on {
 		if h.Marked[table] == nil {
@@ -298,6 +306,17 @@ func (h *RecordingHost) Settle(_ context.Context, outcomes []client.Outcome, nex
 			}
 			raw, _ := json.Marshal(o.Row)
 			h.Rows[o.Sent.Table][id] = raw
+			h.unmarkWhileResyncing(o.Sent.Table, id)
+		case client.StatusRejected:
+			// The server's row, when the outcome carries one, is restored.
+			if o.Row != nil {
+				if h.Rows[o.Sent.Table] == nil {
+					h.Rows[o.Sent.Table] = map[string]json.RawMessage{}
+				}
+				raw, _ := json.Marshal(o.Row)
+				h.Rows[o.Sent.Table][id] = raw
+				h.unmarkWhileResyncing(o.Sent.Table, id)
+			}
 		case client.StatusGone:
 			delete(h.Rows[o.Sent.Table], id)
 		}

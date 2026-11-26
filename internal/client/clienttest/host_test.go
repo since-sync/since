@@ -66,3 +66,58 @@ func TestRecordingHostResyncSweep(t *testing.T) {
 		t.Fatalf("rows %v, resyncing %v, cursor %q", h.Rows["t"], h.State.Resyncing, h.State.Cursor)
 	}
 }
+
+// Settle unmarks every row it stores while a resync is running, so a
+// resync that falls back and commits page by page never sweeps a row the
+// server just confirmed, even after the row left the outbox.
+func TestRecordingHostSettleUnmarksDuringResync(t *testing.T) {
+	h := NewRecordingHost()
+	for _, id := range []string{"1", "2", "3", "4", "5"} {
+		h.Rows["t"] = ensure(h.Rows["t"])
+		h.Rows["t"][id] = json.RawMessage(`{"id":"` + id + `"}`)
+	}
+	key := func(id string) map[string]string { return map[string]string{"id": id} }
+	rows := []client.Local{
+		{Table: "t", Key: key("3"), Rev: "r1"},
+		{Table: "t", Key: key("4"), Rev: "r1"},
+		{Table: "t", Key: key("5"), Rev: "r1"},
+	}
+	h.PendingRows = append([]client.Local{}, rows...)
+	ctx := context.Background()
+	if _, err := h.Apply(ctx, client.Batch{Kind: client.KindBeginResync}); err != nil {
+		t.Fatal(err)
+	}
+	// A fallback commit (no sweep) that passes the pending row 3's entry.
+	if _, err := h.Apply(ctx, client.Batch{Kind: client.KindCommit, Cursor: "r1",
+		Changes: []client.Change{{Table: "t", Key: key("3"), Op: "upsert", Row: Row("id", `"3"`)}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Settle(ctx, []client.Outcome{
+		{Sent: rows[0], Status: client.StatusApplied, Version: "v2", Row: Row("id", `"3"`, "v", `2`)},
+		{Sent: rows[1], Status: client.StatusConflict, Version: "v3", Row: Row("id", `"4"`, "v", `3`)},
+		{Sent: rows[2], Status: client.StatusRejected, Reason: "invalid", Row: Row("id", `"5"`, "v", `1`)},
+	}, "3"); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.PendingRows) != 0 {
+		t.Fatalf("outbox %v, want empty", h.PendingRows)
+	}
+	if _, err := h.Apply(ctx, client.Batch{Kind: client.KindCommit, Cursor: "r2", Sweep: true}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"3", "4", "5"} {
+		if _, ok := h.Rows["t"][id]; !ok {
+			t.Errorf("row %s swept after Settle stored it", id)
+		}
+	}
+	if len(h.Rows["t"]) != 3 {
+		t.Fatalf("rows %v, want only 3, 4, 5", h.Rows["t"])
+	}
+}
+
+func ensure(m map[string]json.RawMessage) map[string]json.RawMessage {
+	if m == nil {
+		return map[string]json.RawMessage{}
+	}
+	return m
+}

@@ -40,8 +40,8 @@ A cycle that pushed anything always pulls afterwards, even if check would say no
 
 The core follows the client loop of [pull](../reference/api/pull.md#client-loop) exactly:
 
-- At the start of every pull pass the core tells the host to empty staging (`Apply` kind `discard`), then pulls from the stored cursor. The next pull of a pass uses the previous page's cursor (the staged cursor), held in memory only.
-- A page that is not caught up (`more: true`, or `openGroup: true`) goes to staging (`Apply` kind `stage`). Its cursor is not stored.
+- At the start of every pull pass, when `Load` reports no staged cursor, the core tells the host to empty staging (`Apply` kind `discard`) and pulls from the stored cursor. When `Load` reports one (`State.Staged`), the core keeps staging and continues from it, counting `State.StagedCount` entries toward `stagingLimit`. The next pull of a pass uses the previous page's cursor (the staged cursor).
+- A page that is not caught up (`more: true`, or `openGroup: true`) goes to staging (`Apply` kind `stage`). The host stores the page's cursor with it as the staged cursor (`State.Staged`); the stored cursor itself does not move.
 - A page with `openGroup: false` and `more: false` is caught up. The host applies staging, then the page, empties staging and stores the page's cursor, all in one local transaction (`Apply` kind `commit`). `synced` becomes true.
 - **Fallback at the staging limit.** The core counts staged entries. When a page would take staging past `stagingLimit` (default 5,000,000, part of the contract), the pass falls back: from then on staging is committed each time a page closes its group (`openGroup: false`), and a group larger than the limit page by page, each with its cursor. `synced` stays false until the pass catches up; `stagingOverflows` is incremented once per pass that falls back.
 - A **waiting page** (`changes: []`, `more: true`, `Retry-After` header) stages nothing: the core waits the given seconds and pulls again with the same cursor. An empty `more: true` page with no `Retry-After` is not a wait: the core moves to its cursor and pulls again at once.
@@ -49,9 +49,9 @@ The core follows the client loop of [pull](../reference/api/pull.md#client-loop)
 
 ### 1.3 Interruption and resume
 
-A failed request inside a pass is retried as in 1.4, with the same URL and the same staged cursor, and staging is kept: the loop was not interrupted, only one request was. A pass that ends any other way (cancellation, a hook error, the retry budget of 1.4 spent, the process ending) is interrupted: the next pass discards staging and resumes from the stored cursor, exactly as the contract says. Because the stored cursor only moves with a committed page, a killed process never holds a cursor ahead of its rows.
+A failed request inside a pass is retried as in 1.4, with the same URL and the same staged cursor, and staging is kept: the loop was not interrupted, only one request was. A pass that ends any other way (cancellation, a hook error, the retry budget of 1.4 spent, the process ending) is interrupted: the next pass continues from the staged cursor when `Load` reports one, and otherwise discards staging and resumes from the stored cursor. Because the stored cursor only moves with a committed page, a killed process never holds a cursor ahead of its rows.
 
-Note on long first syncs: with staging, a first sync stores no cursor until it catches up (or falls back), so an app killed halfway through a large first sync starts it again from the empty cursor. That was the contract until this design: section 10, item 6 changes it, so the staged cursor is stored with the staging and a restart continues from it.
+Note on long first syncs: a first sync stores no cursor until it catches up (or falls back), but the staged cursor is stored with the staging, so an app killed halfway through a large first sync continues from it (section 10, item 6). A host that does not keep the staged cursor starts again from the stored cursor.
 
 ### 1.4 Retries and backoff
 
@@ -126,6 +126,8 @@ type Host interface {
 type State struct {
     Cursor    string // as stored by the last commit; "" for none
     Resyncing bool   // set by begin-resync, cleared by the sweep
+    Staged    string // cursor stored with staging by the last stage batch; "" for none
+    StagedCount int  // entries held in staging; read only when Staged is set
 }
 
 type Change struct { // a pulled change, as the server sent it
@@ -185,17 +187,17 @@ Two fields serve staging that resumes across restarts (section 10, item 6): on k
 
 **Unique values within a page.** A local unique constraint is checked row by row in SQLite (it cannot be deferred). A page applies in position order, and within one source transaction the server orders deletes before upserts, so a value moved from a deleted row to a new one applies. A swap of unique values between two live rows in one source transaction does not: the first upsert collides with the second row's old value. The host may avoid it by not declaring local unique constraints on synced columns whose values move between rows (the server's database enforces them already); otherwise the commit fails and section 10, item 4 applies.
 
-On kind `stage`: append `Changes` to staging, in order, all or nothing. Store no cursor. Staging must not be visible to the app.
+On kind `stage`: append `Changes` to staging, in order, all or nothing, and store `Cursor` as `Staged` and the new total as `StagedCount`, in the same transaction. Staging must not be visible to the app.
 
-On kind `discard`: empty staging.
+On kind `discard`: empty staging and clear `Staged` and `StagedCount`.
 
-On kind `begin-resync`: in one transaction, mark every synced row (a column or a side table), set the stored cursor to empty, set `Resyncing` true, empty staging.
+On kind `begin-resync`: in one transaction, mark every synced row (a column or a side table), set the stored cursor to empty, set `Resyncing` true, empty staging and clear `Staged` and `StagedCount`.
 
 **Rule 2: report local changes for push.** `Pending` returns rows changed locally since the last confirmed push: every row created or edited and not yet decided by a push result (section 2.4). Each row whole, as stored, with the version last received.
 
 **Rule 3: suppress echoes.** Rows written by `Apply` (a pull) or by `Settle` (a push result) are not local changes: they must not become pending. A host that marks pending rows in its own edit helper meets this for free; a host that captures changes with triggers must switch capture off, or tag the writes, inside those two hooks.
 
-**Rule 4: on resync required, mark everything, pull from scratch, delete what was not touched, keep pending local edits.** The core drives the order (section 1.5); the host does the marking (`begin-resync`), the unmarking (every upsert stored while `Resyncing`) and the sweep (`Sweep`), never deleting a pending row. Rows stored from push results while `Resyncing` stay marked: the download that follows brings them again if they still exist.
+**Rule 4: on resync required, mark everything, pull from scratch, delete what was not touched, keep pending local edits.** The core drives the order (section 1.5); the host does the marking (`begin-resync`), the unmarking (every upsert stored while `Resyncing`) and the sweep (`Sweep`), never deleting a pending row. Rows stored from push results while `Resyncing` (applied, conflict, and a rejected row's restore) are unmarked in the `Settle` transaction too, so a sweep never deletes a row the server just confirmed.
 
 ### 2.3 Local changes: the core asks, the host answers
 
@@ -237,10 +239,10 @@ The core also emits a `conflict`, `rejected` or `gone` event for each such outco
 
 ### 2.6 What the core guarantees
 
-- Hooks are never called concurrently; within a cycle the order is `Load`, then `Pending`/`Settle` pairs, then `Apply` calls, with `Event` interleaved.
+- Hooks are never called concurrently; within a cycle the order is `Load`, then `Pending`/`Settle` pairs, then `Apply` calls, with `Event` interleaved. After a 409 the core runs `Pending`/`Settle` pairs again, then `Apply` kind `begin-resync`, then the pull pass; on a restarted resync `Settle` therefore runs with `Resyncing` set.
 - A `commit` is called only for a caught-up page, or in fallback for a page that closes its group (or a page of a group past the limit); `Cursor` is always that page's cursor.
 - After `Apply` returns an error, the core never moves on: it retries the same batch, up to `maxApplyRetries` times in the cycle, then ends the cycle with `apply-failed` and leaves the cursor and staging where they are (section 10, item 4); the next `Sync` call tries the same batch again. A `commit` may therefore be delivered twice with the same contents, also after an ambiguous failure in which the host committed but reported an error; applying it twice must be harmless (upsert of an identical row, delete of a missing row).
-- A `stage` that fails interrupts the pass: the next pass starts with `discard`. The core never retries a `stage`, so a host need not make `stage` idempotent, only atomic.
+- A `stage` that fails interrupts the pass: the next pass continues from `State.Staged` when the host reports one, and otherwise starts with `discard`. The core never retries a `stage`, so a host need not make `stage` idempotent, only atomic.
 - `Settle` may be delivered twice for the same response after an ambiguous failure; the table of 2.4, with rejected entries keyed as stated there, is idempotent if the host follows it. The core emits each outcome's event once, after the first `Settle` that returns without error.
 - The core never calls `Pending` while a push is unsettled, and never calls `Apply` while a push is in flight.
 
