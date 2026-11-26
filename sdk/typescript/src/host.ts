@@ -151,44 +151,170 @@ export const EventApplyFailed = "apply-failed";
 export const EventTierRefused = "tier-refused";
 export const EventOffline = "offline";
 export const EventError = "error";
-export type EventKind =
-  | typeof EventSyncState
-  | typeof EventProgress
-  | typeof EventResyncRequired
-  | typeof EventStagingOverflow
-  | typeof EventConflict
-  | typeof EventRejected
-  | typeof EventGone
-  | typeof EventAuthFailed
-  | typeof EventPushRefused
-  | typeof EventPushTooLarge
-  | typeof EventApplyFailed
-  | typeof EventTierRefused
-  | typeof EventOffline
-  | typeof EventError;
+// Scheduler events (scheduler.ts). The core never emits these; they have no
+// counterpart in the Go core, which has no scheduler.
+export const EventSyncStarted = "sync-started";
+export const EventSyncFinished = "sync-finished";
+export const EventSyncSkipped = "sync-skipped";
+export const EventConnectivityChanged = "connectivity-changed";
+// What made the scheduler start a cycle.
+export type Trigger = "start" | "connectivity" | "foreground" | "changed" | "interval" | "background";
 
-// What the core reports to the host. Only the fields that fit the kind are
-// set. (Named SyncEvent so it does not clash with the DOM Event type.)
-export interface SyncEvent {
-  kind: EventKind;
-  // sync-state
-  synced?: boolean;
-  // resync-required, rejected
-  reason?: string;
-  // auth-failed, push-refused, error, rejected, apply-failed
-  detail?: string;
-  // progress
-  progress?: Progress;
-  // staging-overflow
-  stagingOverflows?: number;
-  // conflict, rejected, gone (from a push)
+// Why the scheduler did not start a cycle.
+export type SkipReason = "offline" | "metered" | "low-battery" | "not-before";
+
+// What the core and the scheduler report to the host: one type per kind, so
+// a switch over kind gives each branch its own fields. Fields that mean the
+// same thing share a name across kinds: row, reason, detail, error, page and
+// totalPages. (Named SyncEvent so it does not clash with the DOM Event type.)
+export type SyncEvent =
+  | SyncStateEvent
+  | ProgressEvent
+  | ResyncRequiredEvent
+  | StagingOverflowEvent
+  | ConflictEvent
+  | RejectedEvent
+  | GoneEvent
+  | AuthFailedEvent
+  | PushRefusedEvent
+  | PushTooLargeEvent
+  | ApplyFailedEvent
+  | TierRefusedEvent
+  | OfflineEvent
+  | ErrorEvent
+  | SyncStartedEvent
+  | SyncFinishedEvent
+  | SyncSkippedEvent
+  | ConnectivityChangedEvent;
+
+export type EventKind = SyncEvent["kind"];
+
+// Whether the last pass caught up changed.
+export interface SyncStateEvent {
+  kind: typeof EventSyncState;
+  synced: boolean;
+}
+
+// One more pull page done. totalPages is 0 when unknown; capped means the
+// server stopped counting, so the total is a lower bound.
+export interface ProgressEvent {
+  kind: typeof EventProgress;
+  page: number;
+  totalPages: number;
+  capped: boolean;
+}
+
+// The server answered 409; the core runs the resync flow.
+export interface ResyncRequiredEvent {
+  kind: typeof EventResyncRequired;
+  reason: string;
+  detail: string;
+}
+
+// A pass fell back at the staging limit.
+export interface StagingOverflowEvent {
+  kind: typeof EventStagingOverflow;
+  stagingOverflows: number;
+}
+
+// The server kept its own row; row is the one that was sent.
+export interface ConflictEvent {
+  kind: typeof EventConflict;
+  row: Local;
+  outcome: Outcome;
+}
+
+// The server refused a row, or a pull deleted the parent of a pending row
+// (reason "parent-deleted", with no outcome).
+export interface RejectedEvent {
+  kind: typeof EventRejected;
+  row: Local;
+  reason: string;
+  detail: string;
   outcome?: Outcome;
-  // rejected (a dropped pending child), push-too-large
-  row?: Local;
-  // apply-failed
+}
+
+// The row no longer exists on the server.
+export interface GoneEvent {
+  kind: typeof EventGone;
+  row: Local;
+  outcome: Outcome;
+}
+
+// A refreshed token was refused too.
+export interface AuthFailedEvent {
+  kind: typeof EventAuthFailed;
+  detail: string;
+}
+
+// The server refused the push (403); the cycle went on to pull.
+export interface PushRefusedEvent {
+  kind: typeof EventPushRefused;
+  detail: string;
+}
+
+// One row is over the push size limit and was left out.
+export interface PushTooLargeEvent {
+  kind: typeof EventPushTooLarge;
+  row: Local;
+}
+
+// The apply or settle hook kept failing; batch is set for apply.
+export interface ApplyFailedEvent {
+  kind: typeof EventApplyFailed;
+  detail: string;
+  error: unknown;
   batch?: Batch;
-  // apply-failed, error, offline
-  err?: unknown;
+}
+
+// Refused as a replicating child of a replicating parent.
+export interface TierRefusedEvent {
+  kind: typeof EventTierRefused;
+  detail: string;
+}
+
+// Ten minutes passed in a cycle with no successful request.
+export interface OfflineEvent {
+  kind: typeof EventOffline;
+  error: unknown;
+}
+
+// Any other final failure.
+export interface ErrorEvent {
+  kind: typeof EventError;
+  detail: string;
+  error: unknown;
+}
+
+// The scheduler started a cycle.
+export interface SyncStartedEvent {
+  kind: typeof EventSyncStarted;
+  trigger: Trigger;
+}
+
+// A scheduler cycle ended. checkOnly: only the interval check ran, and it
+// found nothing new. error is set when the cycle failed or was stopped.
+export interface SyncFinishedEvent {
+  kind: typeof EventSyncFinished;
+  trigger: Trigger;
+  checkOnly: boolean;
+  error?: unknown;
+}
+
+// The scheduler did not start a cycle. For not-before, retryAt is when it
+// tries again, in milliseconds on the clock.
+export interface SyncSkippedEvent {
+  kind: typeof EventSyncSkipped;
+  trigger: Trigger;
+  reason: SkipReason;
+  retryAt?: number;
+}
+
+// The connectivity watcher reported a change.
+export interface ConnectivityChangedEvent {
+  kind: typeof EventConnectivityChanged;
+  online: boolean;
+  metered: boolean;
 }
 
 // First-sync progress. pagesTotal is 0 when unknown.

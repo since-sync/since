@@ -247,14 +247,16 @@ export class RecordingHost implements Host {
   }
 
   event(ev: SyncEvent): void {
+    // The same fields the Go recorder traces, read from whichever kinds
+    // carry them.
+    const f = ev as { synced?: boolean; reason?: string; detail?: string };
     const te: Obj = { kind: ev.kind };
-    set(te, "synced", ev.synced);
-    set(te, "reason", ev.reason);
-    set(te, "detail", ev.detail);
+    set(te, "synced", f.synced);
+    set(te, "reason", f.reason);
+    set(te, "detail", f.detail);
     const e: Obj = { hook: "event", event: te };
     if (ev.kind === EventProgress) {
-      const p = ev.progress ?? { pagesDone: 0, pagesTotal: 0, capped: false };
-      e.progress = { PagesDone: p.pagesDone, PagesTotal: p.pagesTotal, Capped: p.capped };
+      e.progress = { PagesDone: ev.page, PagesTotal: ev.totalPages, Capped: ev.capped };
     }
     this.add(e);
   }

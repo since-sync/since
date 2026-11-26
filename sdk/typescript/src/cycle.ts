@@ -105,6 +105,13 @@ export class Client {
   private running: Run | undefined;
   private queued: Run | undefined;
 
+  // Set while check runs; a cycle started meanwhile waits for it, so hooks
+  // are never called at the same time.
+  private checking: Promise<void> | undefined;
+  // The cursor a check just found changes past. The next cycle that loads
+  // this same cursor pulls at once instead of asking again.
+  private knownChanges: string | undefined;
+
   private syncedValue = false;
   private overflows = 0;
   private progressValue: Progress = { pagesDone: 0, pagesTotal: 0, capped: false };
@@ -142,6 +149,57 @@ export class Client {
     return { ...this.progressValue };
   }
 
+  // The time before which the core sends no request, in milliseconds on the
+  // clock, kept from failures and Retry-After answers (and the random start
+  // wait); 0 for none.
+  get notBefore(): number {
+    return this.backoff.notBeforeTime;
+  }
+
+  // Asks the server whether anything is waiting past the stored cursor,
+  // without pushing or pulling. This is the scheduler's cheap interval poll:
+  // one small request. It returns true when a full cycle is needed: the
+  // server has changes, there is no cursor yet, a pass or a resync is
+  // unfinished, or the server answered 409. When a cycle is already running
+  // it waits for it and returns false, since that cycle has just pulled.
+  // It waits for the "not before" time like a cycle does, and reports a
+  // final failure through events as a cycle would.
+  async check(signal: AbortSignal = new AbortController().signal): Promise<boolean> {
+    if (this.tierRefused) throw new TierRefusedError();
+    if (this.running !== undefined) {
+      while (this.running !== undefined) {
+        await raceAbort(this.running.done.catch(() => undefined), signal);
+      }
+      return false;
+    }
+    if (this.checking !== undefined) {
+      await raceAbort(this.checking, signal);
+      return false;
+    }
+    let release!: () => void;
+    this.checking = new Promise<void>((resolve) => (release = resolve));
+    try {
+      this.backoff.newCycle();
+      await this.backoff.waitNotBefore(signal);
+      const st = await this.host.load(signal);
+      if (st.cursor === "" || st.staged !== "" || st.resyncing) return true;
+      let hasChanges: boolean;
+      try {
+        const a = await this.backoff.request(signal, (refresh) => this.tr.check(signal, st.cursor, refresh));
+        hasChanges = a.hasChanges;
+      } catch (e) {
+        if (e instanceof HttpError && e.status === 409) return true;
+        throw this.endOnHttp(e);
+      }
+      if (hasChanges) this.knownChanges = st.cursor;
+      else this.setSynced(true);
+      return hasChanges;
+    } finally {
+      this.checking = undefined;
+      release();
+    }
+  }
+
   // Runs one cycle, or joins the running one. If the running cycle has
   // already passed its push step, the call joins one queued cycle that runs
   // after it, so an edit followed by sync is always pushed.
@@ -167,6 +225,7 @@ export class Client {
   private async runLoop(first: Run): Promise<void> {
     let r: Run | undefined = first;
     while (r !== undefined) {
+      if (this.checking !== undefined) await this.checking;
       let err: unknown = undefined;
       if (this.tierRefused) {
         err = new TierRefusedError();
@@ -201,6 +260,9 @@ export class Client {
     this.backoff.newCycle();
     await this.backoff.waitNotBefore(signal);
     const st = await this.host.load(signal);
+    // A check that just found changes past this cursor need not be repeated.
+    const known = this.knownChanges !== undefined && this.knownChanges === st.cursor;
+    this.knownChanges = undefined;
     let pushed: boolean;
     try {
       pushed = await this.pushStep(signal);
@@ -208,7 +270,7 @@ export class Client {
       r.pastPush = true;
     }
     try {
-      await this.pullStep(signal, st, pushed);
+      await this.pullStep(signal, st, pushed || known);
     } catch (e) {
       if (e instanceof HttpError && e.status === 409) {
         await this.resync(signal, e);
@@ -218,11 +280,12 @@ export class Client {
     }
   }
 
-  // Checks, then pulls one pass when anything is waiting.
-  private async pullStep(signal: AbortSignal, st: State, pushed: boolean): Promise<void> {
+  // Checks, then pulls one pass when anything is waiting. skipCheck (a push
+  // just happened, or a check just found changes) goes straight to the pull.
+  private async pullStep(signal: AbortSignal, st: State, skipCheck: boolean): Promise<void> {
     // A resync in progress always pulls: a check that finds nothing would
     // leave the sweep undone.
-    if (st.cursor !== "" && st.staged === "" && !pushed && !st.resyncing) {
+    if (st.cursor !== "" && st.staged === "" && !skipCheck && !st.resyncing) {
       let hasChanges: boolean;
       try {
         const a = await this.backoff.request(signal, (refresh) => this.tr.check(signal, st.cursor, refresh));
@@ -253,11 +316,11 @@ export class Client {
         continue;
       }
       for (const row of dropped) {
-        this.host.event({ kind: EventRejected, reason: "parent-deleted", row });
+        this.host.event({ kind: EventRejected, reason: "parent-deleted", detail: "", row });
       }
       return;
     }
-    this.host.event({ kind: EventApplyFailed, batch: { ...b }, err, detail: errorText(err) });
+    this.host.event({ kind: EventApplyFailed, batch: { ...b }, error: err, detail: errorText(err) });
     throw new CycleEndedError();
   }
 
@@ -274,7 +337,7 @@ export class Client {
       this.host.event({ kind: EventTierRefused, detail: err.detail });
       return new TierRefusedError();
     } else {
-      this.host.event({ kind: EventError, detail: err.detail, err });
+      this.host.event({ kind: EventError, detail: err.detail, error: err });
     }
     return new CycleEndedError();
   }
@@ -324,13 +387,13 @@ export class Client {
     for (const o of outcomes) {
       switch (o.status) {
         case StatusConflict:
-          this.host.event({ kind: EventConflict, outcome: o });
+          this.host.event({ kind: EventConflict, row: o.sent, outcome: o });
           break;
         case StatusRejected:
-          this.host.event({ kind: EventRejected, outcome: o, reason: o.reason, detail: o.detail });
+          this.host.event({ kind: EventRejected, row: o.sent, outcome: o, reason: o.reason, detail: o.detail });
           break;
         case StatusGone:
-          this.host.event({ kind: EventGone, outcome: o });
+          this.host.event({ kind: EventGone, row: o.sent, outcome: o });
           break;
       }
     }
@@ -348,7 +411,7 @@ export class Client {
       }
       abortIfNeeded(signal);
     }
-    this.host.event({ kind: EventApplyFailed, err, detail: errorText(err) });
+    this.host.event({ kind: EventApplyFailed, error: err, detail: errorText(err) });
     throw new CycleEndedError();
   }
 
@@ -459,7 +522,7 @@ export class Client {
       if (p.pagesTotal > 0 && p.pagesTotal < p.pagesDone) p.pagesTotal = p.pagesDone;
       first = false;
       this.setProgress(p);
-      this.host.event({ kind: EventProgress, progress: { ...p } });
+      this.host.event({ kind: EventProgress, page: p.pagesDone, totalPages: p.pagesTotal, capped: p.capped });
 
       const caughtUp = !page.openGroup && !page.more;
       if (!caughtUp) {
@@ -528,7 +591,7 @@ export class Client {
     let he = first;
     for (let n = 0; ; n++) {
       if (n >= MaxResyncs) {
-        this.host.event({ kind: EventError, detail: he.detail, err: he });
+        this.host.event({ kind: EventError, detail: he.detail, error: he });
         throw new CycleEndedError();
       }
       this.setSynced(false);

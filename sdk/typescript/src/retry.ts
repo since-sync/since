@@ -82,6 +82,12 @@ export class Backoff {
     this.notBefore = this.clock.now() + ns / NS_PER_MS;
   }
 
+  // The "not before" time in milliseconds on the clock; 0 for none. The
+  // scheduler reads it so no trigger sends before it.
+  get notBeforeTime(): number {
+    return this.notBefore;
+  }
+
   // newCycle starts the retry budget afresh. The wait and the "not before"
   // time carry over.
   newCycle(): void {
@@ -165,7 +171,7 @@ export class Backoff {
         // Keep a wait for the next cycle, so a caller that retries at once
         // does not hit the server at once.
         this.nextWait(floorMs);
-        this.host.event({ kind: EventOffline, err });
+        this.host.event({ kind: EventOffline, error: err });
         throw new CycleEndedError();
       }
       await this.clock.sleep(signal, this.nextWait(floorMs));
