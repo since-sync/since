@@ -351,15 +351,19 @@ Kotlin keeps each value as a `JsonElement` and reads numbers through `JsonPrimit
 
 ### 4.4 Network policy
 
-| The SDK decides | The app decides |
-| --- | --- |
-| One sync in flight; joining and queueing (1.8) | When to call `sync`: start, foreground, connectivity regained, after edits (debounced), a timer |
-| Push before pull, resume from the stored cursor, staging and fallback | Whether to sync on a metered network or with low battery |
-| Retries, backoff, `Retry-After`, timeouts, the retry budget | Background sync (WorkManager, BGTaskScheduler) and its time limits; cancelling through the token when the OS ends the task |
-| Compression, headers, token refresh on `401` | Which token, and switching scope (2.5) |
-| `stagingLimit` default | Raising `stagingLimit` (never lowering it) and the page `limit` |
+Corrected 2026-11-26 by the owner: the SDK owns the network, and the developer's job is to answer "here is data to save" and "here is data to send". The first draft of this section left "when to sync" to the app; that contradicted the brief and is withdrawn.
 
-The SDK has no timer and no connectivity listener of its own: those are platform policy, and an SDK that synced on its own would fight the app's battery and background rules.
+Each SDK has two layers. The core is the port of the Go client core: timer-free and network-blind, driven by `sync()`, so the conformance fixtures replay it exactly. The scheduler wraps it and is on by default.
+
+| The scheduler does, by default | The app may change |
+| --- | --- |
+| Syncs on construction, on connectivity regained, on return to foreground, after local edits (debounced 2 s), and every `intervalSeconds` (default 60) while online and in the foreground | `intervalSeconds`; `autoSync: false` to drive `sync()` by hand |
+| Watches connectivity through one small interface with a platform implementation: NetInfo on React Native, the `online` event in browsers, ConnectivityManager on Android, NWPathMonitor on iOS | Supply its own watcher |
+| Does not sync on a metered network unless `syncOnMetered: true`; does not start a cycle below the platform's low-battery threshold unless `syncOnLowBattery: true` | Both options |
+| Runs one cycle at a time; a trigger during a cycle queues one more (1.8); backoff from the core is respected, so a reconnect does not bypass a `Retry-After` | Nothing |
+| Background: registers nothing itself; exposes `syncOnce()` for the app's WorkManager or BGTaskScheduler task, with the task's deadline as the cancellation | Whether to schedule background work at all |
+
+The core still decides push before pull, resume, staging and fallback, retries, compression, headers and token refresh (sections 1 and 2); the app still supplies the token, the hooks and the event listener (2.6). Service discovery (finding a server on the local network) is out: the server URL is given at construction.
 
 ### 4.5 Conformance suite
 
@@ -496,7 +500,7 @@ The existing SMTP notices gain immediate mails for a resync, a version mismatch,
 17. No lag headers; lag is measured in seconds and in pass entries at the child, because a parent position count ignores scope and would be a wire change for a number that misleads.
 18. Backoff state outlives the cycle, because otherwise every app `Sync` after an outage restarts the retry clock and the fleet retries together.
 19. The replicator fences every `Apply` and `Settle` with the lease, like every other write, because a lease checked only at cycle start can be lost mid-cycle.
-20. The SDK has no timer or connectivity listener, because when to sync is platform and battery policy.
+20. The SDK core has no timer or connectivity listener, so fixtures replay exactly; the scheduler layer around it owns when to sync (4.4, corrected 2026-11-26).
 21. Conformance fixtures are recorded from the Go core and never hand-written, and compared by structure with exact number text, because one source of truth is the point of the ports.
 
 ## 10. Decisions taken by the owner
