@@ -124,6 +124,10 @@ func (c *Client) request(ctx context.Context, fn func(refresh bool) error) error
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		var tke *tokenError
+		if errors.As(err, &tke) {
+			return c.hostFailed(ctx, err)
+		}
 		var he *HTTPError
 		if errors.As(err, &he) && he.Status == 401 && !refreshed {
 			refresh, refreshed = true, true

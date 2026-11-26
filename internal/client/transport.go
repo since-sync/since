@@ -161,7 +161,10 @@ func encodePush(rows []Local) ([]byte, error) {
 func (t *transport) do(ctx context.Context, method, path string, q url.Values, body []byte, timeout time.Duration, refresh bool) (*http.Response, []byte, error) {
 	tok, err := t.token(ctx, refresh)
 	if err != nil {
-		return nil, nil, err
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+		return nil, nil, &tokenError{err}
 	}
 	u := t.base + path
 	if len(q) > 0 {
@@ -305,3 +308,9 @@ func (t *transport) push(ctx context.Context, body []byte, refresh bool) (pushAn
 	}
 	return a, nil
 }
+
+// tokenError is a failed Token hook. It ends the cycle with an error event.
+type tokenError struct{ err error }
+
+func (e *tokenError) Error() string { return "token: " + e.err.Error() }
+func (e *tokenError) Unwrap() error { return e.err }

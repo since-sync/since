@@ -29,6 +29,12 @@ type Client struct {
 	lastOK    time.Time
 	failSince time.Time // first failure this cycle since a success; zero when none
 
+	// Rows answered too large, by rowID, to the Rev that was too large; such
+	// a row is not sent again until its Rev changes. tooLargeSeen holds the
+	// rows already reported this cycle.
+	tooLarge     map[string]string
+	tooLargeSeen map[string]bool
+
 	// Set by a replication-tier refusal; every later Sync fails at once
 	// until the process restarts.
 	tierRefused bool
@@ -77,7 +83,7 @@ func (c *Client) StagingOverflows() int { c.mu.Lock(); defer c.mu.Unlock(); retu
 func (c *Client) Progress() Progress { c.mu.Lock(); defer c.mu.Unlock(); return c.progress }
 
 // Sync runs one cycle, or joins the running one. If the running cycle has
-// already passed its push step, the call joins one queued cycle that runs
+// already called Pending in its push step, the call joins one queued cycle that runs
 // after it, so an edit followed by Sync is always pushed.
 func (c *Client) Sync(ctx context.Context) error {
 	c.mu.Lock()
@@ -145,18 +151,17 @@ func (c *Client) cycle(ctx context.Context, r *run) error {
 	// The retry budget is per cycle; the wait and "not before" carry over.
 	c.mu.Lock()
 	c.failSince = time.Time{}
+	c.tooLargeSeen = nil
 	c.mu.Unlock()
 	if err := c.waitNotBefore(ctx); err != nil {
 		return err
 	}
 	st, err := c.host.Load(ctx)
 	if err != nil {
-		return err
+		return c.hostFailed(ctx, fmt.Errorf("load: %w", err))
 	}
+	// pushStep marks r past push when it first calls Pending.
 	pushed, err := c.pushStep(ctx)
-	c.mu.Lock()
-	r.pastPush = true
-	c.mu.Unlock()
 	if err != nil {
 		return err
 	}
@@ -235,5 +240,19 @@ func (c *Client) endOnHTTP(err error) error {
 	default:
 		c.host.Event(Event{Kind: EventError, Detail: he.Detail, Err: he})
 	}
+	return ErrCycleEnded
+}
+
+// hostFailed ends the cycle after a failed hook (Load, Pending, Token, or a
+// stage Apply) with one error event, unless ctx ended or the failure was
+// already reported.
+func (c *Client) hostFailed(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if errors.Is(err, ErrCycleEnded) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	c.host.Event(Event{Kind: EventError, Detail: err.Error(), Err: err})
 	return ErrCycleEnded
 }

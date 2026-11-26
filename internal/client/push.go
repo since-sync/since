@@ -2,7 +2,10 @@ package client
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"sort"
 )
 
 // pushStep sends every pending row, one Pending page per request, settling
@@ -12,13 +15,20 @@ import (
 func (c *Client) pushStep(ctx context.Context) (bool, error) {
 	pushed := false
 	after := ""
+	// From the first Pending on, an edit may be missed by this push, so a
+	// Sync from now on queues a new cycle instead of joining this one.
+	c.mu.Lock()
+	if c.running != nil {
+		c.running.pastPush = true
+	}
+	c.mu.Unlock()
 	for {
 		if ctx.Err() != nil {
 			return pushed, ctx.Err()
 		}
 		page, err := c.host.Pending(ctx, after, MaxPushRows)
 		if err != nil {
-			return pushed, err
+			return pushed, c.hostFailed(ctx, fmt.Errorf("pending: %w", err))
 		}
 		if len(page.Rows) == 0 {
 			if page.Next != "" {
@@ -28,7 +38,15 @@ func (c *Client) pushStep(ctx context.Context) (bool, error) {
 			}
 			return pushed, nil
 		}
-		outcomes, err := c.sendRows(ctx, page.Rows)
+		rows := c.skipTooLarge(parentsFirst(page.Rows, page.Tables))
+		if len(rows) == 0 {
+			if err := c.settleRetry(ctx, nil, page.Next); err != nil {
+				return pushed, err
+			}
+			after = page.Next
+			continue
+		}
+		outcomes, err := c.sendRows(ctx, rows)
 		if err != nil {
 			// A split push may have had some halves answered before another
 			// failed: record those first, with no resume point, because rows
@@ -114,8 +132,7 @@ func (c *Client) sendRows(ctx context.Context, rows []Local) ([]Outcome, error) 
 	}
 	if tooLarge {
 		if len(rows) == 1 {
-			r := rows[0]
-			c.host.Event(Event{Kind: EventPushTooLarge, Row: &r})
+			c.reportTooLarge(rows[0])
 			return nil, nil
 		}
 		half := len(rows) / 2
@@ -144,4 +161,82 @@ func (c *Client) sendRows(ctx context.Context, rows []Local) ([]Outcome, error) 
 		out[i] = o
 	}
 	return out, nil
+}
+
+// parentsFirst orders rows by the table dependency order, parents first,
+// keeping the page's order within a table. Every prefix of the result holds
+// each listed parent table's rows before its children's, so any split of it
+// sent in order keeps every child after its parent.
+func parentsFirst(rows []Local, tables []string) []Local {
+	if len(tables) == 0 {
+		return rows
+	}
+	rank := make(map[string]int, len(tables))
+	for i, t := range tables {
+		if _, ok := rank[t]; !ok {
+			rank[t] = i
+		}
+	}
+	of := func(t string) int {
+		if r, ok := rank[t]; ok {
+			return r
+		}
+		return len(tables)
+	}
+	out := append([]Local(nil), rows...)
+	sort.SliceStable(out, func(i, j int) bool { return of(out[i].Table) < of(out[j].Table) })
+	return out
+}
+
+func rowID(r Local) string {
+	k, _ := json.Marshal(r.Key) // map keys are sorted
+	return r.Table + "\x00" + string(k)
+}
+
+// reportTooLarge remembers a row the server cannot take at this Rev and
+// reports it with push-too-large, once per cycle.
+func (c *Client) reportTooLarge(r Local) {
+	id := rowID(r)
+	c.mu.Lock()
+	if c.tooLarge == nil {
+		c.tooLarge = map[string]string{}
+	}
+	c.tooLarge[id] = r.Rev
+	if c.tooLargeSeen == nil {
+		c.tooLargeSeen = map[string]bool{}
+	}
+	seen := c.tooLargeSeen[id]
+	c.tooLargeSeen[id] = true
+	c.mu.Unlock()
+	if !seen {
+		c.host.Event(Event{Kind: EventPushTooLarge, Row: &r})
+	}
+}
+
+// skipTooLarge leaves out rows already answered too large at the same Rev,
+// reporting each once per cycle; a row whose Rev changed is sent again.
+func (c *Client) skipTooLarge(rows []Local) []Local {
+	c.mu.Lock()
+	n := len(c.tooLarge)
+	c.mu.Unlock()
+	if n == 0 {
+		return rows
+	}
+	out := rows[:0:0]
+	for _, r := range rows {
+		id := rowID(r)
+		c.mu.Lock()
+		rev, ok := c.tooLarge[id]
+		if ok && rev != r.Rev {
+			delete(c.tooLarge, id)
+			ok = false
+		}
+		c.mu.Unlock()
+		if ok {
+			c.reportTooLarge(r)
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
 }

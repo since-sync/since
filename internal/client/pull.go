@@ -1,6 +1,9 @@
 package client
 
-import "context"
+import (
+	"context"
+	"fmt"
+)
 
 // pullPass runs one pull pass from the stored cursor, or from the staged
 // cursor when the host kept staging across a restart (section 1.2).
@@ -77,7 +80,7 @@ func (c *Client) pullPass(ctx context.Context, st State) error {
 			if !fallback || (page.OpenGroup && count+len(page.Changes) <= c.o.StagingLimit) {
 				// A stage is never retried: a failure interrupts the pass.
 				if _, err := c.host.Apply(ctx, Batch{Kind: KindStage, Changes: page.Changes, Cursor: page.Cursor}); err != nil {
-					return err
+					return c.hostFailed(ctx, fmt.Errorf("stage: %w", err))
 				}
 				count += len(page.Changes)
 				staged = true
