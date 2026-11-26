@@ -194,3 +194,67 @@ func TestTooLargeNotRetriedUntilChanged(t *testing.T) {
 		t.Fatalf("changed row not sent again: pushes %d", pushes)
 	}
 }
+
+// A child of a row held back as too large is held back too, in the same
+// cycle and the next, with one push-held event per cycle naming the parent;
+// a grandchild is held through it.
+func TestTooLargeParentHoldsChildren(t *testing.T) {
+	var mu sync.Mutex
+	var sent []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/sync/push":
+			data, _ := io.ReadAll(r.Body)
+			var b pushRequest
+			if err := json.Unmarshal(data, &b); err != nil {
+				t.Errorf("push body: %v", err)
+			}
+			for _, ch := range b.Changes {
+				if ch.Table == "parent" {
+					w.WriteHeader(413)
+					_, _ = w.Write([]byte(`{"error":"too-large"}`))
+					return
+				}
+			}
+			res := []any{}
+			mu.Lock()
+			for _, ch := range b.Changes {
+				sent = append(sent, ch.Table)
+				res = append(res, map[string]any{"table": ch.Table, "key": ch.Key, "status": "applied", "version": "v"})
+			}
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"results": res})
+		default:
+			caughtUp(w, "c1")
+		}
+	}))
+	defer srv.Close()
+	child := row("child", "1")
+	child.Parent = &RowRef{Table: "parent", Key: map[string]string{"id": "1"}}
+	grand := row("grand", "1")
+	grand.Parent = &RowRef{Table: "child", Key: map[string]string{"id": "1"}}
+	h := &orderHost{page: PendingPage{
+		Rows:   []Local{grand, child, row("parent", "1"), row("other", "1")},
+		Next:   "p1",
+		Tables: []string{"parent", "child", "grand", "other"},
+	}}
+	c := newTestClient(t, srv.URL, h, &stepClock{}, nil)
+	h.c = c
+	for i := 0; i < 2; i++ {
+		if err := c.Sync(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, s := range sent {
+		if s != "other" {
+			t.Fatalf("sent %v, want only other", sent)
+		}
+	}
+	ev := h.eventsOf(EventPushHeld)
+	if len(ev) != 4 {
+		t.Fatalf("push-held events %+v", ev)
+	}
+	if ev[0].Row.Table != "child" || ev[0].Detail != `parent {"id":"1"}` {
+		t.Fatalf("first push-held %+v", ev[0])
+	}
+}

@@ -111,6 +111,11 @@ func (c *Client) settleRetry(ctx context.Context, outcomes []Outcome, next strin
 // 413 too-large. A single row over the limit is reported with push-too-large
 // and left out of the outcomes for this cycle.
 func (c *Client) sendRows(ctx context.Context, rows []Local) ([]Outcome, error) {
+	// A parent found too large in an earlier half holds its children back.
+	rows = c.holdChildren(rows)
+	if len(rows) == 0 {
+		return nil, nil
+	}
 	body, err := encodePush(rows)
 	if err != nil {
 		return nil, err
@@ -236,7 +241,49 @@ func (c *Client) skipTooLarge(rows []Local) []Local {
 			c.reportTooLarge(r)
 			continue
 		}
+		if c.held(r) {
+			continue
+		}
 		out = append(out, r)
 	}
 	return out
+}
+
+// holdChildren leaves out rows whose parent is held back.
+func (c *Client) holdChildren(rows []Local) []Local {
+	out := rows[:0:0]
+	for _, r := range rows {
+		if !c.held(r) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+const heldPrefix = "held\x00"
+
+// held reports whether r must wait because its parent is held back (too
+// large, or itself held), emitting push-held once per cycle for it.
+func (c *Client) held(r Local) bool {
+	if r.Parent == nil {
+		return false
+	}
+	pid := rowID(Local{Table: r.Parent.Table, Key: r.Parent.Key})
+	id := rowID(r)
+	c.mu.Lock()
+	_, big := c.tooLarge[pid]
+	hold := big || c.tooLargeSeen[heldPrefix+pid]
+	seen := c.tooLargeSeen[heldPrefix+id]
+	if hold {
+		if c.tooLargeSeen == nil {
+			c.tooLargeSeen = map[string]bool{}
+		}
+		c.tooLargeSeen[heldPrefix+id] = true
+	}
+	c.mu.Unlock()
+	if hold && !seen {
+		k, _ := json.Marshal(r.Parent.Key)
+		c.host.Event(Event{Kind: EventPushHeld, Row: &r, Detail: r.Parent.Table + " " + string(k)})
+	}
+	return hold
 }

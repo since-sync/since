@@ -130,6 +130,20 @@ type Local struct {
 	Values  map[string]json.RawMessage // the row whole, as stored
 	Version string                     // last received; "" for a row never acknowledged
 	Rev     string                     // host's edit marker for this row
+	// Parent names the pending row this row depends on, when the server
+	// cannot take this row before that one: set it only on a new row whose
+	// parent is new too (never acknowledged), and leave it nil otherwise.
+	// While the parent is held back as too large, the core holds this row
+	// back as well, in the same cycle and later ones, reporting it with one
+	// push-held event per cycle whose Row is this row and whose Detail names
+	// the parent. Holding chains: a row whose parent is held is held too.
+	Parent *RowRef
+}
+
+// RowRef names one row by table and primary key.
+type RowRef struct {
+	Table string
+	Key   map[string]string
 }
 
 // PendingPage is one answer of Pending.
@@ -175,6 +189,7 @@ const (
 	EventAuthFailed      = "auth-failed"
 	EventPushRefused     = "push-refused"
 	EventPushTooLarge    = "push-too-large"
+	EventPushHeld        = "push-held"
 	EventApplyFailed     = "apply-failed"
 	EventTierRefused     = "tier-refused"
 	EventOffline         = "offline"
@@ -187,13 +202,13 @@ type Event struct {
 	Kind   string
 	Synced bool   // sync-state
 	Reason string // resync-required, rejected
-	Detail string // auth-failed, push-refused, error, rejected, apply-failed
+	Detail string // auth-failed, push-refused, error, rejected, apply-failed, push-held (the parent)
 
 	Progress         Progress // progress
 	StagingOverflows int      // staging-overflow
 
 	Outcome *Outcome // conflict, rejected, gone (from a push)
-	Row     *Local   // rejected (a dropped pending child), push-too-large
+	Row     *Local   // rejected (a dropped pending child), push-too-large, push-held
 	Batch   *Batch   // apply-failed
 	Err     error    // apply-failed, error, offline
 }
