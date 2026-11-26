@@ -55,7 +55,7 @@ type Fixture struct {
 	Start json.RawMessage `json:"start,omitempty"`
 	// Random holds the values the core drew for jitter and the start-up
 	// delay, in order, so a runner feeds the same ones.
-	Random []float64 `json:"random,omitempty"`
+	Random []Draw `json:"random,omitempty"`
 	// Waits are the fake-clock waits the core asked for, in order, in
 	// milliseconds, including the start-up delay and Retry-After waits.
 	Waits     []int64           `json:"waits,omitempty"`
@@ -84,8 +84,16 @@ func (r *Recorder) SetStart(v any) error {
 	return err
 }
 
+// Draw is one random draw of the core: what it was for, the bound n (the
+// value is in [0, n)) and the value drawn.
+type Draw struct {
+	What string `json:"what"`
+	N    int64  `json:"n"`
+	Got  int64  `json:"got"`
+}
+
 // AddRandom records a random value the core drew.
-func (r *Recorder) AddRandom(v float64) { r.fixture.Random = append(r.fixture.Random, v) }
+func (r *Recorder) AddRandom(d Draw) { r.fixture.Random = append(r.fixture.Random, d) }
 
 // AddHook records one hook call of the expected trace.
 func (r *Recorder) AddHook(v any) error { return appendJSON(&r.fixture.Hooks, v) }

@@ -1,0 +1,330 @@
+{
+  "name": "push-applied-conflict-rejected-gone",
+  "start": {
+    "state": {
+      "Cursor": "c0",
+      "Resyncing": false,
+      "Staged": "",
+      "StagedCount": 0
+    },
+    "pending": [
+      {
+        "Table": "t",
+        "Key": {
+          "id": "1"
+        },
+        "Values": {
+          "id": "1",
+          "n": 1
+        },
+        "Version": "h:1",
+        "Rev": "r1"
+      },
+      {
+        "Table": "t",
+        "Key": {
+          "id": "2"
+        },
+        "Values": {
+          "id": "2",
+          "n": 2
+        },
+        "Version": "h:2",
+        "Rev": "r1"
+      },
+      {
+        "Table": "t",
+        "Key": {
+          "id": "3"
+        },
+        "Values": {
+          "id": "3",
+          "n": -1
+        },
+        "Version": "",
+        "Rev": "r1"
+      },
+      {
+        "Table": "t",
+        "Key": {
+          "id": "4"
+        },
+        "Values": {
+          "id": "4",
+          "n": 4
+        },
+        "Version": "h:4",
+        "Rev": "r1"
+      }
+    ],
+    "rows": {
+      "t": {
+        "1": {
+          "id": "1"
+        },
+        "2": {
+          "id": "2"
+        },
+        "4": {
+          "id": "4"
+        }
+      }
+    }
+  },
+  "random": [
+    {
+      "what": "start",
+      "n": 2000000000,
+      "got": 1947779410
+    }
+  ],
+  "waits": [
+    1947
+  ],
+  "exchanges": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/sync/push",
+        "headers": {
+          "Accept-Encoding": "zstd, gzip",
+          "Authorization": "Bearer t0",
+          "Since-Device": "device-1",
+          "Since-Protocol": "3"
+        },
+        "body": {
+          "changes": [
+            {
+              "table": "t",
+              "key": {
+                "id": "1"
+              },
+              "values": {
+                "id": "1",
+                "n": 1
+              },
+              "version": "h:1"
+            },
+            {
+              "table": "t",
+              "key": {
+                "id": "2"
+              },
+              "values": {
+                "id": "2",
+                "n": 2
+              },
+              "version": "h:2"
+            },
+            {
+              "table": "t",
+              "key": {
+                "id": "3"
+              },
+              "values": {
+                "id": "3",
+                "n": -1
+              }
+            },
+            {
+              "table": "t",
+              "key": {
+                "id": "4"
+              },
+              "values": {
+                "id": "4",
+                "n": 4
+              },
+              "version": "h:4"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "results": [
+            {
+              "table": "t",
+              "key": {
+                "id": "1"
+              },
+              "status": "applied",
+              "version": "h:10",
+              "row": {
+                "id": "1",
+                "n": 1
+              }
+            },
+            {
+              "table": "t",
+              "key": {
+                "id": "2"
+              },
+              "status": "conflict",
+              "version": "h:11",
+              "current": {
+                "id": "2",
+                "n": 22
+              }
+            },
+            {
+              "table": "t",
+              "key": {
+                "id": "3"
+              },
+              "status": "rejected",
+              "reason": "constraint",
+              "detail": "n must not be negative"
+            },
+            {
+              "table": "t",
+              "key": {
+                "id": "4"
+              },
+              "status": "gone"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/sync/pull",
+        "query": {
+          "cursor": "c0",
+          "limit": "500"
+        },
+        "headers": {
+          "Accept-Encoding": "zstd, gzip",
+          "Authorization": "Bearer t0",
+          "Since-Device": "device-1",
+          "Since-Protocol": "3"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "cursor": "c1",
+          "more": false,
+          "bootstrap": false,
+          "openGroup": false,
+          "changes": []
+        }
+      }
+    }
+  ],
+  "hooks": [
+    {
+      "hook": "load"
+    },
+    {
+      "hook": "pending",
+      "max": 500
+    },
+    {
+      "hook": "token"
+    },
+    {
+      "hook": "settle",
+      "outcomes": [
+        {
+          "table": "t",
+          "key": {
+            "id": "1"
+          },
+          "status": "applied",
+          "version": "h:10",
+          "row": {
+            "id": "1",
+            "n": 1
+          }
+        },
+        {
+          "table": "t",
+          "key": {
+            "id": "2"
+          },
+          "status": "conflict",
+          "version": "h:11",
+          "row": {
+            "id": "2",
+            "n": 22
+          }
+        },
+        {
+          "table": "t",
+          "key": {
+            "id": "3"
+          },
+          "status": "rejected",
+          "reason": "constraint"
+        },
+        {
+          "table": "t",
+          "key": {
+            "id": "4"
+          },
+          "status": "gone"
+        }
+      ],
+      "next": "4"
+    },
+    {
+      "hook": "event",
+      "event": {
+        "kind": "conflict"
+      }
+    },
+    {
+      "hook": "event",
+      "event": {
+        "kind": "rejected",
+        "reason": "constraint",
+        "detail": "n must not be negative"
+      }
+    },
+    {
+      "hook": "event",
+      "event": {
+        "kind": "gone"
+      }
+    },
+    {
+      "hook": "pending",
+      "after": "4",
+      "max": 500
+    },
+    {
+      "hook": "apply",
+      "kind": "discard"
+    },
+    {
+      "hook": "token"
+    },
+    {
+      "hook": "event",
+      "event": {
+        "kind": "progress"
+      },
+      "progress": {
+        "PagesDone": 1,
+        "PagesTotal": 0,
+        "Capped": false
+      }
+    },
+    {
+      "hook": "apply",
+      "kind": "commit",
+      "cursor": "c1"
+    },
+    {
+      "hook": "event",
+      "event": {
+        "kind": "sync-state",
+        "synced": true
+      }
+    }
+  ]
+}

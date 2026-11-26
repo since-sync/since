@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 )
@@ -26,9 +27,15 @@ type Client struct {
 	notBefore time.Time
 	wait      time.Duration
 	lastOK    time.Time
+	failSince time.Time // first failure this cycle since a success; zero when none
+
+	// Set by a replication-tier refusal; every later Sync fails at once
+	// until the process restarts.
+	tierRefused bool
 }
 
 type run struct {
+	ctx      context.Context // the context of the call that started or first joined it
 	done     chan struct{}
 	err      error
 	pastPush bool
@@ -37,6 +44,11 @@ type run struct {
 // ErrCycleEnded is returned when a cycle ended for a reason already reported
 // through an event (auth-failed, apply-failed, tier-refused, offline, error).
 var ErrCycleEnded = errors.New("sync cycle ended")
+
+// ErrTierRefused is returned once the server refused this client as a
+// replicating child of a replicating parent, and by every Sync after it until
+// the process restarts. errors.Is(err, ErrCycleEnded) is true for it.
+var ErrTierRefused = fmt.Errorf("%w: refused at this replication tier", ErrCycleEnded)
 
 // New builds a client. BaseURL and Host are required.
 func New(o Options) (*Client, error) {
@@ -51,7 +63,7 @@ func New(o Options) (*Client, error) {
 	c := &Client{o: o, host: o.Host, tr: tr}
 	// A process that starts waits a random 0 to 2 seconds before its first
 	// request, so a fleet does not retry together.
-	c.notBefore = o.Clock.Now().Add(time.Duration(o.Rand.Int63n(int64(2 * time.Second))))
+	c.notBefore = o.Clock.Now().Add(c.startDelay())
 	return c, nil
 }
 
@@ -69,17 +81,21 @@ func (c *Client) Progress() Progress { c.mu.Lock(); defer c.mu.Unlock(); return 
 // after it, so an edit followed by Sync is always pushed.
 func (c *Client) Sync(ctx context.Context) error {
 	c.mu.Lock()
+	if c.tierRefused {
+		c.mu.Unlock()
+		return ErrTierRefused
+	}
 	var r *run
 	switch {
 	case c.running == nil:
-		r = &run{done: make(chan struct{})}
+		r = &run{ctx: ctx, done: make(chan struct{})}
 		c.running = r
-		go c.runLoop(ctx, r)
+		go c.runLoop(r)
 	case !c.running.pastPush:
 		r = c.running
 	default:
 		if c.queued == nil {
-			c.queued = &run{done: make(chan struct{})}
+			c.queued = &run{ctx: ctx, done: make(chan struct{})}
 		}
 		r = c.queued
 	}
@@ -92,12 +108,19 @@ func (c *Client) Sync(ctx context.Context) error {
 	}
 }
 
-// runLoop runs r, then the queued cycle if any.
-// TODO(c1-a): a queued cycle runs under the context of the call that started
-// the first one; give it the context of the first caller that joined it.
-func (c *Client) runLoop(ctx context.Context, r *run) {
+// runLoop runs r, then the queued cycle if any. Each cycle runs under the
+// context of the call that started it or first joined it, so cancelling one
+// caller never cancels a cycle queued by another.
+func (c *Client) runLoop(r *run) {
 	for r != nil {
-		r.err = c.cycle(ctx, r)
+		c.mu.Lock()
+		refused := c.tierRefused
+		c.mu.Unlock()
+		if refused {
+			r.err = ErrTierRefused
+		} else {
+			r.err = c.cycle(r.ctx, r)
+		}
 		c.mu.Lock()
 		close(r.done)
 		r = c.queued
@@ -119,6 +142,10 @@ func (c *Client) setSynced(v bool) {
 
 // cycle is one Sync: load, push, check, pull (section 1.1).
 func (c *Client) cycle(ctx context.Context, r *run) error {
+	// The retry budget is per cycle; the wait and "not before" carry over.
+	c.mu.Lock()
+	c.failSince = time.Time{}
+	c.mu.Unlock()
 	if err := c.waitNotBefore(ctx); err != nil {
 		return err
 	}
@@ -133,28 +160,19 @@ func (c *Client) cycle(ctx context.Context, r *run) error {
 	if err != nil {
 		return err
 	}
-	for resyncs := 0; ; resyncs++ {
-		err = c.pullStep(ctx, st, pushed)
-		var he *HTTPError
-		if !errors.As(err, &he) || he.Status != 409 || resyncs >= 3 {
-			return err
-		}
-		// Section 1.5: report, mark, push what is pending, pull from scratch.
-		c.host.Event(Event{Kind: EventResyncRequired, Reason: he.Reason, Detail: he.Detail})
-		if err := c.applyRetry(ctx, Batch{Kind: KindBeginResync}); err != nil {
-			return err
-		}
-		if _, err := c.pushStep(ctx); err != nil {
-			return err
-		}
-		st = State{Resyncing: true}
-		pushed = true
+	err = c.pullStep(ctx, st, pushed)
+	var he *HTTPError
+	if errors.As(err, &he) && he.Status == 409 {
+		return c.resync(ctx, he)
 	}
+	return err
 }
 
 // pullStep checks, then pulls one pass when anything is waiting.
 func (c *Client) pullStep(ctx context.Context, st State, pushed bool) error {
-	if st.Cursor != "" && st.Staged == "" && !pushed {
+	// A resync in progress always pulls: a check that finds nothing would
+	// leave the sweep undone.
+	if st.Cursor != "" && st.Staged == "" && !pushed && !st.Resyncing {
 		var a checkAnswer
 		err := c.request(ctx, func(refresh bool) error {
 			var err error
@@ -209,90 +227,13 @@ func (c *Client) endOnHTTP(err error) error {
 	case he.Status == 401:
 		c.host.Event(Event{Kind: EventAuthFailed, Detail: he.Detail})
 	case he.Status == 403 && he.Detail == "replication-tier":
-		// TODO(c1-a): a tier refusal must stop all further cycles until restart.
+		c.mu.Lock()
+		c.tierRefused = true
+		c.mu.Unlock()
 		c.host.Event(Event{Kind: EventTierRefused, Detail: he.Detail})
+		return ErrTierRefused
 	default:
 		c.host.Event(Event{Kind: EventError, Detail: he.Detail, Err: he})
 	}
 	return ErrCycleEnded
-}
-
-// --- retries (minimal; package 3 replaces this with retry.go) ---
-
-const (
-	maxWait     = 5 * time.Minute
-	retryBudget = 10 * time.Minute
-)
-
-func (c *Client) waitNotBefore(ctx context.Context) error {
-	c.mu.Lock()
-	d := c.notBefore.Sub(c.o.Clock.Now())
-	c.mu.Unlock()
-	if d > 0 {
-		return c.o.Clock.Sleep(ctx, d)
-	}
-	return ctx.Err()
-}
-
-// request sends one request through fn, retrying the same request on 5xx,
-// timeouts and dropped connections, and asking for a fresh token once on 401.
-// TODO(c1-a): package 3 moves this to retry.go and records the random draws
-// for the conformance fixtures.
-func (c *Client) request(ctx context.Context, fn func(refresh bool) error) error {
-	refresh, refreshed := false, false
-	start := c.o.Clock.Now()
-	for {
-		err := fn(refresh)
-		refresh = false
-		if err == nil {
-			c.mu.Lock()
-			c.wait, c.notBefore, c.lastOK = 0, time.Time{}, c.o.Clock.Now()
-			c.mu.Unlock()
-			return nil
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		var he *HTTPError
-		var te *transportError
-		retry := false
-		var floor time.Duration
-		switch {
-		case errors.As(err, &he) && he.Status == 401 && !refreshed:
-			refresh, refreshed = true, true
-			continue
-		case errors.As(err, &he) && he.Status >= 500:
-			retry, floor = true, he.RetryAfter
-		case errors.As(err, &te):
-			retry = true
-		}
-		if !retry {
-			return err
-		}
-		if c.o.Clock.Now().Sub(start) > retryBudget {
-			c.host.Event(Event{Kind: EventOffline, Err: err})
-			return ErrCycleEnded
-		}
-		c.mu.Lock()
-		w := c.wait * 2
-		if w == 0 {
-			w = time.Second
-			if floor > 0 {
-				w = floor
-			}
-		}
-		if w > maxWait {
-			w = maxWait
-		}
-		c.wait = w
-		d := w/2 + time.Duration(c.o.Rand.Int63n(int64(w/2)+1))
-		if d < floor {
-			d = floor
-		}
-		c.notBefore = c.o.Clock.Now().Add(d)
-		c.mu.Unlock()
-		if err := c.o.Clock.Sleep(ctx, d); err != nil {
-			return err
-		}
-	}
 }

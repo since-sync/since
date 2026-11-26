@@ -21,6 +21,19 @@ type Scenario struct {
 	Pending []client.Local
 	Script  map[string][]Response
 	Limit   int // pull page size; default the core's
+	// Rows are the stored rows at the start, by table and id.
+	Rows map[string]map[string]json.RawMessage
+	// Staging is what staging holds at the start, with Start.Staged.
+	Staging []client.Change
+	// Refs are the foreign keys the host enforces.
+	Refs []Ref
+	// Check, when set, looks at the host's state after the Sync.
+	Check func(h *RecordingHost) error
+	// WantErr is true when the Sync is meant to end with an error.
+	WantErr bool
+	// FailApply is how many commit batches fail, from the first, before
+	// they succeed.
+	FailApply int
 }
 
 // Start is the starting state as a fixture records it.
@@ -28,15 +41,55 @@ type Start struct {
 	State   client.State   `json:"state"`
 	Pending []client.Local `json:"pending,omitempty"`
 	Limit   int            `json:"limit,omitempty"`
+
+	Rows      map[string]map[string]json.RawMessage `json:"rows,omitempty"`
+	Staging   []client.Change                       `json:"staging,omitempty"`
+	Refs      []Ref                                 `json:"refs,omitempty"`
+	FailApply int                                   `json:"failApply,omitempty"`
 }
 
 // Run drives one Sync of the client core against a fake server scripted by
 // the scenario and returns the fixture it records, with the Sync error.
 func Run(sc Scenario) (Fixture, error) {
-	return run(sc.Name, Start{State: sc.Start, Pending: sc.Pending, Limit: sc.Limit}, sc.Script)
+	f, _, err := RunHost(sc)
+	return f, err
 }
 
-func run(name string, start Start, script map[string][]Response) (Fixture, error) {
+// RunHost is Run that also returns the host, as the Sync left it.
+func RunHost(sc Scenario) (Fixture, *RecordingHost, error) {
+	return run(sc.Name, nil, Start{State: sc.Start, Pending: sc.Pending, Limit: sc.Limit,
+		Rows: sc.Rows, Staging: sc.Staging, Refs: sc.Refs, FailApply: sc.FailApply}, sc.Script)
+}
+
+// drawLog is the client.Recorder the runner gives the core.
+type drawLog struct{ draws []Draw }
+
+func (l *drawLog) Draw(what string, n, got int64) {
+	l.draws = append(l.draws, Draw{What: what, N: n, Got: got})
+}
+
+// replaySource is a random source that gives back recorded draws. Int63n
+// with a bound above a value it is handed returns that value unchanged, so
+// the core draws exactly what the fixture holds. Past the end it gives 0.
+type replaySource struct {
+	vals []int64
+	next int
+}
+
+func (s *replaySource) Int63() int64 {
+	if s.next >= len(s.vals) {
+		return 0
+	}
+	v := s.vals[s.next]
+	s.next++
+	return v
+}
+
+func (s *replaySource) Seed(int64) {}
+
+// run drives one Sync. With draws nil the core draws from a fixed seed;
+// otherwise it is fed the recorded draws in order.
+func run(name string, draws []Draw, start Start, script map[string][]Response) (Fixture, *RecordingHost, error) {
 	srv := NewServer()
 	defer srv.Close()
 	for _, path := range []string{PathCheck, PathPull, PathPush} {
@@ -45,7 +98,25 @@ func run(name string, start Start, script map[string][]Response) (Fixture, error
 	host := NewRecordingHost()
 	host.State = start.State
 	host.PendingRows = append([]client.Local{}, start.Pending...)
+	host.Staging = append([]client.Change{}, start.Staging...)
+	host.Refs = start.Refs
+	host.FailApply = start.FailApply
+	for table, rows := range start.Rows {
+		host.Rows[table] = map[string]json.RawMessage{}
+		for id, raw := range rows {
+			host.Rows[table][id] = raw
+		}
+	}
 	clock := NewFakeClock()
+	log := &drawLog{}
+	rnd := rand.New(rand.NewSource(1))
+	if draws != nil {
+		src := &replaySource{}
+		for _, d := range draws {
+			src.vals = append(src.vals, d.Got)
+		}
+		rnd = rand.New(src)
+	}
 
 	c, err := client.New(client.Options{
 		BaseURL:    srv.URL,
@@ -54,10 +125,11 @@ func run(name string, start Start, script map[string][]Response) (Fixture, error
 		Limit:      start.Limit,
 		HTTPClient: &http.Client{Timeout: 10 * time.Second},
 		Clock:      clock,
-		Rand:       rand.New(rand.NewSource(1)),
+		Rand:       rnd,
+		Recorder:   log,
 	})
 	if err != nil {
-		return Fixture{}, err
+		return Fixture{}, nil, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -65,21 +137,24 @@ func run(name string, start Start, script map[string][]Response) (Fixture, error
 
 	rec := NewRecorder("", name)
 	if err := rec.SetStart(start); err != nil {
-		return Fixture{}, err
+		return Fixture{}, nil, err
 	}
 	if err := rec.AddExchanges(srv.Exchanges(), nil); err != nil {
-		return Fixture{}, err
+		return Fixture{}, nil, err
 	}
 	for _, e := range host.Trace {
 		if err := rec.AddHook(e); err != nil {
-			return Fixture{}, err
+			return Fixture{}, nil, err
 		}
+	}
+	for _, d := range log.draws {
+		rec.AddRandom(d)
 	}
 	f := rec.Fixture()
 	for _, w := range clock.Waits {
 		f.Waits = append(f.Waits, w.Milliseconds())
 	}
-	return f, syncErr
+	return f, host, syncErr
 }
 
 // Replay serves a fixture's recorded answers to the client core, from the
@@ -105,7 +180,12 @@ func Replay(want Fixture) (Fixture, error) {
 		}
 		script[e.Request.Path] = append(script[e.Request.Path], r)
 	}
-	return run(want.Name, start, script)
+	draws := want.Random
+	if draws == nil {
+		draws = []Draw{}
+	}
+	f, _, err := run(want.Name, draws, start, script)
+	return f, err
 }
 
 // Compare lists every way got differs from want under the matching rules of
@@ -144,6 +224,15 @@ func Compare(want, got Fixture) []string {
 	}
 	diffs = append(diffs, compareList("hook", want.Hooks, got.Hooks)...)
 	diffs = append(diffs, compareList("event", want.Events, got.Events)...)
+	if len(want.Random) != len(got.Random) {
+		diffs = append(diffs, fmt.Sprintf("random draws: want %v, got %v", want.Random, got.Random))
+	} else {
+		for i := range want.Random {
+			if want.Random[i] != got.Random[i] {
+				diffs = append(diffs, fmt.Sprintf("random draw %d: want %v, got %v", i, want.Random[i], got.Random[i]))
+			}
+		}
+	}
 	if len(want.Waits) != len(got.Waits) {
 		diffs = append(diffs, fmt.Sprintf("waits: want %v, got %v", want.Waits, got.Waits))
 	} else {

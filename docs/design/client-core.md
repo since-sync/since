@@ -79,8 +79,8 @@ A resent push is safe because push is idempotent by content: a row the database 
 Any `409 cursor-too-old`, whatever its `reason` (`purged`, `restored`, `scope`, `malformed`):
 
 1. The core emits one `resync-required` event with the reason (the only place the reason is reported; it is for logs and support).
-2. It calls `Apply` kind `begin-resync`: the host, in one transaction, marks every synced row, sets the stored cursor to empty, sets the resync flag and empties staging.
-3. It pushes everything pending (the push before the 409 may not have covered edits made since).
+2. It pushes everything pending first, as the client guide's procedure says (the push before the 409 may not have covered edits made since).
+3. It calls `Apply` kind `begin-resync`: the host, in one transaction, marks every synced row, sets the stored cursor to empty, sets the resync flag and empties staging. Edits made after this point stay pending and are never swept.
 4. It pulls from the empty cursor as an ordinary pass. Every row the host stores from a pull is unmarked.
 5. On the caught-up commit of that pass, the batch carries `sweep: true`: in the same transaction, the host deletes every row still marked that is not pending, and clears the resync flag.
 

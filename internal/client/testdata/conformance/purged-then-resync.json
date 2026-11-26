@@ -1,0 +1,333 @@
+{
+  "name": "purged-then-resync",
+  "start": {
+    "state": {
+      "Cursor": "c5",
+      "Resyncing": false,
+      "Staged": "",
+      "StagedCount": 0
+    },
+    "pending": [
+      {
+        "Table": "t",
+        "Key": {
+          "id": "2"
+        },
+        "Values": {
+          "id": "2",
+          "n": 5
+        },
+        "Version": "h:2",
+        "Rev": "r1"
+      }
+    ],
+    "rows": {
+      "t": {
+        "1": {
+          "id": "1"
+        },
+        "2": {
+          "id": "2"
+        },
+        "3": {
+          "id": "3"
+        }
+      }
+    }
+  },
+  "random": [
+    {
+      "what": "start",
+      "n": 2000000000,
+      "got": 1947779410
+    }
+  ],
+  "waits": [
+    1947
+  ],
+  "exchanges": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/sync/push",
+        "headers": {
+          "Accept-Encoding": "zstd, gzip",
+          "Authorization": "Bearer t0",
+          "Since-Device": "device-1",
+          "Since-Protocol": "3"
+        },
+        "body": {
+          "changes": [
+            {
+              "table": "t",
+              "key": {
+                "id": "2"
+              },
+              "values": {
+                "id": "2",
+                "n": 5
+              },
+              "version": "h:2"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "results": [
+            {
+              "table": "t",
+              "key": {
+                "id": "2"
+              },
+              "status": "applied",
+              "version": "h:20",
+              "row": {
+                "id": "2",
+                "n": 5
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/sync/pull",
+        "query": {
+          "cursor": "c5",
+          "limit": "500"
+        },
+        "headers": {
+          "Accept-Encoding": "zstd, gzip",
+          "Authorization": "Bearer t0",
+          "Since-Device": "device-1",
+          "Since-Protocol": "3"
+        }
+      },
+      "response": {
+        "status": 409,
+        "body": {
+          "error": "cursor-too-old",
+          "reason": "purged",
+          "detail": "cursor purged"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/sync/pull",
+        "query": {
+          "limit": "500"
+        },
+        "headers": {
+          "Accept-Encoding": "zstd, gzip",
+          "Authorization": "Bearer t0",
+          "Since-Device": "device-1",
+          "Since-Protocol": "3"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "cursor": "r1",
+          "more": true,
+          "bootstrap": true,
+          "openGroup": false,
+          "totalPages": 2,
+          "changes": [
+            {
+              "table": "t",
+              "key": {
+                "id": "1"
+              },
+              "op": "upsert",
+              "version": "h:1",
+              "row": {
+                "id": "1"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/sync/pull",
+        "query": {
+          "cursor": "r1",
+          "limit": "500"
+        },
+        "headers": {
+          "Accept-Encoding": "zstd, gzip",
+          "Authorization": "Bearer t0",
+          "Since-Device": "device-1",
+          "Since-Protocol": "3"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "cursor": "r2",
+          "more": false,
+          "bootstrap": false,
+          "openGroup": false,
+          "changes": [
+            {
+              "table": "t",
+              "key": {
+                "id": "2"
+              },
+              "op": "upsert",
+              "version": "h:20",
+              "row": {
+                "id": "2",
+                "n": 5
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "hooks": [
+    {
+      "hook": "load"
+    },
+    {
+      "hook": "pending",
+      "max": 500
+    },
+    {
+      "hook": "token"
+    },
+    {
+      "hook": "settle",
+      "outcomes": [
+        {
+          "table": "t",
+          "key": {
+            "id": "2"
+          },
+          "status": "applied",
+          "version": "h:20",
+          "row": {
+            "id": "2",
+            "n": 5
+          }
+        }
+      ],
+      "next": "1"
+    },
+    {
+      "hook": "pending",
+      "after": "1",
+      "max": 500
+    },
+    {
+      "hook": "apply",
+      "kind": "discard"
+    },
+    {
+      "hook": "token"
+    },
+    {
+      "hook": "event",
+      "event": {
+        "kind": "resync-required",
+        "reason": "purged",
+        "detail": "cursor purged"
+      }
+    },
+    {
+      "hook": "pending",
+      "max": 500
+    },
+    {
+      "hook": "apply",
+      "kind": "begin-resync"
+    },
+    {
+      "hook": "apply",
+      "kind": "discard"
+    },
+    {
+      "hook": "token"
+    },
+    {
+      "hook": "event",
+      "event": {
+        "kind": "progress"
+      },
+      "progress": {
+        "PagesDone": 1,
+        "PagesTotal": 2,
+        "Capped": false
+      }
+    },
+    {
+      "hook": "apply",
+      "kind": "stage",
+      "cursor": "r1",
+      "changes": [
+        {
+          "table": "t",
+          "key": {
+            "id": "1"
+          },
+          "op": "upsert",
+          "version": "h:1",
+          "row": {
+            "id": "1"
+          }
+        }
+      ]
+    },
+    {
+      "hook": "token"
+    },
+    {
+      "hook": "event",
+      "event": {
+        "kind": "progress"
+      },
+      "progress": {
+        "PagesDone": 2,
+        "PagesTotal": 2,
+        "Capped": false
+      }
+    },
+    {
+      "hook": "apply",
+      "kind": "commit",
+      "cursor": "r2",
+      "staged": true,
+      "sweep": true,
+      "changes": [
+        {
+          "table": "t",
+          "key": {
+            "id": "2"
+          },
+          "op": "upsert",
+          "version": "h:20",
+          "row": {
+            "id": "2",
+            "n": 5
+          }
+        }
+      ]
+    },
+    {
+      "hook": "event",
+      "event": {
+        "kind": "sync-state",
+        "synced": true
+      }
+    }
+  ]
+}

@@ -1,0 +1,123 @@
+{
+  "name": "resume-after-restart-from-staged-cursor",
+  "start": {
+    "state": {
+      "Cursor": "c0",
+      "Resyncing": false,
+      "Staged": "c2",
+      "StagedCount": 1
+    },
+    "staging": [
+      {
+        "table": "t",
+        "key": {
+          "id": "1"
+        },
+        "op": "upsert",
+        "version": "h:1",
+        "row": {
+          "id": "1"
+        }
+      }
+    ]
+  },
+  "random": [
+    {
+      "what": "start",
+      "n": 2000000000,
+      "got": 1947779410
+    }
+  ],
+  "waits": [
+    1947
+  ],
+  "exchanges": [
+    {
+      "request": {
+        "method": "GET",
+        "path": "/sync/pull",
+        "query": {
+          "cursor": "c2",
+          "limit": "500"
+        },
+        "headers": {
+          "Accept-Encoding": "zstd, gzip",
+          "Authorization": "Bearer t0",
+          "Since-Device": "device-1",
+          "Since-Protocol": "3"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "cursor": "c3",
+          "more": false,
+          "bootstrap": false,
+          "openGroup": false,
+          "changes": [
+            {
+              "table": "t",
+              "key": {
+                "id": "2"
+              },
+              "op": "upsert",
+              "version": "h:2",
+              "row": {
+                "id": "2"
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "hooks": [
+    {
+      "hook": "load"
+    },
+    {
+      "hook": "pending",
+      "max": 500
+    },
+    {
+      "hook": "token"
+    },
+    {
+      "hook": "event",
+      "event": {
+        "kind": "progress"
+      },
+      "progress": {
+        "PagesDone": 1,
+        "PagesTotal": 0,
+        "Capped": false
+      }
+    },
+    {
+      "hook": "apply",
+      "kind": "commit",
+      "cursor": "c3",
+      "staged": true,
+      "changes": [
+        {
+          "table": "t",
+          "key": {
+            "id": "2"
+          },
+          "op": "upsert",
+          "version": "h:2",
+          "row": {
+            "id": "2"
+          }
+        }
+      ]
+    },
+    {
+      "hook": "event",
+      "event": {
+        "kind": "sync-state",
+        "synced": true
+      }
+    }
+  ]
+}

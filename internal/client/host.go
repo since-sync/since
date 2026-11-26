@@ -201,6 +201,9 @@ type Options struct {
 	HTTPClient *http.Client // default: one with the contract's timeouts
 	Clock      Clock        // default: the real clock
 	Rand       *rand.Rand   // default: seeded from the time
+	// Recorder, when set, is told of every random draw the core makes, so a
+	// test can replay a run exactly. Nil records nothing.
+	Recorder Recorder
 }
 
 func (o *Options) fill() {
