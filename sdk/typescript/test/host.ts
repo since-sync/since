@@ -40,7 +40,7 @@ export interface Rejection {
 type Obj = Record<string, unknown>;
 
 // set puts v under k unless it is a Go zero value that omitempty leaves out.
-function set(o: Obj, k: string, v: unknown): void {
+export function set(o: Obj, k: string, v: unknown): void {
   if (v === undefined || v === null || v === false || v === "" || v === 0) return;
   if (Array.isArray(v) && v.length === 0) return;
   if (typeof v === "object" && !Array.isArray(v) && Object.keys(v as Obj).length === 0) return;
@@ -48,7 +48,7 @@ function set(o: Obj, k: string, v: unknown): void {
 }
 
 // The Go client.Change encoding.
-function changeJSON(c: Change): Obj {
+export function changeJSON(c: Change): Obj {
   const o: Obj = { table: c.table, key: c.key ?? null, op: c.op };
   set(o, "version", c.version);
   set(o, "row", c.row);

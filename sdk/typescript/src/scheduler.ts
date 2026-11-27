@@ -29,6 +29,8 @@ import {
   type Trigger,
 } from "./host.js";
 import type { ConnectivityState, ConnectivityWatcher } from "./connectivity/watcher.js";
+import { driverFor, type SqlDriver, type SqliteHandle } from "./sqlite/driver.js";
+import { SqliteHost } from "./sqlite/host.js";
 
 // Timer functions; tests pass fake ones. Waits are in milliseconds.
 export interface Timers {
@@ -64,7 +66,39 @@ export interface SchedulerOptions {
   timers?: Timers;
 }
 
-export type SinceClientOptions = Options & SchedulerOptions;
+// Where the SQLite host keeps its tables: the app's open handle (db), or a
+// file the SDK opens and owns (sqlite).
+export interface SqliteOptions {
+  // An open better-sqlite3, expo-sqlite or op-sqlite handle, or a SqlDriver.
+  // The SDK creates its tables and triggers on it and shares it with the
+  // app's own tools.
+  db?: SqliteHandle;
+  // A file the SDK opens. open returns the handle; on Node it defaults to
+  // better-sqlite3. The handle is closed by stop.
+  sqlite?: { path: string; open?: (path: string) => SqliteHandle };
+  // The table dependency order, parents first (see SqliteHostOptions).
+  tables?: string[];
+  // The bearer token (refresh true after a 401: return a new one). Needed
+  // with the SQLite host unless host.token is given.
+  token?: (refresh: boolean, signal: AbortSignal) => string | Promise<string>;
+  // Receives every event, unless host.event is given.
+  onEvent?: (e: SyncEvent) => void;
+}
+
+// With db or sqlite set, the SQLite host is used and every hook in host is
+// an optional override. Without them, host must give all six hooks.
+export type SinceClientOptions = Omit<Options, "host"> & SchedulerOptions & SqliteOptions & { host?: Partial<Host> };
+
+// openOnNode opens a file with better-sqlite3, found from the working
+// directory, without a static import (which would break React Native
+// bundles).
+function openOnNode(path: string): SqliteHandle {
+  const proc = (globalThis as { process?: { cwd(): string; getBuiltinModule?: (m: string) => unknown } }).process;
+  const mod = proc?.getBuiltinModule?.("module") as { createRequire(p: string): (id: string) => unknown } | undefined;
+  if (!proc || !mod) throw new Error("since: sqlite.open is required outside Node");
+  const Database = mod.createRequire(proc.cwd() + "/")("better-sqlite3") as new (p: string) => SqliteHandle;
+  return new Database(path);
+}
 
 // A failure that ended the last cycle.
 export interface LastError {
@@ -86,8 +120,16 @@ interface Want {
 export class SinceClient {
   // The core, for an app that needs it directly.
   readonly core: Client;
+  // The SQLite host when one is used.
+  readonly sqliteHost: SqliteHost | undefined;
+  // Resolves when the SQLite tables are ready and checked; rejects with the
+  // reason (an adopt-mode refusal names the table and what does not match).
+  // Resolves at once without the SQLite host.
+  readonly ready: Promise<void>;
 
-  private readonly appHost: Host;
+  private readonly appEvent: (e: SyncEvent) => void;
+  private readonly driver: SqlDriver | undefined;
+  private readonly ownsDriver: boolean;
   private readonly clock: Clock;
   private readonly timers: Timers;
   private readonly autoSync: boolean;
@@ -123,10 +165,53 @@ export class SinceClient {
   private readonly unsubscribe: (() => void)[] = [];
 
   constructor(options: SinceClientOptions) {
-    if (!options.host || !options.baseUrl) {
-      throw new Error("client: baseUrl and host are required");
+    if (!options.baseUrl) throw new Error("client: baseUrl is required");
+    const o = options.host ?? {};
+    let base: Host;
+    if (options.db !== undefined || options.sqlite !== undefined) {
+      this.ownsDriver = options.db === undefined;
+      const handle = options.db ?? (options.sqlite!.open ?? openOnNode)(options.sqlite!.path);
+      this.driver = driverFor(handle);
+      const sq = new SqliteHost(this.driver, { tables: options.tables, owned: this.ownsDriver });
+      sq.emit = (e) => this.emit(e);
+      this.sqliteHost = sq;
+      this.ready = sq.ready;
+      const tok = options.token;
+      base = {
+        token: async (s, r) => {
+          if (!tok) throw new Error("client: token is required with the SQLite host");
+          return tok(r, s);
+        },
+        load: (s) => sq.load(s),
+        apply: (s, b) => sq.apply(s, b),
+        pending: (s, a, m) => sq.pending(s, a, m),
+        settle: (s, out, n) => sq.settle(s, out, n),
+        event: options.onEvent ?? (() => {}),
+      };
+      if (!tok && !o.token) throw new Error("client: token (or host.token) is required");
+    } else {
+      this.ownsDriver = false;
+      this.ready = Promise.resolve();
+      for (const k of ["token", "load", "apply", "pending", "settle", "event"] as const) {
+        if (typeof o[k] !== "function") throw new Error(`client: give db or sqlite for the SQLite host, or every hook; host.${k} is missing`);
+      }
+      base = o as Host;
     }
-    this.appHost = options.host;
+    // Hooks the app gave win; they are called on the app's object, which may
+    // be a class instance.
+    const pick = <K extends keyof Host>(k: K): Host[K] => {
+      const f = o[k];
+      return (typeof f === "function" ? (f as (...a: unknown[]) => unknown).bind(o) : base[k]) as Host[K];
+    };
+    const h: Host = {
+      token: pick("token"),
+      load: pick("load"),
+      apply: pick("apply"),
+      pending: pick("pending"),
+      settle: pick("settle"),
+      event: pick("event"),
+    };
+    this.appEvent = (e) => h.event(e);
     this.clock = options.clock ?? realClock;
     this.timers = options.timers ?? realTimers;
     this.autoSync = options.autoSync ?? true;
@@ -138,7 +223,6 @@ export class SinceClient {
 
     // The core talks to the app's hooks through this host, so every event
     // passes through emit.
-    const h = options.host;
     const host: Host = {
       token: (s, r) => h.token(s, r),
       load: (s) => h.load(s),
@@ -156,7 +240,16 @@ export class SinceClient {
         this.unsubscribe.push(w.subscribeForeground((fg) => this.onForeground(fg)));
       }
     }
+    // A change hook on the edit counter (written only by the capture
+    // triggers) stands in for notifyChanged where the driver has one.
+    if (this.driver?.watch) this.unsubscribe.push(this.driver.watch("since_counter", () => this.notifyChanged()));
     this.request("start", true);
+  }
+
+  // The raw SQLite handle (better-sqlite3 Database, expo-sqlite
+  // SQLiteDatabase or op-sqlite DB) when the SQLite host is used.
+  get db(): unknown {
+    return this.driver?.raw;
   }
 
   // Whether the last pass caught up.
@@ -231,6 +324,22 @@ export class SinceClient {
     for (const off of this.unsubscribe.splice(0)) off();
     this.want = undefined;
     this.cycleCtl?.abort(new Error("sync client stopped"));
+    // A database the SDK opened is closed once the cycle has let go of it.
+    if (this.ownsDriver && this.driver) {
+      const d = this.driver;
+      const close = (): void => {
+        if (this.active > 0) {
+          this.timers.setTimeout(close, 10);
+          return;
+        }
+        try {
+          d.close();
+        } catch {
+          // Closing twice or after a failure is harmless.
+        }
+      };
+      close();
+    }
   }
 
   // ---- triggers ---------------------------------------------------------
@@ -404,6 +513,6 @@ export class SinceClient {
         this.cycleFailure = { kind: e.kind, error: e.error };
         break;
     }
-    this.appHost.event(e);
+    this.appEvent(e);
   }
 }

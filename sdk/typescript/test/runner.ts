@@ -10,7 +10,7 @@ const z = zlib as unknown as {
   zstdCompressSync(b: Uint8Array): Buffer;
   zstdDecompressSync(b: Uint8Array): Buffer;
 };
-import { Client, type Local, type Zstd } from "../src/index.js";
+import { Client, type Change, type Host, type Local, type Zstd } from "../src/index.js";
 import { DrawLog, FakeClock, RecordingHost, ReplayRandom, type Draw, type Ref } from "./host.js";
 import { Num, parseKeep, sameJSON, stringifyKeep, toKeep, type JValue } from "./json.js";
 
@@ -160,26 +160,56 @@ function local(v: JValue): Local {
 
 // replay runs one sync of the TypeScript core from the fixture's start state,
 // fed its recorded answers and random draws, and returns what it did.
-export async function replay(want: Fixture): Promise<Fixture> {
+export async function replay(want: Fixture, makeHost?: (start: Start) => Promise<Traced>): Promise<Fixture> {
+  const start = (want.start ?? {}) as JObj;
+  const host = makeHost ? await makeHost(readStart(want)) : recordingHost(readStart(want));
+  return run(want, host, start);
+}
+
+// The start state of a fixture, as the core sees values.
+export interface Start {
+  state: { cursor: string; resyncing: boolean; staged: string; stagedCount: number };
+  pending: Local[];
+  staging: Change[];
+  refs: Ref[];
+  failApply: number;
+  rows: Map<string, Map<string, Record<string, unknown>>>;
+}
+
+// A host that keeps a trace of its hook calls in the Go encoding.
+export type Traced = Host & { trace: object[] };
+
+export function readStart(want: Fixture): Start {
   const start = (want.start ?? {}) as JObj;
   const st = (start.state ?? {}) as JObj;
-  const host = new RecordingHost();
-  host.state = {
-    cursor: str(st.Cursor),
-    resyncing: st.Resyncing === true,
-    staged: str(st.Staged),
-    stagedCount: num(st.StagedCount),
-  };
-  host.pendingRows = ((start.pending as JValue[]) ?? []).map(local);
-  host.staging = ((start.staging as JValue[]) ?? []).map((c) => plain(c) as never);
-  host.refs = ((start.refs as JValue[]) ?? []).map((r) => plain(r) as Ref);
-  host.failApply = num(start.failApply);
-  for (const [t, rows] of Object.entries((start.rows ?? {}) as JObj)) {
+  const rows = new Map<string, Map<string, Record<string, unknown>>>();
+  for (const [t, rs] of Object.entries((start.rows ?? {}) as JObj)) {
     const m = new Map<string, Record<string, unknown>>();
-    for (const [id, raw] of Object.entries(rows as JObj)) m.set(id, plain(raw) as Record<string, unknown>);
-    host.rows.set(t, m);
+    for (const [id, raw] of Object.entries(rs as JObj)) m.set(id, plain(raw) as Record<string, unknown>);
+    rows.set(t, m);
   }
+  return {
+    state: { cursor: str(st.Cursor), resyncing: st.Resyncing === true, staged: str(st.Staged), stagedCount: num(st.StagedCount) },
+    pending: ((start.pending as JValue[]) ?? []).map(local),
+    staging: ((start.staging as JValue[]) ?? []).map((c) => plain(c) as Change),
+    refs: ((start.refs as JValue[]) ?? []).map((r) => plain(r) as Ref),
+    failApply: num(start.failApply),
+    rows,
+  };
+}
 
+function recordingHost(s: Start): Traced {
+  const host = new RecordingHost();
+  host.state = { ...s.state };
+  host.pendingRows = s.pending;
+  host.staging = s.staging;
+  host.refs = s.refs;
+  host.failApply = s.failApply;
+  host.rows = s.rows;
+  return host;
+}
+
+async function run(want: Fixture, host: Traced, start: JObj): Promise<Fixture> {
   const script = new Map<string, FixtureResponse[]>();
   for (const e of want.exchanges) {
     const q = script.get(e.request.path) ?? [];
@@ -212,7 +242,7 @@ export async function replay(want: Fixture): Promise<Fixture> {
     // Go records time.Duration.Milliseconds(), which truncates.
     waits: clock.waits.map((w) => Math.trunc(w)),
     exchanges,
-    hooks: host.trace.map(toKeep),
+    hooks: host.trace.map((e) => toKeep(e as never)),
   };
 }
 

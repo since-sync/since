@@ -353,7 +353,9 @@ What the host does, and does not do:
 - One shared connection. The app may pass its own open SQLite handle (the one its ORM or query builder uses) and the SDK creates its tables and triggers on it; or the SDK opens the file through the platform driver and exposes the raw handle as `db` for the app's own tools. The triggers capture every write whichever tool made it. The app's migrations must not change the SDK-owned tables' columns; adding indexes on them is fine.
 - One small driver interface per platform: expo-sqlite and op-sqlite on React Native, better-sqlite3 on Node, the platform SQLite on Android and iOS.
 
-Limits stated up front: the app must not alter the SDK-owned tables' schema; a local write to a column the server does not know is pushed and rejected; large first syncs write through the same apply transaction as the hooks path and share its staging limit.
+Limits stated up front: the app must not alter the SDK-owned tables' schema; an adopted table's app-only columns are never pushed (only the columns the server knows travel); keys are stored as canonical text, so the app's SQL matches on text; large first syncs write through the same apply transaction as the hooks path and share its staging limit.
+
+Implementation rules from the review of this section: synced columns carry no type affinity and `since_columns` keeps each column's wire type so values round-trip exactly; the trigger-suppression flag is a row in `since_state` set inside the apply and settle transactions; resync marks live in `since_marks`; relations and table order come from `PRAGMA foreign_key_list`; adopt mode refuses case-insensitive collations on keys, STRICT tables, NOT NULL or CHECK on columns the server may omit, AUTOINCREMENT or app-assigned integer keys, app triggers on the same rows, and views; triggers are checked and recreated at start and each cycle because copy-and-rename migrations drop them; upserts use ON CONFLICT DO UPDATE; a column added after a row was stored is tracked in `since_missing` so a push never sends NULL for it; a `tables-changed` event names the tables a pull wrote.
 
 ### 4.3 Exact values in the ports
 

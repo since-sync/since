@@ -13,6 +13,22 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ManualConnectivity, SinceClient, type Row, type SyncEvent } from "../src/index.js";
 import { DeviceHost } from "./host.js";
+import { SqliteDevice } from "./sqlite-device.js";
+
+// The device under test: the SQLite host (the default), or the in-memory
+// hooks host with E2E_HOST=memory.
+const useMemory = process.env["E2E_HOST"] === "memory";
+type Device = DeviceHost | SqliteDevice;
+function newDevice(): Device {
+  return useMemory ? new DeviceHost(tokenSrc) : new SqliteDevice(undefined, tokenSrc);
+}
+// The same storage, opened again as after an app restart.
+function restarted(d: Device): Device {
+  if (d instanceof SqliteDevice) return d.restarted();
+  const h = new DeviceHost(tokenSrc);
+  h.restore(d.snapshot());
+  return h;
+}
 
 const DB = "since_e2e_ts";
 const SLOT = "since_e2e_ts";
@@ -225,10 +241,11 @@ function serverRows(team = "red"): Map<string, string> {
   return m;
 }
 
-function assertEqualToServer(host: DeviceHost, label: string): void {
+function assertEqualToServer(host: Device, label: string): void {
   const srv = serverRows();
   const dev = new Map<string, string>();
-  for (const [id, s] of host.rows) dev.set(id, line(s.row));
+  const rows = host.rows;
+  for (const [id, s] of rows) dev.set(id, line(s.row));
   const missing = [...srv.keys()].filter((k) => !dev.has(k));
   const extra = [...dev.keys()].filter((k) => !srv.has(k));
   const differ = [...srv.keys()].filter((k) => dev.has(k) && dev.get(k) !== srv.get(k));
@@ -238,7 +255,7 @@ function assertEqualToServer(host: DeviceHost, label: string): void {
       `${label}: device (${dev.size} rows) differs from server (${srv.size} rows): ${missing.length} missing, ${extra.length} extra, ${differ.length} different${d.join("")}`,
     );
   }
-  const blue = [...host.rows.values()].filter((s) => s.row["team_id"] !== "red").length;
+  const blue = [...rows.values()].filter((s) => s.row["team_id"] !== "red").length;
   check(blue === 0, `${label}: device holds ${blue} rows outside its scope`);
 }
 
@@ -254,16 +271,15 @@ interface Made {
   reqs: Req[];
 }
 
-function mkClient(host: DeviceHost, o: { autoSync: boolean; limit?: number }): Made {
+function mkClient(host: Device, o: { autoSync: boolean; limit?: number }): Made {
   const conn = new ManualConnectivity({ online: true });
   const reqs: Req[] = [];
   host.sink = (e) => {
     events.push(e);
     for (const w of eventWaiters.splice(0)) w();
   };
-  const client = new SinceClient({
+  const common = {
     baseUrl,
-    host,
     deviceId: "e2e-device",
     limit: o.limit ?? 500,
     autoSync: o.autoSync,
@@ -271,7 +287,8 @@ function mkClient(host: DeviceHost, o: { autoSync: boolean; limit?: number }): M
     intervalSeconds: 3600,
     debounceMillis: 100,
     fetch: wireFetch(baseUrl, reqs),
-  });
+  };
+  const client = host instanceof SqliteDevice ? host.client(common) : new SinceClient({ ...common, host });
   return { client, conn, reqs };
 }
 
@@ -348,7 +365,8 @@ async function main(): Promise<void> {
   await startServer();
   console.log(`server up on ${baseUrl}, database ${DB}, work dir ${work}`);
 
-  const host = new DeviceHost(tokenSrc);
+  console.log(`device storage: ${useMemory ? "in-memory hooks host (E2E_HOST=memory)" : "SQLite host (better-sqlite3)"}`);
+  let host = newDevice();
   let redIds: string[] = [];
 
   await step("2 seed 2,500 in-scope rows and 300 outside", async () => {
@@ -445,7 +463,7 @@ async function main(): Promise<void> {
   });
 
   await step("7 restart mid first sync from stored state", async () => {
-    const h1 = new DeviceHost(tokenSrc);
+    const h1 = newDevice();
     const ctl = new AbortController();
     h1.afterStage = () => {
       if (h1.applied.filter((b) => b.kind === "stage").length === 1) ctl.abort(new Error("killed after page 1"));
@@ -461,10 +479,7 @@ async function main(): Promise<void> {
     check(ended !== undefined, "first run was not interrupted");
     check(h1.state.staged !== "" && h1.state.cursor === "", `stored state after abort: cursor ${h1.state.cursor.length} chars, staged ${h1.state.staged.length} chars`);
     notes.push(`stopped with ${h1.state.stagedCount} staged, ${h1.rows.size} rows applied`);
-    const saved = h1.snapshot();
-
-    const h2 = new DeviceHost(tokenSrc);
-    h2.restore(saved);
+    const h2 = restarted(h1);
     const stagedCursor = h2.state.staged;
     const b = mkClient(h2, { autoSync: false });
     await b.client.syncOnce();
@@ -477,7 +492,7 @@ async function main(): Promise<void> {
     check(b.client.synced, "client.synced is false after resume");
     notes.push(`pulls after restart ${pulls.length}`);
     // Keep this device for step 8.
-    host.restore(h2.snapshot());
+    host = h2;
   });
 
   if (process.env["E2E_ISOLATE"]) {
@@ -485,7 +500,7 @@ async function main(): Promise<void> {
     await step("diag restart without purge, then a fresh first sync", async () => {
       await stopServer();
       await startServer();
-      const h = new DeviceHost(tokenSrc);
+      const h = newDevice();
       const guard = new AbortController();
       const timer = setTimeout(() => guard.abort(new Error("first sync did not finish in 30s")), 30_000);
       try {

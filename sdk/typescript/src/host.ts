@@ -157,6 +157,9 @@ export const EventSyncStarted = "sync-started";
 export const EventSyncFinished = "sync-finished";
 export const EventSyncSkipped = "sync-skipped";
 export const EventConnectivityChanged = "connectivity-changed";
+// Emitted by the SQLite host (sqlite/host.ts) after it commits rows from a
+// pull or a push result, so live queries can rerun.
+export const EventTablesChanged = "tables-changed";
 // What made the scheduler start a cycle.
 export type Trigger = "start" | "connectivity" | "foreground" | "changed" | "interval" | "background";
 
@@ -185,7 +188,8 @@ export type SyncEvent =
   | SyncStartedEvent
   | SyncFinishedEvent
   | SyncSkippedEvent
-  | ConnectivityChangedEvent;
+  | ConnectivityChangedEvent
+  | TablesChangedEvent;
 
 export type EventKind = SyncEvent["kind"];
 
@@ -315,6 +319,12 @@ export interface ConnectivityChangedEvent {
   kind: typeof EventConnectivityChanged;
   online: boolean;
   metered: boolean;
+}
+
+// The SQLite host committed rows to these tables (as named on the server).
+export interface TablesChangedEvent {
+  kind: typeof EventTablesChanged;
+  tables: string[];
 }
 
 // First-sync progress. pagesTotal is 0 when unknown.
