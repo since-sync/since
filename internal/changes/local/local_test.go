@@ -512,6 +512,83 @@ func TestPurgedDeletedEntriesAreTrimmed(t *testing.T) {
 	samePulls(t, j, o, o.applied)
 }
 
+// purgeThrough removes the deleted entries up to horizon and moves the
+// horizon there, as housekeeping does.
+func (o *fakeOrigin) purgeThrough(horizon int64) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for k, e := range o.rows {
+		if e.Deleted && e.Position <= horizon {
+			delete(o.rows, k)
+		}
+	}
+	o.horizon = horizon
+}
+
+// A row deleted after the copy last read, its deleted entry purged before
+// the copy reads it: the copy must not keep the row's earlier live entry.
+// Once with the journal closed over the purge (a restart), once with the
+// purge landing while the tailer reads its next batch.
+func TestPurgePastTheCopyRebuildsIt(t *testing.T) {
+	for _, restart := range []bool{true, false} {
+		t.Run(fmt.Sprintf("restart=%v", restart), func(t *testing.T) {
+			o := newOrigin()
+			populate(o, 20)
+			j, path := testJournal(t, o, Options{})
+			catchUp(t, j)
+			before := j.Rebuilds()
+			// Doc "4" (live, site_id:1) is deleted at a new position.
+			o.put(changes.Entry{SourceTable: "employees", DocID: "4", Scope: "site_id:1", Edits: 2, Position: 100, Txn: 100, Deleted: true})
+			v := "h:later"
+			o.put(changes.Entry{SourceTable: "shifts", DocID: "5", Scope: "site_id:2", Version: &v, Edits: 2, Position: 101, Txn: 101})
+			if restart {
+				j.Close()
+				o.purgeThrough(100)
+				var err error
+				if j, err = Open(context.Background(), path, o, Options{OwnsFile: true}); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { j.Close() })
+			} else {
+				o.mu.Lock()
+				o.afterEntriesFn = func(int) { o.purgeThrough(100) }
+				o.mu.Unlock()
+			}
+			for i := 0; i < 3; i++ {
+				catchUp(t, j)
+			}
+			if j.CopiedThrough() != o.applied || !j.Ready() {
+				t.Fatalf("copied %d of %d, ready %v", j.CopiedThrough(), o.applied, j.Ready())
+			}
+			if j.Rebuilds() == before {
+				t.Error("the copy was not rebuilt")
+			}
+			samePulls(t, j, o, o.applied)
+		})
+	}
+}
+
+// A purge whose horizon the copy had already read past rebuilds nothing,
+// across a restart too.
+func TestPurgeBehindTheCopyKeepsIt(t *testing.T) {
+	o := newOrigin()
+	populate(o, 20)
+	j, path := testJournal(t, o, Options{})
+	catchUp(t, j)
+	j.Close()
+	o.purgeThrough(o.applied)
+	j, err := Open(context.Background(), path, o, Options{OwnsFile: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { j.Close() })
+	catchUp(t, j)
+	if n := j.Rebuilds(); n != 0 {
+		t.Errorf("%d rebuilds", n)
+	}
+	samePulls(t, j, o, o.applied)
+}
+
 // The copy trims with the purge's own predicate: a deleted entry below the
 // horizon that is still younger than the retention stays (the database
 // keeps it too), an old one goes.

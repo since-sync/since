@@ -142,6 +142,13 @@ type Journal struct {
 
 	lastVerify time.Time
 
+	// seenHorizon is the purge horizon as last read, and seenCopied the
+	// copied_through read just before it: every entry up to seenCopied
+	// was in the copy before the purge had gone past seenHorizon. Kept in
+	// lj_meta as purge_horizon and purge_horizon_copied (see
+	// checkHorizon). Only the tailer's goroutine (and Open) touch them.
+	seenHorizon, seenCopied int64
+
 	// replacing state: when the file may be replaced next, how long the
 	// wait after the next replacement is, and when the last one was. Only
 	// the tailer's goroutine touches them.
@@ -428,6 +435,15 @@ func (j *Journal) loadCopied(ctx context.Context, db *sql.DB) {
 		n = 0
 	}
 	j.copied.Store(n)
+	// A file written before purge_horizon_copied was kept reads as 0 there:
+	// any purge since its last verification then rebuilds it.
+	j.seenHorizon, j.seenCopied = 0, 0
+	if v, ok, err := getMeta(ctx, db, "purge_horizon"); err == nil && ok {
+		j.seenHorizon, _ = strconv.ParseInt(v, 10, 64)
+	}
+	if v, ok, err := getMeta(ctx, db, "purge_horizon_copied"); err == nil && ok {
+		j.seenCopied, _ = strconv.ParseInt(v, 10, 64)
+	}
 }
 
 // resetTables empties the copy in one transaction: the entries, the
@@ -737,13 +753,20 @@ func (j *Journal) verify(ctx context.Context) error {
 		err = j.reset(ctx, "the copy has entries but no identity")
 	case !generationsAgree(storedGens, gens, j.copied.Load()):
 		err = j.reset(ctx, "the generation rows differ from the database's")
+	case j.purgedPastCopy(j.copied.Load(), horizon):
+		err = j.reset(ctx, purgedPastCopyWhy)
 	}
 	if err != nil {
 		return err
 	}
-	if err := j.writeVerified(ctx, identity, gens, horizon); err != nil {
+	// Nothing copies while verify runs (it runs on the tailer's goroutine,
+	// or in Open before it starts), so every entry up to copied was in the
+	// copy before horizon was read.
+	copied := j.copied.Load()
+	if err := j.writeVerified(ctx, identity, gens, horizon, copied); err != nil {
 		return err
 	}
+	j.seenHorizon, j.seenCopied = horizon, copied
 	j.lastVerify = j.opt.Now()
 	j.ready.Store(true)
 	return nil
@@ -873,7 +896,7 @@ func (j *Journal) storeGenerations(ctx context.Context, gens []changes.Generatio
 
 // writeVerified records what the copy was verified against and drops
 // the deleted entries the database may have purged.
-func (j *Journal) writeVerified(ctx context.Context, identity string, gens []changes.Generation, horizon int64) error {
+func (j *Journal) writeVerified(ctx context.Context, identity string, gens []changes.Generation, horizon, copied int64) error {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
 	if j.db == nil {
@@ -887,7 +910,7 @@ func (j *Journal) writeVerified(ctx context.Context, identity string, gens []cha
 	if err := setMeta(ctx, tx, "identity", identity); err != nil {
 		return err
 	}
-	if err := setMeta(ctx, tx, "purge_horizon", strconv.FormatInt(horizon, 10)); err != nil {
+	if err := setHorizonMeta(ctx, tx, horizon, copied); err != nil {
 		return err
 	}
 	for _, g := range gens {
@@ -904,6 +927,35 @@ func (j *Journal) writeVerified(ctx context.Context, identity string, gens []cha
 		return err
 	}
 	return tx.Commit()
+}
+
+// purgedPastCopyWhy is the reason a rebuild for purgedPastCopy logs.
+const purgedPastCopyWhy = "a purge went past entries the copy had not read yet"
+
+// purgedPastCopy reports whether a purge may have removed entries the copy
+// never read, while the copy, holding entries up to held, still has the
+// entries they replaced. A row's entry moves to a new position on every
+// change; when the purge removes the deleted entry at that position before
+// the copy reads it (the tailer behind, or stopped with the server, when
+// the purge runs), the copy keeps the row's earlier live entry for good:
+// pages from it list a row that is gone, and a first sync that meets it
+// waits on it forever.
+//
+// Every entry up to seenCopied was in the copy, or read from the database,
+// before the horizon was read as seenHorizon. A purge since then removed
+// entries at or below the horizon now read; only those above seenCopied
+// may have gone unread. A copy holding nothing has nothing stale.
+func (j *Journal) purgedPastCopy(held, horizon int64) bool {
+	return held > 0 && horizon > j.seenHorizon && horizon > j.seenCopied
+}
+
+// setHorizonMeta records the purge horizon as read and the position the
+// copy had read every entry up to before that read (see purgedPastCopy).
+func setHorizonMeta(ctx context.Context, e execer, horizon, copied int64) error {
+	if err := setMeta(ctx, e, "purge_horizon", strconv.FormatInt(horizon, 10)); err != nil {
+		return err
+	}
+	return setMeta(ctx, e, "purge_horizon_copied", strconv.FormatInt(copied, 10))
 }
 
 // trimBefore is the changed_at (Unix nanoseconds) below which a deleted
@@ -946,6 +998,17 @@ func (j *Journal) copyBatch(ctx context.Context, upTo int64) error {
 		}
 		break
 	}
+	// The horizon is read after the entries, so the batch's entries count
+	// as read before it. A purge since the last read that went past what
+	// the copy had read then may have taken entries the copy never saw:
+	// the copy starts again from position 0.
+	horizon, err := j.origin.PurgeHorizon(ctx)
+	if err != nil {
+		return err
+	}
+	if j.purgedPastCopy(after, horizon) {
+		return j.reset(ctx, purgedPastCopyWhy)
+	}
 	through := upTo
 	if len(batch) > 0 && len(batch) == limit {
 		// The batch may end inside a position: claim only the positions
@@ -981,10 +1044,14 @@ func (j *Journal) copyBatch(ctx context.Context, upTo int64) error {
 	if err := setMeta(ctx, tx, "copied_through", strconv.FormatInt(through, 10)); err != nil {
 		return err
 	}
+	if err := setHorizonMeta(ctx, tx, horizon, through); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
 	j.copied.Store(through)
+	j.seenHorizon, j.seenCopied = horizon, through
 	return nil
 }
 
