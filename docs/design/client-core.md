@@ -341,9 +341,18 @@ One: the `403` with `detail` `replication-tier` of 3.7, answered only to tokens 
 
 Both are hooks only, with the six hooks of section 2 under each platform's names and types, and the same event kinds. The SDK owns the network and nothing else: no database, no adapter, no schema.
 
-### 4.2 The optional adapter, later
+### 4.2 The SQLite host, the default
 
-A later, separate package for SQLite hosts (Room, raw SQLite, GRDB, op-sqlite) would install triggers that write every local insert and update into a change-log table, and implement `Pending` and `Settle` from it; `Apply` would switch the triggers off for its own writes (rule 3) and do the marking and sweep (rule 4). It saves an app the pending flag and the edit helper. It is optional because the hooks already cover every engine, including ones with no triggers, and because a trigger-based log is the part most tied to one engine's behaviour, so it should not hold the first release back.
+Owner decision 2026-11-27: the SDK ships a SQLite host and it is the default. With it on, the developer opens the database file, constructs the client with the server URL and a token function, and reads and writes their tables with plain SQL. Everything else is the SDK's: saving pulled rows, capturing local writes, pushing, conflicts, resync, retries and scheduling. The hooks of section 2 remain as the escape hatch for apps that store elsewhere.
+
+What the host does, and does not do:
+- One table per synced source table, in the app's own SQLite file, named as on the server, the row key as primary key, one column per key in the rows received (SQLite is loosely typed; nested values are stored as JSON text). The host creates the tables, adds a column when a new key appears, and never drops or renames anything. App-only columns live in the app's own tables, joined by key.
+- Triggers on those tables write into `since_changes_local` (table, key, kind, rev), which answers `Pending`; rows applied from a pull are written with the triggers suppressed, so an echo never becomes a push. `Settle` clears the entries it confirms and records conflicts and rejections in `since_rejected`.
+- Cursor, staging, the resync flag and the change log sit in `since_` prefixed tables in the same file, so one file holds everything and a backup is consistent. Apply writes a page and the cursor in one transaction, as the device contract requires.
+- No classes, no object mapping, no query API: the SDK mirrors the shape it receives and interprets nothing. Compile-time typing of row shapes (a generic on the client) is offered for TypeScript and Kotlin with no runtime behaviour.
+- One small driver interface per platform: expo-sqlite and op-sqlite on React Native, better-sqlite3 on Node, the platform SQLite on Android and iOS.
+
+Limits stated up front: the app must not alter the SDK-owned tables' schema; a local write to a column the server does not know is pushed and rejected; large first syncs write through the same apply transaction as the hooks path and share its staging limit.
 
 ### 4.3 Exact values in the ports
 
