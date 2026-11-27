@@ -9,7 +9,8 @@
   "scripts": {
     "check": "tsc --noEmit",
     "build": "tsc",
-    "test": "tsc -p tsconfig.test.json && node --test build-test/test/*.test.js"
+    "test": "tsc -p tsconfig.test.json && node --test build-test/test/*.test.js",
+    "e2e": "tsc -p e2e/tsconfig.json && node build-test/e2e/run.js"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",
