@@ -50,11 +50,11 @@ The config is `examples/todo/since.json`:
 
 ## Quickstart, client
 
-Node with better-sqlite3 is shown; on React Native pass your expo-sqlite or op-sqlite handle as `db` and add a `connectivity` option ([SDK README](sdk/typescript/README.md)). The package is not on npm yet: build it from this repository (`cd sdk/typescript && npm install && npm run build`) and depend on it with `"@since/client-core": "file:../since/sdk/typescript"`.
+Node with better-sqlite3 is shown; on React Native pass your expo-sqlite or op-sqlite handle as `db` and add a `connectivity` option ([client repository](https://github.com/since-sync/since-js)). The package is not on npm yet: build it from this repository (`cd sdk/typescript && npm install && npm run build`) and depend on it with `"@since-sync/client": "file:../since/sdk/typescript"`.
 
 ```ts
 import Database from "better-sqlite3";
-import { SinceClient } from "@since/client-core";
+import { SinceClient } from "@since-sync/client";
 
 const db = new Database("app.db");                  // 1. open your SQLite file
 db.pragma("journal_mode = WAL");
@@ -87,7 +87,7 @@ The SDK created the `tasks` table in your file on the first pull; your update is
 | [Concepts](docs/concepts.md) | Scopes, cursors, versions, conflicts and deletes. |
 | [HTTP API](docs/reference/api/) | [Pull and check](docs/reference/api/pull.md), [push](docs/reference/api/push.md), [row versions](docs/reference/api/version.md), and the same as [OpenAPI](docs/reference/api/openapi.yaml). |
 | [Configuration](docs/reference/configuration.md) | Every field of the config file and environment. |
-| [SDK README](sdk/typescript/README.md) | Options, tables the SDK keeps, the scheduler, background work. |
+| [client repository](https://github.com/since-sync/since-js) | Options, tables the SDK keeps, the scheduler, background work. |
 | [How push works](docs/how-push-works.md) | What the server does with a push: ordering, locking, writing, step by step. |
 | [Deployment](docs/deployment.md) | Docker, Kubernetes, systemd, the journal, monitoring and alerts. |
 | [PostgreSQL](docs/connectors/postgres.md), [MongoDB](docs/connectors/mongodb.md) | How each change feed works and what it needs. |

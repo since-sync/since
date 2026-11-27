@@ -2,7 +2,7 @@
 
 How an app keeps a device current with Since, using the SDK's SQLite host: you open your SQLite file, construct the client, and read and write your tables with plain SQL. Saving pulled rows, noticing your writes, pushing them, conflicts, resync, retries and scheduling are the SDK's. This page covers what you write, what you will see, the rules that keep data intact, and the escape hatch for an app that stores rows somewhere other than SQLite.
 
-The SDK is [`@since/client-core`](../sdk/typescript/README.md) for React Native, Expo, the web and Node. A runnable two-device demo is in [`examples/client`](../examples/client). If you write your own client over plain HTTP (Kotlin, Swift, anything else), the contract in [your own storage](#your-own-storage-the-hooks) and the [API reference](reference/api/) is what to meet; everything below that describes what the SDK does is what your client must do too.
+The SDK is [`@since-sync/client`](https://github.com/since-sync/since-js) for React Native, Expo, the web and Node. A runnable two-device demo is in the client repository under `examples/node-demo`. If you write your own client over plain HTTP (Kotlin, Swift, anything else), the contract in [your own storage](#your-own-storage-the-hooks) and the [API reference](reference/api/) is what to meet; everything below that describes what the SDK does is what your client must do too.
 
 ## The three things you do
 
@@ -20,7 +20,7 @@ Pass the handle as `db` to share the connection your app and ORM already use. Or
 ```ts
 import NetInfo from "@react-native-community/netinfo";
 import { AppState } from "react-native";
-import { SinceClient, ReactNativeConnectivity } from "@since/client-core";
+import { SinceClient, ReactNativeConnectivity } from "@since-sync/client";
 
 const since = new SinceClient({
   baseUrl: "https://sync.example.com",
@@ -363,7 +363,7 @@ A complete host over in-memory rows and an outbox, written against the four rule
 
 ```ts
 import { SinceClient, type Batch, type Change, type Host, type Local, type Outcome,
-         type PendingPage, type Row, type State, type SyncEvent } from "@since/client-core";
+         type PendingPage, type Row, type State, type SyncEvent } from "@since-sync/client";
 
 interface Stored { row: Row; version: string }
 

@@ -11,7 +11,6 @@ files=(
   docs/getting-started.md
   docs/concepts.md
   docs/client-guide.md
-  sdk/typescript/README.md
   docs/reference/api/README.md
   docs/reference/api/pull.md
   docs/reference/api/push.md

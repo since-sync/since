@@ -18,9 +18,7 @@ Since follows your database's own change feed and serves each device the rows it
 ## Client
 
 - [Client guide](docs/client-guide.md): the three things a developer does, the events, adopting a table, the hooks for other storage.
-- [SDK README](sdk/typescript/README.md): options, the tables the SDK keeps, the scheduler, background work.
-- [Client demo](examples/client/README.md): two devices syncing through a local server, in Node with better-sqlite3.
-- [Client demo source](examples/client/demo.ts): the demo script.
+- [Client repository](https://github.com/since-sync/since-js): the TypeScript SDK (React Native, Expo, Node), its README, its own llms.txt, the conformance fixtures and a two-device demo.
 
 ## Rules
 

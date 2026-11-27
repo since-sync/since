@@ -63,17 +63,17 @@ The script reads `SINCE_JWT_SECRET`, and its issuer matches the config. The call
 The package is not published to npm; build it from this repository once, then use it by path.
 
 ```sh
-(cd sdk/typescript && npm install && npm run build)
+git clone --depth 1 https://github.com/since-sync/since-js /tmp/since-js && (cd /tmp/since-js && npm install && npm run build)
 mkdir -p /tmp/since-app && cd /tmp/since-app
 npm init -y >/dev/null && npm pkg set type=module
-npm install better-sqlite3 "$OLDPWD/sdk/typescript"
+npm install better-sqlite3 /tmp/since-js
 ```
 
 Save as `app.ts` and run it with `TOKEN=$TOKEN node --experimental-strip-types app.ts`:
 
 ```ts
 import Database from "better-sqlite3";
-import { SinceClient } from "@since/client-core";
+import { SinceClient } from "@since-sync/client";
 
 const db = new Database("app.db");
 db.pragma("journal_mode = WAL");
@@ -102,9 +102,8 @@ Then `psql -d todo -c "select title, done from tasks"` shows the edit. Rules the
 | repository root | `docker compose up -d --wait && make test-integration` | The same against Postgres and MongoDB |
 | repository root | `make lint` | `go vet` and no em-dashes anywhere |
 | repository root | `./since check-config --config examples/todo/since.json` | The config is valid and the database matches it (`--offline` checks the file alone) |
-| `sdk/typescript` | `npm run check && npm test` | The SDK type-checks and its tests pass |
-| `sdk/typescript` | `npm run e2e` | The SDK against a real server and Postgres; needs `SINCE_BIN` (default `/tmp/since`) and a Postgres superuser |
-| `examples/client` | `npm install && npm run check` | The demo type-checks (build the SDK first) |
+| client repository | `npm run check && npm test` | The SDK type-checks and replays the conformance fixtures (https://github.com/since-sync/since-js) |
+| client repository | `npm run e2e` | The SDK against a real server and Postgres; needs `SINCE_BIN` (default `/tmp/since`) and a Postgres superuser |
 | repository root | `scripts/llms-full.sh` | Regenerates `llms-full.txt`; commit the result when docs change |
 
 ## What to read, in order
@@ -112,7 +111,7 @@ Then `psql -d todo -c "select title, done from tasks"` shows the edit. Rules the
 1. [llms.txt](../llms.txt): the index of these docs.
 2. [Concepts](concepts.md): scopes, cursors, versions, conflicts, deletes.
 3. [Client guide](client-guide.md): what the SDK does and what the app must do.
-4. [SDK README](../sdk/typescript/README.md): options and the tables the SDK keeps.
+4. [Client repository README](https://github.com/since-sync/since-js): options and the tables the SDK keeps.
 5. [Pull and check](reference/api/pull.md), [push](reference/api/push.md), [row versions](reference/api/version.md), and [openapi.yaml](reference/api/openapi.yaml).
 6. [Configuration](reference/configuration.md).
 7. [Troubleshooting](troubleshooting.md): every error message, its cause and its fix.

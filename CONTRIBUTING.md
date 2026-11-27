@@ -20,12 +20,12 @@ SINCE_TEST_LATENCY=1 make test-integration   # adds the push latency measurement
 
 Without a database, `go test ./...` runs everything that does not need one and skips the rest.
 
-The example demo is type-checked separately: build the SDK first (`cd sdk/typescript && npm install && npm run build`), then `cd examples/client && npm install && npm run check`.
+The TypeScript client lives in its own repository, https://github.com/since-sync/since-js, with its own checks.
 
 ## Where help is most useful
 
 - **Database connectors.** Every connector implements one interface, `connector.Connector` in `internal/connector/api.go`, and registers itself for its database type; the compiler refuses a connector that misses a method. A connector supplies only its database's side: the catalog, the queries (scoped snapshot, fetch by key, a parent's scope and children), writes in a transaction, and its change stream decoded into plain row events. Everything else is shared and written once: pull and push in `internal/engine`, and turning row events into journal entries (scopes, access revocation, cascade deletes, foreign-key order) in `internal/feed`.
-- **Example clients** in Swift, Kotlin or Dart, following the [TypeScript one](examples/client).
+- **Example clients** in Swift, Kotlin or Dart, following the TypeScript client (https://github.com/since-sync/since-js).
 - **Protocol review.** If you have built a sync client before, read the [client guide](docs/client-guide.md) and the [API reference](docs/reference/api/) and tell us what breaks.
 
 ## Ground rules
