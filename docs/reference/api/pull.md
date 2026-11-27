@@ -55,7 +55,7 @@ Both parameters are optional. `cursor` is empty or absent on a first sync. `limi
 | --- | --- |
 | `cursor` | Store this once the page is applied. |
 | `more` | True when another page is waiting; call again immediately. |
-| `bootstrap` | True only while the page's cursor is still inside the server's own initial fill of `since.since_changes` (the first `serve` after setup), and so false on the last page and on every page of a first sync pulled from a server that has been running. It does not say that this device is on a first sync: the device knows that, because it sent an empty cursor. Do not build a first-sync progress state on it; use `synced` (see the [client guide](../../client-guide.md#groups)) and, for a progress bar, `totalPages`. |
+| `bootstrap` | True only while the page's cursor is still inside the server's own initial fill of `since.since_changes` (the first `serve` after setup), and so false on the last page and on every page of a first sync pulled from a server that has been running. It does not say that this device is on a first sync: the device knows that, because it sent an empty cursor. Do not build a first-sync progress state on it; use `synced` (see the [client guide](../../client-guide.md#how-a-pass-is-applied)) and, for a progress bar, `totalPages`. |
 | `totalPages` | Optional integer, on the first page of a first sync only (a request with an empty cursor); never on a later page. An estimate of how many pages the whole pull takes: the live entries in the token's scope, counted once, divided by the page size actually used (after the cap), rounded up, at least 1. Absent when the server could not count in time, and from servers before this field. It is an estimate: never use it to decide completion. Only `more: false` means the pull is done. Additive; clients that do not know it ignore it. |
 | `totalPagesCapped` | Present and `true` only with `totalPages`, when the count stopped at 1,000,000 entries: `totalPages` then means "at least". Absent otherwise. |
 | `openGroup` | True when the page ends inside a group: the next change belongs to a source transaction this page already started. A protocol 3 client keeps pages in staging until one arrives with `openGroup: false` and `more: false`. Since protocol 3. |
@@ -135,7 +135,7 @@ A pull with an empty cursor is a first sync. The server sends every row the toke
 
 ## Applying a page
 
-A page is consistent as a whole, not row by row: it can delete a lookup row in the same page as the rows that stopped referring to it. A device that enforces foreign keys locally (Room does by default) must apply each page in one transaction with the checks deferred to its commit: in SQLite, `PRAGMA defer_foreign_keys = ON` at the start of the transaction; in Room, `deferred = true` on each `@ForeignKey`. See the [client guide](../../client-guide.md#pull).
+A page is consistent as a whole, not row by row: it can delete a lookup row in the same page as the rows that stopped referring to it. A device that enforces foreign keys locally (Room does by default) must apply each page in one transaction with the checks deferred to its commit: in SQLite, `PRAGMA defer_foreign_keys = ON` at the start of the transaction; in Room, `deferred = true` on each `@ForeignKey`. See the [client guide](../../client-guide.md#what-the-sdk-does-for-you).
 
 A pending row (a local change not yet pushed) is never overwritten or deleted by a pull, with one exception: a pending row that still references a row the page deletes. It cannot stay, because the deferred foreign key would fail the commit at every retry, and it cannot be pushed, because its parent is gone on the server. The client moves its values to its rejected list with reason `parent-deleted` and deletes it with the parent, in the same transaction, and tells the app as for a `rejected` push result. A local foreign key with `ON DELETE SET NULL` or `CASCADE` resolves itself.
 
@@ -163,7 +163,7 @@ Rows are always fetched as they stand, so a client may receive a value newer tha
 | `scope` | The token's scope differs from the one the cursor was issued for, or the server's scope rules changed. | The user switched team or site, or the configuration changed what a scope means. |
 | `malformed` | The cursor cannot be read. | A damaged cursor, one sealed under a key the server no longer holds, or one issued before this protocol. |
 
-The device does the same for every reason: push what is pending, mark every synced row, pull from an empty cursor until `more` is false (storing and unmarking each row received), then delete the rows still marked. The reason is for logs and support. See the [client guide](../../client-guide.md#errors).
+The device does the same for every reason: push what is pending, mark every synced row, pull from an empty cursor until `more` is false (storing and unmarking each row received), then delete the rows still marked. The reason is for logs and support. See the [client guide](../../client-guide.md#when-the-server-says-409).
 
 ## Client loop
 

@@ -42,7 +42,7 @@ Table configured, key a UUID, columns exist and are not excluded, table writable
 
 ### 2. Sort parents first
 
-The remaining changes are sorted by their table's rank. The sort is stable: changes of equal rank, including every change to the same table, keep the order sent.
+The remaining changes are sorted by their table's rank. The sort keeps ties in the order sent: changes of equal rank, including every change to the same table, keep the order sent.
 
 ```
 sent:     [ rcas (1), downtime_events (0) ]

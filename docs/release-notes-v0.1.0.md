@@ -21,7 +21,7 @@ Date: 2026-11-02. These notes are for an operator and for an app developer.
 - The device applies only when it is caught up (`openGroup: false` and `more: false`). Until then it stages pages.
 - The device reports a `synced` flag. Show a "syncing" state while it is false.
 - `stagingLimit` bounds one pass (default 5,000,000 entries). Past it, the device applies at each group close and counts `stagingOverflows`.
-- Details: [client guide](client-guide.md#groups).
+- Details: [client guide](client-guide.md#how-a-pass-is-applied).
 
 ### Push
 - A push sends `version` only to prove the row existed. It is not used to detect conflicts: the table's strategy decides.

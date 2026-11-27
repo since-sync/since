@@ -212,10 +212,10 @@ The host still tells the core that something changed, by calling `Sync` (debounc
 
 `Pending(ctx, after, max)`:
 
-- Returns at most `max` (500) pending rows following the resume point `after` (`""` for the start), in the host's own stable order, and `Next`, the resume point after the last row returned (or after the last row examined, when the host skipped rows that turned out not to be pending). A page with no rows ends the push step; if its `Next` is not empty, the core still calls `Settle` with no outcomes and that `Next`, so a host that keeps a resume point can store it.
+- Returns at most `max` (500) pending rows following the resume point `after` (`""` for the start), in the host's own fixed order, and `Next`, the resume point after the last row returned (or after the last row examined, when the host skipped rows that turned out not to be pending). A page with no rows ends the push step; if its `Next` is not empty, the core still calls `Settle` with no outcomes and that `Next`, so a host that keeps a resume point can store it.
 - The core calls it at most once per cycle from `""`, and then with each `Next`, only after the previous page is settled. A row edited during the cycle may come back later in the same cycle or wait for the next one; both are correct.
 - Order: the host reports the table dependency order in `Tables`, parents first, and the core sorts each page by it before sending, so a page split into halves never sends a child before its parent. Within one table the page's own order is kept; a table that points at itself must be returned parent first by the host. A new parent and its new children belong in the same page when the host can manage it.
-- `Values` must hold every value the row has, each exactly as it arrived from the server unless the user edited it (the rule of the [client guide](../client-guide.md#push)), and the timestamp column of a `latest` table, set by the app's single write helper.
+- `Values` must hold every value the row has, each exactly as it arrived from the server unless the user edited it (the rule of the [client guide](../client-guide.md#values-and-wire-forms)), and the timestamp column of a `latest` table, set by the app's single write helper.
 
 ### 2.4 Settle
 
@@ -337,7 +337,7 @@ One: the `403` with `detail` `replication-tier` of 3.7, answered only to tokens 
 ### 4.1 Shape
 
 - **Kotlin Multiplatform** (`sdk/kotlin`): one `commonMain` core for Android and iOS, Ktor client for HTTP, coroutines for cancellation; the `Host` is a Kotlin interface with `suspend` functions, consumed from Swift through the generated framework.
-- **TypeScript** (`sdk/typescript`, for React Native and the web): the existing [example client](../../examples/client/since-client.ts) becomes this package. Its `Hooks`, staging logic, fallback and progress already match the core; it changes to keep rows in the host instead of in memory, and it is corrected where it differs from the contract today: its `sync` pulls before pushing (the contract is push then pull), its 409 handler deletes every non-pending row at once instead of push, mark, pull, sweep, and it has no retry or backoff.
+- **TypeScript** (`sdk/typescript`, for React Native and the web): the former example client (`examples/client/since-client.ts`, now removed) became this package. Its `Hooks`, staging logic, fallback and progress already match the core; it changes to keep rows in the host instead of in memory, and it is corrected where it differs from the contract today: its `sync` pulls before pushing (the contract is push then pull), its 409 handler deletes every non-pending row at once instead of push, mark, pull, sweep, and it has no retry or backoff.
 
 Both are hooks only, with the six hooks of section 2 under each platform's names and types, and the same event kinds. The SDK owns the network and nothing else: no database, no adapter, no schema.
 

@@ -119,7 +119,7 @@ The key set URL is fetched when the first token arrives, not at startup. If it i
 | `local journal: ...` (warning) | The local copy is being rebuilt. | See [Local journal](#local-journal). |
 | `the change feed stopped with an error it cannot retry; the server is exiting` | Usually `since_changes` could not be written: a full disk or a revoked grant. | Fix the cause and restart. |
 | `token could not be verified` (error) | Since could not check tokens at all, usually because the `auth.jwks` URL cannot be fetched. Every device gets `401`. | `auth.jwks` must be the URL of the key set itself, usually ending in `/.well-known/jwks.json`, reachable from the server. `err` has the detail. |
-| `push rejected` / `push conflict` | One line per push change that was not applied, with table, key, reason, the token's `sub`, and the device. | See [the client guide](client-guide.md#every-push-result) for what each means for the app. |
+| `push rejected` / `push conflict` | One line per push change that was not applied, with table, key, reason, the token's `sub`, and the device. | See [the client guide](client-guide.md#what-a-push-can-answer) for what each means for the app. |
 
 ## What devices see
 
@@ -207,7 +207,7 @@ A pull page is about 40 percent slower than it was with the old journal. This wa
 
 ### A device sees a parent before its children
 
-Paging is not atomic. A page in between may hold a parent before all of its children arrive. A device never holds a child without its parent, and once its pull reaches `more: false` it holds the parent with all its children. This is expected; see [the client guide](client-guide.md#pull).
+Paging is not atomic. A page in between may hold a parent before all of its children arrive. A device never holds a child without its parent, and once its pull reaches `more: false` it holds the parent with all its children. This is expected; see [the client guide](client-guide.md#what-the-sdk-does-for-you).
 
 Past the client's `stagingLimit`, a device applies at each group close and may briefly hold a parent with only some of its children until it catches up. The `synced` flag is false meanwhile. Apps should show a syncing state. A long first sync shows an old or empty view until it catches up.
 

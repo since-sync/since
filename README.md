@@ -1,67 +1,99 @@
 # Since
 
-**Keep your database. Keep your local storage. Add sync.**
+Since adds offline sync to an app that already has a Postgres or MongoDB database (MongoDB is experimental), for React Native, Expo and Node developers: a small server follows your database's change feed, and a client SDK keeps the app's own SQLite file current while you read and write it with plain SQL.
 
-Since is an open-source sync server for apps that work offline. It follows your existing database's own change feed, serves each device the rows it is allowed to see over a three-call HTTP API, and writes device edits back to your database with conflict detection the server owns.
-
-- **Your database stays yours.** No extra tables, columns, or triggers. Your web app and jobs keep writing as they do, and their changes reach devices.
-- **Your device storage stays yours.** SQLite, Room, Core Data, IndexedDB: the API is JSON over HTTP, and you apply rows however you store them.
+- **Your database stays yours.** No extra tables, columns, or triggers in it. Your web app and jobs keep writing as they do, and their changes reach devices.
+- **The device keeps its own SQLite.** Since is a transport, not a database. The SDK saves pulled rows into your SQLite file, notices your writes, and pushes them. Other storage (Room, Core Data, IndexedDB) works over the same HTTP API.
 - **Scoping is a column.** Name your tenant or team columns once; the JWT you already issue says which values a device holds.
-- **No silent overwrites.** A device pushes each row whole, and a per-table strategy you choose (latest timestamp wins, device always wins, or create-only) decides whether it is written. A row not written comes back in the response with the database's row, so the device knows.
+- **No silent overwrites.** A device pushes each row whole, and a per-table strategy you choose (latest timestamp wins, device always wins, or create-only) decides whether it is written. A row not written comes back with the database's row, so the device knows.
 - **Small to run.** One binary, one JSON config, one SQLite journal that holds no row data.
 
-## How it works
-
 ```
-Your database ──change feed──▶ Since ──check / pull / push──▶ devices
+Your database ──change feed──▶ Since ──check / pull / push──▶ SDK ──▶ the app's SQLite
       ▲                          │
       └──── pushed writes ───────┘
 ```
 
+## Quickstart, server
+
+Needs Go 1.24 and a C compiler, `psql`, and a Postgres with `wal_level = logical`. This uses the todo example; [Getting started](docs/getting-started.md) explains each step and shows how to point it at your own database.
+
 ```sh
-# Is anything new for me?
-curl "$SINCE/sync/check?cursor=$CURSOR" -H "Authorization: Bearer $TOKEN"
-# Give it to me.
-curl "$SINCE/sync/pull?cursor=$CURSOR"  -H "Authorization: Bearer $TOKEN"
-# Here is what I changed.
-curl "$SINCE/sync/push" -H "Authorization: Bearer $TOKEN" \
-     -d '{"cursor":"...","changes":[{"table":"tasks","key":{"id":"..."},"values":{"id":"...","tenant_id":7,"done":true,"updated_at":"..."}}]}'
+git clone https://github.com/since-sync/since && cd since && make build
+createdb todo && psql -d todo -f examples/todo/setup.sql   # example table, and the role Since uses
+export SYNC_DB_TYPE=postgres SYNC_DB_HOST=localhost SYNC_DB_NAME=todo \
+       SYNC_DB_USER=since SYNC_DB_PASSWORD=since SYNC_DB_TLS=false
+export SINCE_JWT_SECRET=$(openssl rand -hex 32)
+
+set -o pipefail
+./since setup --config examples/todo/since.json --role since | psql -v ON_ERROR_STOP=1 -d todo
+./since serve --config examples/todo/since.json &
+TOKEN=$(python3 examples/todo/token.py red)                  # a development token for team "red"
+curl -s localhost:8080/sync/pull -H "Authorization: Bearer $TOKEN"
 ```
 
-A whole configuration can be this small:
+The config is `examples/todo/since.json`:
 
 ```json
 {
   "mode": "pull-push",
-  "auth": {
-    "issuer": "https://auth.example.com",
-    "jwks": "https://auth.example.com/.well-known/jwks.json"
-  },
+  "auth": { "issuer": "https://auth.example.com", "jwks": "secret:${SINCE_JWT_SECRET}" },
   "defaults": {
-    "scopes": { "tenant_id": true },
+    "scopes": { "team_id": true },
     "conflictResolution": { "strategy": "latest", "timestamp": "updated_at" }
   },
-  "tables": {
-    "tasks": {},
-    "comments": { "scopeFk": { "task_id": "tasks" } }
-  }
+  "tables": { "tasks": {} }
 }
 ```
+
+`since setup` only prints SQL; you review it and apply it as a database administrator. In production, point `jwks` at your auth provider's key set instead of a shared secret.
+
+## Quickstart, client
+
+Node with better-sqlite3 is shown; on React Native pass your expo-sqlite or op-sqlite handle as `db` and add a `connectivity` option ([SDK README](sdk/typescript/README.md)). The package is not on npm yet: build it from this repository (`cd sdk/typescript && npm install && npm run build`) and depend on it with `"@since/client-core": "file:../since/sdk/typescript"`.
+
+```ts
+import Database from "better-sqlite3";
+import { SinceClient } from "@since/client-core";
+
+const db = new Database("app.db");                  // 1. open your SQLite file
+db.pragma("journal_mode = WAL");
+
+const since = new SinceClient({                     // 2. construct the client
+  baseUrl: "http://localhost:8080",
+  db,
+  token: () => process.env.TOKEN!,                  // your auth provider's job in a real app
+  onEvent: (e) => e.kind === "tables-changed" && console.log("changed:", e.tables),
+});
+await since.ready;
+await since.syncOnce();                             // wait for the first sync
+
+console.log(db.prepare("SELECT title, done FROM tasks").all());
+
+db.prepare("UPDATE tasks SET done = 1, updated_at = ? WHERE title = 'Buy milk'")
+  .run(new Date().toISOString());                   // 3. write SQL, as always
+since.notifyChanged();                              // better-sqlite3 has no change hook
+```
+
+The SDK created the `tasks` table in your file on the first pull; your update is captured and pushed about two seconds later. Run `psql -d todo -c "select title, done from tasks"` to see it arrive. [`examples/client`](examples/client) is a runnable two-device version.
 
 ## Documentation
 
 | | |
 | --- | --- |
+| [llms.txt](llms.txt), [llms-full.txt](llms-full.txt) | An index of these docs for coding agents, and the docs concatenated in reading order. |
 | [Getting started](docs/getting-started.md) | Run Since against Postgres and sync your first rows with `curl`, in ten minutes. |
+| [Client guide](docs/client-guide.md) | The SDK: open, construct, write SQL; events, adopting an existing table, soft deletes, the hooks. |
 | [Concepts](docs/concepts.md) | Scopes, cursors, versions, conflicts and deletes. |
-| [Client guide](docs/client-guide.md) | The sync loop for your app, with a runnable [TypeScript client](examples/client). |
-| [How push works](docs/how-push-works.md) | What the server does with a push: ordering, locking, writing, step by step. |
+| [HTTP API](docs/reference/api/) | [Pull and check](docs/reference/api/pull.md), [push](docs/reference/api/push.md), [row versions](docs/reference/api/version.md), and the same as [OpenAPI](docs/reference/api/openapi.yaml). |
 | [Configuration](docs/reference/configuration.md) | Every field of the config file and environment. |
-| [API reference](docs/reference/api/) | [Pull and check](docs/reference/api/pull.md), [push](docs/reference/api/push.md), [row versions](docs/reference/api/version.md). |
+| [SDK README](sdk/typescript/README.md) | Options, tables the SDK keeps, the scheduler, background work. |
+| [How push works](docs/how-push-works.md) | What the server does with a push: ordering, locking, writing, step by step. |
 | [Deployment](docs/deployment.md) | Docker, Kubernetes, systemd, the journal, monitoring and alerts. |
-| [PostgreSQL](docs/connectors/postgres.md) | How the change feed works and what it needs. |
-| [MongoDB](docs/connectors/mongodb.md) | What it needs, the role, what is and is not supported, and how to get a local replica set. |
+| [PostgreSQL](docs/connectors/postgres.md), [MongoDB](docs/connectors/mongodb.md) | How each change feed works and what it needs. |
 | [Troubleshooting](docs/troubleshooting.md) | Every error message, its cause and its fix. |
+| [For coding agents](docs/for-coding-agents.md) | Commands to stand up a server locally, the checks to run, and what to read in order. |
+| [Design](docs/design/client-core.md), [roadmap](design/roadmap.md) | How the client core and the SQLite host are specified, and what is planned. |
 
 ## Requirements
 
@@ -70,13 +102,13 @@ A whole configuration can be this small:
   | Database | Status |
   | --- | --- |
   | PostgreSQL | Works. Logical replication (`wal_level = logical`). Tested on 16 and 17. |
-  | MongoDB | Works, with limits. A replica set (a single node is enough), version 7.0 or later; 8.0 runs in a non-blocking test job and is not yet listed as supported. Not supported: standalone servers, sharded clusters, views, time-series collections, and a writable collection whose `_id` is not an ObjectId or a UUID. See [the MongoDB page](docs/connectors/mongodb.md). |
+  | MongoDB | Experimental. A replica set (a single node is enough), version 7.0 or later; 8.0 runs in a non-blocking test job and is not yet listed as supported. Not supported: standalone servers, sharded clusters, views, time-series collections, and a writable collection whose `_id` is not an ObjectId or a UUID. See [the MongoDB page](docs/connectors/mongodb.md). |
   | MySQL, SQL Server | Planned. |
 - **A UUID primary key on every table devices write.** Devices create rows offline and mint their keys. [Migrating an integer key](docs/troubleshooting.md#migrating-to-uuid-keys) keeps the integer for existing code. Tables devices only read (`writable: false`) keep any single-column key, and a reference table every device receives in full (statuses, units) is declared with `"scopes": false`.
 - **A JWT issuer** you already use, or a shared secret for internal services.
 - **Persistent local or block storage** for the journal.
 
-Since is a preview: the protocol is stable in shape and only grows, but expect rough edges.
+Since is a preview: the protocol only adds fields and never changes the meaning of existing ones, but expect rough edges.
 
 **Not in the preview: optimized transport for large rows.** Every row travels whole inside a JSON pull page, paged by row count only. There is no per-table paging for wide rows, no byte cap per page, and no separate path for files. A table with large columns (base64 images, scanned documents, long JSON bodies) can produce pages of hundreds of megabytes. Until this lands, `exclude` such columns from sync and fetch the files through your own API. See [Large rows](docs/reference/api/pull.md#large-rows).
 

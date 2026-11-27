@@ -1,0 +1,50 @@
+# Since
+
+> Offline sync for an existing Postgres or MongoDB database, for React Native, Expo and Node apps.
+
+Since follows your database's own change feed and serves each device the rows its token allows over three HTTP calls (check, pull, push). The client SDK keeps the app's own SQLite file current: you open the file, construct the client, and read and write your tables with plain SQL. Since is a transport, not a database: it keeps no row data of its own, adds no columns or triggers to your tables, and the device keeps its own storage. Postgres is supported; MongoDB is experimental. Since is a preview.
+
+## Server
+
+- [Getting started](docs/getting-started.md): run Since against Postgres and sync your first rows with curl.
+- [For coding agents](docs/for-coding-agents.md): exact commands to stand up a server locally, the smallest config, a token, the checks to run.
+- [Configuration](docs/reference/configuration.md): every field of the config file and the environment.
+- [PostgreSQL](docs/connectors/postgres.md): how the change feed works and what it needs.
+- [MongoDB](docs/connectors/mongodb.md): the experimental connector, its role, and what is and is not supported.
+- [Deployment](docs/deployment.md): Docker, Kubernetes, systemd, the journal, monitoring and alerts.
+- [For the database administrator](docs/dba.md): what Since adds and grants, the writer lease, purge and restores.
+- [How push works](docs/how-push-works.md): what the server does with a push, step by step.
+
+## Client
+
+- [Client guide](docs/client-guide.md): the three things a developer does, the events, adopting a table, the hooks for other storage.
+- [SDK README](sdk/typescript/README.md): options, the tables the SDK keeps, the scheduler, background work.
+- [Client demo](examples/client/README.md): two devices syncing through a local server, in Node with better-sqlite3.
+- [Client demo source](examples/client/demo.ts): the demo script.
+
+## Rules
+
+- [Concepts](docs/concepts.md): scopes, cursors, versions, conflicts and deletes, and why they look the way they do.
+- [Keys are text](docs/client-guide.md#keys-are-text): in SQL, match and write keys as text.
+- [Keys are UUIDs](docs/concepts.md#keys-are-uuids): every table devices write needs a UUID primary key, minted on the device.
+- [Absent columns and server defaults](docs/client-guide.md#absent-columns-and-server-defaults): columns a device leaves NULL are pushed as absent.
+- [The one migration rule](docs/client-guide.md#the-one-migration-rule): never change synced columns or touch the since_ tables.
+- [Adopt mode](docs/client-guide.md#using-a-table-you-already-have-adopt-mode): when the SDK uses an existing table and when it refuses.
+- [Deletes](docs/client-guide.md#deletes): a delete for everyone is a soft delete; a local delete is never sent.
+- [Conflicts](docs/concepts.md#conflicts): the per-table strategy decides, and every row not written is reported.
+- [Values and wire forms](docs/client-guide.md#values-and-wire-forms): store values as they arrived and send them back verbatim.
+- [When the server says 409](docs/client-guide.md#when-the-server-says-409): push, mark, pull from scratch, sweep.
+- [What the app still decides](docs/client-guide.md#what-the-app-still-decides): tokens, scope switching, device id, background tasks.
+- [The four storage rules](docs/client-guide.md#the-four-storage-rules): for an app that stores rows somewhere other than SQLite.
+
+## Reference
+
+- [HTTP API overview](docs/reference/api/README.md): the three calls, headers and error shape.
+- [Pull and check](docs/reference/api/pull.md): cursors, pages, groups, waiting pages, first sync, 409.
+- [Push](docs/reference/api/push.md): the request, strategies, how the server decides, every result and error.
+- [Row versions](docs/reference/api/version.md): the canonical form and the test vector.
+- [OpenAPI description](docs/reference/api/openapi.yaml): check, pull and push as OpenAPI 3.1.
+- [Troubleshooting](docs/troubleshooting.md): every error message, its cause and its fix.
+- [Client core design](docs/design/client-core.md): the hooks, the SQLite host and the scheduler as specified.
+- [Roadmap](design/roadmap.md): what is done, decided, and waiting.
+- [Full documentation in one file](llms-full.txt): the docs above concatenated in reading order.

@@ -17,3 +17,5 @@ Pull and push responses are compressed with zstd or gzip when the request's `Acc
 Errors are JSON: `{ "error": "<code>", "detail": "<human-readable>" }`, with the codes listed on each page.
 
 [Row versions](version.md) defines the `version` string for anyone who needs to compute one.
+
+The same three calls are described as [OpenAPI 3.1](openapi.yaml).

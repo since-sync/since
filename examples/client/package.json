@@ -3,11 +3,15 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "check": "tsc -p .",
     "demo": "node --experimental-strip-types demo.ts",
-    "test": "node --experimental-strip-types --test since-client.test.ts"
+    "check": "tsc -p ."
+  },
+  "dependencies": {
+    "@since/client-core": "file:../../sdk/typescript",
+    "better-sqlite3": "^12.11.1"
   },
   "devDependencies": {
+    "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^22.10.0",
     "typescript": "^5.7.0"
   }

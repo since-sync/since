@@ -20,7 +20,7 @@ SINCE_TEST_LATENCY=1 make test-integration   # adds the push latency measurement
 
 Without a database, `go test ./...` runs everything that does not need one and skips the rest.
 
-The example client is type-checked separately: `cd examples/client && npm install && npm run check`.
+The example demo is type-checked separately: build the SDK first (`cd sdk/typescript && npm install && npm run build`), then `cd examples/client && npm install && npm run check`.
 
 ## Where help is most useful
 

@@ -1,0 +1,705 @@
+openapi: 3.1.0
+info:
+  title: Since HTTP API
+  version: "3"
+  summary: Check, pull and push, the whole sync surface of a Since server.
+  description: |
+    Three calls, all with `Authorization: Bearer <token>`:
+
+    - `GET /sync/check` asks whether anything is waiting.
+    - `GET /sync/pull` fetches changed rows a page at a time.
+    - `POST /sync/push` sends rows a device created or edited.
+
+    This file describes the same behaviour as the markdown references
+    ([pull and check](pull.md), [push](push.md), [row versions](version.md));
+    where the two differ, the markdown is the reference and this file is a bug.
+
+    The version above is the protocol version. Every response carries a
+    `Since-Version` header (the server build) and a `Since-Protocol` header
+    (the protocol version, 3). A client sends its own `Since-Protocol` so
+    operators can see old clients. Paths are not versioned: the protocol only
+    adds fields and never changes the meaning of existing ones, so a client
+    ignores fields it does not know.
+
+    Cursors are opaque strings. A client stores one exactly as received and
+    sends it back untouched; it never builds, parses or compares one.
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+servers:
+  - url: http://localhost:8080
+    description: A local server started with `since serve`.
+tags:
+  - name: sync
+    description: The three calls a device makes.
+  - name: operators
+    description: Two calls for operators, without a token.
+security:
+  - bearerAuth: []
+paths:
+  /sync/check:
+    get:
+      tags: [sync]
+      operationId: check
+      summary: Is anything waiting for this device?
+      description: |
+        `hasChanges` is whether anything after the cursor is waiting that this
+        token's scope covers. An empty cursor always has changes. Check is
+        cheap and is what a client polls; pull is what it calls when check
+        says yes. It is never compressed. A cursor the server cannot vouch
+        for answers 409 exactly as on pull.
+      parameters:
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/SinceProtocol"
+        - $ref: "#/components/parameters/SinceDevice"
+      responses:
+        "200":
+          description: Whether changes are waiting.
+          headers:
+            Since-Version: { $ref: "#/components/headers/SinceVersion" }
+            Since-Protocol: { $ref: "#/components/headers/SinceProtocol" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CheckResponse" }
+              example:
+                hasChanges: true
+                cursor: "v2.eyJpIjoiNzcwMzA5NTg5ODUxMTIxMjk0NyIs..."
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409": { $ref: "#/components/responses/CursorTooOld" }
+        "503": { $ref: "#/components/responses/PullUnavailable" }
+  /sync/pull:
+    get:
+      tags: [sync]
+      operationId: pull
+      summary: Fetch changed rows, a page at a time.
+      description: |
+        Changes come in position order. A row is delivered only when every
+        scope column its table declares matches the token; a `scopeFk` table
+        is filtered by its parent.
+
+        An empty or absent `cursor` is a first sync: the server sends every
+        row the token can see, and it ends with the page that has
+        `more: false`. A first sync sends no deletes for rows deleted before
+        it began. A row that changes during it may arrive more than once.
+
+        **Waiting pages.** When the next rows depend on a change still in
+        flight, the answer is 200 with `changes: []`, the same cursor,
+        `more: true` and a `Retry-After` response header (seconds; never a
+        field of the body). It is not an error: store nothing, wait, and pull
+        again with the same cursor. It can also appear, empty, on a first
+        sync; an empty page is never "no data" until a page with
+        `more: false` arrives. An empty `more: true` page without
+        `Retry-After` is not a wait: use its cursor for the next pull at once.
+
+        **Groups.** A group is one source transaction's changes in the
+        token's scope. A page that ends inside one carries `openGroup: true`.
+        A protocol 3 client stages pages and applies only on a page with
+        `openGroup: false` and `more: false`.
+
+        **Compression.** The response is zstd or gzip when `Accept-Encoding`
+        allows it (`zstd` wins when both are accepted; `q=0` refuses a
+        coding), otherwise plain JSON, and carries `Vary: Accept-Encoding`.
+      parameters:
+        - $ref: "#/components/parameters/Cursor"
+        - name: limit
+          in: query
+          required: false
+          description: |
+            Rows per page. Optional: without it the page holds up to
+            `pull.maxRows` (2000 by default), the most the server ever sends.
+            A value from 1 up to `pull.maxRows` is honoured; a larger one is
+            capped without an error. `0`, a negative number or anything that
+            is not an integer is 400. A page may exceed `limit` by the rows
+            its last change refers to, and never exceeds `limit` plus
+            `pull.maxRows`.
+          schema: { type: integer, minimum: 1 }
+          example: 500
+        - $ref: "#/components/parameters/SinceProtocol"
+        - $ref: "#/components/parameters/SinceDevice"
+        - $ref: "#/components/parameters/AcceptEncoding"
+      responses:
+        "200":
+          description: A page of changes, or a waiting page.
+          headers:
+            Since-Version: { $ref: "#/components/headers/SinceVersion" }
+            Since-Protocol: { $ref: "#/components/headers/SinceProtocol" }
+            Content-Encoding: { $ref: "#/components/headers/ContentEncoding" }
+            Vary:
+              description: "`Accept-Encoding`."
+              schema: { type: string }
+            Retry-After:
+              description: |
+                Present only on a waiting page: seconds to wait before
+                pulling again with the same cursor.
+              schema: { type: integer, minimum: 0 }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PullPage" }
+              examples:
+                page:
+                  summary: A page with an upsert and a delete
+                  value:
+                    cursor: "v2.eyJpIjoiNzcwMzA5NTg5ODUxMTIxMjk0NyIs..."
+                    more: false
+                    bootstrap: false
+                    openGroup: false
+                    totalPages: 3
+                    changes:
+                      - table: employees
+                        key: { id: 9f2c41d0-6b1e-4a7c-9d3e-2b8f5a1c7e40 }
+                        op: upsert
+                        version: "h:9b1e5c0d2a7f4e8b3c6a1d9e0f2b4c7a"
+                        row:
+                          id: 9f2c41d0-6b1e-4a7c-9d3e-2b8f5a1c7e40
+                          tenant_id: 42
+                          site_id: 7
+                          status: open
+                          notes: ""
+                      - table: employees
+                        key: { id: 3e8a0c5f-1d7b-4e2a-8f6c-0b9d4a2e7c18 }
+                        op: delete
+                waiting:
+                  summary: A waiting page (the Retry-After header is set)
+                  value:
+                    cursor: "v2.eyJpIjoiNzcwMzA5NTg5ODUxMTIxMjk0NyIs..."
+                    more: true
+                    bootstrap: false
+                    openGroup: false
+                    changes: []
+        "400":
+          description: "`limit` is not a positive integer."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example:
+                error: bad-request
+                detail: "…"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409": { $ref: "#/components/responses/CursorTooOld" }
+        "503": { $ref: "#/components/responses/PullUnavailable" }
+  /sync/push:
+    post:
+      tags: [sync]
+      operationId: push
+      summary: Send rows a device created or edited.
+      description: |
+        Each row is sent whole, exactly as the device holds it. For each
+        change, in order, the server checks its shape, checks the table is
+        writable, then reads the database row (locked) and decides:
+
+        | Row in the database | Result |
+        | --- | --- |
+        | missing, and the server has a record of its delete | `gone` |
+        | missing, and the device sent a `version` | `gone` |
+        | missing, no record, no `version` | a new row; its scope must match the token; `applied` |
+        | exists, outside the token's scope | `rejected`, reason `scope` |
+        | exists, already holds every value sent | `applied`, nothing written |
+        | exists, differs | the table's strategy decides: `applied` or `conflict` |
+
+        Strategies: `latest` (the later timestamp wins; equal accepts the
+        incoming row), `client` (always written) and `create-only` (never
+        written over an existing row). A new row is inserted under every
+        strategy. Only the columns that differ are written.
+
+        Always 200 when the request itself was valid; per-change outcomes are
+        in `results`, in the order the changes were sent. The response carries
+        no cursor, and a push does not move the device's pull position.
+
+        **Retries.** A device that lost a response sends exactly the same
+        body again; rows that already landed come back `applied` with nothing
+        written, under every strategy.
+
+        **Ordering.** Changes are decided parents first for relations the
+        server knows (`scopeFk` and foreign keys the database declares).
+        Across requests, order always matters.
+
+        **Compression.** The body may be sent with `Content-Encoding: zstd`
+        or `gzip`. The 4 MB limit applies after decompression. The response
+        is compressed as for pull.
+
+        **Device identity.** If `auth.deviceClaim` is set and the token
+        carries it, the claim names the device; otherwise the optional
+        `Since-Device` header does. It only labels the device in logs.
+      parameters:
+        - $ref: "#/components/parameters/SinceProtocol"
+        - $ref: "#/components/parameters/SinceDevice"
+        - $ref: "#/components/parameters/AcceptEncoding"
+        - name: Content-Encoding
+          in: header
+          required: false
+          description: "`zstd` or `gzip`. Any other encoding gets 415."
+          schema: { type: string, enum: [zstd, gzip] }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PushRequest" }
+            example:
+              changes:
+                - table: work_orders
+                  key: { id: 9f2c41d0-6b1e-4a7c-9d3e-2b8f5a1c7e40 }
+                  values:
+                    id: 9f2c41d0-6b1e-4a7c-9d3e-2b8f5a1c7e40
+                    site_id: 7
+                    tenant_id: 42
+                    status: done
+                    notes: replaced belt
+                    updated_at: "2026-10-20T14:30:00.123Z"
+                  version: "h:5e22a1c4d09b8f3e7a6c2b1d0e9f8a7b"
+      responses:
+        "200":
+          description: One result per change, in the order sent.
+          headers:
+            Since-Version: { $ref: "#/components/headers/SinceVersion" }
+            Since-Protocol: { $ref: "#/components/headers/SinceProtocol" }
+            Content-Encoding: { $ref: "#/components/headers/ContentEncoding" }
+            Vary:
+              description: "`Accept-Encoding`."
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PushResponse" }
+              example:
+                results:
+                  - table: work_orders
+                    key: { id: 9f2c41d0-6b1e-4a7c-9d3e-2b8f5a1c7e40 }
+                    status: applied
+                    version: "h:0a8f3c5e7b1d9264a0c8e2f4b6d8a1c3"
+                    row:
+                      id: 9f2c41d0-6b1e-4a7c-9d3e-2b8f5a1c7e40
+                      site_id: 7
+                      tenant_id: 42
+                      status: done
+                      notes: replaced belt
+                      updated_at: "2026-10-20T14:30:00.123Z"
+                  - table: work_orders
+                    key: { id: c71d5e02-8a4f-4b3e-9c1d-6e0f2a8b4d95 }
+                    status: conflict
+                    version: "h:5e22a1c4d09b8f3e7a6c2b1d0e9f8a7b"
+                    current:
+                      id: c71d5e02-8a4f-4b3e-9c1d-6e0f2a8b4d95
+                      status: blocked
+                      notes: ""
+                      updated_at: "2026-10-21T09:00:00Z"
+                  - table: work_orders
+                    key: { id: 2b7d9e41-5c3a-4f8e-a1d6-9e0c4b7a3f52 }
+                    status: rejected
+                    reason: constraint
+                    detail: "null value in column \"status\" violates not-null constraint"
+                  - table: work_orders
+                    key: { id: 8d4f1a6c-2e9b-4c7d-b3a5-1f0e6d8c9a24 }
+                    status: gone
+        "400":
+          description: |
+            The body is not valid JSON, lacks `changes`, or has a field push
+            does not know. `detail` names it; `base` and `prev` get a hint
+            naming `version`.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: The server runs in `pull` mode and accepts no pushes.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "413":
+          description: |
+            Nothing was decided. `too-large`: the body is over 4 MB after
+            decompression. `too-many`: more than 500 changes; split the
+            outbox and send again.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Error"
+                  - properties:
+                      error: { enum: [too-large, too-many] }
+              examples:
+                tooMany:
+                  value: { error: too-many, detail: "…" }
+        "415":
+          description: "`Content-Encoding` other than `zstd`, `gzip` or none."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "503":
+          description: |
+            The push was not decided: nothing was written and no result is
+            final. Send the same request again after `Retry-After`, with
+            backoff, and keep the edits. Retrying is always safe.
+
+            | `detail` | Meaning | `Retry-After` |
+            | --- | --- | --- |
+            | `contended` | The database aborted the push twice in a row (serialization failure or deadlock). | 1 second |
+            | `locked` | A row stayed locked past the lock timeout, or the push ran past its time limit. | 5 seconds, growing delays if it repeats |
+            | `busy` | The server is already running as many pushes as `push.maxConcurrent` allows. | 1 second |
+            | a message that the source database is unavailable | The database is unreachable or failed for a reason unrelated to the changes. | set; back off |
+          headers:
+            Retry-After:
+              description: Seconds to wait before sending the same request again.
+              schema: { type: integer, minimum: 0 }
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Error"
+                  - properties:
+                      error: { const: unavailable }
+              example:
+                error: unavailable
+                detail: busy
+  /healthz:
+    get:
+      tags: [operators]
+      operationId: healthz
+      summary: Liveness.
+      description: 204 while the server runs. No token.
+      security: []
+      responses:
+        "204":
+          description: The server is running.
+  /metrics:
+    get:
+      tags: [operators]
+      operationId: metrics
+      summary: Prometheus metrics.
+      description: Prometheus text format. No token. See Monitoring in docs/deployment.md.
+      security: []
+      responses:
+        "200":
+          description: Metrics.
+          content:
+            text/plain:
+              schema: { type: string }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        A JWT whose scope claim (named by `auth.scopeClaim`, `scope` by
+        default) lists the scope values the caller holds, for example
+        `["team_id:red"]`, at most one value per dimension. Since verifies
+        tokens and never issues them.
+  parameters:
+    Cursor:
+      name: cursor
+      in: query
+      required: false
+      description: |
+        The cursor from the last applied pull, exactly as the server gave it.
+        Empty or absent means "nothing yet" and starts a first sync. It
+        begins with `v2.`; that is all a client may know about it.
+      schema: { type: string }
+    SinceProtocol:
+      name: Since-Protocol
+      in: header
+      required: false
+      description: |
+        The protocol version the client speaks (`3`). A client that sends none
+        is counted as protocol 2 in the `since_pull_protocol_total` metric.
+      schema: { type: string, example: "3" }
+    SinceDevice:
+      name: Since-Device
+      in: header
+      required: false
+      description: |
+        A random id the app generates on first launch and keeps. It only
+        labels the device in the server's logs and operator reports. Unused
+        when the token carries the configured `auth.deviceClaim`.
+      schema: { type: string }
+    AcceptEncoding:
+      name: Accept-Encoding
+      in: header
+      required: false
+      description: |
+        `zstd` and `gzip` are understood (`*` means gzip, `q=0` refuses a
+        coding). Without either the response is plain JSON.
+      schema: { type: string, example: "zstd, gzip" }
+  headers:
+    SinceVersion:
+      description: The server build.
+      schema: { type: string }
+    SinceProtocol:
+      description: The protocol version, `3`.
+      schema: { type: string, example: "3" }
+    ContentEncoding:
+      description: "`zstd` or `gzip` when the response is compressed."
+      schema: { type: string, enum: [zstd, gzip] }
+  responses:
+    Unauthorized:
+      description: |
+        The token is missing, expired, has a bad signature or the wrong
+        issuer, has no scope claim, has more than one value per scope
+        dimension, names a scope dimension no table uses, or carries a scope
+        value of the wrong type for its column. `detail` names which.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Error"
+              - properties:
+                  error: { const: unauthorized }
+          example:
+            error: unauthorized
+            detail: token has expired
+    CursorTooOld:
+      description: |
+        The server cannot vouch for the cursor (check and pull only; push
+        never answers it). Whatever the `reason`, the device does the same:
+        push what is pending, mark every synced row, pull from an empty
+        cursor until `more` is false (storing and unmarking each row), then
+        delete the rows still marked.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/CursorTooOld" }
+          example:
+            error: cursor-too-old
+            reason: purged
+            detail: "…"
+    PullUnavailable:
+      description: The source database is unreachable. `Retry-After` is set.
+      headers:
+        Retry-After:
+          description: Seconds to wait before retrying; back off if it repeats.
+          schema: { type: integer, minimum: 0 }
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Error"
+              - properties:
+                  error: { const: unavailable }
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+          description: A short code, such as `bad-request`, `unauthorized`, `cursor-too-old`, `too-large`, `too-many` or `unavailable`.
+        detail:
+          type: string
+          description: Human-readable.
+    CursorTooOld:
+      type: object
+      required: [error, reason]
+      properties:
+        error: { const: cursor-too-old }
+        reason:
+          type: string
+          enum: [purged, restored, scope, malformed]
+          description: |
+            `purged`: older than the retention period (90 days by default),
+            or held behind an in-flight change until it passed it.
+            `restored`: the change history was rebuilt (a database restore,
+            or on MongoDB a stream position that no longer resumes).
+            `scope`: the token's scope differs from the cursor's, or the
+            server's scope rules changed. `malformed`: the cursor cannot be
+            read. The reason is for logs and support; the device's procedure
+            is the same.
+        detail: { type: string }
+    CheckResponse:
+      type: object
+      required: [hasChanges, cursor]
+      properties:
+        hasChanges: { type: boolean }
+        cursor:
+          type: string
+          description: The cursor that was sent, informational. Keep storing the one pull gives you.
+    Key:
+      type: object
+      description: The primary key column and its value. For pull, a lowercase dashed UUID.
+      minProperties: 1
+      additionalProperties: { type: string }
+    Row:
+      type: object
+      description: |
+        Column name to value. Values travel as the wire-forms table in the
+        client guide describes, and are sent back verbatim. Parse numbers with
+        a parser that keeps every digit.
+      additionalProperties: true
+    PullPage:
+      type: object
+      required: [cursor, more, changes]
+      properties:
+        cursor: { type: string, description: Store this once the page is applied. }
+        more: { type: boolean, description: True when another page is waiting. }
+        bootstrap:
+          type: boolean
+          description: |
+            True only while the cursor is still inside the server's own
+            initial fill of `since.since_changes`. Not a first-sync marker;
+            do not build progress on it.
+        openGroup:
+          type: boolean
+          description: |
+            True when the page ends inside a group. Since protocol 3. A page
+            with `openGroup: true` and `more: false` is not caught up.
+        totalPages:
+          type: integer
+          minimum: 1
+          description: |
+            An estimate of the pages in the whole pull, on the first page of a
+            first sync only; absent when the server could not count in time.
+            Never use it to decide completion.
+        totalPagesCapped:
+          type: boolean
+          description: Present and true only with `totalPages`, when the count stopped at 1,000,000 entries; the total then means "at least".
+        changes:
+          type: array
+          items: { $ref: "#/components/schemas/PullChange" }
+    PullChange:
+      oneOf:
+        - $ref: "#/components/schemas/PullUpsert"
+        - $ref: "#/components/schemas/PullDelete"
+      discriminator:
+        propertyName: op
+        mapping:
+          upsert: "#/components/schemas/PullUpsert"
+          delete: "#/components/schemas/PullDelete"
+    PullUpsert:
+      type: object
+      required: [table, key, op, version, row]
+      properties:
+        table: { type: string }
+        key: { $ref: "#/components/schemas/Key" }
+        op: { const: upsert }
+        version:
+          type: string
+          description: "`h:` and 32 lowercase hex digits. Opaque to a device: store it, send it back on push, never compare it."
+        row:
+          allOf:
+            - $ref: "#/components/schemas/Row"
+          description: The row as it stands now, every synced column. Excluded columns never appear.
+    PullDelete:
+      type: object
+      required: [table, key, op]
+      description: The row was deleted, or is no longer in this token's scope.
+      properties:
+        table: { type: string }
+        key: { $ref: "#/components/schemas/Key" }
+        op: { const: delete }
+    PushRequest:
+      type: object
+      required: [changes]
+      properties:
+        changes:
+          type: array
+          maxItems: 500
+          description: At most 500; more is refused whole with 413 `too-many`. Any order for known relations.
+          items: { $ref: "#/components/schemas/PushChange" }
+        cursor:
+          type: string
+          description: Accepted and ignored. A push does not move the device's pull position.
+      description: |
+        There is no operation field and no client-made id. `base` and `prev`
+        are refused with 400. There is no delete: removing a row locally is
+        never sent, and a row that should disappear everywhere is soft-deleted
+        with an ordinary column.
+    PushChange:
+      type: object
+      required: [table, key, values]
+      properties:
+        table: { type: string, description: A configured table. }
+        key:
+          allOf:
+            - $ref: "#/components/schemas/Key"
+          description: The primary key column and its UUID. The device mints the UUID of a row it creates. Any spelling of a UUID is accepted (capitals, braces, no dashes).
+        values:
+          allOf:
+            - $ref: "#/components/schemas/Row"
+          description: |
+            The row whole, as the device holds it, in the forms pull sends:
+            binary as standard base64, times as RFC 3339 text. For a `latest`
+            table it must carry the timestamp column. A key in `values` must
+            be the same row.
+        version:
+          type: string
+          description: |
+            The version last received for the row, from a pull or a push
+            result. Omit it for a row created on the device and not yet
+            acknowledged. Never compared; it proves the row existed, so a row
+            deleted on the server comes back `gone`.
+    PushResponse:
+      type: object
+      required: [results]
+      properties:
+        results:
+          type: array
+          description: One result per change, in the order sent.
+          items: { $ref: "#/components/schemas/PushResult" }
+    PushResult:
+      oneOf:
+        - $ref: "#/components/schemas/PushApplied"
+        - $ref: "#/components/schemas/PushConflict"
+        - $ref: "#/components/schemas/PushRejected"
+        - $ref: "#/components/schemas/PushGone"
+      discriminator:
+        propertyName: status
+        mapping:
+          applied: "#/components/schemas/PushApplied"
+          conflict: "#/components/schemas/PushConflict"
+          rejected: "#/components/schemas/PushRejected"
+          gone: "#/components/schemas/PushGone"
+    PushApplied:
+      type: object
+      required: [table, key, status, version, row]
+      description: "The row now holds the device's values (inserted, updated, or already there). The device stores `row` and `version`."
+      properties:
+        table: { type: string }
+        key: { $ref: "#/components/schemas/Key" }
+        status: { const: applied }
+        version: { type: string }
+        row:
+          allOf:
+            - $ref: "#/components/schemas/Row"
+          description: The row as it now stands, including values the database filled in or rounded.
+    PushConflict:
+      type: object
+      required: [table, key, status, version, current]
+      description: Nothing written; the strategy kept the database's row. The device replaces its copy with `current` and `version`.
+      properties:
+        table: { type: string }
+        key: { $ref: "#/components/schemas/Key" }
+        status: { const: conflict }
+        version: { type: string }
+        current:
+          allOf:
+            - $ref: "#/components/schemas/Row"
+          description: The database's row.
+    PushRejected:
+      type: object
+      required: [table, key, status, reason]
+      description: The change can never apply as sent. Nothing written.
+      properties:
+        table: { type: string }
+        key: { $ref: "#/components/schemas/Key" }
+        status: { const: rejected }
+        reason:
+          type: string
+          enum: [scope, read-only, constraint, excluded, malformed]
+          description: |
+            `scope`: a new row's scope columns or its `scopeFk` parent fall
+            outside the token, the row exists outside it, the change would
+            alter a scope column, or a row-level security policy refused the
+            write. `read-only`: the table is `writable: false`, the server
+            runs in `pull` mode, or the change writes a column Since's
+            database role has no grant for. `constraint`: the database
+            refused the write (unique, foreign key, check, not-null, wrong
+            type, or a trigger). `excluded`: `values` names an excluded
+            column. `malformed`: a missing or ill-typed field, a bad key, an
+            unknown column, or a `latest` row without a readable timestamp.
+        detail:
+          type: string
+          description: For `constraint`, the database's message (unique and foreign key values redacted); for `read-only`, the column when a grant is the cause.
+    PushGone:
+      type: object
+      required: [table, key, status]
+      description: The row was deleted on the server. The device drops its copy.
+      properties:
+        table: { type: string }
+        key: { $ref: "#/components/schemas/Key" }
+        status: { const: gone }
