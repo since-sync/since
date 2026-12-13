@@ -47,6 +47,9 @@ Devices learn what happened to their pushes from the response, but a response ca
 | `since_pull_protocol_total{protocol}` | Pulls by the protocol the client sends in `Since-Protocol` (`2` when it sends none), so devices on an older client show. |
 | `since_feed_up` | 1 while the change feed is streaming. |
 | `since_feed_slot_retained_bytes` | WAL the replication slot holds back on the database server, sampled every 30 seconds. It grows while the feed is down or behind. |
+| `since_feed_poll_seconds`, `since_feed_poll_rows` | SQL Server only. How long the last poll of Change Tracking took and how many changed rows it read. |
+| `since_feed_split_polls_total` | SQL Server only. Polls that kept their snapshot open longer than `feed.pollSnapshotSeconds` and read the rest in fresh short snapshots. Rises after an outage. |
+| `since_feed_postponed_rows` | SQL Server only. Changed rows the last poll left to the next one because they changed again while it read. Zero is normal; a number that stays above zero names a row updated faster than the poll can read it. |
 | `since_critical_events_total{kind}` | Feed down or stopped, rebuilds needed (`rebuild-needed`), schema changes, disk low, slot at risk, and `source-unavailable`: requests failing with 503 because the source database refused or did not answer (unreachable, a revoked grant, a read-only database). |
 | `since_warnings_total` | Warnings such as missing indexes. |
 | `since_alert_emails_total{result}` | Alert emails sent and failed. |

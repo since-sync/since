@@ -196,7 +196,7 @@ var (
 	defaultsKeys = []string{"scopes", "exclude", "conflictResolution", "writable"}
 	authKeys     = []string{"issuer", "jwks", "audience", "scopeClaim", "scopeCipher", "deviceClaim"}
 	cipherKeys   = []string{"alg", "key", "previousKeys"}
-	feedKeys     = []string{"publication", "slot", "maxBackoffSeconds", "maxAwaitMillis", "statusSeconds"}
+	feedKeys     = []string{"publication", "slot", "maxBackoffSeconds", "maxAwaitMillis", "statusSeconds", "pollSeconds", "pollSnapshotSeconds", "killHungWriter"}
 	tableKeys    = []string{"scopes", "scopeFk", "exclude", "conflictResolution", "writable"}
 	conflictKeys = []string{"strategy", "timestamp", "columns"}
 )

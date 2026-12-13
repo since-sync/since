@@ -1,0 +1,108 @@
+# SQL Server connector
+
+Since follows your database through SQL Server's own Change Tracking. It polls the tracking tables, groups what changed, and writes each change into `since_changes` in a `since` schema of your application database, in the same transaction as the position it follows. It works with SQL Server 2016 or later, Azure SQL Database and Azure SQL Managed Instance. It needs no CDC, no Enterprise edition and no agent job. For what Since adds to the database, see [For the database administrator](../dba.md#sql-server).
+
+This connector is experimental.
+
+## What Change Tracking is
+
+Change Tracking is a built-in feature that remembers, for each row of a table you switch it on for, that the row changed and at which version. It does not keep the old or the new values. Since asks it "what changed after version N", then reads the current rows by key. A row that changed three times between two polls is one entry with its newest state, which is all a device needs.
+
+It adds a small cost to each write to a tracked table (one extra row in an internal table, in the same transaction). It does not read your transaction log.
+
+## What it needs
+
+- **SQL Server 2016 or later**, database compatibility level 130 or later.
+- **`ALLOW_SNAPSHOT_ISOLATION ON`** for the database. Since reads each poll and each pull page in a short snapshot so it never blocks your application and is never blocked by it. It keeps old row versions in `tempdb` while a snapshot is open, so size `tempdb` for it. Since's own snapshots last seconds.
+- **Change Tracking on the database and on every table in `tables`**, with a retention long enough (see [Retention](#retention)).
+- **A primary key on every table.** A writable table needs a single `uniqueidentifier` key, because the shared rule for writable tables wants a UUID the client can create offline. A read-only table needs a single-column key.
+- **A connection to the primary.** `ApplicationIntent=ReadOnly` is refused, because a readable secondary cannot give Since a consistent poll.
+- **A login and database user for Since** with the rights below. `since setup` prints them.
+
+`since check-config` reports each missing piece, and for each one it prints the answer to what your DBA will ask (see [What your DBA will ask](#what-your-dba-will-ask)).
+
+## Setting up
+
+`since setup` prints T-SQL. It never connects. An administrator reads it and applies it:
+
+```sh
+since setup -config since.json -role since > since-setup.sql
+sqlcmd -b -S "$SERVER" -d app -i since-setup.sql
+```
+
+The script turns on snapshot isolation and Change Tracking on the database, turns Change Tracking on for each table in `tables`, creates the `since` schema with `since_changes`, its indexes and the bookkeeping rows, creates the `since_sync` role, and adds the user named by `-role` to it. It only adds, it is safe to run again, and the same inputs give the same bytes. Nothing is added to your tables.
+
+Create the login and the database user first (`CREATE LOGIN since WITH PASSWORD = '...'; CREATE USER since FOR LOGIN since;`). The connection never comes from the config file: use `SYNC_DB_TYPE=sqlserver` with the other `SYNC_DB_*` variables, or a `sqlserver://` (or `mssql://`) URL in `DATABASE_URL`. The database name is the `database` query parameter of the URL, or `SYNC_DB_NAME`. Encryption is on by default.
+
+### The role
+
+| Resource | Rights | Why |
+| --- | --- | --- |
+| Each synced table | `SELECT`, `VIEW CHANGE TRACKING`, `VIEW DEFINITION` | Read rows and the change feed, and check keys and columns. |
+| Each writable table | `INSERT`, `UPDATE` | Apply pushes. Since never needs `DELETE` on your tables. |
+| The `since` schema | `SELECT`, `INSERT`, `UPDATE`, `DELETE` | Its own tables. |
+
+Optional: `VIEW DATABASE STATE`, and at server level `VIEW SERVER STATE` with `ALTER ANY CONNECTION`. Without the server rights, nothing breaks. If a writer hangs inside a transaction that holds the lease, Since logs the `KILL` line for you to run. Set `feed.killHungWriter: true` and give the two server rights if you want Since to run it.
+
+## The idle poll
+
+Since asks Change Tracking for news once a second by default (`feed.pollSeconds`). When nothing changed, a poll is one small read of the current version, so an idle database does almost no work. That is the price of a feed that needs no log reader.
+
+Two cases where you may want it slower:
+
+- **Azure SQL Database serverless.** A poll every second keeps the database awake, so it never auto-pauses. Set `feed.pollSeconds` to 2 to 5 if the saving matters more than a change reaching devices a few seconds later, or use a provisioned tier.
+- **A very busy server with many databases.** Raise it for the databases that do not need fast sync.
+
+`feed.pollSnapshotSeconds` (default 60) bounds how long one poll keeps its snapshot open. After a long outage the first poll can read a lot. It then reads the rest in short fresh snapshots, so `tempdb` does not hold row versions for minutes.
+
+## Retention
+
+Change Tracking forgets entries older than `CHANGE_RETENTION` (the setup script sets 7 days). If Since is down for longer than that, it cannot know what changed. It then rebuilds the affected tables from the current rows. Devices do not download everything again: the rebuild writes only what differs. Raise retention if Since may be down over a long weekend. `check-config` fails below one hour and warns below one day, or when `AUTO_CLEANUP` is off (the tracking tables then grow without limit).
+
+## Configuration
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `feed.pollSeconds` | `1` | Seconds between polls (1 to 60). |
+| `feed.pollSnapshotSeconds` | `60` | How long one poll may keep its snapshot open (1 to 3600). |
+| `feed.killHungWriter` | `false` | Let a standby end the session of a hung writer. Needs the optional server rights. |
+| `push.lockTimeoutSeconds` | `5` | How long a push waits for a row an application transaction holds, then the device gets a 503 `locked` and retries. |
+| `push.transactionSeconds` | | The deadline for every statement of a push. |
+
+`feed.publication`, `feed.slot` and `feed.maxAwaitMillis` mean nothing on SQL Server. `check-config` warns when they are set. The [configuration reference](../reference/configuration.md) has every key.
+
+## What your DBA will ask
+
+- **What does `ALLOW_SNAPSHOT_ISOLATION` cost?** 14 bytes per row version and old row versions kept in `tempdb`. Size `tempdb` for it. Since's own snapshots last seconds.
+- **Is `ENABLE CHANGE_TRACKING` safe on a live table?** It takes a schema-modify lock on the table. Run it in a maintenance window.
+- **What breaks the feed?** A primary key change, or a nightly `TRUNCATE` and reload, costs a rebuild of that table each time. List such jobs before go-live.
+- **Do you need server-level rights?** No. `ALTER ANY CONNECTION` and `VIEW SERVER STATE` are optional. Without them, the hung-writer alert carries the `KILL` line for you to run.
+- **What retention?** Raise `CHANGE_RETENTION` to 7 days if Since can be down over a long weekend. An outage longer than retention costs a rebuild, never a device re-download.
+
+## Pushes
+
+A push is one transaction at READ COMMITTED. Each write runs behind a savepoint, so a refused write (a unique or foreign key violation, a failing trigger) undoes only itself and the rest of the batch goes on. A rule that dooms the transaction (an error that cannot be recovered from inside it) rolls everything back and Since reruns the writes one at a time. A deadlock (error 1205) is retried once. Since lowers its own deadlock priority, so your application wins. A row an application transaction holds for longer than `push.lockTimeoutSeconds` gives a 503 `locked`.
+
+A push locks the row it writes with `UPDLOCK, HOLDLOCK`, which also locks the gap where a missing key would go, so two devices creating the same key cannot both succeed. A parent row a child refers to is held with a share lock until the push commits, so an application transaction cannot move the parent underneath it.
+
+## The uuid key order caveat
+
+SQL Server sorts `uniqueidentifier` by its own byte order, which is not the order of the text. A rebuild reads a table in pages in SQL Server's order, and Since never compares that order with the order of `doc_id` strings. Do not write code, on the client or in a report, that expects pages of a rebuild to arrive sorted by key text.
+
+## What is supported
+
+- Tables with a primary key. A read-only table may have any single-column key Since can show as text. A writable table needs a single `uniqueidentifier` key.
+- `bit`, the integer types, `decimal`, `numeric`, `money`, `float`, `real`, the date and time types, `char`, `varchar`, `nchar`, `nvarchar`, `binary`, `varbinary` and `uniqueidentifier`. Decimals and money travel with every digit.
+- `rowversion` and computed columns are read, never written.
+- Triggers on your tables run as usual. A trigger that raises an error refuses that write only.
+- Azure SQL Database and Managed Instance (a `sqlserver://` URL), and Express (mind its 10 GB size cap: `since_changes` counts toward it).
+
+## What is not supported
+
+- SQL Server 2014 and earlier.
+- A readable secondary or `ApplicationIntent=ReadOnly`.
+- `azuresql://` URLs. Use `sqlserver://` with the Azure server name.
+- `xml`, `sql_variant`, `hierarchyid`, `geography` and `geometry` columns in a synced table.
+- Tables without a primary key, and composite keys.
+- Memory-optimized tables, which cannot have Change Tracking.
+- SQL Server 2016 itself has no Linux image, so it has no automatic test job. It is a version tested by customers, and is run by hand on Windows before a release that lists it. 2017, 2019 and 2022 run in CI.

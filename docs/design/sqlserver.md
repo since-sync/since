@@ -25,7 +25,7 @@ CDC stays a possible later source: a second feed reading `cdc.fn_cdc_get_all_cha
 | Change table | `since.since_changes` in the app database | Same name, schema and columns, in T-SQL types (2.2) |
 | Position counter | `{"n"}` in the `position` row, moved under the lease row lock | Same row, moved by one `UPDATE ... OUTPUT` in the fenced transaction |
 | Lease fence | `UPDATE ... WHERE owner AND expires > clock_timestamp()` | Same `UPDATE` with `SYSUTCDATETIME()`; the exclusive row lock is held to commit; a second `Acquire` waits at most one second (`SET LOCK_TIMEOUT 1000`) |
-| Feed | Logical slot, pgoutput | Polling of `CHANGETABLE(CHANGES ...)` every `feed.pollMillis`, rows joined in one snapshot transaction |
+| Feed | Logical slot, pgoutput | Polling of `CHANGETABLE(CHANGES ...)` every `feed.pollSeconds`, rows joined in one snapshot transaction |
 | Feed position | LSN | Change Tracking version (`bigint`) in `feed_position` |
 | Row images | pgoutput tuple | Rows as they stand at the poll's snapshot (net changes, coalesced) |
 | Grouping | One source transaction | One poll; the shared `SYS_CHANGE_VERSION` orders rows but is not trusted as a boundary (4.3) |
@@ -160,7 +160,7 @@ The feed runs on `internal/changes/feedcore` as MongoDB does: `Side` holds the l
 
 ### 4.2 The poll
 
-Every `feed.pollMillis` (default 1,000, 13.2), on the feed's read connection:
+Every `feed.pollSeconds` (default 1,000, 13.2), on the feed's read connection:
 
 1. `@to = CHANGE_TRACKING_CURRENT_VERSION()`, in its own statement, before the snapshot starts. Equal to the last poll's `@to`: idle (4.6). Below it: restore signal (4.8).
 2. `@from` is the previous poll's start, not its end: each poll reads one poll of overlap (below).
@@ -181,7 +181,7 @@ SELECT ct.SYS_CHANGE_VERSION, ct.SYS_CHANGE_OPERATION, ct.<key columns>, t.<sync
 
 **One poll of overlap.** A commit whose version is at or below `@to` but which is not yet visible when the snapshot starts would be skipped if the next poll began at `@to`. So the next poll begins at this poll's start: everything since `@from` is read again. A row read twice writes nothing the second time, because its hash, scope and parent match its entry. The overlap, not a test, is what guarantees that a commit that becomes visible late is never skipped, provided it becomes visible within one poll interval; the package 0 test measures that this holds by a wide margin. The cost is that each poll re-reads the previous poll's changed keys, which is small next to the rows themselves.
 
-The roadmap's "on-demand polling" is part of the interval decision: a check or pull on the feeding instance that finds the last poll older than `feed.pollMillis / 4` may wake the poller at once.
+The roadmap's "on-demand polling" is part of the interval decision: a check or pull on the feeding instance that finds the last poll older than `feed.pollSeconds / 4` may wake the poller at once.
 
 ### 4.3 Grouping: what `SYS_CHANGE_VERSION` gives
 
@@ -383,7 +383,7 @@ The store implements `local.Origin` on `since_changes_position_idx`; the journal
 | `SYNC_DB_TYPE=sqlserver`, `sqlserver://` URLs, `azuresql://` for Microsoft Entra ID logins | the database comes from the `database` parameter |
 | `schema` | the schema of the synced tables, default `dbo` |
 | `feed.publication`, `feed.slot` | ignored; check-config warns |
-| `feed.pollMillis` (new) | default 1,000, 100 to 60,000; operators may raise it to 2,000 to 5,000. When nothing changed, a poll is one `CHANGE_TRACKING_CURRENT_VERSION()` read; the change query runs only when the version moved (13.2) |
+| `feed.pollSeconds` (new) | default 1,000, 100 to 60,000; operators may raise it to 2,000 to 5,000. When nothing changed, a poll is one `CHANGE_TRACKING_CURRENT_VERSION()` read; the change query runs only when the version moved (13.2) |
 | `feed.pollSnapshotSeconds` (new) | default 60: how long a poll's snapshot may stay open before it splits (4.4) |
 | `feed.statusSeconds`, `feed.maxBackoffSeconds`, every `changes.*` key | same meaning and defaults |
 | `push.lockTimeoutSeconds`, `push.transactionSeconds`, `push.maxConcurrent` | same meaning; `SET LOCK_TIMEOUT` takes the first |
@@ -413,7 +413,7 @@ No `ALTER DATABASE`, no `db_owner`, no `sysadmin`. check-config names each missi
 
 ### 10.4 What check-config validates
 
-Errors: SQL Server below 2016 (`SERVERPROPERTY('ProductMajorVersion')` below 13); compatibility level below 130; `ALLOW_SNAPSHOT_ISOLATION` off; Change Tracking off on the database or on a configured table; Change Tracking on `since.since_changes`; a configured table without a primary key, or of an unsupported kind (section 1); an unsupported column type not excluded; a writable table whose key is not allowed (7.1); `since_changes` missing, a wrong index, a column of `since_changes` of the wrong type (for example `doc_id` not `varbinary`), a missing seed row (each with the setup command); missing grants; `ApplicationIntent=ReadOnly`; **retention against the poll gap**: `CHANGE_RETENTION` shorter than 10 times `feed.pollMillis` or shorter than one hour is an error.
+Errors: SQL Server below 2016 (`SERVERPROPERTY('ProductMajorVersion')` below 13); compatibility level below 130; `ALLOW_SNAPSHOT_ISOLATION` off; Change Tracking off on the database or on a configured table; Change Tracking on `since.since_changes`; a configured table without a primary key, or of an unsupported kind (section 1); an unsupported column type not excluded; a writable table whose key is not allowed (7.1); `since_changes` missing, a wrong index, a column of `since_changes` of the wrong type (for example `doc_id` not `varbinary`), a missing seed row (each with the setup command); missing grants; `ApplicationIntent=ReadOnly`; **retention against the poll gap**: `CHANGE_RETENTION` shorter than 10 times `feed.pollSeconds` or shorter than one hour is an error.
 Warnings and reports: retention below one day (an outage or a rebuild longer than it costs a rebuild); `AUTO_CLEANUP` off (the side tables grow without end); RCSI on or off and what it means; `rowversion` columns excluded; computed columns read-only; read-only tables with case-insensitive key collations; the edition, and on Express the database size against the 10 GB cap with `since_changes`'s share; ignored keys; pending rebuilds and configuration changes per table; the changes state line.
 
 ### 10.5 Editions and services

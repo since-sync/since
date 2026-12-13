@@ -7,7 +7,7 @@ of the form '=== FILE: path ===' and the path is relative to the repository root
 
 # Since
 
-Since adds offline sync to an app that already has a Postgres or MongoDB database (MongoDB is experimental), for React Native, Expo and Node developers: a small server follows your database's change feed, and a client SDK keeps the app's own SQLite file current while you read and write it with plain SQL.
+Since adds offline sync to an app that already has a Postgres, MongoDB or SQL Server database (MongoDB and SQL Server are experimental), for React Native, Expo and Node developers: a small server follows your database's change feed, and a client SDK keeps the app's own SQLite file current while you read and write it with plain SQL.
 
 - **Your database stays yours.** No extra tables, columns, or triggers in it. Your web app and jobs keep writing as they do, and their changes reach devices.
 - **The device keeps its own SQLite.** Since is a transport, not a database. The SDK saves pulled rows into your SQLite file, notices your writes, and pushes them. Other storage (Room, Core Data, IndexedDB) works over the same HTTP API.
@@ -97,7 +97,7 @@ The SDK created the `tasks` table in your file on the first pull; your update is
 | [client repository](https://github.com/since-sync/since-js) | Options, tables the SDK keeps, the scheduler, background work. |
 | [How push works](docs/how-push-works.md) | What the server does with a push: ordering, locking, writing, step by step. |
 | [Deployment](docs/deployment.md) | Docker, Kubernetes, systemd, the journal, monitoring and alerts. |
-| [PostgreSQL](docs/connectors/postgres.md), [MongoDB](docs/connectors/mongodb.md) | How each change feed works and what it needs. |
+| [PostgreSQL](docs/connectors/postgres.md), [MongoDB](docs/connectors/mongodb.md), [SQL Server](docs/connectors/sqlserver.md) | How each change feed works and what it needs. |
 | [Troubleshooting](docs/troubleshooting.md) | Every error message, its cause and its fix. |
 | [For coding agents](docs/for-coding-agents.md) | Commands to stand up a server locally, the checks to run, and what to read in order. |
 | [Design](docs/design/client-core.md), [roadmap](design/roadmap.md) | How the client core and the SQLite host are specified, and what is planned. |
@@ -110,7 +110,8 @@ The SDK created the `tasks` table in your file on the first pull; your update is
   | --- | --- |
   | PostgreSQL | Works. Logical replication (`wal_level = logical`). Tested on 16 and 17. |
   | MongoDB | Experimental. A replica set (a single node is enough), version 7.0 or later; 8.0 runs in a non-blocking test job and is not yet listed as supported. Not supported: standalone servers, sharded clusters, views, time-series collections, and a writable collection whose `_id` is not an ObjectId or a UUID. See [the MongoDB page](docs/connectors/mongodb.md). |
-  | MySQL, SQL Server | Planned. |
+  | SQL Server | Experimental. SQL Server 2016 or later, Azure SQL Database and Managed Instance, with Change Tracking (no CDC and no Enterprise edition needed). A table needs a primary key. See [the SQL Server page](docs/connectors/sqlserver.md). |
+  | MySQL | Planned. |
 - **A UUID primary key on every table devices write.** Devices create rows offline and mint their keys. [Migrating an integer key](docs/troubleshooting.md#migrating-to-uuid-keys) keeps the integer for existing code. Tables devices only read (`writable: false`) keep any single-column key, and a reference table every device receives in full (statuses, units) is declared with `"scopes": false`.
 - **A JWT issuer** you already use, or a shared secret for internal services.
 - **Persistent local or block storage** for the journal.
@@ -2585,7 +2586,7 @@ Since never logs a password or a raw connection URL.
 | --- | --- | --- |
 | `since serve` | `--config` (default `since.json`), `--listen` (default `:8080`) | Run the server. |
 | `since check-config` | `--config`, `--offline` | Validate the file and the database, then exit. `--offline` checks the file alone and needs no database variables. |
-| `since setup` | `--config`, `--role` | Print the SQL that prepares a Postgres database for Since, then exit. It never connects. See [`since setup`](#since-setup). |
+| `since setup` | `--config`, `--role` | Print the SQL that prepares a Postgres database for Since (T-SQL for SQL Server, a mongosh script for MongoDB), then exit. It never connects. See [`since setup`](#since-setup). |
 | `since alert-test` | `--config` | Send one sample report through `alerts.email`. |
 | `since schema` | | Print the config file's JSON Schema. |
 | `since version` | | Print the build version. `since --version` prints the same. |
@@ -2638,7 +2639,7 @@ This works with Kubernetes secrets, Vault Agent, Infisical, and AWS Secrets Mana
 | `auth` | object | required | How client tokens are verified. |
 | `defaults` | object | `{}` | Settings every table inherits unless it says otherwise. See [`defaults`](#defaults). |
 | `tables` | object | required, at least one | The synced tables, by name. An entry may be `{}` when the defaults say everything. |
-| `feed` | object | `{}` | How the change feed follows the source database: the Postgres publication and slot, the MongoDB stream's timing. |
+| `feed` | object | `{}` | How the change feed follows the source database: the Postgres publication and slot, the MongoDB stream's timing, the SQL Server poll. |
 | `connections` | object | `{}` | Caps on connections to the source database. |
 | `pull` | object | `{}` | Bounds on pull pages. |
 | `changes` | object | `{}` | Tuning for Since's own change table. See [`changes`](#changes). |
@@ -2742,11 +2743,14 @@ On every table devices write that decides by `latest`, `check-config` verifies t
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `publication` | identifier | `since_pub` | Postgres only. The publication the feed reads. It must include every configured table and publish insert, update, delete and truncate (the default for a new publication). MongoDB ignores it, and `check-config` warns when it is set. |
-| `slot` | identifier | `since` | Postgres only. The replication slot Since owns. Created on first start; never share it between servers. MongoDB ignores it, and `check-config` warns when it is set. |
+| `publication` | identifier | `since_pub` | Postgres only. The publication the feed reads. It must include every configured table and publish insert, update, delete and truncate (the default for a new publication). MongoDB and SQL Server ignore it, and `check-config` warns when it is set. |
+| `slot` | identifier | `since` | Postgres only. The replication slot Since owns. Created on first start; never share it between servers. MongoDB and SQL Server ignore it, and `check-config` warns when it is set. |
 | `maxBackoffSeconds` | 1 to 3600 | `30` | The longest the feed waits between attempts to reconnect after the connection is lost. `0` or a negative number is an error that names the default. |
-| `maxAwaitMillis` | 50 to 10000 | `500` | MongoDB only. How long an idle change stream waits for news before it answers, in milliseconds. It sets how late the last group before an idle period is applied. Postgres ignores it. |
+| `maxAwaitMillis` | 50 to 10000 | `500` | MongoDB only. How long an idle change stream waits for news before it answers, in milliseconds. It sets how late the last group before an idle period is applied. Postgres ignores it, and so does SQL Server (`check-config` warns). |
 | `statusSeconds` | 1 to 3600 | `10` | How often the feed reports its position while the source is idle: the standby status interval on Postgres, and on MongoDB how often an idle stream's resume token is recorded. |
+| `pollSeconds` | 1 to 60 | `1` | SQL Server only. The wait between polls of Change Tracking. When nothing changed, a poll is one small read of the current version, so the default costs an idle database almost nothing; it also sets how late a change reaches devices. Raise it to 2 to 5 on Azure SQL Database's serverless tier, where a poll every second keeps the database from auto-pausing. Postgres and MongoDB ignore it. |
+| `pollSnapshotSeconds` | 1 to 3600 | `60` | SQL Server only. How long one poll may keep its snapshot open. A poll that reads longer (after an outage, say) reads the rest in short fresh snapshots, so `tempdb` does not hold row versions for long. Postgres and MongoDB ignore it. |
+| `killHungWriter` | boolean | `false` | SQL Server only. Let a standby end the session of a writer that hangs inside a transaction holding the lease row. It needs the optional `VIEW SERVER STATE` and `ALTER ANY CONNECTION`. Off: Since logs the `KILL` line for a database administrator to run. Postgres and MongoDB ignore it. |
 
 On a Postgres that other applications or other Since servers share, give each Since server its own `publication` and `slot` names.
 
@@ -2765,8 +2769,8 @@ How long a push may wait on your database, and how many may run at once. Every f
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `lockTimeoutSeconds` | 1 to 3600 | `5` | The longest a push waits for a row another transaction holds (the office editing the same row, say). Set as `lock_timeout` on the push transaction. MongoDB ignores it: a transaction does not wait for a document lock there, it conflicts at once. |
-| `transactionSeconds` | 1 to 3600 | `30` | The longest one push transaction may run. Set as `statement_timeout` on the push transaction, and also as `transaction_timeout` on Postgres 17 and later. On MongoDB it is the deadline of every push operation and of the commit; keep it below the server's `transactionLifetimeLimitSeconds`. |
+| `lockTimeoutSeconds` | 1 to 3600 | `5` | The longest a push waits for a row another transaction holds (the office editing the same row, say). Set as `lock_timeout` on the push transaction (`SET LOCK_TIMEOUT` on SQL Server). MongoDB ignores it: a transaction does not wait for a document lock there, it conflicts at once. |
+| `transactionSeconds` | 1 to 3600 | `30` | The longest one push transaction may run. Set as `statement_timeout` on the push transaction, and also as `transaction_timeout` on Postgres 17 and later. On SQL Server it is the deadline every statement of the push runs under (the server cancels the statement and the push rolls back). On MongoDB it is the deadline of every push operation and of the commit; keep it below the server's `transactionLifetimeLimitSeconds`. |
 | `maxConcurrent` | 1 to 500 | `connections.write` minus 2, at least 1. On MongoDB the driver's `maxPoolSize` (100 unless the URL sets it) minus 2 | The most pushes in flight at once. A push that arrives when that many are running is not queued: it is answered `503` with `detail: busy` at once. |
 
 ```jsonc
@@ -2900,13 +2904,13 @@ Validation has two layers, and a configuration is valid only when both pass. The
 - every `scopes` column and every `exclude` column exists (a misspelled exclusion would otherwise leak the column forever);
 - every `scopeFk` column exists and, where the database declares foreign keys, its constraint points at the configured target table (a mismatch is an error; a schema with no declared foreign keys passes on the file's word);
 - on a writable `latest` table, the timestamp column exists and is a date or time column (a key in a json column is checked at push time);
-- the change feed is enabled and readable by the role: `wal_level=logical`, the `REPLICATION` attribute on the role, and the configured publication (`since_pub` by default) on Postgres; on MongoDB a replica set (not a standalone server and not `mongos`) running 7.0 or later, with `changeStream`, `find`, `listCollections` and `listIndexes` on the database; `CHANGE_TRACKING` on SQL Server; row-format binlog on MySQL; on Postgres the configured publication must also include every configured table, with every column and no row filter, and must publish insert, update, delete and truncate, and a replication slot of the configured name, if one exists, must belong to this database;
+- the change feed is enabled and readable by the role: on SQL Server 2016 or later (compatibility level 130 or later), snapshot isolation and Change Tracking on the database and on every configured table (with a retention of at least an hour and ten polls), every table with a primary key, the connection on the primary; `wal_level=logical`, the `REPLICATION` attribute on the role, and the configured publication (`since_pub` by default) on Postgres; on MongoDB a replica set (not a standalone server and not `mongos`) running 7.0 or later, with `changeStream`, `find`, `listCollections` and `listIndexes` on the database; row-format binlog on MySQL; on Postgres the configured publication must also include every configured table, with every column and no row filter, and must publish insert, update, delete and truncate, and a replication slot of the configured name, if one exists, must belong to this database;
 - the role can use the schema and read every configured table (`USAGE` and `SELECT`);
 - on Postgres, `since.since_changes` exists with its columns, primary key and four indexes, the role has `USAGE` on the `since` schema and `SELECT`, `INSERT`, `UPDATE` and `DELETE` on the table, and the four bookkeeping rows are present; anything missing names `since setup`;
 - in `pull-push` mode the role can write to every writable table (on MongoDB, `insert` and `update` on the collection);
 - on MongoDB, `since_changes` and `since_locks` exist with the simple collation, `since_changes` has its five indexes (name, keys, uniqueness, partial filter), the five bookkeeping documents and the 4,096 lock buckets are present, and the role holds the actions listed on [the connector page](../connectors/mongodb.md#the-role-and-its-privileges); every configured collection exists and is a collection (not a view or a time-series collection), a collection devices write is not capped, its `_id` has a supported type and no document has another (a time-bounded probe), no scope or `scopeFk` field is below the top level, `changes.transactionSeconds` and `push.transactionSeconds` are below the server's `transactionLifetimeLimitSeconds` when the role can read it, and the connection URL's `readPreference` is `primary`.
 
-Layer 2 also produces warnings, which never block. On MongoDB they include: configuration keys MongoDB ignores (`schema`, `feed.publication`, `feed.slot`, `push.lockTimeoutSeconds`), `readConcernLevel` or `w` in the URL, a missing `insert` on `since_locks`, missing optional privileges, the oplog window and `minSnapshotHistoryWindowInSeconds` (or that they are not readable with this role), and the count of `scopeFk` children whose parent document is missing (`check-config` only). In general: a scope column or `scopeFk` column without an index, reported with the `CREATE INDEX` statement for that database ready to paste, a timestamp column whose type cannot be verified (a MongoDB collection without declared types), and on Postgres a publication that is `FOR ALL TABLES`, that also publishes tables nobody configured, or that lacks `truncate` in its `publish` option (each with the statement that fixes it).
+Layer 2 also produces warnings, which never block. On SQL Server they include: Change Tracking retention below a day, `AUTO_CLEANUP` off, whether `READ_COMMITTED_SNAPSHOT` is on, `rowversion` columns left out and computed columns that are read-only, a read-only table with a case-insensitive key, the edition (on Express, the database size against the 10 GB cap), configuration keys SQL Server ignores (`feed.publication`, `feed.slot`, `feed.maxAwaitMillis`), and the optional rights. Each check that fails prints the answer to the question a database administrator will ask about it. On MongoDB they include: configuration keys MongoDB ignores (`schema`, `feed.publication`, `feed.slot`, `push.lockTimeoutSeconds`), `readConcernLevel` or `w` in the URL, a missing `insert` on `since_locks`, missing optional privileges, the oplog window and `minSnapshotHistoryWindowInSeconds` (or that they are not readable with this role), and the count of `scopeFk` children whose parent document is missing (`check-config` only). In general: a scope column or `scopeFk` column without an index, reported with the `CREATE INDEX` statement for that database ready to paste, a timestamp column whose type cannot be verified (a MongoDB collection without declared types), and on Postgres a publication that is `FOR ALL TABLES`, that also publishes tables nobody configured, or that lacks `truncate` in its `publish` option (each with the statement that fixes it).
 
 `check-config` also reads your configured tables for one more warning: for every declared foreign key between two configured tables it counts the rows that point at a row in another scope, because a device in one scope never receives the row it references. The count joins the two tables, and each join is limited to 30 seconds (a join that does not finish is reported as such). `since serve` never runs this scan, so a start is not slowed by large tables.
 
@@ -2950,6 +2954,8 @@ To add a column that devices should receive:
 Until the restart, the change is reported as `schema-changed` in the log and by email. Pull and push keep working on the columns read at startup, and versions stay consistent between them. Removing or renaming a synced column also needs a restart, and the app must stop relying on the old name first.
 
 ## `since setup`
+
+For SQL Server, `since setup` prints T-SQL instead (see [the SQL Server connector](../connectors/sqlserver.md#setting-up)): snapshot isolation and Change Tracking on the database, Change Tracking on each synced table, the `since` schema with `since_changes`, its indexes and bookkeeping rows, and, with `-role`, the `since_sync` role granted to that user. It never connects, only adds, and prints the same bytes for the same inputs. Apply it with `sqlcmd -b -S server -d app -i since-setup.sql`.
 
 For MongoDB, `since setup` prints a mongosh script instead (see [the MongoDB connector](../connectors/mongodb.md#setting-up)): the `since_changes` and `since_locks` collections, the indexes, the bookkeeping documents and lock buckets, and, with `-role`, the `since_sync` role granted to that user. It never connects, only adds, and prints the same bytes for the same inputs. Apply it with `mongosh "$ADMIN_URI" --file since-setup.js`. The rest of this section describes the Postgres script.
 
@@ -3698,6 +3704,117 @@ A complete example is in [`examples/mongodb`](../../examples/mongodb): a `since.
 
 **Building.** The MongoDB driver is part of every build. `go build -o since ./cmd/since`, `make build` and the Docker image all include it. There is no build tag.
 
+=== FILE: docs/connectors/sqlserver.md ===
+
+# SQL Server connector
+
+Since follows your database through SQL Server's own Change Tracking. It polls the tracking tables, groups what changed, and writes each change into `since_changes` in a `since` schema of your application database, in the same transaction as the position it follows. It works with SQL Server 2016 or later, Azure SQL Database and Azure SQL Managed Instance. It needs no CDC, no Enterprise edition and no agent job. For what Since adds to the database, see [For the database administrator](../dba.md#sql-server).
+
+This connector is experimental.
+
+## What Change Tracking is
+
+Change Tracking is a built-in feature that remembers, for each row of a table you switch it on for, that the row changed and at which version. It does not keep the old or the new values. Since asks it "what changed after version N", then reads the current rows by key. A row that changed three times between two polls is one entry with its newest state, which is all a device needs.
+
+It adds a small cost to each write to a tracked table (one extra row in an internal table, in the same transaction). It does not read your transaction log.
+
+## What it needs
+
+- **SQL Server 2016 or later**, database compatibility level 130 or later.
+- **`ALLOW_SNAPSHOT_ISOLATION ON`** for the database. Since reads each poll and each pull page in a short snapshot so it never blocks your application and is never blocked by it. It keeps old row versions in `tempdb` while a snapshot is open, so size `tempdb` for it. Since's own snapshots last seconds.
+- **Change Tracking on the database and on every table in `tables`**, with a retention long enough (see [Retention](#retention)).
+- **A primary key on every table.** A writable table needs a single `uniqueidentifier` key, because the shared rule for writable tables wants a UUID the client can create offline. A read-only table needs a single-column key.
+- **A connection to the primary.** `ApplicationIntent=ReadOnly` is refused, because a readable secondary cannot give Since a consistent poll.
+- **A login and database user for Since** with the rights below. `since setup` prints them.
+
+`since check-config` reports each missing piece, and for each one it prints the answer to what your DBA will ask (see [What your DBA will ask](#what-your-dba-will-ask)).
+
+## Setting up
+
+`since setup` prints T-SQL. It never connects. An administrator reads it and applies it:
+
+```sh
+since setup -config since.json -role since > since-setup.sql
+sqlcmd -b -S "$SERVER" -d app -i since-setup.sql
+```
+
+The script turns on snapshot isolation and Change Tracking on the database, turns Change Tracking on for each table in `tables`, creates the `since` schema with `since_changes`, its indexes and the bookkeeping rows, creates the `since_sync` role, and adds the user named by `-role` to it. It only adds, it is safe to run again, and the same inputs give the same bytes. Nothing is added to your tables.
+
+Create the login and the database user first (`CREATE LOGIN since WITH PASSWORD = '...'; CREATE USER since FOR LOGIN since;`). The connection never comes from the config file: use `SYNC_DB_TYPE=sqlserver` with the other `SYNC_DB_*` variables, or a `sqlserver://` (or `mssql://`) URL in `DATABASE_URL`. The database name is the `database` query parameter of the URL, or `SYNC_DB_NAME`. Encryption is on by default.
+
+### The role
+
+| Resource | Rights | Why |
+| --- | --- | --- |
+| Each synced table | `SELECT`, `VIEW CHANGE TRACKING`, `VIEW DEFINITION` | Read rows and the change feed, and check keys and columns. |
+| Each writable table | `INSERT`, `UPDATE` | Apply pushes. Since never deletes your rows through a push the way a user did not ask for: it deletes only when a device sends a delete. |
+| The `since` schema | `SELECT`, `INSERT`, `UPDATE`, `DELETE` | Its own tables. |
+
+Optional: `VIEW DATABASE STATE`, and at server level `VIEW SERVER STATE` with `ALTER ANY CONNECTION`. Without the server rights, nothing breaks. If a writer hangs inside a transaction that holds the lease, Since logs the `KILL` line for you to run. Set `feed.killHungWriter: true` and give the two server rights if you want Since to run it.
+
+## The idle poll
+
+Since asks Change Tracking for news once a second by default (`feed.pollSeconds`). When nothing changed, a poll is one small read of the current version, so an idle database does almost no work. That is the price of a feed that needs no log reader.
+
+Two cases where you may want it slower:
+
+- **Azure SQL Database serverless.** A poll every second keeps the database awake, so it never auto-pauses. Set `feed.pollSeconds` to 2 to 5 if the saving matters more than a change reaching devices a few seconds later, or use a provisioned tier.
+- **A very busy server with many databases.** Raise it for the databases that do not need fast sync.
+
+`feed.pollSnapshotSeconds` (default 60) bounds how long one poll keeps its snapshot open. After a long outage the first poll can read a lot. It then reads the rest in short fresh snapshots, so `tempdb` does not hold row versions for minutes.
+
+## Retention
+
+Change Tracking forgets entries older than `CHANGE_RETENTION` (the setup script sets 7 days). If Since is down for longer than that, it cannot know what changed. It then rebuilds the affected tables from the current rows. Devices do not download everything again: the rebuild writes only what differs. Raise retention if Since may be down over a long weekend. `check-config` fails below one hour and warns below one day, or when `AUTO_CLEANUP` is off (the tracking tables then grow without limit).
+
+## Configuration
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `feed.pollSeconds` | `1` | Seconds between polls (1 to 60). |
+| `feed.pollSnapshotSeconds` | `60` | How long one poll may keep its snapshot open (1 to 3600). |
+| `feed.killHungWriter` | `false` | Let a standby end the session of a hung writer. Needs the optional server rights. |
+| `push.lockTimeoutSeconds` | `5` | How long a push waits for a row an application transaction holds, then the device gets a 503 `locked` and retries. |
+| `push.transactionSeconds` | | The deadline for every statement of a push. |
+
+`feed.publication`, `feed.slot` and `feed.maxAwaitMillis` mean nothing on SQL Server. `check-config` warns when they are set. The [configuration reference](../reference/configuration.md) has every key.
+
+## What your DBA will ask
+
+- **What does `ALLOW_SNAPSHOT_ISOLATION` cost?** 14 bytes per row version and old row versions kept in `tempdb`. Size `tempdb` for it. Since's own snapshots last seconds.
+- **Is `ENABLE CHANGE_TRACKING` safe on a live table?** It takes a schema-modify lock on the table. Run it in a maintenance window.
+- **What breaks the feed?** A primary key change, or a nightly `TRUNCATE` and reload, costs a rebuild of that table each time. List such jobs before go-live.
+- **Do you need server-level rights?** No. `ALTER ANY CONNECTION` and `VIEW SERVER STATE` are optional. Without them, the hung-writer alert carries the `KILL` line for you to run.
+- **What retention?** Raise `CHANGE_RETENTION` to 7 days if Since can be down over a long weekend. An outage longer than retention costs a rebuild, never a device re-download.
+
+## Pushes
+
+A push is one transaction at READ COMMITTED. Each write runs behind a savepoint, so a refused write (a unique or foreign key violation, a failing trigger) undoes only itself and the rest of the batch goes on. A rule that dooms the transaction (an error that cannot be recovered from inside it) rolls everything back and Since reruns the writes one at a time. A deadlock (error 1205) is retried once. Since lowers its own deadlock priority, so your application wins. A row an application transaction holds for longer than `push.lockTimeoutSeconds` gives a 503 `locked`.
+
+A push locks the row it writes with `UPDLOCK, HOLDLOCK`, which also locks the gap where a missing key would go, so two devices creating the same key cannot both succeed. A parent row a child refers to is held with a share lock until the push commits, so an application transaction cannot move the parent underneath it.
+
+## The uuid key order caveat
+
+SQL Server sorts `uniqueidentifier` by its own byte order, which is not the order of the text. A rebuild reads a table in pages in SQL Server's order, and Since never compares that order with the order of `doc_id` strings. Do not write code, on the client or in a report, that expects pages of a rebuild to arrive sorted by key text.
+
+## What is supported
+
+- Tables with a primary key. A read-only table may have any single-column key Since can show as text. A writable table needs a single `uniqueidentifier` key.
+- `bit`, the integer types, `decimal`, `numeric`, `money`, `float`, `real`, the date and time types, `char`, `varchar`, `nchar`, `nvarchar`, `binary`, `varbinary` and `uniqueidentifier`. Decimals and money travel with every digit.
+- `rowversion` and computed columns are read, never written.
+- Triggers on your tables run as usual. A trigger that raises an error refuses that write only.
+- Azure SQL Database and Managed Instance (a `sqlserver://` URL), and Express (mind its 10 GB size cap: `since_changes` counts toward it).
+
+## What is not supported
+
+- SQL Server 2014 and earlier.
+- A readable secondary or `ApplicationIntent=ReadOnly`.
+- `azuresql://` URLs. Use `sqlserver://` with the Azure server name.
+- `xml`, `sql_variant`, `hierarchyid`, `geography` and `geometry` columns in a synced table.
+- Tables without a primary key, and composite keys.
+- Memory-optimized tables, which cannot have Change Tracking.
+- SQL Server 2016 itself has no Linux image, so it has no automatic test job. It is a version tested by customers, and is run by hand on Windows before a release that lists it. 2017, 2019 and 2022 run in CI.
+
 === FILE: docs/deployment.md ===
 
 # Deployment
@@ -3749,6 +3866,9 @@ Devices learn what happened to their pushes from the response, but a response ca
 | `since_pull_protocol_total{protocol}` | Pulls by the protocol the client sends in `Since-Protocol` (`2` when it sends none), so devices on an older client show. |
 | `since_feed_up` | 1 while the change feed is streaming. |
 | `since_feed_slot_retained_bytes` | WAL the replication slot holds back on the database server, sampled every 30 seconds. It grows while the feed is down or behind. |
+| `since_feed_poll_seconds`, `since_feed_poll_rows` | SQL Server only. How long the last poll of Change Tracking took and how many changed rows it read. |
+| `since_feed_split_polls_total` | SQL Server only. Polls that kept their snapshot open longer than `feed.pollSnapshotSeconds` and read the rest in fresh short snapshots. Rises after an outage. |
+| `since_feed_postponed_rows` | SQL Server only. Changed rows the last poll left to the next one because they changed again while it read. Zero is normal; a number that stays above zero names a row updated faster than the poll can read it. |
 | `since_critical_events_total{kind}` | Feed down or stopped, rebuilds needed (`rebuild-needed`), schema changes, disk low, slot at risk, and `source-unavailable`: requests failing with 503 because the source database refused or did not answer (unreachable, a revoked grant, a read-only database). |
 | `since_warnings_total` | Warnings such as missing indexes. |
 | `since_alert_emails_total{result}` | Alert emails sent and failed. |
@@ -4118,3 +4238,29 @@ A primary-secondary-arbiter set with a secondary down cannot acknowledge majorit
 | Log events `rebuild-needed`, `feed disconnected; reconnecting` | See [Troubleshooting](troubleshooting.md#in-the-server-log) |
 | `db.currentOp()` | The feed's write transactions run in sessions named `since-feed <database>` |
 | The oplog window (`rs.printReplicationInfo()`) | Keep it at 24 hours or more |
+
+## SQL Server
+
+The same ideas hold on SQL Server (one change table, a writer lease, generations, purge, restores), with these differences. The connector page, [SQL Server](connectors/sqlserver.md), has the full list of what is and is not supported.
+
+### What Since adds
+
+- **Database settings.** `ALLOW_SNAPSHOT_ISOLATION ON`, and Change Tracking on the database (retention 7 days, auto cleanup on) and on each synced table. Nothing else in your tables changes.
+- **A `since` schema** with `since_changes`, its indexes and a few bookkeeping tables, and the `since_sync` role.
+- **Reads.** A poll every second (`feed.pollSeconds`) reads the Change Tracking version. When nothing changed that is all it does.
+
+### Questions you will be asked
+
+- **What does `ALLOW_SNAPSHOT_ISOLATION` cost?** 14 bytes per row version and old row versions kept in `tempdb`. Size `tempdb` for it. Since's own snapshots last seconds.
+- **Is `ENABLE CHANGE_TRACKING` safe on a live table?** It takes a schema-modify lock on the table. Run it in a maintenance window.
+- **What breaks the feed?** A primary key change, or a nightly `TRUNCATE` and reload, costs a rebuild of that table each time.
+- **Do you need server-level rights?** No. `ALTER ANY CONNECTION` and `VIEW SERVER STATE` are optional. Without them, the hung-writer alert carries the `KILL` line for you to run.
+- **What retention?** 7 days survives a long weekend. An outage longer than retention costs a rebuild, never a device re-download.
+
+### Pushes
+
+A push runs in one READ COMMITTED transaction, locks the rows it writes with `UPDLOCK, HOLDLOCK` and holds parents with a share lock until commit, as on Postgres. It runs at `DEADLOCK_PRIORITY LOW`, so a deadlock with your application ends the push, which is retried once. A write refused by your constraints or triggers undoes only itself.
+
+### What to watch
+
+`since_feed_poll_seconds` and `since_feed_poll_rows` show the poll. `since_feed_split_polls_total` rises after an outage or a very large change. `since_feed_postponed_rows` stays at zero unless a row changes faster than the poll can read it. See [Deployment](deployment.md) for the full list.

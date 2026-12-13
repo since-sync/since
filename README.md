@@ -1,6 +1,6 @@
 # Since
 
-Since adds offline sync to an app that already has a Postgres or MongoDB database (MongoDB is experimental), for React Native, Expo and Node developers: a small server follows your database's change feed, and a client SDK keeps the app's own SQLite file current while you read and write it with plain SQL.
+Since adds offline sync to an app that already has a Postgres, MongoDB or SQL Server database (MongoDB and SQL Server are experimental), for React Native, Expo and Node developers: a small server follows your database's change feed, and a client SDK keeps the app's own SQLite file current while you read and write it with plain SQL.
 
 - **Your database stays yours.** No extra tables, columns, or triggers in it. Your web app and jobs keep writing as they do, and their changes reach devices.
 - **The device keeps its own SQLite.** Since is a transport, not a database. The SDK saves pulled rows into your SQLite file, notices your writes, and pushes them. Other storage (Room, Core Data, IndexedDB) works over the same HTTP API.
@@ -90,7 +90,7 @@ The SDK created the `tasks` table in your file on the first pull; your update is
 | [client repository](https://github.com/since-sync/since-js) | Options, tables the SDK keeps, the scheduler, background work. |
 | [How push works](docs/how-push-works.md) | What the server does with a push: ordering, locking, writing, step by step. |
 | [Deployment](docs/deployment.md) | Docker, Kubernetes, systemd, the journal, monitoring and alerts. |
-| [PostgreSQL](docs/connectors/postgres.md), [MongoDB](docs/connectors/mongodb.md) | How each change feed works and what it needs. |
+| [PostgreSQL](docs/connectors/postgres.md), [MongoDB](docs/connectors/mongodb.md), [SQL Server](docs/connectors/sqlserver.md) | How each change feed works and what it needs. |
 | [Troubleshooting](docs/troubleshooting.md) | Every error message, its cause and its fix. |
 | [For coding agents](docs/for-coding-agents.md) | Commands to stand up a server locally, the checks to run, and what to read in order. |
 | [Design](docs/design/client-core.md), [roadmap](design/roadmap.md) | How the client core and the SQLite host are specified, and what is planned. |
@@ -103,7 +103,8 @@ The SDK created the `tasks` table in your file on the first pull; your update is
   | --- | --- |
   | PostgreSQL | Works. Logical replication (`wal_level = logical`). Tested on 16 and 17. |
   | MongoDB | Experimental. A replica set (a single node is enough), version 7.0 or later; 8.0 runs in a non-blocking test job and is not yet listed as supported. Not supported: standalone servers, sharded clusters, views, time-series collections, and a writable collection whose `_id` is not an ObjectId or a UUID. See [the MongoDB page](docs/connectors/mongodb.md). |
-  | MySQL, SQL Server | Planned. |
+  | SQL Server | Experimental. SQL Server 2016 or later, Azure SQL Database and Managed Instance, with Change Tracking (no CDC and no Enterprise edition needed). A table needs a primary key. See [the SQL Server page](docs/connectors/sqlserver.md). |
+  | MySQL | Planned. |
 - **A UUID primary key on every table devices write.** Devices create rows offline and mint their keys. [Migrating an integer key](docs/troubleshooting.md#migrating-to-uuid-keys) keeps the integer for existing code. Tables devices only read (`writable: false`) keep any single-column key, and a reference table every device receives in full (statuses, units) is declared with `"scopes": false`.
 - **A JWT issuer** you already use, or a shared secret for internal services.
 - **Persistent local or block storage** for the journal.

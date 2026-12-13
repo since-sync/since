@@ -28,6 +28,7 @@ import (
 	// Connectors register themselves for their database type.
 	_ "github.com/since-sync/since/internal/connector/mongodb"
 	_ "github.com/since-sync/since/internal/connector/postgres"
+	_ "github.com/since-sync/since/internal/connector/sqlserver"
 	"github.com/since-sync/since/internal/engine"
 	"github.com/since-sync/since/internal/observe"
 )
@@ -73,7 +74,7 @@ func usage() {
 Commands:
   serve          Start the sync server
   check-config   Validate configuration and database setup, then exit
-  setup          Print the SQL (Postgres) or the mongosh script (MongoDB) that prepares the database (never connects)
+  setup          Print the SQL (Postgres), the T-SQL (SQL Server) or the mongosh script (MongoDB) that prepares the database (never connects)
   rebuild        Make since_changes equal to the synced tables now
   purge          Purge old deleted entries from since_changes now
   schema         Print the JSON Schema for the config file
@@ -368,6 +369,9 @@ func run(log *slog.Logger, why *exitReason, cfg *config.Config, db *config.Datab
 	if db.Type == config.Postgres {
 		listening = append(listening, "slot", cfg.Feed.Slot, "publication", cfg.Feed.Publication)
 	}
+	if db.Type == config.SQLServer {
+		listening = append(listening, "poll seconds", cfg.Feed.PollSeconds)
+	}
 	log.Info("since listening", listening...)
 	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		why.set("http server: " + err.Error())
@@ -460,11 +464,14 @@ func checkConfig(args []string) {
 	fmt.Printf("config %s: ok\n", *configPath)
 	fmt.Printf("  mode: %s\n", cfg.Mode)
 	fmt.Printf("  auth: issuer %s, scope claim %q, %s\n", cfg.Auth.Issuer, cfg.Auth.ScopeClaim, describeAudience(cfg.Auth.Audience))
-	mongo := db != nil && db.Type == config.MongoDB
-	fmt.Printf("  feed: %s\n", describeFeed(cfg.Feed, mongo))
-	fmt.Printf("  changes: %s\n", describeChanges(cfg.Changes, mongo))
+	kind := config.Postgres
+	if db != nil {
+		kind = db.Type
+	}
+	fmt.Printf("  feed: %s\n", describeFeed(cfg.Feed, kind))
+	fmt.Printf("  changes: %s\n", describeChanges(cfg.Changes, kind))
 	if cfg.PushEnabled() {
-		fmt.Printf("  push: %s\n", describePush(cfg.Push, mongo))
+		fmt.Printf("  push: %s\n", describePush(cfg.Push, kind))
 	}
 	if e := cfg.Alerts.Email; e != nil {
 		fmt.Printf("  alerts: email to %s, digest every %d minutes (send a test with since alert-test)\n", strings.Join(e.To, ", "), e.DigestMinutes)
@@ -649,23 +656,27 @@ func catalogCheckTables(cfg *config.Config, db *config.Database, scan bool) ([]c
 }
 
 // describeFeed renders the feed section on one line for check-config
-// output: the Postgres objects, or the MongoDB stream's timing.
-func describeFeed(f config.Feed, mongo bool) string {
-	if mongo {
+// output: the Postgres objects, the MongoDB stream's timing or the SQL
+// Server poll.
+func describeFeed(f config.Feed, kind config.DBType) string {
+	switch kind {
+	case config.MongoDB:
 		return fmt.Sprintf("change stream, waits up to %d ms for news, reports every %d s", f.MaxAwaitMillis, f.StatusSeconds)
+	case config.SQLServer:
+		return fmt.Sprintf("Change Tracking, polled every %d s (a poll snapshot may stay open %d s), reports every %d s", f.PollSeconds, f.PollSnapshotSeconds, f.StatusSeconds)
 	}
 	return fmt.Sprintf("publication %s, slot %s", f.Publication, f.Slot)
 }
 
 // describeChanges renders the changes section on one line for check-config
 // output: where the table is and the values that tune it.
-func describeChanges(c config.Changes, mongo bool) string {
+func describeChanges(c config.Changes, kind config.DBType) string {
 	journal := "local journal off"
 	if c.LocalJournal.Enabled() {
 		journal = "local journal " + c.LocalJournal.Path
 	}
 	where := fmt.Sprintf("table %s.%s", changes.Schema, changes.Table)
-	if mongo {
+	if kind == config.MongoDB {
 		where = "collection " + changes.Table
 	}
 	return fmt.Sprintf("%s, retention %dd, batches of %d rows, lease %ds renewed every %ds, %s",
@@ -673,8 +684,8 @@ func describeChanges(c config.Changes, mongo bool) string {
 }
 
 // describePush renders the push limits on one line for check-config output.
-func describePush(p config.Push, mongo bool) string {
-	if mongo {
+func describePush(p config.Push, kind config.DBType) string {
+	if kind == config.MongoDB {
 		// Transactions do not wait for document locks; they conflict at once.
 		return fmt.Sprintf("%ds per transaction, %d in flight at most (more are answered 503 busy)", p.TransactionSeconds, p.MaxConcurrent)
 	}

@@ -19,3 +19,4 @@ Start with [Getting started](getting-started.md), then read [Concepts](concepts.
 - [Pull and check](reference/api/pull.md), [Push](reference/api/push.md), [Row versions](reference/api/version.md), [OpenAPI](reference/api/openapi.yaml): the HTTP API.
 - [PostgreSQL](connectors/postgres.md): the change feed, the replication slot and the publication.
 - [MongoDB](connectors/mongodb.md): the change stream, the role, what is supported, and a local replica set.
+- [SQL Server](connectors/sqlserver.md): Change Tracking, the one second idle poll, retention, what your DBA will ask, and what is supported.

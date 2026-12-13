@@ -519,12 +519,30 @@ type Feed struct {
 	// often an idle stream's resume token is recorded. Default 10, from 1
 	// to 3600.
 	StatusSeconds int `json:"statusSeconds,omitempty"`
+	// PollSeconds is the wait between polls of the SQL Server change
+	// feed. Default 1, from 1 to 60. When nothing changed a poll is one
+	// small read, so the default costs an idle database almost nothing.
+	// Postgres and MongoDB ignore it.
+	PollSeconds int `json:"pollSeconds,omitempty"`
+	// PollSnapshotSeconds is how long one poll of the SQL Server feed may
+	// keep its snapshot open before it reads the rest in short fresh
+	// snapshots. Default 60, from 1 to 3600. Postgres and MongoDB ignore
+	// it.
+	PollSnapshotSeconds int `json:"pollSnapshotSeconds,omitempty"`
+	// KillHungWriter lets a standby end the session of a writer that hangs
+	// inside a transaction holding the lease row (SQL Server only). It
+	// needs the optional VIEW SERVER STATE and ALTER ANY CONNECTION
+	// rights. Off by default: without it Since logs the KILL line for a
+	// database administrator to run.
+	KillHungWriter bool `json:"killHungWriter,omitempty"`
 
 	// PublicationSet and SlotSet say the file named the key, before the
-	// defaults filled it in. MongoDB ignores both keys and check-config
-	// warns when they are set.
+	// defaults filled it in. MongoDB and SQL Server ignore both keys and
+	// check-config warns when they are set. MaxAwaitSet is the same for
+	// maxAwaitMillis, which SQL Server ignores.
 	PublicationSet bool `json:"-"`
 	SlotSet        bool `json:"-"`
+	MaxAwaitSet    bool `json:"-"`
 }
 
 // Defaults for the feed section.
@@ -541,6 +559,12 @@ const (
 
 	DefaultStatusSeconds = 10
 	MaxStatusSeconds     = 3600
+
+	DefaultPollSeconds = 1
+	MaxPollSeconds     = 60
+
+	DefaultPollSnapshotSeconds = 60
+	MaxPollSnapshotSeconds     = 3600
 )
 
 //go:embed schema.json
@@ -671,6 +695,7 @@ func (c *Config) applyDefaults() {
 	}
 	c.Feed.PublicationSet = c.Feed.Publication != ""
 	c.Feed.SlotSet = c.Feed.Slot != ""
+	c.Feed.MaxAwaitSet = c.Feed.MaxAwaitMillis != 0
 	c.Push.LockTimeoutSet = c.Push.LockTimeoutSeconds != 0
 	c.Push.MaxConcurrentSet = c.Push.MaxConcurrent != 0
 	if c.Feed.Publication == "" {
@@ -684,6 +709,12 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Feed.StatusSeconds == 0 {
 		c.Feed.StatusSeconds = DefaultStatusSeconds
+	}
+	if c.Feed.PollSeconds == 0 {
+		c.Feed.PollSeconds = DefaultPollSeconds
+	}
+	if c.Feed.PollSnapshotSeconds == 0 {
+		c.Feed.PollSnapshotSeconds = DefaultPollSnapshotSeconds
 	}
 	if c.Feed.MaxBackoffSeconds == 0 {
 		c.Feed.MaxBackoffSeconds = DefaultMaxBackoffSeconds

@@ -216,3 +216,29 @@ A primary-secondary-arbiter set with a secondary down cannot acknowledge majorit
 | Log events `rebuild-needed`, `feed disconnected; reconnecting` | See [Troubleshooting](troubleshooting.md#in-the-server-log) |
 | `db.currentOp()` | The feed's write transactions run in sessions named `since-feed <database>` |
 | The oplog window (`rs.printReplicationInfo()`) | Keep it at 24 hours or more |
+
+## SQL Server
+
+The same ideas hold on SQL Server (one change table, a writer lease, generations, purge, restores), with these differences. The connector page, [SQL Server](connectors/sqlserver.md), has the full list of what is and is not supported.
+
+### What Since adds
+
+- **Database settings.** `ALLOW_SNAPSHOT_ISOLATION ON`, and Change Tracking on the database (retention 7 days, auto cleanup on) and on each synced table. Nothing else in your tables changes.
+- **A `since` schema** with `since_changes`, its indexes and a few bookkeeping tables, and the `since_sync` role.
+- **Reads.** A poll every second (`feed.pollSeconds`) reads the Change Tracking version. When nothing changed that is all it does.
+
+### Questions you will be asked
+
+- **What does `ALLOW_SNAPSHOT_ISOLATION` cost?** 14 bytes per row version and old row versions kept in `tempdb`. Size `tempdb` for it. Since's own snapshots last seconds.
+- **Is `ENABLE CHANGE_TRACKING` safe on a live table?** It takes a schema-modify lock on the table. Run it in a maintenance window.
+- **What breaks the feed?** A primary key change, or a nightly `TRUNCATE` and reload, costs a rebuild of that table each time.
+- **Do you need server-level rights?** No. `ALTER ANY CONNECTION` and `VIEW SERVER STATE` are optional. Without them, the hung-writer alert carries the `KILL` line for you to run.
+- **What retention?** 7 days survives a long weekend. An outage longer than retention costs a rebuild, never a device re-download.
+
+### Pushes
+
+A push runs in one READ COMMITTED transaction, locks the rows it writes with `UPDLOCK, HOLDLOCK` and holds parents with a share lock until commit, as on Postgres. It runs at `DEADLOCK_PRIORITY LOW`, so a deadlock with your application ends the push, which is retried once. A write refused by your constraints or triggers undoes only itself.
+
+### What to watch
+
+`since_feed_poll_seconds` and `since_feed_poll_rows` show the poll. `since_feed_split_polls_total` rises after an outage or a very large change. `since_feed_postponed_rows` stays at zero unless a row changes faster than the poll can read it. See [Deployment](deployment.md) for the full list.

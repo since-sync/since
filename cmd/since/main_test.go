@@ -583,8 +583,8 @@ func TestSetupRoleResolution(t *testing.T) {
 	if _, code, e := role(nil); code != 1 || !strings.Contains(e, "pass -role NAME or set SYNC_DB_USER") {
 		t.Errorf("no role = %d %s", code, e)
 	}
-	// Neither Postgres nor MongoDB.
-	if _, code, e := role([]string{"DATABASE_URL=mysql://u:p@db.example.com/app"}); code != 1 || !strings.Contains(e, "prints SQL for Postgres and a mongosh script for MongoDB") {
+	// Neither Postgres, SQL Server nor MongoDB.
+	if _, code, e := role([]string{"DATABASE_URL=mysql://u:p@db.example.com/app"}); code != 1 || !strings.Contains(e, "prints SQL for Postgres, T-SQL for SQL Server and a mongosh script for MongoDB") {
 		t.Errorf("mysql = %d %s", code, e)
 	}
 }

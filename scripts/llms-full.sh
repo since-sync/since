@@ -21,6 +21,7 @@ files=(
   docs/how-push-works.md
   docs/connectors/postgres.md
   docs/connectors/mongodb.md
+  docs/connectors/sqlserver.md
   docs/deployment.md
   docs/dba.md
 )

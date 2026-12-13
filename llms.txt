@@ -1,8 +1,8 @@
 # Since
 
-> Offline sync for an existing Postgres or MongoDB database, for React Native, Expo and Node apps.
+> Offline sync for an existing Postgres, MongoDB or SQL Server database, for React Native, Expo and Node apps.
 
-Since follows your database's own change feed and serves each device the rows its token allows over three HTTP calls (check, pull, push). The client SDK keeps the app's own SQLite file current: you open the file, construct the client, and read and write your tables with plain SQL. Since is a transport, not a database: it keeps no row data of its own, adds no columns or triggers to your tables, and the device keeps its own storage. Postgres is supported; MongoDB is experimental. Since is a preview.
+Since follows your database's own change feed and serves each device the rows its token allows over three HTTP calls (check, pull, push). The client SDK keeps the app's own SQLite file current: you open the file, construct the client, and read and write your tables with plain SQL. Since is a transport, not a database: it keeps no row data of its own, adds no columns or triggers to your tables, and the device keeps its own storage. Postgres is supported; MongoDB and SQL Server are experimental. Since is a preview.
 
 ## Server
 
@@ -11,6 +11,7 @@ Since follows your database's own change feed and serves each device the rows it
 - [Configuration](docs/reference/configuration.md): every field of the config file and the environment.
 - [PostgreSQL](docs/connectors/postgres.md): how the change feed works and what it needs.
 - [MongoDB](docs/connectors/mongodb.md): the experimental connector, its role, and what is and is not supported.
+- [SQL Server](docs/connectors/sqlserver.md): the connector on Change Tracking (SQL Server 2016 or later, Azure SQL), what it needs and what is not supported.
 - [Deployment](docs/deployment.md): Docker, Kubernetes, systemd, the journal, monitoring and alerts.
 - [For the database administrator](docs/dba.md): what Since adds and grants, the writer lease, purge and restores.
 - [How push works](docs/how-push-works.md): what the server does with a push, step by step.

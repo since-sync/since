@@ -107,6 +107,12 @@ func (c *Config) validate(skipSecrets bool) error {
 	if n := c.Feed.StatusSeconds; n < 1 || n > MaxStatusSeconds {
 		v.addf("feed.statusSeconds: must be from 1 to %d seconds, got %d", MaxStatusSeconds, n)
 	}
+	if n := c.Feed.PollSeconds; n < 1 || n > MaxPollSeconds {
+		v.addf("feed.pollSeconds: must be from 1 to %d seconds, got %d", MaxPollSeconds, n)
+	}
+	if n := c.Feed.PollSnapshotSeconds; n < 1 || n > MaxPollSnapshotSeconds {
+		v.addf("feed.pollSnapshotSeconds: must be from 1 to %d seconds, got %d", MaxPollSnapshotSeconds, n)
+	}
 
 	if len(c.Tables) == 0 {
 		v.add("tables: at least one table is required")

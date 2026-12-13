@@ -13,9 +13,9 @@ import (
 	"github.com/since-sync/since/internal/config"
 )
 
-// setup prints what prepares the database for Since: SQL for Postgres, a
-// mongosh script for MongoDB, picked by the database type of the
-// environment (Postgres when it names none). It never connects: a database
+// setup prints what prepares the database for Since: SQL for Postgres,
+// T-SQL for SQL Server, a mongosh script for MongoDB, picked by the
+// database type of the environment (Postgres when it names none). It never connects: a database
 // administrator reads the output and applies it. It needs no secrets: only
 // the schema, the tables and the publication are read from the config
 // file, so ${VAR} references that are not set (the issuer, the JWKS, the
@@ -40,6 +40,13 @@ a database administrator reads it and applies it:
 
   since setup -config since.json -role since_rw | psql -v ON_ERROR_STOP=1 -U postgres -d mydb
   since setup -config since.json -role since_rw > since-setup.sql   (give the file to your DBA)
+
+For SQL Server (SYNC_DB_TYPE=sqlserver, or a sqlserver:// DATABASE_URL) it
+prints T-SQL; -role names the database user the since_sync role is granted
+to. The first lines need a database owner (ALTER DATABASE), the rest only
+ALTER on each table:
+
+  since setup -config since.json -role since_app > since-setup.sql && sqlcmd -b -S "$SERVER" -d app -i since-setup.sql
 
 For MongoDB (SYNC_DB_TYPE=mongodb, or a mongodb:// DATABASE_URL) it prints
 a mongosh script for the database the environment names instead; -role
@@ -71,6 +78,12 @@ a publication that exists, except to add the configured tables to it.
 	if err != nil {
 		fmt.Fprintf(stderr, "since: %v\n", err)
 		return 1
+	}
+	if setupType(lookup) == config.SQLServer {
+		roleName, schema := sqlServerSetupTargets(cfg, *role, lookup)
+		io.WriteString(stdout, changes.SQLServerSetupScript(changes.SQLServerSetup{
+			Schema: schema, Role: roleName, Tables: cfg.TableNames(), Writable: pushTables(cfg)}))
+		return 0
 	}
 	if setupType(lookup) == config.MongoDB {
 		roleName, dbName, err := mongoSetupTargets(*role, lookup)
@@ -105,7 +118,7 @@ func setupTargets(cfg *config.Config, roleFlag string, lookup func(string) (stri
 	// incomplete one still supplies a role and a schema.
 	db, dbErr := config.DatabaseFromEnv(lookup)
 	if dbErr == nil && db.Type != config.Postgres {
-		return "", "", fmt.Errorf("since setup prints SQL for Postgres and a mongosh script for MongoDB; %s is %q", config.EnvDBType, db.Type)
+		return "", "", fmt.Errorf("since setup prints SQL for Postgres, T-SQL for SQL Server and a mongosh script for MongoDB; %s is %q", config.EnvDBType, db.Type)
 	}
 
 	role = strings.TrimSpace(roleFlag)
@@ -146,9 +159,52 @@ func setupType(lookup func(string) (string, bool)) config.DBType {
 		switch strings.ToLower(scheme) {
 		case "mongodb", "mongodb+srv":
 			return config.MongoDB
+		case "sqlserver", "mssql":
+			return config.SQLServer
 		}
 	}
 	return config.Postgres
+}
+
+// sqlServerSetupTargets resolves the database user the since_sync role is
+// granted to and the schema of the synced tables for SQL Server, without a
+// complete connection. The role is the flag, then SYNC_DB_USER (or the user
+// in DATABASE_URL), and may be empty: the script then prints no role. The
+// schema is the config's, then SYNC_DB_SCHEMA (or DATABASE_URL), then dbo.
+func sqlServerSetupTargets(cfg *config.Config, roleFlag string, lookup func(string) (string, bool)) (role, schema string) {
+	get := func(key string) string {
+		v, _ := lookup(key)
+		return strings.TrimSpace(v)
+	}
+	db, dbErr := config.DatabaseFromEnv(lookup)
+	if dbErr != nil {
+		db = nil
+	}
+	role = strings.TrimSpace(roleFlag)
+	if role == "" {
+		if db != nil {
+			role = db.User
+		} else {
+			role = get(config.EnvDBUser)
+		}
+	}
+	if role == "" {
+		if u, err := url.Parse(get(config.EnvDBURL)); err == nil && u.User != nil {
+			role = u.User.Username()
+		}
+	}
+	schema = cfg.Schema
+	if schema == "" {
+		if db != nil {
+			schema = db.Schema
+		} else {
+			schema = get(config.EnvDBSchema)
+		}
+	}
+	if schema == "" {
+		schema = "dbo"
+	}
+	return role, schema
 }
 
 // mongoSetupTargets resolves the user the role is granted to and the
@@ -192,8 +248,8 @@ func mongoSetupTargets(roleFlag string, lookup func(string) (string, bool)) (rol
 	return role, name, nil
 }
 
-// pushTables are the collections pushes write: the writable ones, when
-// the configuration accepts pushes.
+// pushTables are the tables or collections pushes write: the writable
+// ones, when the configuration accepts pushes.
 func pushTables(cfg *config.Config) []string {
 	if !cfg.PushEnabled() {
 		return nil

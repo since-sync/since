@@ -169,7 +169,7 @@
       }
     },
     "feed": {
-      "description": "How the change feed follows the source database. publication and slot are Postgres only and MongoDB ignores them; maxAwaitMillis is MongoDB only and Postgres ignores it.",
+      "description": "How the change feed follows the source database. publication and slot are Postgres only and MongoDB and SQL Server ignore them; maxAwaitMillis is MongoDB only; pollSeconds, pollSnapshotSeconds and killHungWriter are SQL Server only.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -205,6 +205,25 @@
           "maximum": 3600,
           "default": 10,
           "description": "How often the feed reports its position while the source is idle, in seconds. On Postgres it is the standby status interval; on MongoDB it paces recording an idle stream's resume token."
+        },
+        "pollSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60,
+          "default": 1,
+          "description": "SQL Server only. The wait between polls of Change Tracking, in seconds. When nothing changed a poll is one small read. It sets how late a change reaches devices. Raise it (2 to 5) on Azure SQL serverless, where a poll every second keeps the database from auto-pausing."
+        },
+        "pollSnapshotSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600,
+          "default": 60,
+          "description": "SQL Server only. How long one poll may keep its snapshot open, in seconds. A poll that reads longer (after an outage, say) reads the rest in short fresh snapshots, so tempdb does not hold row versions for long."
+        },
+        "killHungWriter": {
+          "type": "boolean",
+          "default": false,
+          "description": "SQL Server only. Let a standby end the session of a writer that hangs inside a transaction holding the lease row. Needs VIEW SERVER STATE and ALTER ANY CONNECTION. Off: Since logs the KILL line for a database administrator to run."
         }
       }
     },
