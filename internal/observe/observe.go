@@ -307,6 +307,36 @@ func (o *Observer) FeedLateImages(n int) {
 	o.metrics.Add("since_feed_late_images_total", float64(n))
 }
 
+// FeedPoll records one poll of the SQL Server feed: how long it took and
+// how many changed rows it read.
+func (o *Observer) FeedPoll(d time.Duration, rows int) {
+	if o == nil {
+		return
+	}
+	o.metrics.Set("since_feed_poll_seconds", d.Seconds())
+	o.metrics.Set("since_feed_poll_rows", float64(rows))
+}
+
+// FeedSplitPoll counts a SQL Server poll that outlasted
+// feed.pollSnapshotSeconds and read its remaining pages in fresh
+// snapshots.
+func (o *Observer) FeedSplitPoll() {
+	if o == nil {
+		return
+	}
+	o.metrics.Inc("since_feed_split_polls_total")
+}
+
+// FeedPostponed records how many changed rows the last SQL Server poll left
+// to the next one because they changed again after its end version: a
+// value that stays high shows rows updated so often they are never read.
+func (o *Observer) FeedPostponed(n int) {
+	if o == nil {
+		return
+	}
+	o.metrics.Set("since_feed_postponed_rows", float64(n))
+}
+
 // PushContended counts a push turned away for contention (a lost
 // serialization race, a lock wait past its limit, too many pushes in flight)
 // in since_push_contended_total, by reason (contended, locked, busy). It is
