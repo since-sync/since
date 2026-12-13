@@ -436,7 +436,7 @@ Warnings and reports: retention below one day (an outage or a rebuild longer tha
 
 ### 10.7 The driver
 
-`github.com/microsoft/go-mssqldb`, pure Go, through `database/sql`, pinned in `go.mod`. What this design uses: `sql.LevelSnapshot` and `sql.LevelReadCommitted` in `BeginTx`; cancellation by TDS attention (a context deadline rolls the transaction back on the server); `mssql.UniqueIdentifier` for key text; decimals and money returned as exact text; `mssql.VarChar` for `varchar` parameters (7.3); table-valued parameters for key batches; `mssql.Error` with its number for 8.5; TDS 8 strict encryption for SQL Server 2022 and later, and `encrypt=true` by default. No cgo, so the static binary stays.
+`github.com/microsoft/go-mssqldb`, pure Go, through `database/sql`, pinned in `go.mod` at v1.9.3 (the newest release that builds with Go 1.24; v1.10 and later require Go 1.25). What this design uses: `sql.LevelSnapshot` and `sql.LevelReadCommitted` in `BeginTx`; cancellation by TDS attention (a context deadline rolls the transaction back on the server); `mssql.UniqueIdentifier` for key text; decimals and money returned as exact text; `mssql.VarChar` for `varchar` parameters (7.3); table-valued parameters for key batches; `mssql.Error` with its number for 8.5; TDS 8 strict encryption for SQL Server 2022 and later, and `encrypt=true` by default. No cgo, so the static binary stays.
 
 ## 11. Test strategy
 
