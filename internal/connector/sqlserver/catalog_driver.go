@@ -168,10 +168,14 @@ func (s *driverSource) Table(ctx context.Context, schema, name string) (TableDef
 	}
 	def.ViewChangeTracking, def.ViewDefinition = viewCT, viewDef
 
+	// SELECT and UPDATE can be granted or denied per column, so they are
+	// asked per column. INSERT cannot: SQL Server has no column-level INSERT
+	// permission and HAS_PERMS_BY_NAME answers NULL when asked for one, so it
+	// is asked on the table and holds for every column.
 	rows, err := s.db.QueryContext(ctx, `SELECT c.name, ISNULL(CASE WHEN ty.is_assembly_type = 1 THEN ty.name ELSE bt.name END, ty.name),
 		c.max_length, c.precision, c.scale, c.is_nullable, c.is_identity, c.is_computed, c.collation_name,
 		ISNULL(HAS_PERMS_BY_NAME(@full, 'OBJECT', 'SELECT', c.name, 'COLUMN'), 0),
-		ISNULL(HAS_PERMS_BY_NAME(@full, 'OBJECT', 'INSERT', c.name, 'COLUMN'), 0),
+		ISNULL(HAS_PERMS_BY_NAME(@full, 'OBJECT', 'INSERT'), 0),
 		ISNULL(HAS_PERMS_BY_NAME(@full, 'OBJECT', 'UPDATE', c.name, 'COLUMN'), 0)
 		FROM sys.columns AS c
 		JOIN sys.types AS ty ON ty.user_type_id = c.user_type_id

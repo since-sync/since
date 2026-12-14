@@ -248,11 +248,24 @@ func TestSpikeTruncateRaisesMinValid(t *testing.T) {
 
 // varbinary holding UTF-8 orders as Go compares strings, byte by byte
 // (design 2.2), on every version from 2016.
+//
+// One exception, measured here: SQL Server pads the shorter value with zero
+// bytes before comparing, so 0x61 = 0x6100 and two texts that differ only in
+// trailing NUL characters are equal as varbinary. The vector therefore holds
+// a NUL only in the middle of a text, and the rule itself is pinned below.
 func TestSpikeVarbinaryOrder(t *testing.T) {
 	ctx := context.Background()
 	_, db := tempDB(t)
+	var trailingZeroEqual bool
+	if err := db.QueryRowContext(ctx, "SELECT CAST(CASE WHEN @a = @b THEN 1 ELSE 0 END AS bit)",
+		sql.Named("a", vb("a")), sql.Named("b", vb("a\x00"))).Scan(&trailingZeroEqual); err != nil {
+		t.Fatal(err)
+	}
+	if !trailingZeroEqual {
+		t.Error("expected 0x61 = 0x6100 (trailing zero bytes ignored in varbinary comparison); this server compares them as different")
+	}
 	exec(t, db, "CREATE TABLE dbo.ord (k varbinary(1000) NOT NULL PRIMARY KEY)")
-	vector := []string{"", "a", "A", "b", "B", "a\x00", "ab", "a b", "é", "é", "ÿ", "Ā", "퟿", "", "�",
+	vector := []string{"", "a", "A", "b", "B", "a\x00b", "ab", "a b", "é", "é", "ÿ", "Ā", "퟿", "", "�",
 		"\U00010000", "\U0001F600", "\U0010FFFF", "z", "Z", "0", "~", "~since", "*", "site_id:7", "site_id:7,tenant_id:42", "%25"}
 	for _, s := range vector {
 		if _, err := db.ExecContext(ctx, "INSERT INTO dbo.ord (k) VALUES (@k)", sql.Named("k", vb(s))); err != nil {

@@ -72,6 +72,13 @@ func (c *Side) Housekeeping(ctx context.Context, cfg config.Changes, o *observe.
 		interval := cfg.PurgeInterval()
 		wait := time.Until(c.LastPurged().Add(interval))
 		for {
+			// Checked on every turn, not only while waiting: with no
+			// interval set (zero) the loop never waits, and a cancelled pass
+			// returns at once, so without this it would spin for ever and
+			// the session could never end.
+			if hctx.Err() != nil {
+				return
+			}
 			if wait > 0 {
 				select {
 				case <-hctx.Done():

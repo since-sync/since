@@ -215,7 +215,17 @@ var leaseFree = "(JSON_VALUE(data, '$.owner') IS NULL OR " + ownerIs("@owner") +
 // extendLease is the fence (design 3.2): it extends owner's live lease by
 // @ttl milliseconds and affects no row when owner does not hold one. Its
 // exclusive lock on the lease row is held until the transaction ends.
-var extendLease = "UPDATE " + qualifiedTable + " SET data = JSON_MODIFY(data, '$.expires', " + expiresIn("@ttl") + ")" +
+//
+// HOLDLOCK keeps the lock on the row's key in since_changes_pk as well.
+// Every statement on the lease row finds it through that index: it locks
+// the index key first, then the row. Without the hint the writer holds
+// only the row, so a standby's Acquire (or an operator's UPDATE) takes the
+// index key and queues on the row, and the writer's next Extend then
+// queues on the index key behind it: the standby's lock timeout breaks
+// the wait, a second later, after the lease may have run out, or the
+// server picks a deadlock victim. Holding both, the writer makes everyone
+// else wait at the first lock while holding none.
+var extendLease = "UPDATE " + qualifiedTable + " WITH (HOLDLOCK) SET data = JSON_MODIFY(data, '$.expires', " + expiresIn("@ttl") + ")" +
 	" WHERE " + bkOf(changes.DocLease) + " AND " + leaseLive
 
 // ms is a duration in whole milliseconds, at least 1, within an int.
@@ -507,7 +517,10 @@ func (s *Store) Release(ctx context.Context, owner string) error {
 		return storeErr(err)
 	}
 	defer tx.Rollback()
-	res, err := tx.ExecContext(ctx, "UPDATE "+qualifiedTable+" SET data = JSON_MODIFY(data, '$.expires', "+nowZ+") WHERE "+bkOf(changes.DocLease)+" AND "+leaseLive,
+	// The expiry written is a millisecond in the past: now cut to six
+	// digits can round up past the clock, and a Renew right after the
+	// release would then still find the lease live.
+	res, err := tx.ExecContext(ctx, "UPDATE "+qualifiedTable+" SET data = JSON_MODIFY(data, '$.expires', "+expiresIn("-1")+") WHERE "+bkOf(changes.DocLease)+" AND "+leaseLive,
 		sql.Named("owner", owner), sql.Named("gen", s.generation(owner)))
 	if err != nil {
 		return storeErr(err)

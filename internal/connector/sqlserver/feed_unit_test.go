@@ -6,6 +6,7 @@ package sqlserver
 // retention expiry, restore detection and position encoding.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -553,6 +554,55 @@ func TestPollSplits(t *testing.T) {
 	mustPoll(t, f)
 	if f.splitWarned {
 		t.Error("the split episode did not end with a poll that fit its snapshot")
+	}
+}
+
+// A TRUNCATE on a quiet database: the server sets the table's minimum
+// valid version to the current version, which does not move and equals
+// the poll's start, and records no row deletes. The move alone tells the
+// feed the table lost history; it is rebuilt and the truncated row goes.
+func TestPollTruncateOnAQuietDatabase(t *testing.T) {
+	src := newFakeCT("sites", "rooms", "notes")
+	f, db := testFeed(t, src)
+	src.commit(func(v int64) { src.set(v, "sites", "1", site(1)) })
+	mustPoll(t, f)
+	src.commit(func(v int64) { src.set(v, "notes", "a", map[string]any{"id": "a"}) })
+	mustPoll(t, f)
+	mustPoll(t, f)
+	if f.pos.from != src.version || f.pos.version != src.version {
+		t.Fatalf("position %v, want both at %d", f.pos, src.version)
+	}
+	var logged bytes.Buffer
+	f.log = slog.New(slog.NewTextHandler(&logged, nil))
+	marks := func() int { return strings.Count(logged.String(), "needs a rebuild") }
+	src.mu.Lock()
+	delete(src.live["sites"], "1")
+	clear(src.ct["sites"])
+	src.minValid["sites"] = src.version
+	src.mu.Unlock()
+	src.commit(func(v int64) { src.set(v, "notes", "b", map[string]any{"id": "b"}) })
+	mustPoll(t, f)
+	if _, ok := db.Live("sites", "1"); ok {
+		t.Fatal("a truncated row survived")
+	}
+	if _, ok := db.Live("notes", "b"); !ok {
+		t.Fatal("the poll's own row is missing")
+	}
+	// The move is seen once: the next polls do not rebuild again.
+	if marks() != 1 {
+		t.Fatalf("%d rebuild marks for one TRUNCATE:\n%s", marks(), logged.String())
+	}
+	src.commit(func(v int64) { src.set(v, "notes", "c", map[string]any{"id": "c"}) })
+	mustPoll(t, f)
+	mustPoll(t, f)
+	if _, ok := db.Doc(changes.DocRebuild); ok {
+		t.Fatal("a rebuild mark is left")
+	}
+	if marks() != 1 {
+		t.Fatalf("the same TRUNCATE was marked for a rebuild %d times", marks())
+	}
+	if _, ok := db.Live("notes", "c"); !ok {
+		t.Fatal("a row after the rebuild is missing")
 	}
 }
 

@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -147,6 +148,17 @@ type Feed struct {
 	// rebuild did not cover: it is read from its minimum valid version
 	// until the poll's start passes the floor.
 	floors map[string]int64
+	// minSeen holds, per table, the minimum valid version the last
+	// successful poll (or the start) saw. A TRUNCATE sets the minimum valid
+	// version to the current version without moving the current version
+	// and without recording row deletes, so on a quiet database it can land
+	// exactly on the poll's start, where the plain rule (lost only when past
+	// the start) misses it. A minimum valid version that moved since it was
+	// last seen and now equals the poll's start is therefore lost history
+	// too. Retention cleanup also moves it, but to a version far below a
+	// recent poll start; when it lands exactly there the cost is one
+	// rebuild that writes nothing.
+	minSeen map[string]int64
 	// restoreNow and startLost are what streamStart found: the database
 	// went back, or some tables lost their history.
 	restoreNow bool
@@ -198,7 +210,7 @@ func newFeed(src ctSource, cfg *config.Config, tables map[string]config.TableInf
 		MinBackoff: time.Second, MaxBackoff: time.Duration(config.DefaultMaxBackoffSeconds) * time.Second,
 		StatusInterval: 10 * time.Second, DownAlert: 2 * time.Minute,
 		progress: feedcore.NewProgress(), wake: make(chan struct{}, 1),
-		floors: map[string]int64{}, untracked: map[string]bool{}}
+		floors: map[string]int64{}, minSeen: map[string]int64{}, untracked: map[string]bool{}}
 	slices.Sort(f.order)
 	if cfg.Feed.MaxBackoffSeconds > 0 {
 		f.MaxBackoff = time.Duration(cfg.Feed.MaxBackoffSeconds) * time.Second
@@ -350,6 +362,7 @@ func (f *Feed) Run(ctx context.Context) error {
 			// again from the restored feed position (design 4.8).
 			f.side.NextCause(feedcore.CauseRestoreDetected)
 			f.lastTo = 0
+			clear(f.minSeen)
 		}
 		if errors.Is(err, changes.ErrLeaseLost) || errors.Is(err, changes.ErrRestored) {
 			f.side.Lost()
@@ -478,6 +491,7 @@ func (f *Feed) streamStart(ctx context.Context, recorded string, found bool) (st
 	}
 	if pos.version > cur {
 		f.restoreNow = true
+		clear(f.minSeen)
 		return here, true, nil
 	}
 	lost, err := f.tableStates(ctx, pos.from)
@@ -501,8 +515,9 @@ func (f *Feed) tableStates(ctx context.Context, from int64) ([]string, error) {
 	}
 	defer snap.rollback()
 	var lost, untracked []string
+	seen := map[string]int64{}
 	for _, t := range f.order {
-		_, state, err := f.startOf(ctx, snap, t, from)
+		_, state, err := f.startOf(ctx, snap, t, from, seen)
 		if err != nil {
 			return nil, err
 		}
@@ -516,7 +531,17 @@ func (f *Feed) tableStates(ctx context.Context, from int64) ([]string, error) {
 	if err := f.reportUntracked(untracked); err != nil {
 		return nil, err
 	}
-	return lost, snap.commit()
+	if err := snap.commit(); err != nil {
+		return nil, err
+	}
+	// The tables that lost history are rebuilt; the others start from what
+	// was seen now. A lost table is seen again by the first poll.
+	for t, mv := range seen {
+		if !slices.Contains(lost, t) {
+			f.minSeen[t] = mv
+		}
+	}
+	return lost, nil
 }
 
 // The state of a table at a poll.
@@ -530,8 +555,12 @@ const (
 // poll's start from: from itself while the table's minimum valid version
 // is not past it. Past it, the table lost history (design 4.8), unless a
 // rebuild of it in this process started at or after that minimum valid
-// version: the change list is then read from there.
-func (f *Feed) startOf(ctx context.Context, snap ctSnapshot, table string, from int64) (int64, int, error) {
+// version: the change list is then read from there. A minimum valid
+// version that moved since the last poll and now equals from is lost
+// history as well: that is a TRUNCATE on a quiet database (Feed.minSeen).
+// The version seen is put in seen, for the caller to keep once the poll
+// has succeeded.
+func (f *Feed) startOf(ctx context.Context, snap ctSnapshot, table string, from int64, seen map[string]int64) (int64, int, error) {
 	mv, ok, err := snap.minValid(ctx, table)
 	if err != nil {
 		return 0, 0, err
@@ -539,10 +568,13 @@ func (f *Feed) startOf(ctx context.Context, snap ctSnapshot, table string, from 
 	if !ok {
 		return 0, tableUntracked, nil
 	}
-	if mv <= from {
+	seen[table] = mv
+	prev, known := f.minSeen[table]
+	moved := known && mv > prev
+	if mv < from || (mv == from && !moved) {
 		return from, tableOK, nil
 	}
-	if fl, has := f.floors[table]; has && mv <= fl {
+	if fl, has := f.floors[table]; has && mv <= fl && !moved {
 		return mv, tableOK, nil
 	}
 	return 0, tableLost, nil
@@ -575,6 +607,8 @@ type pollRead struct {
 	// lost are the tables whose history no longer reaches the poll's
 	// start; untracked those Change Tracking does not track.
 	lost, untracked []string
+	// minValid is the minimum valid version seen per table.
+	minValid map[string]int64
 	// postponed counts rows left to the next poll because they changed
 	// after @to; split is true when the poll outlasted its snapshot.
 	postponed int
@@ -593,8 +627,9 @@ func (f *Feed) read(ctx context.Context, from, to int64) (out pollRead, err erro
 	defer func() { snap.rollback() }()
 	started := f.clock()
 	starts := map[string]int64{}
+	out.minValid = map[string]int64{}
 	for _, t := range f.order {
-		st, state, err := f.startOf(ctx, snap, t, from)
+		st, state, err := f.startOf(ctx, snap, t, from, out.minValid)
 		if err != nil {
 			return out, err
 		}
@@ -631,7 +666,7 @@ func (f *Feed) read(ctx context.Context, from, to int64) (out pollRead, err erro
 					snap = noSnapshot{}
 					return out, err
 				}
-				_, state, err := f.startOf(ctx, snap, t, from)
+				_, state, err := f.startOf(ctx, snap, t, from, out.minValid)
 				if err != nil {
 					return out, err
 				}
@@ -859,6 +894,9 @@ func (f *Feed) poll(ctx context.Context) error {
 		}
 		f.recorded, f.keptAt, f.progressed = f.pos, time.Now(), time.Now()
 	}
+	// The poll and any rebuild it needed are done: what it saw of each
+	// table's minimum valid version is now the reference for the next.
+	maps.Copy(f.minSeen, got.minValid)
 	f.progress.Keepalive(fresh == 0)
 	return nil
 }

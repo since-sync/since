@@ -270,4 +270,29 @@ func TestSQLServerSetupScriptIdempotent(t *testing.T) {
 		  AND p.permission_name IN ('INSERT', 'UPDATE', 'DELETE')`).Scan(&perms); err != nil || perms != 0 {
 		t.Errorf("the read-only table has %d write grants %v", perms, err)
 	}
+
+	// The rights as the user holds them, asked the way check-config asks:
+	// INSERT on the table (there is no column-level INSERT), UPDATE per
+	// column, and the since schema's four rights.
+	// One batch, so the impersonation and its REVERT stay in one scope.
+	var ordersInsert, ordersUpdate, sitesInsert, sitesSelect, sinceRights int
+	err = db.QueryRowContext(ctx, `EXECUTE AS USER = `+sqlString(user)+`;
+		DECLARE @r TABLE (oi int, ou int, si int, ss int, sr int);
+		INSERT INTO @r SELECT
+		ISNULL(HAS_PERMS_BY_NAME('[dbo].[orders]', 'OBJECT', 'INSERT'), 0),
+		ISNULL(HAS_PERMS_BY_NAME('[dbo].[orders]', 'OBJECT', 'UPDATE', 'total', 'COLUMN'), 0),
+		ISNULL(HAS_PERMS_BY_NAME('[dbo].[sites]', 'OBJECT', 'INSERT'), 0),
+		ISNULL(HAS_PERMS_BY_NAME('[dbo].[sites]', 'OBJECT', 'SELECT', 'id', 'COLUMN'), 0),
+		ISNULL(HAS_PERMS_BY_NAME('[since].[since_changes]', 'OBJECT', 'SELECT'), 0) + ISNULL(HAS_PERMS_BY_NAME('[since].[since_changes]', 'OBJECT', 'INSERT'), 0)
+		  + ISNULL(HAS_PERMS_BY_NAME('[since].[since_changes]', 'OBJECT', 'UPDATE'), 0) + ISNULL(HAS_PERMS_BY_NAME('[since].[since_changes]', 'OBJECT', 'DELETE'), 0);
+		REVERT;
+		SELECT oi, ou, si, ss, sr FROM @r;`).
+		Scan(&ordersInsert, &ordersUpdate, &sitesInsert, &sitesSelect, &sinceRights)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ordersInsert != 1 || ordersUpdate != 1 || sitesInsert != 0 || sitesSelect != 1 || sinceRights != 4 {
+		t.Errorf("as the user: orders insert %d update %d, sites insert %d select %d, since_changes rights %d of 4",
+			ordersInsert, ordersUpdate, sitesInsert, sitesSelect, sinceRights)
+	}
 }

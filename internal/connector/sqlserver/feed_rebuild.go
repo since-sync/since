@@ -8,6 +8,7 @@ package sqlserver
 import (
 	"context"
 	"errors"
+	"maps"
 	"time"
 
 	"github.com/since-sync/since/internal/changes"
@@ -76,6 +77,13 @@ func (f *Feed) runRebuild(ctx context.Context, reason string) (rebuild.Result, e
 	if mark != nil && len(mark.Tables) > 0 {
 		tables = mark.Tables
 	}
+	// The minimum valid versions as the scan starts: a TRUNCATE before
+	// this point is covered by the scan, one after it moves them again,
+	// which the polls see (Feed.minSeen).
+	seen, err := f.minValids(ctx, tables)
+	if err != nil {
+		return rebuild.Result{}, err
+	}
 	f.progress.RebuildStarted(time.Now())
 	res, err := f.rebuilder().Run(ctx, f.side, reason, f.cfg.Hash(f.tables))
 	f.progress.RebuildEnded(res)
@@ -85,8 +93,33 @@ func (f *Feed) runRebuild(ctx context.Context, reason string) (rebuild.Result, e
 				f.floors[t] = max(f.floors[t], t0)
 			}
 		}
+		maps.Copy(f.minSeen, seen)
 	}
 	return res, err
+}
+
+// minValids reads, in one snapshot, the minimum valid version of each of
+// tables that Change Tracking tracks.
+func (f *Feed) minValids(ctx context.Context, tables []string) (map[string]int64, error) {
+	snap, err := f.src.snapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer snap.rollback()
+	out := map[string]int64{}
+	for _, t := range tables {
+		if _, ok := f.cfg.Tables[t]; !ok {
+			continue
+		}
+		mv, ok, err := snap.minValid(ctx, t)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			out[t] = mv
+		}
+	}
+	return out, snap.commit()
 }
 
 // Rebuild reports the rebuild of since_changes for the metrics: running,

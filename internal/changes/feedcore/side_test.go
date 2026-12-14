@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/since-sync/since/internal/changes"
+	"github.com/since-sync/since/internal/config"
 )
 
 // Unit tests of the lease keeper, without a database.
@@ -283,5 +284,48 @@ func TestAcquireWaitsForTheLease(t *testing.T) {
 	}
 	if st.acquired < 2 {
 		t.Errorf("acquired on attempt %d; it should have waited", st.acquired)
+	}
+}
+
+// purgeStore is a leaseStore that can purge; every batch finds nothing.
+type purgeStore struct {
+	leaseStore
+	mu      sync.Mutex
+	batches int
+}
+
+func (s *purgeStore) PurgeBatch(ctx context.Context, _ string, _ changes.PurgeOptions) (changes.PurgeBatchResult, error) {
+	s.mu.Lock()
+	s.batches++
+	s.mu.Unlock()
+	return changes.PurgeBatchResult{}, ctx.Err()
+}
+
+func (s *purgeStore) PurgeGenerations(ctx context.Context, _ string, _ time.Duration) (int, error) {
+	return 0, ctx.Err()
+}
+
+// With no purge interval set the loop never waits between passes; stopping
+// it must still end it rather than leave it spinning, which would keep the
+// session (and Feed.Run) from returning.
+func TestHousekeepingStopsWithZeroInterval(t *testing.T) {
+	st := &purgeStore{}
+	side := &Side{store: st, owner: "me", lease: time.Hour, renew: time.Hour, txLimit: time.Hour, log: quietLog(), held: true}
+	stop := side.Housekeeping(context.Background(), config.Changes{BatchRows: 10}, nil)
+	time.Sleep(20 * time.Millisecond)
+	done := make(chan struct{})
+	go func() {
+		stop()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the purge loop did not stop")
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.batches == 0 {
+		t.Error("no purge pass ran")
 	}
 }

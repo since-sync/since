@@ -106,16 +106,19 @@ func (m *mssqlDatabase) SetDoc(doc, data string) error {
 	return err
 }
 
+// RemoveDocs deletes the named bookkeeping rows, or all of them. Each named
+// row is deleted by its exact key, a seek on since_changes_pk that locks
+// that row alone: the conformance suite removes the position row while a
+// write transaction holds the lease row, and a delete that scanned (as an
+// IN list over OPENJSON does) would wait on the lease row's lock for ever.
 func (m *mssqlDatabase) RemoveDocs(t *testing.T, docs ...string) {
 	t.Helper()
-	q := "DELETE FROM " + qualifiedTable + " WHERE source_table = " + bookkeepingLit
-	var args []any
-	if len(docs) > 0 {
-		q += " AND doc_id IN " + inList("@docs", 1000)
-		args = append(args, sql.Named("docs", hexList(docs)))
+	if len(docs) == 0 {
+		exec(t, m.admin, "DELETE FROM "+qualifiedTable+" WHERE source_table = "+bookkeepingLit)
+		return
 	}
-	if _, err := m.admin.Exec(q, args...); err != nil {
-		t.Fatal(err)
+	for _, doc := range docs {
+		exec(t, m.admin, "DELETE FROM "+qualifiedTable+" WHERE "+bkSQL(doc))
 	}
 }
 
