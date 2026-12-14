@@ -215,6 +215,7 @@ func run(log *slog.Logger, why *exitReason, cfg *config.Config, db *config.Datab
 
 	// One observer feeds logs, /metrics and email from the same events.
 	obs := observe.New(log, newMailer(cfg, db))
+	obs.SetLogChecks(cfg.Log.Checks)
 	defer func() {
 		done, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()

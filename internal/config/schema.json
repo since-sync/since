@@ -308,6 +308,18 @@
         }
       }
     },
+    "log": {
+      "description": "What the server writes to its log. Every pull and push is logged at info level; checks are logged at debug level unless checks is true.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "checks": {
+          "type": "boolean",
+          "default": false,
+          "description": "Log every check at info level instead of debug. A device checks every few seconds, so this fills the log quickly."
+        }
+      }
+    },
     "changes": {
       "description": "Tuning for the since_changes table that holds every change. Every field is optional.",
       "type": "object",

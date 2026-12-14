@@ -84,6 +84,16 @@ type Config struct {
 	Changes Changes `json:"changes"`
 	// Disk sets when the disk holding the local journal counts as nearly full.
 	Disk Disk `json:"disk"`
+	// Log tunes what the server writes to its log.
+	Log Log `json:"log"`
+}
+
+// Log tunes the request lines in the server log. Every pull and push is
+// logged at info level; the check a device sends every few seconds is
+// logged at debug level, so it stays out of the log unless Checks is set.
+type Log struct {
+	// Checks logs every check at info level instead of debug. Default false.
+	Checks bool `json:"checks,omitempty"`
 }
 
 // Disk sets the disk-low warning: it fires when the free space on a disk

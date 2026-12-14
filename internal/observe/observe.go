@@ -87,6 +87,8 @@ type Observer struct {
 	mail    *Mailer
 	stats   *Stats
 	changes *changesState
+	// logChecks lifts the check line from debug to info (log.checks).
+	logChecks bool
 
 	devMu     sync.Mutex
 	devSeen   map[string]time.Time // devices with push problems, last seen

@@ -86,6 +86,7 @@ This works with Kubernetes secrets, Vault Agent, Infisical, and AWS Secrets Mana
 | `pull` | object | `{}` | Bounds on pull pages. |
 | `changes` | object | `{}` | Tuning for Since's own change table. See [`changes`](#changes). |
 | `disk` | object | `{}` | When the disk holding the local journal counts as nearly full. See [`disk`](#disk). |
+| `log` | object | `{}` | What the server writes to its log. See [`log`](#log). |
 | `alerts` | object | `{}` | Operator email. |
 
 ### `auth`
@@ -247,6 +248,20 @@ The local journal is a SQLite file that grows with the data. The `disk-low` warn
 ```
 
 `0` or a negative number is an error that names the key and its default. The check runs every 15 seconds, on the directory of `changes.localJournal`. `/metrics` carries `since_disk_free_bytes` and `since_disk_total_bytes` with a `path` label.
+
+### `log`
+
+Every pull and every push is one line in the server log at info level: who synced, when, and how much. A device also sends a check every few seconds; its line is logged at debug level, which the default log level hides, so a fleet does not flood the log.
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `checks` | boolean | `false` | Log every check at info level instead of debug. |
+
+```jsonc
+"log": { "checks": true }   // one info line per check, as for pull and push
+```
+
+See the Logs bullet under [Monitoring](../deployment.md#monitoring) for the fields of each line.
 
 ### `changes`
 

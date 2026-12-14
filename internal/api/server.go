@@ -3,6 +3,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -131,23 +132,96 @@ func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Since-Version", s.Version)
 		w.Header().Set("Since-Protocol", strconv.Itoa(Protocol))
+		start := time.Now()
 		rec := &statusRecorder{ResponseWriter: w, code: http.StatusOK}
-		mux.ServeHTTP(rec, r)
+		info := &reqInfo{}
+		mux.ServeHTTP(rec, r.WithContext(context.WithValue(r.Context(), ctxInfo{}, info)))
 		switch r.URL.Path {
 		case "/sync/check", "/sync/pull", "/sync/push":
 			s.Observe.HTTP(r.URL.Path, rec.code)
+		}
+		// One line per sync request that got past the token: who, when,
+		// how much. A request the token check refused has no identity
+		// to report; its own line says why.
+		if !info.known {
+			return
+		}
+		info.Status, info.Bytes, info.Duration = rec.code, rec.bytes, time.Since(start)
+		switch r.URL.Path {
+		case "/sync/check":
+			s.Observe.Check(info.Request)
+		case "/sync/pull":
+			s.Observe.Pull(info.Request)
+		case "/sync/push":
+			s.Observe.PushRequest(info.Request)
 		}
 	})
 }
 
 type statusRecorder struct {
 	http.ResponseWriter
-	code int
+	code  int
+	bytes int
 }
 
 func (r *statusRecorder) WriteHeader(code int) {
 	r.code = code
 	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *statusRecorder) Write(b []byte) (int, error) {
+	n, err := r.ResponseWriter.Write(b)
+	r.bytes += n
+	return n, err
+}
+
+// reqInfo is what the handlers learn about a request, read by the wrapper
+// in Handler once the response is written. known is set when the token
+// passed, so the request has an identity.
+type reqInfo struct {
+	observe.Request
+	known bool
+}
+
+type ctxInfo struct{}
+
+func infoOf(ctx context.Context) *reqInfo {
+	if i, ok := ctx.Value(ctxInfo{}).(*reqInfo); ok {
+		return i
+	}
+	return &reqInfo{} // a handler called without the wrapper
+}
+
+// whoIs names the device behind a request. The device is the signed claim
+// when the token carries one, else what the app reported in Since-Device.
+// Either way it only labels; it never decides access. claims is nil when
+// the token was refused, which leaves the header alone to go on.
+func whoIs(c *auth.Claims, r *http.Request) observe.Who {
+	var w observe.Who
+	if c != nil {
+		w.Subject = c.Subject
+		w.Device, w.DeviceSource = observe.CleanDevice(c.Device), "token"
+	}
+	if w.Device == "" {
+		w.Device, w.DeviceSource = observe.CleanDevice(r.Header.Get("Since-Device")), "header"
+	}
+	if w.Device == "" {
+		w.DeviceSource = ""
+	}
+	return w
+}
+
+// positionOf is the change feed position a cursor points at, as text:
+// "start" for none (a first sync), and "" for a cursor that cannot be read.
+func positionOf(plain string) string {
+	if plain == "" {
+		return "start"
+	}
+	c, err := changes.DecodeCursor(plain)
+	if err != nil {
+		return ""
+	}
+	return strconv.FormatInt(c.Pos, 10)
 }
 
 type ctxClaims struct{}
@@ -166,7 +240,9 @@ func (s *Server) auth(next func(http.ResponseWriter, *http.Request, *auth.Claims
 			if !ok {
 				// Not the token's fault: the key set could not be fetched,
 				// for example. Every device is locked out, so say so loudly.
-				s.log.Error("token could not be verified", "err", err)
+				// The token was not verified, so only the device the app
+				// reported is known.
+				s.log.Error("token could not be verified", append([]any{"err", err}, whoIs(nil, r).Attrs()...)...)
 			}
 			fail(w, http.StatusUnauthorized, "unauthorized", reason)
 			return
@@ -180,6 +256,11 @@ func (s *Server) auth(next func(http.ResponseWriter, *http.Request, *auth.Claims
 			return
 		}
 		claims.Scope = set
+		info := infoOf(r.Context())
+		info.known = true
+		info.Who = whoIs(claims, r)
+		info.Scopes = len(set)
+		info.Protocol = clientProtocol(r)
 		next(w, r, claims)
 	}
 }
@@ -193,14 +274,17 @@ func (s *Server) check(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	sent := r.URL.Query().Get("cursor")
 	cursor, err := s.openCursor(sent)
 	if err != nil {
-		s.engineError(w, err)
+		s.engineError(w, r, err)
 		return
 	}
+	info := infoOf(r.Context())
+	info.FromPosition = positionOf(cursor)
 	has, head, err := s.puller.Check(r.Context(), c.Scope, cursor)
 	if err != nil {
-		s.engineError(w, err)
+		s.engineError(w, r, err)
 		return
 	}
+	info.ToPosition = positionOf(head)
 	ok(w, checkResponse{HasChanges: has, Cursor: s.sealCursor(head, sent, cursor)})
 }
 
@@ -218,14 +302,29 @@ func (s *Server) pull(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	sent := q.Get("cursor")
 	cursor, err := s.openCursor(sent)
 	if err != nil {
-		s.engineError(w, err)
+		s.engineError(w, r, err)
 		return
 	}
 	s.Observe.PullProtocol(clientProtocol(r))
+	info := infoOf(r.Context())
+	info.FromPosition = positionOf(cursor)
 	res, err := s.puller.Pull(r.Context(), c.Scope, cursor, limit)
 	if err != nil {
-		s.engineError(w, err)
+		s.engineError(w, r, err)
 		return
+	}
+	info.ToPosition = positionOf(res.Cursor)
+	info.Rows = len(res.Changes)
+	tables := map[string]bool{}
+	for _, ch := range res.Changes {
+		tables[ch.Table] = true
+	}
+	info.Tables = len(tables)
+	if res.TotalPages != nil {
+		// The engine estimates the pages of a first sync on its first
+		// page only; later pages and incremental pulls have no count.
+		left := *res.TotalPages - 1
+		info.PagesLeft = &left
 	}
 	res.Cursor = s.sealCursor(res.Cursor, sent, cursor)
 	if res.RetryAfter > 0 {
@@ -315,23 +414,27 @@ func (s *Server) push(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 		fail(w, http.StatusRequestEntityTooLarge, "too-many", fmt.Sprintf("%d changes; a push carries at most %d, send the rest in another request", len(req.Changes), max))
 		return
 	}
-	// The device is the signed claim when the token carries one, else
-	// what the app reported. Either way it only labels; it never decides
-	// access. The database sees it too, for audit triggers.
-	device, source := observe.CleanDevice(c.Device), "token"
-	if device == "" {
-		device, source = observe.CleanDevice(r.Header.Get("Since-Device")), "header"
-	}
-	if device == "" {
-		source = ""
-	}
+	// The database sees the device too, for audit triggers.
+	device, source := infoOf(r.Context()).Device, infoOf(r.Context()).DeviceSource
+	infoOf(r.Context()).Rows = len(req.Changes)
 	ctx := connector.WithActor(r.Context(), connector.Actor{Subject: c.Subject, Device: device, DeviceSource: source})
 	results, err := s.pusher.Push(ctx, c.Scope, req.Changes)
 	if err != nil {
 		// Nothing in the response is final: the device keeps its changes
 		// and sends the same push again.
-		s.engineError(w, err)
+		s.engineError(w, r, err)
 		return
+	}
+	info := infoOf(r.Context())
+	for _, res := range results {
+		switch res.Status {
+		case engine.Applied:
+			info.Applied++
+		case engine.Rejected:
+			info.Rejected++
+		case engine.Conflict:
+			info.Conflict++
+		}
 	}
 	if s.Observe != nil {
 		for _, res := range results {
@@ -349,7 +452,10 @@ func (s *Server) push(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	okEncoded(w, r, pushResponse{Results: results})
 }
 
-func (s *Server) engineError(w http.ResponseWriter, err error) {
+func (s *Server) engineError(w http.ResponseWriter, r *http.Request, err error) {
+	// The same identity fields as the request's own line, so one grep by
+	// device finds both.
+	who := infoOf(r.Context()).Attrs()
 	var ce *engine.CursorError
 	var cont *engine.ContentionError
 	switch {
@@ -359,7 +465,7 @@ func (s *Server) engineError(w http.ResponseWriter, err error) {
 		// The database is up but busy with other work: counted on its own,
 		// never the source-unavailable event, and the device tries again.
 		s.Observe.PushContended(cont.Detail)
-		s.log.Warn("push turned away", "detail", cont.Detail, "err", cont.Error())
+		s.log.Warn("push turned away", append([]any{"detail", cont.Detail, "err", cont.Error()}, who...)...)
 		retryAfter := "1"
 		if cont.Detail == engine.DetailLocked {
 			retryAfter = "5"
@@ -372,16 +478,16 @@ func (s *Server) engineError(w http.ResponseWriter, err error) {
 		// Every read connection stayed in use past the wait for one: the
 		// database is up, so no source-unavailable alert; the device asks
 		// again, as it does after a busy push.
-		s.log.Warn("request turned away", "detail", engine.DetailBusy, "err", err.Error())
+		s.log.Warn("request turned away", append([]any{"detail", engine.DetailBusy, "err", err.Error()}, who...)...)
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Retry-After", "1")
 		w.WriteHeader(http.StatusServiceUnavailable)
 		json.NewEncoder(w).Encode(errorBody{Error: "unavailable", Detail: engine.DetailBusy})
 	default:
 		if s.Observe != nil {
-			s.Observe.Critical(observe.SourceUnavailable, "requests fail: the source database refused or did not answer", "err", err.Error())
+			s.Observe.Critical(observe.SourceUnavailable, "requests fail: the source database refused or did not answer", append([]any{"err", err.Error()}, who...)...)
 		} else {
-			s.log.Error("request failed", "err", err)
+			s.log.Error("request failed", append([]any{"err", err}, who...)...)
 		}
 		fail(w, http.StatusServiceUnavailable, "unavailable", "the source database is unavailable; retry")
 	}

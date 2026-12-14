@@ -36,7 +36,25 @@ Each server keeps a local copy of `since_changes` in a SQLite file, `changes.loc
 
 Devices learn what happened to their pushes from the response, but a response can be lost or ignored. Operators get the same facts three ways, all from the same events and none carrying row values:
 
-- **Logs.** JSON lines on stderr when it is not a terminal (readable text when it is). Every push change that was rejected or came back `conflict` is one line with table, key, status, reason, the token's `sub`, and the device (from the token's `deviceClaim` when configured, else the `Since-Device` header, with `device_source` saying which). Events that affect every device are logged at error level with an `event` field.
+- **Logs.** JSON lines on stderr when it is not a terminal (readable text when it is). Every sync request is one info line saying who synced, when, and how much; row values, keys and scope values are never logged. A pull line is one page:
+
+  ```json
+  {"time":"2026-12-13T08:14:02Z","level":"INFO","msg":"pull","sub":"ana","device":"phone-1","device_source":"token","scopes":2,"from_position":"4120","to_position":"4388","rows":268,"tables":3,"bytes":51873,"protocol":"3","duration_ms":41,"status":200}
+  ```
+
+  `from_position` is where the device started (`start` on a first sync), `bytes` is the response body as sent, and `pages_left` appears on the first page of a first sync, when the server could count it (an estimate). A push line adds up the request:
+
+  ```json
+  {"time":"2026-12-13T08:14:09Z","level":"INFO","msg":"push","sub":"ana","device":"phone-1","device_source":"token","rows":3,"applied":2,"rejected":1,"conflict":0,"bytes":214,"duration_ms":18,"status":200}
+  ```
+
+  Every push change that was rejected or came back `conflict` is also its own line with table, key, status, reason, the token's `sub`, and the device (from the token's `deviceClaim` when configured, else the `Since-Device` header, with `device_source` saying which). Failures (a busy or unavailable source database) carry the same `sub`, `device` and `device_source`, so one search by device tells the whole story. To see one device's day:
+
+  ```sh
+  grep '"device":"phone-1"' since.log
+  ```
+
+  A device checks every few seconds, so the check line is logged at debug level and does not show by default; set `log.checks` to `true` to log it at info level (see [`log`](reference/configuration.md#log)). Events that affect every device are logged at error level with an `event` field. `/metrics` counts the same traffic without any device label: `since_pull_rows_total`, `since_pull_bytes_total`, and `since_push_rows_total` by `status` (applied, rejected, conflict).
 - **Metrics.** `GET /metrics` in the Prometheus text format, on the same port as the API:
 
 | Series | Meaning |
