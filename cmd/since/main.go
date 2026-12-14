@@ -113,6 +113,8 @@ func serve(args []string) {
 	if !ok {
 		exit(log, "the configuration is not valid", 1)
 	}
+	// With log.file set, lines also go to the file from here on.
+	log = useLogFile(log, cfg)
 	warnings, ok := validateCatalog(cfg, db, true)
 	if !ok {
 		exit(log, "the database catalog check failed", 1)
@@ -162,6 +164,7 @@ func exiting(log *slog.Logger, reason string, status int) {
 // exit logs the exiting line and ends the process with status.
 func exit(log *slog.Logger, reason string, status int) {
 	exiting(log, reason, status)
+	closeLogFile()
 	os.Exit(status)
 }
 
@@ -197,25 +200,38 @@ func run(log *slog.Logger, why *exitReason, cfg *config.Config, db *config.Datab
 	defer stop()
 	// The first SIGINT, SIGTERM or SIGHUP shuts down cleanly, and names
 	// itself in the exiting line; notifications stop then, so a second
-	// one ends the process at once.
+	// one ends the process at once. The exception is SIGHUP when log.file
+	// is set: that reopens the log file and the server keeps running.
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer signal.Stop(sigs)
 	go func() {
 		defer recovered(log, "the signal handler")
-		select {
-		case s := <-sigs:
-			signal.Stop(sigs)
-			why.set("signal " + signalName(s))
-			log.Info("since stopping", "signal", signalName(s))
-			stop()
-		case <-ctx.Done():
+		for {
+			select {
+			case s := <-sigs:
+				// With a log file, SIGHUP means "reopen it" (an outside
+				// logrotate moved or emptied it), not "stop".
+				if reopenLogOnHUP(s, log) {
+					continue
+				}
+				signal.Stop(sigs)
+				why.set("signal " + signalName(s))
+				log.Info("since stopping", "signal", signalName(s))
+				stop()
+				return
+			case <-ctx.Done():
+				return
+			}
 		}
 	}()
 
 	// One observer feeds logs, /metrics and email from the same events.
 	obs := observe.New(log, newMailer(cfg, db))
 	obs.SetLogChecks(cfg.Log.Checks)
+	if logWriter != nil {
+		logCount.attach(obs.Metrics())
+	}
 	defer func() {
 		done, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -387,15 +403,6 @@ func run(log *slog.Logger, why *exitReason, cfg *config.Config, db *config.Datab
 // writer lease, once the server has shut down.
 const feedStopWait = 10 * time.Second
 
-// newLogger writes JSON when stderr is not a terminal, which is what log
-// collectors parse, and readable text when a person is watching.
-func newLogger() *slog.Logger {
-	if fi, err := os.Stderr.Stat(); err == nil && fi.Mode()&os.ModeCharDevice != 0 {
-		return slog.New(slog.NewTextHandler(os.Stderr, nil))
-	}
-	return slog.New(slog.NewJSONHandler(os.Stderr, nil))
-}
-
 // newMailer builds the email alerter, or nil when alerts.email is not set.
 func newMailer(cfg *config.Config, db *config.Database) *observe.Mailer {
 	e := cfg.Alerts.Email
@@ -448,6 +455,11 @@ func checkConfig(args []string) {
 	if !ok {
 		os.Exit(1)
 	}
+	logWarnings, err := checkLogFile(cfg.Log)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "since: %v\n", err)
+		os.Exit(1)
+	}
 
 	// The catalog check runs before the summary is printed: it drops the
 	// inherited defaults a table has no column for, so the summary shows
@@ -471,6 +483,14 @@ func checkConfig(args []string) {
 	}
 	fmt.Printf("  feed: %s\n", describeFeed(cfg.Feed, kind))
 	fmt.Printf("  changes: %s\n", describeChanges(cfg.Changes, kind))
+	if cfg.Log.File != "" {
+		fmt.Printf("  log: file %s, rotated at %d MB, %d files kept%s, %s\n", cfg.Log.File, cfg.Log.MaxSizeMB, cfg.Log.MaxFiles,
+			ifElse(cfg.Log.MaxAgeDays > 0, fmt.Sprintf(" for up to %d days", cfg.Log.MaxAgeDays), ""),
+			ifElse(cfg.Log.GzipRotated(), "gzip", "not compressed"))
+	}
+	for _, w := range logWarnings {
+		fmt.Printf("  warning: %s\n", w)
+	}
 	if cfg.PushEnabled() {
 		fmt.Printf("  push: %s\n", describePush(cfg.Push, kind))
 	}
@@ -827,4 +847,11 @@ func red(w *os.File, s string) string {
 		return s
 	}
 	return "\x1b[1;31m" + s + "\x1b[0m"
+}
+
+func ifElse(c bool, a, b string) string {
+	if c {
+		return a
+	}
+	return b
 }

@@ -256,10 +256,21 @@ Every pull and every push is one line in the server log at info level: who synce
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `checks` | boolean | `false` | Log every check at info level instead of debug. |
+| `file` | string | unset | Path of a log file. Unset keeps today's behaviour: stderr only. When set, every line also goes to this file, as JSON lines whatever stderr looks like. The directory is created (mode `0700`) if it is missing; the file is mode `0600`. Use an absolute path. |
+| `stderr` | boolean | `true` | With `file` set, `false` writes to the file only. It needs `file`. If the file cannot be written, lines go to stderr anyway until it can. |
+| `maxSizeMB` | positive integer | `10` | Rotate when a line would take the file past this size. `0` or a negative number is refused with the default named. |
+| `maxFiles` | positive integer | `5` | Rotated files kept (`since.log.1.gz` to `since.log.5.gz`, number 1 is the newest). The oldest is deleted when there are more. |
+| `maxAgeDays` | non-negative integer | `0` | Delete rotated files last written more than this many days ago. `0` means no age limit. |
+| `compress` | boolean | `true` | Gzip rotated files. With `false` they are named `since.log.1`, `since.log.2` and so on. |
 
 ```jsonc
 "log": { "checks": true }   // one info line per check, as for pull and push
+
+// An edge box that keeps its own logs: 4 files of 5 MB each at most, plus the current one
+"log": { "file": "/var/lib/since/log/since.log", "maxSizeMB": 5, "maxFiles": 4 }
 ```
+
+Logging to a file applies to `since serve` only. `/metrics` carries `since_log_write_errors_total` when `file` is set. SIGHUP reopens the file instead of stopping the server when `file` is set; without `file`, SIGHUP still stops it. `since check-config` refuses a log directory that is missing and cannot be created, or that the running user cannot write to, and warns when `maxSizeMB` times (`maxFiles` plus one) is more than the free space on that disk. How rotation, flushing and failures work is in [Keeping logs on the device](../deployment.md#keeping-logs-on-the-device).
 
 See the Logs bullet under [Monitoring](../deployment.md#monitoring) for the fields of each line.
 

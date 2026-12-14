@@ -189,7 +189,7 @@ var (
 	pullKeys     = []string{"maxRows"}
 	pushKeys     = []string{"lockTimeoutSeconds", "transactionSeconds", "maxConcurrent"}
 	diskKeys     = []string{"lowPercent", "lowBytes"}
-	logKeys      = []string{"checks"}
+	logKeys      = []string{"checks", "file", "stderr", "maxSizeMB", "maxFiles", "maxAgeDays", "compress"}
 	changesKeys  = []string{"retentionDays", "batchRows", "transactionSeconds", "leaseSeconds", "leaseRenewSeconds", "retryAfterSeconds", "probeRows", "removedTables", "localJournal", "localPollMillis", "purgeIntervalMinutes", "purgeBatchPauseMillis"}
 	connKeys     = []string{"read", "write"}
 	alertsKeys   = []string{"email"}
@@ -268,6 +268,20 @@ func checkShape(root map[string]any) error {
 	}
 	if c, ok := root["log"].(map[string]any); ok {
 		v.unknownFields("log", c, logKeys)
+		for _, f := range []struct{ key, def string }{
+			{"maxSizeMB", fmt.Sprint(DefaultLogMaxSizeMB)}, {"maxFiles", fmt.Sprint(DefaultLogMaxFiles)},
+		} {
+			if n, ok := c[f.key].(json.Number); ok {
+				if i, err := n.Int64(); err == nil && i <= 0 {
+					v.addf("log.%s: %d is not allowed; omit it for the default (%s)", f.key, i, f.def)
+				}
+			}
+		}
+		if n, ok := c["maxAgeDays"].(json.Number); ok {
+			if i, err := n.Int64(); err == nil && i < 0 {
+				v.addf("log.maxAgeDays: %d is not allowed; use 0 (or omit it) for no age limit", i)
+			}
+		}
 	}
 	if c, ok := root["changes"].(map[string]any); ok {
 		v.unknownFields("changes", c, changesKeys)

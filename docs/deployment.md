@@ -79,6 +79,7 @@ Devices learn what happened to their pushes from the response, but a response ca
 | `since_critical_events_total{kind}` | Feed down or stopped, rebuilds needed (`rebuild-needed`), schema changes, disk low, slot at risk, and `source-unavailable`: requests failing with 503 because the source database refused or did not answer (unreachable, a revoked grant, a read-only database). |
 | `since_warnings_total` | Warnings such as missing indexes. |
 | `since_alert_emails_total{result}` | Alert emails sent and failed. |
+| `since_log_write_errors_total` | Only with `log.file` set. Failures to write the log file, plus the lines they cost. Rises while the disk is full or read-only. See [Keeping logs on the device](#keeping-logs-on-the-device). |
 | `since_process_cpu_ratio` | CPU over the last 15 seconds, as a share of the cores available. |
 | `since_process_memory_bytes` | Resident memory. |
 | `since_disk_free_bytes`, `since_disk_total_bytes` | Space on the local journal's disk. |
@@ -91,6 +92,61 @@ Devices learn what happened to their pushes from the response, but a response ca
   `/metrics` needs no token. It exposes table names and counts, never keys or values; if that is too much for your network, keep the port private and let the load balancer route only `/sync/*` and `/healthz`.
 
 - **Email.** A scheduled report (server stats plus any push problems, sent every interval so its absence is itself an alert) and immediate notices over SMTP, configured under `alerts` ([configuration.md](reference/configuration.md#alerts)). For teams without a monitoring stack this is the whole story; teams with one can alert from `/metrics` instead and leave email off.
+
+### Keeping logs on the device
+
+On a small Linux router or an industrial gateway, stderr often goes nowhere that lasts. journald may keep its log in `/run`, which is gone after a reboot, and a BusyBox system may have no journal at all. The sync lines, the push rejections and the refused tokens are exactly what you want after a reboot, so Since can keep its own log file. Set `log.file` and nothing else changes: lines still go to stderr, and the file gets a copy.
+
+```json
+{
+  "log": {
+    "file": "/var/lib/since/log/since.log",
+    "maxSizeMB": 5,
+    "maxFiles": 4
+  }
+}
+```
+
+That keeps at most 5 MB in `since.log` and four older files of up to 5 MB each (gzip makes them much smaller on disk), so the log never takes more than about 25 MB. The directory is created if it is missing. The file is private to the user running Since (mode `0600`, directory `0700`). The file is always JSON lines, one object per line, even when stderr is a terminal and shows text. Add `"stderr": false` to stop copying to stderr. Rotation, flushing and failures:
+
+- **Rotation.** When a line would take `since.log` past `maxSizeMB`, Since renames it and starts a new one. Rotated files are numbered, newest first: `since.log.1.gz`, `since.log.2.gz`, up to `maxFiles`. The oldest is deleted. With `"compress": false` the names are `since.log.1`, `since.log.2` and so on. `maxAgeDays` also deletes rotated files that were last written more than that many days ago; the default `0` keeps them until `maxFiles` pushes them out.
+- **If Since is killed in the middle of a rotation.** Nothing is lost and no two files get the same number. Files move up one number at a time, highest first, so a name is always free before it is used. The old file is compressed into a temporary name and only renamed to `.gz` when complete. At the worst the new `since.log` is missing for a moment, and the lines are in `since.log.1.gz`. On the next start Since finishes what was left over.
+- **Flash and SD-card wear.** Since never writes to the card once per line. Lines are collected in memory and handed to the system at least once a second, and at once for every error-level line. The file is forced to disk when Since shuts down cleanly and when a rotated file is finished, and at no other time. A larger `maxSizeMB` means fewer rotations, and each rotation rewrites the whole file once to compress it, so on a card that matters for wear, prefer a larger file with fewer files over a small file that rotates every hour.
+- **Power loss.** A power cut can lose up to one second of info lines that Since had not yet handed to the system. The system keeps recently written data in memory for a while before it writes it to the card (on Linux often up to 30 seconds), and Since does not force that, because forcing it is what wears flash. So after a hard power cut the end of the log may be missing by more than a second; it is never garbled, because a line is written whole.
+- **If the file cannot be written** (disk full, read-only mount, directory removed), Since keeps running and serves sync as usual. It logs one error line that says so, writes to stderr from then on even if `stderr` is `false`, tries the file again once a minute, and logs one info line when it works again. `since_log_write_errors_total` counts the failures and the lines they cost. A full disk never stops sync.
+- **Checking before you start.** `since check-config` refuses a log directory that is missing and cannot be created, or that the running user cannot write to. It warns when `maxSizeMB` times (`maxFiles` plus one) is more than the free space on that disk. It does not create anything.
+
+You can also let the system rotate the file. Two ways work, and you should use one rotation or the other, not both:
+
+1. **Let Since do it.** The settings above. Nothing else to set up.
+2. **Use logrotate.** Set `log.file` and a very large `maxSizeMB` (for example 1024) so Since's own rotation never starts, and let logrotate do the work. Either style below works, and both tell Since to reopen the file with SIGHUP:
+
+   ```
+   # move and signal: the old file is renamed, Since opens a new one
+   /var/lib/since/log/since.log {
+       weekly
+       rotate 4
+       compress
+       postrotate
+           kill -HUP "$(pidof since)"
+       endscript
+   }
+
+   # copytruncate: the file is copied and emptied in place, the signal is optional but tidy
+   /var/lib/since/log/since.log {
+       weekly
+       rotate 4
+       compress
+       copytruncate
+       postrotate
+           kill -HUP "$(pidof since)"
+       endscript
+   }
+   ```
+
+   Without `log.file`, SIGHUP still stops Since as before. With it, SIGHUP only reopens the file. Use `kill -TERM` to stop. With `copytruncate`, up to a second of lines written between the copy and the truncate can be lost; that is how copytruncate works, not something Since can change.
+
+`since rebuild` and `since purge` log to stderr only; they do not use the log file.
 
 ## Sizing
 

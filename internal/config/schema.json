@@ -317,6 +317,39 @@
           "type": "boolean",
           "default": false,
           "description": "Log every check at info level instead of debug. A device checks every few seconds, so this fills the log quickly."
+        },
+        "file": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Path of a log file. Unset (the default) logs to stderr only. When set, every line goes to the file as JSON lines, and to stderr too unless stderr is false. The directory is created (mode 0700) if missing; the file is mode 0600."
+        },
+        "stderr": {
+          "type": "boolean",
+          "default": true,
+          "description": "Also write to stderr when file is set. false needs file. If the file cannot be written, lines go to stderr anyway."
+        },
+        "maxSizeMB": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 10,
+          "description": "Rotate the file when a line would take it past this many megabytes."
+        },
+        "maxFiles": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 5,
+          "description": "Rotated files to keep (since.log.1.gz, since.log.2.gz, ...). The oldest is deleted."
+        },
+        "maxAgeDays": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Delete rotated files older than this many days. 0 means no age limit."
+        },
+        "compress": {
+          "type": "boolean",
+          "default": true,
+          "description": "Gzip rotated files."
         }
       }
     },

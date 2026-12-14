@@ -85,6 +85,7 @@ func (c *Config) validate(skipSecrets bool) error {
 	if c.Disk.LowBytes < 0 {
 		v.addf("disk.lowBytes: must be a positive number of bytes, got %d", c.Disk.LowBytes)
 	}
+	c.validateLog(&v)
 	if c.Pull.MaxRows < 0 {
 		v.addf("pull.maxRows: must be a positive number of rows, got %d; omit it for the default of %d", c.Pull.MaxRows, DefaultPullMaxRows)
 	}
@@ -523,4 +524,20 @@ func joinStrategies() string {
 		s[i] = string(k)
 	}
 	return strings.Join(s, ", ")
+}
+
+// validateLog checks the log section. The numbers are range-checked while
+// the file is read (so 0 can be told from a missing key); this catches the
+// combinations.
+func (c *Config) validateLog(v *ValidationError) {
+	l := c.Log
+	if l.File != "" && strings.TrimSpace(l.File) != l.File {
+		v.addf("log.file: must not be padded with spaces")
+	}
+	if l.Stderr != nil && !*l.Stderr && l.File == "" {
+		v.addf("log.stderr: false needs log.file, or the log would go nowhere")
+	}
+	if l.MaxSizeMB < 0 || l.MaxFiles < 0 || l.MaxAgeDays < 0 {
+		v.addf("log: maxSizeMB, maxFiles and maxAgeDays must not be negative")
+	}
 }

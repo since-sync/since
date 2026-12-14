@@ -88,13 +88,45 @@ type Config struct {
 	Log Log `json:"log"`
 }
 
-// Log tunes the request lines in the server log. Every pull and push is
+// Log tunes what the server writes to its log. Every pull and push is
 // logged at info level; the check a device sends every few seconds is
 // logged at debug level, so it stays out of the log unless Checks is set.
+// File keeps the log on disk too, for boxes where stderr is not kept.
 type Log struct {
 	// Checks logs every check at info level instead of debug. Default false.
 	Checks bool `json:"checks,omitempty"`
+	// File is the path of the log file. Empty (the default) keeps the log
+	// on stderr only. When set, every line goes to the file as JSON and,
+	// unless Stderr is false, to stderr as well.
+	File string `json:"file,omitempty"`
+	// Stderr says whether lines still go to stderr when File is set.
+	// Default true. Nil means the default.
+	Stderr *bool `json:"stderr,omitempty"`
+	// MaxSizeMB rotates the file when a line would take it past this size
+	// in megabytes. Default 10.
+	MaxSizeMB int `json:"maxSizeMB,omitempty"`
+	// MaxFiles is how many rotated files are kept; the oldest is deleted.
+	// Default 5.
+	MaxFiles int `json:"maxFiles,omitempty"`
+	// MaxAgeDays deletes rotated files older than this many days. Default
+	// 0: no age limit.
+	MaxAgeDays int `json:"maxAgeDays,omitempty"`
+	// Compress gzips rotated files. Default true. Nil means the default.
+	Compress *bool `json:"compress,omitempty"`
 }
+
+// Defaults of the log section.
+const (
+	DefaultLogMaxSizeMB = 10
+	DefaultLogMaxFiles  = 5
+)
+
+// ToStderr reports whether lines still go to stderr: always when no file
+// is set, and by default when one is.
+func (l Log) ToStderr() bool { return l.File == "" || l.Stderr == nil || *l.Stderr }
+
+// GzipRotated reports whether rotated files are compressed.
+func (l Log) GzipRotated() bool { return l.Compress == nil || *l.Compress }
 
 // Disk sets the disk-low warning: it fires when the free space on a disk
 // Since keeps the local journal on is under the smaller of LowPercent of the disk
@@ -744,6 +776,12 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Disk.LowBytes == 0 {
 		c.Disk.LowBytes = DefaultDiskLowBytes
+	}
+	if c.Log.MaxSizeMB == 0 {
+		c.Log.MaxSizeMB = DefaultLogMaxSizeMB
+	}
+	if c.Log.MaxFiles == 0 {
+		c.Log.MaxFiles = DefaultLogMaxFiles
 	}
 	if e := c.Alerts.Email; e != nil && e.DigestMinutes == 0 {
 		e.DigestMinutes = DefaultDigestMinutes
