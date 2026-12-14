@@ -58,9 +58,15 @@ type connFixture struct {
 // login.
 func newConnFixture(t *testing.T, ddl ...string) *connFixture {
 	t.Helper()
+	return newConnFixtureCfg(t, connectorConfig, ddl...)
+}
+
+// newConnFixtureCfg is newConnFixture with a configuration of the test's own.
+func newConnFixtureCfg(t *testing.T, conf string, ddl ...string) *connFixture {
+	t.Helper()
 	name, admin := tempDB(t)
 	exec(t, admin, ddl...)
-	cfg, err := config.Parse([]byte(connectorConfig), config.Resolver{})
+	cfg, err := config.Parse([]byte(conf), config.Resolver{})
 	if err != nil {
 		t.Fatal(err)
 	}

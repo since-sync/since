@@ -216,6 +216,9 @@ func refusal(err error) bool {
 
 // write performs one insert or update and returns the row as stored.
 func (t *pushTx) write(ctx context.Context, w connector.Write) (connector.Row, error) {
+	if err := sqlval.TableFits(w.Table); err != nil {
+		return connector.Row{}, badKey{&connector.ConstraintError{Constraint: "malformed", Detail: err.Error(), LogDetail: "a table name since_changes cannot hold"}}
+	}
 	m, err := t.c.meta(w.Table)
 	if err != nil {
 		return connector.Row{}, err

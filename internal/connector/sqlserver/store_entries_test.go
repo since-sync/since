@@ -47,7 +47,7 @@ func TestStoreEntries(t *testing.T) {
 	at := time.Date(2026, 12, 13, 10, 0, 0, 123456000, time.UTC)
 	// Tricky strings for byte order (design 2.2): case, accents, a
 	// character below and one above U+FFFF, a NUL, an empty key.
-	docs := []string{"b", "B", "a", "é", "", "\U00010000", "a\x00b", ""}
+	docs := []string{"b", "B", "a", "é", "", "\U00010000", "a\u0001b", ""}
 	write(t, s, func(tx changes.WriteTx) {
 		first, last, err := tx.NextPositions(ctx, len(docs)+2)
 		if err != nil || first != 1 || last != int64(len(docs))+2 {

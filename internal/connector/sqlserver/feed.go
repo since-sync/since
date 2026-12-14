@@ -765,7 +765,8 @@ func pollChanges(rows []ctRow) []apply.Change {
 	return out
 }
 
-// keyTooLong is a key text since_changes cannot hold (design section 1).
+// keyTooLong is a key or scope text since_changes cannot hold: too long
+// (design section 1) or containing U+0000 (design 2.2).
 type keyTooLong struct {
 	table string
 	err   error
@@ -784,8 +785,8 @@ func (f *Feed) fits(r ctRow) error {
 		return nil
 	}
 	if stamped, ok := scope.Stamp(t, scope.RowFrom(t, r.values)); ok {
-		if n := len(changes.ScopeKey(stamped)); n > sqlval.MaxScopeBytes {
-			return fmt.Errorf("scope text of %d bytes is longer than the %d since_changes holds", n, sqlval.MaxScopeBytes)
+		if err := sqlval.ScopeFits(changes.ScopeKey(stamped)); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -825,7 +826,7 @@ func (f *Feed) poll(ctx context.Context) error {
 	}
 	for _, r := range got.rows {
 		if err := f.fits(r); err != nil {
-			feedcore.Critical(f.Observe, f.log, observe.UnsupportedKey, "a row's key or scope text is longer than since_changes holds; the feed stops before it until the row or the configuration is fixed",
+			feedcore.Critical(f.Observe, f.log, observe.UnsupportedKey, "a row's key or scope text is longer than since_changes holds, or contains U+0000; the feed stops before it until the row or the configuration is fixed",
 				"table", r.table, "err", err.Error())
 			return &keyTooLong{table: r.table, err: err}
 		}

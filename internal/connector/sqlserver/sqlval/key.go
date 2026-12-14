@@ -151,8 +151,41 @@ func WritableKey(text string) error {
 	return KeyFits(text)
 }
 
-// KeyFits refuses key text longer than MaxKeyBytes bytes of UTF-8.
+// NoNul refuses text containing U+0000. since_changes keeps key, scope and
+// table text as varbinary, and SQL Server's varbinary comparison ignores
+// trailing zero bytes, so such text could collide with the same text
+// without the zero (design 2.2). what names the text in the message.
+func NoNul(what, text string) error {
+	if strings.ContainsRune(text, 0) {
+		return fmt.Errorf("%s contains U+0000, which since_changes cannot keep apart from the same text without it", what)
+	}
+	return nil
+}
+
+// ScopeFits refuses scope text since_changes cannot hold: longer than
+// MaxScopeBytes bytes of UTF-8, or containing U+0000.
+func ScopeFits(text string) error {
+	if len(text) > MaxScopeBytes {
+		return fmt.Errorf("scope text of %d bytes is longer than the %d since_changes holds", len(text), MaxScopeBytes)
+	}
+	return NoNul("scope text", text)
+}
+
+// TableFits refuses a table name since_changes cannot hold: longer than
+// MaxTableBytes bytes of UTF-8, or containing U+0000.
+func TableFits(name string) error {
+	if len(name) > MaxTableBytes {
+		return fmt.Errorf("table name of %d bytes is longer than the %d since_changes holds", len(name), MaxTableBytes)
+	}
+	return NoNul("table name", name)
+}
+
+// KeyFits refuses key text since_changes cannot hold: longer than
+// MaxKeyBytes bytes of UTF-8, or containing U+0000.
 func KeyFits(text string) error {
+	if err := NoNul("key text", text); err != nil {
+		return err
+	}
 	if len(text) > MaxKeyBytes {
 		return fmt.Errorf("key text of %d bytes is longer than the %d since_changes holds", len(text), MaxKeyBytes)
 	}

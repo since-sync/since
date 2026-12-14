@@ -262,6 +262,10 @@ func TestCheckWritableKeys(t *testing.T) {
 		{"decimal", rw("id", "decimal(9,0)", ""), "cannot mint", false},
 		{"nvarchar, case insensitive", rw("id", "nvarchar(20)", "SQL_Latin1_General_CP1_CI_AS"), "collation SQL_Latin1_General_CP1_CI_AS", false},
 		{"nvarchar, accent insensitive", rw("id", "nvarchar(20)", "Latin1_General_CS_AI"), "collation Latin1_General_CS_AI", false},
+		{"nvarchar, Japanese case insensitive", rw("id", "nvarchar(20)", "Japanese_CI_AS"), "collation Japanese_CI_AS", false},
+		{"varchar, case insensitive", rw("id", "varchar(20)", "Latin1_General_100_CI_AS_SC"), "collation Latin1_General_100_CI_AS_SC", false},
+		{"nchar", rw("id", "nchar(10)", "Latin1_General_100_BIN2"), "pads its text with spaces", false},
+		{"nvarchar, case and accent sensitive", rw("id", "nvarchar(20)", "Latin1_General_CS_AS_KS_WS"), "", false},
 		{"nvarchar, binary", rw("id", "nvarchar(20)", "Latin1_General_100_BIN2"), "", false},
 		{"varchar, case sensitive", rw("id", "varchar(20)", "Latin1_General_CS_AS"), "", false},
 	}

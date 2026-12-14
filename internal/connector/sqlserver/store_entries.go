@@ -421,8 +421,8 @@ func checkEntry(e changes.Entry) error {
 	if e.SourceTable == changes.Bookkeeping || e.SourceTable == "" {
 		return fmt.Errorf("changes: Upsert of an entry with source_table %q", e.SourceTable)
 	}
-	if len(e.SourceTable) > sqlval.MaxTableBytes {
-		return fmt.Errorf("changes: table name of %d bytes is longer than the %d since_changes holds", len(e.SourceTable), sqlval.MaxTableBytes)
+	if err := sqlval.TableFits(e.SourceTable); err != nil {
+		return fmt.Errorf("changes: %w", err)
 	}
 	if err := sqlval.KeyFits(e.DocID); err != nil {
 		return fmt.Errorf("changes: %s: %w", e.SourceTable, err)
@@ -432,8 +432,8 @@ func checkEntry(e changes.Entry) error {
 			return fmt.Errorf("changes: %s parent: %w", e.SourceTable, err)
 		}
 	}
-	if len(e.Scope) > sqlval.MaxScopeBytes {
-		return fmt.Errorf("changes: %s: scope text of %d bytes is longer than the %d since_changes holds", e.SourceTable, len(e.Scope), sqlval.MaxScopeBytes)
+	if err := sqlval.ScopeFits(e.Scope); err != nil {
+		return fmt.Errorf("changes: %s: %w", e.SourceTable, err)
 	}
 	return nil
 }

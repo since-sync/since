@@ -327,3 +327,32 @@ func TestScopeText(t *testing.T) {
 		}
 	}
 }
+
+// U+0000 anywhere in key, scope or table text is malformed (design 2.2),
+// as is a key over the limit; ordinary text passes.
+func TestNulIsMalformed(t *testing.T) {
+	for _, text := range []string{"a\x00b", "a\x00", "\x00", "\x00a"} {
+		if err := sqlval.KeyFits(text); err == nil || !strings.Contains(err.Error(), "U+0000") {
+			t.Errorf("sqlval.KeyFits(%q) = %v", text, err)
+		}
+		if err := sqlval.WritableKey(text); err == nil {
+			t.Errorf("sqlval.WritableKey(%q) passed", text)
+		}
+		if err := sqlval.ScopeFits(text); err == nil {
+			t.Errorf("sqlval.ScopeFits(%q) passed", text)
+		}
+		if err := sqlval.TableFits(text); err == nil {
+			t.Errorf("sqlval.TableFits(%q) passed", text)
+		}
+	}
+	for _, text := range []string{"", "a", "a b", "é"} {
+		if sqlval.KeyFits(text) != nil || sqlval.ScopeFits(text) != nil || sqlval.TableFits(text) != nil {
+			t.Errorf("%q refused", text)
+		}
+	}
+	if sqlval.KeyFits(strings.Repeat("k", 1000)) != nil || sqlval.KeyFits(strings.Repeat("k", 1001)) == nil ||
+		sqlval.ScopeFits(strings.Repeat("s", 500)) != nil || sqlval.ScopeFits(strings.Repeat("s", 501)) == nil ||
+		sqlval.TableFits(strings.Repeat("t", 128)) != nil || sqlval.TableFits(strings.Repeat("t", 129)) == nil {
+		t.Error("a length limit moved")
+	}
+}
