@@ -257,6 +257,28 @@ func (v *Verifier) scopeEntries(value any) ([]string, error) {
 	return nil, fmt.Errorf("%w: expected an array of strings", ErrScopeInvalid)
 }
 
+// Peek reads the subject and expiry from a token's payload without
+// checking anything. The values are whatever the sender wrote, so they only
+// ever label a log line; they never decide access. ok is false when the
+// token has no readable payload.
+func Peek(token string) (sub string, exp time.Time, ok bool) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return "", time.Time{}, false
+	}
+	payload, err := b64(parts[1])
+	if err != nil {
+		return "", time.Time{}, false
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(payload, &raw); err != nil {
+		return "", time.Time{}, false
+	}
+	sub, _ = raw["sub"].(string)
+	exp, _ = numericDate(raw["exp"])
+	return sub, exp, true
+}
+
 // Seal is the issuer side of scopeCipher, for tests and for issuers written
 // in Go: it encrypts the JSON array with a fresh nonce and returns the
 // base64url claim value.

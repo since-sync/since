@@ -90,6 +90,12 @@ type Observer struct {
 	// logChecks lifts the check line from debug to info (log.checks).
 	logChecks bool
 
+	// refMu guards ref, the per-address state of the refused token rate
+	// rule (refusals.go). refClock replaces the clock in tests.
+	refMu    sync.Mutex
+	ref      refusals
+	refClock func() time.Time
+
 	devMu     sync.Mutex
 	devSeen   map[string]time.Time // devices with push problems, last seen
 	devPruned time.Time

@@ -181,6 +181,9 @@ func (r *statusRecorder) Write(b []byte) (int, error) {
 type reqInfo struct {
 	observe.Request
 	known bool
+	// token is the raw token of a request that passed, kept only so a
+	// later refusal can fingerprint it. It is never logged.
+	token string
 }
 
 type ctxInfo struct{}
@@ -231,12 +234,15 @@ func (s *Server) auth(next func(http.ResponseWriter, *http.Request, *auth.Claims
 		// The scheme is case-insensitive (RFC 7235).
 		scheme, token, _ := strings.Cut(strings.TrimSpace(r.Header.Get("Authorization")), " ")
 		if !strings.EqualFold(scheme, "Bearer") || strings.TrimSpace(token) == "" {
+			s.refused(r, "missing", "", nil)
 			fail(w, http.StatusUnauthorized, "unauthorized", "a bearer token is required")
 			return
 		}
-		claims, err := s.verifier.Verify(strings.TrimSpace(token))
+		token = strings.TrimSpace(token)
+		claims, err := s.verifier.Verify(token)
 		if err != nil {
 			reason, ok := tokenReason(err)
+			s.refused(r, refusalKind(err), token, nil)
 			if !ok {
 				// Not the token's fault: the key set could not be fetched,
 				// for example. Every device is locked out, so say so loudly.
@@ -252,6 +258,7 @@ func (s *Server) auth(next func(http.ResponseWriter, *http.Request, *auth.Claims
 		// query and report the database down.
 		set, err := s.puller.CheckScope(claims.Scope)
 		if err != nil {
+			s.refused(r, "scope-invalid", token, claims)
 			fail(w, http.StatusUnauthorized, "unauthorized", err.Error())
 			return
 		}
@@ -261,6 +268,7 @@ func (s *Server) auth(next func(http.ResponseWriter, *http.Request, *auth.Claims
 		info.Who = whoIs(claims, r)
 		info.Scopes = len(set)
 		info.Protocol = clientProtocol(r)
+		info.token = token
 		next(w, r, claims)
 	}
 }
@@ -366,6 +374,7 @@ type pushResponse struct {
 
 func (s *Server) push(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 	if s.pusher == nil || !s.cfg.PushEnabled() {
+		s.refused(r, "tier-refused", infoOf(r.Context()).token, c)
 		fail(w, http.StatusForbidden, "pull-only", "this server runs in pull mode")
 		return
 	}
@@ -551,4 +560,61 @@ func tokenReason(err error) (string, bool) {
 		}
 	}
 	return "token could not be verified", false
+}
+
+// refusalKind names the verifier's verdict on a token as a short word, for
+// the refusal log line and the since_auth_refused_total label. A failure
+// that is the server's rather than the token's is "unverifiable".
+func refusalKind(err error) string {
+	switch {
+	case errors.Is(err, auth.ErrMalformed):
+		return "malformed"
+	case errors.Is(err, auth.ErrAlgorithm):
+		return "bad-algorithm"
+	case errors.Is(err, auth.ErrUnknownKey):
+		return "unknown-key"
+	case errors.Is(err, auth.ErrSignature):
+		return "bad-signature"
+	case errors.Is(err, auth.ErrIssuer):
+		return "wrong-issuer"
+	case errors.Is(err, auth.ErrAudience):
+		return "wrong-audience"
+	case errors.Is(err, auth.ErrExpired):
+		return "expired"
+	case errors.Is(err, auth.ErrNotYetValid):
+		return "not-yet-valid"
+	case errors.Is(err, auth.ErrScopeMissing):
+		return "scope-missing"
+	case errors.Is(err, auth.ErrScopeInvalid):
+		return "scope-invalid"
+	case errors.Is(err, auth.ErrScopeCipher):
+		return "scope-undecryptable"
+	}
+	return "unverifiable"
+}
+
+// refused reports a request turned away for its token or its tier. The
+// token's sub and exp are read without trusting them, so a refused token
+// can still be told apart; claims, when the token did verify (a tier
+// refusal), supplies them instead. The token itself, the Authorization
+// header and cookies are never passed on.
+func (s *Server) refused(r *http.Request, reason, token string, claims *auth.Claims) {
+	ref := observe.Refusal{
+		Reason:       reason,
+		RemoteAddr:   r.RemoteAddr,
+		ForwardedFor: strings.Join(r.Header.Values("X-Forwarded-For"), ", "),
+		RealIP:       r.Header.Get("X-Real-IP"),
+		UserAgent:    r.UserAgent(),
+		Device:       observe.CleanDevice(r.Header.Get("Since-Device")),
+		Path:         r.URL.Path,
+		Method:       r.Method,
+		Protocol:     strings.TrimSpace(r.Header.Get("Since-Protocol")),
+		Token:        token,
+	}
+	if claims != nil {
+		ref.Subject, ref.Expires = claims.Subject, claims.ExpiresAt
+	} else if token != "" {
+		ref.Subject, ref.Expires, _ = auth.Peek(token)
+	}
+	s.Observe.TokenRefused(ref)
 }

@@ -55,12 +55,20 @@ Devices learn what happened to their pushes from the response, but a response ca
   ```
 
   A device checks every few seconds, so the check line is logged at debug level and does not show by default; set `log.checks` to `true` to log it at info level (see [`log`](reference/configuration.md#log)). Events that affect every device are logged at error level with an `event` field. `/metrics` counts the same traffic without any device label: `since_pull_rows_total`, `since_pull_bytes_total`, and `since_push_rows_total` by `status` (applied, rejected, conflict).
+  **Refused tokens.** Every request to a sync route that gets a `401` or a `403` leaves one warn line, `token refused`, so an operator can see that someone tried. `reason` is the verifier's verdict: `missing`, `malformed`, `expired`, `bad-signature`, `wrong-issuer`, `wrong-audience`, `scope-missing`, `scope-invalid`, `bad-algorithm`, `unknown-key`, `not-yet-valid`, `scope-undecryptable`, `unverifiable` (Since could not fetch the keys; also logged as an error), or `tier-refused` (a `403` because the server does not take pushes). `remote_addr` is the TCP peer's address without the port. `forwarded_for` and `real_ip` are `X-Forwarded-For` and `X-Real-IP` as received: anyone can send those, so trust only `remote_addr`. `device` is the `Since-Device` header, cleaned like the request log cleans it, and `protocol` is the `Since-Protocol` header when the client sent one. When the token could be read but failed (an expired one, a wrong signature), `token_sub` and `token_exp` show what it claimed, unchecked. `token_fingerprint` is the first 12 hex characters of the SHA-256 of the token, so repeated tries with one token look different from tries with many. The token, the `Authorization` header and cookies are never logged.
+
+  ```json
+  {"time":"2026-12-14T09:02:11Z","level":"WARN","msg":"token refused","reason":"bad-signature","remote_addr":"203.0.113.9","forwarded_for":"198.51.100.7, 10.0.0.1","user_agent":"since-test/1.0","device":"phone-1","path":"/sync/pull","method":"GET","protocol":"3","token_sub":"ana","token_exp":"2026-12-14T10:00:00Z","token_fingerprint":"9f2c41aa07be"}
+  ```
+
+  A flood does not flood the log. After 20 `token refused` lines from one `remote_addr` within a minute, that address gets one summary line a minute instead, `token refused, lines held back`, with `count` (all refusals that minute) and `held_back` (lines not written). When a minute ends with 20 or fewer refusals, the address gets full lines again. Every refusal is still counted in `since_auth_refused_total{reason}`. The server tracks at most 1024 addresses; the oldest are dropped first.
 - **Metrics.** `GET /metrics` in the Prometheus text format, on the same port as the API:
 
 | Series | Meaning |
 | --- | --- |
 | `since_push_changes_total{table,status,reason}` | Every pushed change by outcome. |
 | `since_push_problem_devices` | Distinct devices with a push problem in the last hour. One series; which devices they are is in the log and the report. |
+| `since_auth_refused_total{reason}` | Requests refused for their token or tier (`401`, `403`), by the `reason` in the `token refused` log line. Counts every refusal, including lines held back by the rate rule. |
 | `since_http_requests_total{route,code}` | `check`, `pull`, `push` responses. |
 | `since_pull_protocol_total{protocol}` | Pulls by the protocol the client sends in `Since-Protocol` (`2` when it sends none), so devices on an older client show. |
 | `since_feed_up` | 1 while the change feed is streaming. |
