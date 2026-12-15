@@ -2,6 +2,7 @@ package sqlserver
 
 import (
 	"context"
+	"crypto/x509"
 	"database/sql/driver"
 	"errors"
 	"fmt"
@@ -272,3 +273,20 @@ func errorNumber(err error) int32 {
 	}
 	return 0
 }
+
+// certificateError reports whether err is the client refusing the server's
+// certificate (not trusted, wrong name, expired), which is the usual first
+// failure against a stock SQL Server that presents a self-signed one.
+func certificateError(err error) bool {
+	var unknown x509.UnknownAuthorityError
+	var invalid x509.CertificateInvalidError
+	var host x509.HostnameError
+	return errors.As(err, &unknown) || errors.As(err, &invalid) || errors.As(err, &host) ||
+		strings.Contains(err.Error(), "x509:")
+}
+
+// certificateHint is the fix for a certificate error, to follow the error
+// itself.
+const certificateHint = "; the server's TLS certificate was refused. Trust the certificate's authority: add certificate=/path/to/ca.pem to the query of DATABASE_URL " +
+	"(and hostNameInCertificate=NAME if the certificate names another host). " +
+	"For a lab only, TrustServerCertificate=true in the query of DATABASE_URL accepts any certificate, or SYNC_DB_TLS=false turns encryption off; neither is for production"

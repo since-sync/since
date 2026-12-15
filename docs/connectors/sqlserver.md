@@ -32,7 +32,16 @@ sqlcmd -b -S "$SERVER" -d app -i since-setup.sql
 
 The script turns on snapshot isolation and Change Tracking on the database, turns Change Tracking on for each table in `tables`, creates the `since` schema with `since_changes`, its indexes and the bookkeeping rows, creates the `since_sync` role, and adds the user named by `-role` to it. It only adds, it is safe to run again, and the same inputs give the same bytes. Nothing is added to your tables.
 
-Create the login and the database user first (`CREATE LOGIN since WITH PASSWORD = '...'; CREATE USER since FOR LOGIN since;`). The connection never comes from the config file: use `SYNC_DB_TYPE=sqlserver` with the other `SYNC_DB_*` variables, or a `sqlserver://` (or `mssql://`) URL in `DATABASE_URL`. The database name is the `database` query parameter of the URL, or `SYNC_DB_NAME`. Encryption is on by default.
+Create the login and the database user first (`CREATE LOGIN since WITH PASSWORD = '...'; CREATE USER since FOR LOGIN since;`). The connection never comes from the config file: use `SYNC_DB_TYPE=sqlserver` with the other `SYNC_DB_*` variables, or a `sqlserver://` (or `mssql://`) URL in `DATABASE_URL`. The database name is the `database` query parameter of the URL, or `SYNC_DB_NAME`. Encryption is on by default; see Connecting below for a server with a self-signed certificate.
+
+### Connecting
+
+The connection is encrypted by default, and Since checks the server's certificate. A stock SQL Server presents a self-signed certificate, so the first connection fails with `x509: certificate ... not valid for any names` (or `signed by unknown authority`). The error message itself names these fixes:
+
+- **Trust the server's authority (production).** Put the certificate authority's file in the query of `DATABASE_URL`: `sqlserver://since:PASSWORD@db.example.com:1433?database=app&certificate=/etc/since/ca.pem`. If the certificate names another host than the one you connect to, add `hostNameInCertificate=NAME`. Install a certificate from your own authority on the server, or export the self-signed one, and point `certificate` at it.
+- **Turn verification off (labs only).** `TrustServerCertificate=true` in the query of `DATABASE_URL` keeps the connection encrypted but accepts any certificate, so anyone between Since and the server could pass for it. `SYNC_DB_TLS=false` (or `encrypt=disable` in the URL) turns encryption off altogether and sends the password and the data in the clear. Use either only on a lab or a laptop, never in production.
+
+Every other query parameter of the URL (`ApplicationIntent` and so on) goes to the driver as written. `ApplicationIntent=ReadOnly` is refused by `check-config`, because Since writes.
 
 ### The role
 

@@ -8,6 +8,7 @@ package sqlserver
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -115,7 +116,11 @@ func Open(ctx context.Context, d *config.Database, cfg *config.Config) (*Connect
 	defer cancel()
 	if err := c.app.PingContext(pctx); err != nil {
 		c.Close()
-		return nil, fmt.Errorf("cannot reach SQL Server at %s: %v", d.Host, classify(err))
+		msg := fmt.Sprintf("cannot reach SQL Server at %s: %v", d.Host, classify(err))
+		if certificateError(err) {
+			msg += certificateHint
+		}
+		return nil, errors.New(msg)
 	}
 	schema := cfg.SchemaOr(d.Schema)
 	if schema == "" {
