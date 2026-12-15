@@ -196,6 +196,22 @@ jobs:
         if: failure()
         run: docker logs mssql 2>&1 | tail -80
 
+  # The command a developer runs, on every push: the whole server suite in a
+  # container against database containers. Only Docker is used from the host.
+  docker-suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: make test-docker
+        run: make test-docker
+      - name: Summary
+        if: always()
+        run: |
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          cat .test-output/summary.txt >> "$GITHUB_STEP_SUMMARY" || true
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
   # NON-BLOCKING: the fault-injection layer (design 11.1) on a three-member
   # replica set: a killed primary during a feed write and during a push, a
   # stepdown during a push batch, the lease taken over when the writer's

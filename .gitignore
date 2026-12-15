@@ -24,3 +24,6 @@ dev/supabase/since.db*
 graphify-out/
 .code-review-graph/
 /since
+
+# Output of make test-docker
+/.test-output/

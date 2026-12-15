@@ -17,7 +17,7 @@
 services:
   postgres:
     image: postgres:16
-    command: ["postgres", "-c", "wal_level=logical", "-c", "max_replication_slots=8", "-c", "max_wal_senders=8"]
+    command: ["postgres", "-c", "wal_level=logical", "-c", "max_replication_slots=32", "-c", "max_wal_senders=32"]
     environment:
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: app
@@ -32,7 +32,7 @@ services:
       retries: 20
 
   mongo:
-    image: mongo:8
+    image: mongo:7
     # enableTestCommands lets the tests use fail points, as CI does.
     command: ["mongod", "--replSet", "rs0", "--bind_ip_all", "--port", "27019", "--setParameter", "enableTestCommands=1"]
     ports: ["27019:27019"]
@@ -46,7 +46,7 @@ services:
   # of a plain `docker compose up --wait`, which fails on exited containers;
   # `make dev-up` (docker compose run --rm mongo-init) runs it.
   mongo-init:
-    image: mongo:8
+    image: mongo:7
     profiles: ["init"]
     depends_on:
       mongo:
@@ -60,3 +60,48 @@ services:
     # initiated with MONGO_HOST.
     entrypoint: ["mongosh", "--host", "mongo", "--port", "27019", "--quiet", "/init.js"]
     restart: "no"
+
+  # Only for `make test-docker` (profile "test"): SQL Server for the SQL
+  # Server tests and the acceptance matrix. The image exists for amd64 only,
+  # so on an Apple chip it runs under emulation: Docker Desktop needs
+  # "Use Rosetta for x86_64/amd64 emulation" turned on, and it is slow there.
+  mssql:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    platform: linux/amd64
+    profiles: ["test"]
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: Developer
+      MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:-Since2026CiPassw0rd}
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -C -Q 'SELECT 1' >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 20s
+
+  # The test runner (dev/test/Dockerfile). It runs in the network of the
+  # mongo service, because the replica set names its member localhost:27019
+  # and a client is told to reconnect to that name: from here "localhost"
+  # is mongod. postgres and mssql still resolve by their service names.
+  # dev/test/docker.sh starts it; plain `make dev-up` never does.
+  tests:
+    build:
+      context: .
+      dockerfile: dev/test/Dockerfile
+    image: since-test-runner
+    profiles: ["test"]
+    network_mode: "service:mongo"
+    working_dir: /src
+    environment:
+      MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:-Since2026CiPassw0rd}
+    volumes:
+      - .:/src
+      - since-test-gomod:/cache/go-mod
+      - since-test-gobuild:/cache/go-build
+
+volumes:
+  since-test-gomod:
+    external: true
+  since-test-gobuild:
+    external: true
