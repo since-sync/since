@@ -7,19 +7,37 @@
 # COMPOSE_PROJECT_NAME is honoured (compose reads it). Output goes to
 # .test-output/ (git-ignored): full.log, one log per phase, summary.txt.
 # Every step prints a banner, so a failure says which step it was.
+#
+# Runs on the host, so it is written for bash 3.2 (the one macOS ships) and
+# uses no GNU-only options. No database port is published on the host: the
+# tests run in a container in the same network and reach each database by
+# its service name.
 set -u
 cd "$(dirname "$0")/../.."
 
+# Docker Desktop on a Mac keeps its credential helper in a folder that is not
+# always on PATH; without it `docker compose build` fails with "error getting
+# credentials ... docker-credential-desktop: executable file not found".
+if ! command -v docker-credential-desktop >/dev/null 2>&1; then
+  DD_BIN=/Applications/Docker.app/Contents/Resources/bin
+  if [ -d "$DD_BIN" ]; then PATH="$PATH:$DD_BIN"; export PATH; fi
+  if ! command -v docker-credential-desktop >/dev/null 2>&1 && grep -q 'credsStore' "$HOME/.docker/config.json" 2>/dev/null; then
+    echo "WARNING: docker-credential-desktop is not on PATH. Fix: add /Applications/Docker.app/Contents/Resources/bin to PATH, or remove the \"credsStore\" line from ~/.docker/config.json. Continuing: pulling public images may still work." >&2
+  fi
+fi
+
 DB="${1:-${DB:-all}}"
+# KINDS_NET: the phases that run in the compose network (they reach postgres
+# and mssql by name); KINDS_MONGO: the MongoDB phase, which runs in the
+# network of the mongo container. Each DB= value starts only what it needs.
 case "$DB" in
-  all)       KINDS="unit postgres mongodb sqlserver"; SERVICES="postgres mongo mssql" ;;
-  postgres)  KINDS="postgres";  SERVICES="postgres mongo" ;;
-  mongodb)   KINDS="mongodb";   SERVICES="mongo" ;;
-  sqlserver) KINDS="sqlserver"; SERVICES="mongo mssql" ;;
+  all)       KINDS_NET="unit postgres sqlserver"; KINDS_MONGO="mongodb"; SERVICES="postgres mongo mssql" ;;
+  postgres)  KINDS_NET="postgres";  KINDS_MONGO="";        SERVICES="postgres" ;;
+  mongodb)   KINDS_NET="";          KINDS_MONGO="mongodb"; SERVICES="mongo" ;;
+  sqlserver) KINDS_NET="sqlserver"; KINDS_MONGO="";        SERVICES="mssql" ;;
   *) echo "DB must be postgres, mongodb or sqlserver (or empty for everything), not '$DB'" >&2; exit 2 ;;
 esac
-# The runner shares the network of the mongo service (see docker-compose.yml),
-# so that service is always started, whichever database is tested.
+KINDS="$KINDS_NET $KINDS_MONGO"
 
 # Seconds to wait for each database to become healthy. SQL Server under
 # emulation on an Apple chip can need several minutes.
@@ -77,7 +95,9 @@ wait_healthy() {
 }
 
 step 1 "checking Docker and the cache volumes"
-echo "docker $(docker version -f '{{.Server.Version}}' 2>/dev/null), $(docker compose version --short 2>/dev/null), host architecture $(uname -m)"
+echo "docker $(docker version -f '{{.Server.Version}}' 2>/dev/null), compose $(docker compose version --short 2>/dev/null), host architecture $(uname -m)"
+echo "docker has $(docker info -f '{{.MemTotal}}' 2>/dev/null | awk '{printf "%.1f", $1/1073741824}') GB of memory and $(docker info -f '{{.NCPU}}' 2>/dev/null) CPUs; this folder's disk has $(df -k . 2>/dev/null | awk 'NR==2 {printf "%.1f", $4/1048576}') GB free"
+echo "ports opened on this machine: none (the tests reach the databases by name inside Docker)"
 # Caches that outlive a run, so the second run is fast. They are external
 # volumes so `down -v` leaves them alone.
 docker volume create since-test-gomod >/dev/null && docker volume create since-test-gobuild >/dev/null \
@@ -87,7 +107,7 @@ step 2 "building the test runner image (the first time this downloads Go, psql, 
 dc build tests || die "step 2" "the test runner image did not build. The error above names the package or download that failed."
 
 step 3 "starting the databases: $SERVICES"
-dc up -d $SERVICES || { show_logs $SERVICES; die "step 3" "a database container could not be started. If a port is already in use, run 'make dev-down' (or stop the other clone) and try again."; }
+dc up -d $SERVICES || { show_logs $SERVICES; die "step 3" "a database container could not be started. If a port is already in use, run 'make test-docker-down' and try again."; }
 for s in $SERVICES; do
   case "$s" in
     postgres) wait_healthy postgres "PostgreSQL 16" || die "step 3" "PostgreSQL did not become healthy." ;;
@@ -102,11 +122,19 @@ case " $KINDS " in
   *) echo "not needed for this run" ;;
 esac
 
-step 5 "running the tests in the container: $KINDS"
+step 5 "running the tests in containers: $KINDS"
 rm -f "$OUT"/*.log "$OUT/summary.txt"
 start=$SECONDS
-dc run --rm -T --no-deps -e KINDS="$KINDS" -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" tests 2>&1 | tee "$OUT/full.log"
-rc=${PIPESTATUS[0]}
+rc=0
+: > "$OUT/full.log"
+if [ -n "$KINDS_NET" ]; then
+  dc run --rm -T --no-deps -e KINDS="$KINDS_NET" -e KEEP_SUMMARY=1 -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" tests 2>&1 | tee -a "$OUT/full.log"
+  [ "${PIPESTATUS[0]}" -eq 0 ] || rc=1
+fi
+if [ -n "$KINDS_MONGO" ]; then
+  dc run --rm -T --no-deps -e KINDS="$KINDS_MONGO" -e KEEP_SUMMARY=1 -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" tests-mongo 2>&1 | tee -a "$OUT/full.log"
+  [ "${PIPESTATUS[0]}" -eq 0 ] || rc=1
+fi
 took=$((SECONDS - start))
 
 step 6 "stopping the databases"

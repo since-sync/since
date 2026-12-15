@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Runs inside the test container: the phases named in KINDS, one go test run
 # each, a log per phase in OUT_DIR, one summary line per phase at the end.
-# Exits non-zero if any phase failed. The databases are already up.
+# Exits non-zero if any phase failed. The databases are already up. With
+# KEEP_SUMMARY set the summary of an earlier run is added to, not replaced.
 set -u
 
 OUT="${OUT_DIR:-/src/.test-output}"
 KINDS="${KINDS:-unit postgres mongodb sqlserver}"
 mkdir -p "$OUT"
-: > "$OUT/summary.txt"
+: "${KEEP_SUMMARY:=}"
+if [ -z "$KEEP_SUMMARY" ]; then : > "$OUT/summary.txt"; fi
 rc=0
 
 # The fault-injection tests of the MongoDB package stay skipped here

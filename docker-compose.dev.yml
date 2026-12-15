@@ -1,0 +1,15 @@
+# Added to docker-compose.yml by `make dev-up` (and the other dev targets):
+# the ports the tests that run with Go on the host use. Both are bound to
+# 127.0.0.1, so nothing outside this machine can connect, and neither is a
+# default port, so a PostgreSQL or MongoDB you already run is never touched.
+#
+# PostgreSQL: SINCE_PG_PORT (default 54329).
+# MongoDB: 27019, fixed. The replica set names its member "localhost:27019"
+# and clients reconnect to that name, so the host port must be the one mongod
+# listens on. (SINCE_TEST_MONGO_PORT in dev/preflight.sh only changes where
+# the checks look.)
+services:
+  postgres:
+    ports: ["127.0.0.1:${SINCE_PG_PORT:-54329}:5432"]
+  mongo:
+    ports: ["127.0.0.1:27019:27019"]
