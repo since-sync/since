@@ -1,6 +1,6 @@
 # Local databases for development and integration tests.
 #
-#   docker compose up -d
+#   make dev-up
 #   make test-integration
 #
 # Postgres runs with logical replication on and the test schema loaded.
@@ -33,8 +33,12 @@ services:
       timeout: 3s
       retries: 20
 
+  # One-shot: it exits when the replica set is ready. The profile keeps it out
+  # of a plain `docker compose up --wait`, which fails on exited containers;
+  # `make dev-up` (docker compose run --rm mongo-init) runs it.
   mongo-init:
     image: mongo:8
+    profiles: ["init"]
     depends_on:
       mongo:
         condition: service_healthy

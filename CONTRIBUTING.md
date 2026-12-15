@@ -13,7 +13,7 @@ Read the design notes before proposing a change to the protocol or the configura
 ## Running the tests
 
 ```sh
-docker compose up -d --wait          # PostgreSQL with logical WAL and the test schema, MongoDB
+make dev-up                          # PostgreSQL with logical WAL and the test schema, MongoDB
 make test-integration                # everything, against those databases
 SINCE_TEST_LATENCY=1 make test-integration   # adds the push latency measurement
 ```
