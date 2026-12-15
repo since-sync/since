@@ -19,6 +19,10 @@ With carriers:
 
 Carriers are an **optional add-on**: a separate SDK package with its own storage, and a server feature switched on by config (`carry.enabled`, off by default). Apps that do not install the package, and servers that do not switch it on, are unchanged. The core client keeps its "hooks only, no storage" design.
 
+**The main SDK starts every sync.** The scheduler in the main SDK decides when to sync and by which route. The add-on does not run on its own: it registers a peer route with the main SDK, and the SDK uses it when the server cannot be reached, or to hand on what it holds when a peer is near. App code never calls the add-on directly; `syncOnce()`, `notifyChanged()` and the event helper work the same with or without it.
+
+The add-on is installed by the developer at build time (it carries native Bluetooth and Wi-Fi code and the permissions for them, which an app cannot add after it is built). After that nothing else is needed: the main SDK reads `carry.enabled` from the server's ordinary answers and turns the peer route on or off by itself. If the server has carrying on and the app lacks the add-on, the SDK raises one `carry-unavailable` event naming the package.
+
 ## 1. Words used here
 
 - **Anchor:** a device that stays where it has no route to the server (a stationary device).
