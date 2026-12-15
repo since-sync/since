@@ -5,6 +5,14 @@
 #
 # Postgres runs with logical replication on and the test schema loaded.
 # MongoDB runs as a single-node replica set, which change streams require.
+#
+# The replica set names its one member "localhost:27019", and mongod listens
+# on that same port inside the container (published as 27019 on the host).
+# A client that connects to a replica set is told the members' names and
+# reconnects to them, so the name must work from the host and from the
+# container alike. "localhost:27019" does, with no /etc/hosts line and no
+# admin rights. (A member named "mongo:27017", the compose service name, only
+# resolves inside Docker: a Mac host fails with "lookup mongo: no such host".)
 
 services:
   postgres:
@@ -25,10 +33,11 @@ services:
 
   mongo:
     image: mongo:8
-    command: ["mongod", "--replSet", "rs0", "--bind_ip_all"]
-    ports: ["27019:27017"]
+    # enableTestCommands lets the tests use fail points, as CI does.
+    command: ["mongod", "--replSet", "rs0", "--bind_ip_all", "--port", "27019", "--setParameter", "enableTestCommands=1"]
+    ports: ["27019:27019"]
     healthcheck:
-      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      test: ["CMD", "mongosh", "--port", "27019", "--quiet", "--eval", "db.adminCommand('ping').ok"]
       interval: 3s
       timeout: 3s
       retries: 20
@@ -44,5 +53,10 @@ services:
         condition: service_healthy
     volumes:
       - ./dev/mongo/init.js:/init.js:ro
-    entrypoint: ["mongosh", "--host", "mongo", "--quiet", "/init.js"]
+    environment:
+      # The name the replica set gives its member (see the top of this file).
+      MONGO_HOST: localhost:27019
+    # It connects to the service by its compose name, but the set is
+    # initiated with MONGO_HOST.
+    entrypoint: ["mongosh", "--host", "mongo", "--port", "27019", "--quiet", "/init.js"]
     restart: "no"

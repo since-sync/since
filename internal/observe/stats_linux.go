@@ -4,7 +4,6 @@ package observe
 
 import (
 	"os"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -67,21 +66,4 @@ func readInt(path string) int64 {
 	}
 	n, _ := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
 	return n
-}
-
-// diskSpace reports the space available to the process and the total size
-// of the filesystem holding path.
-func diskSpace(path string) (free, total uint64, ok bool) {
-	var st syscall.Statfs_t
-	if syscall.Statfs(filepath.Dir(absPath(path)), &st) != nil {
-		return 0, 0, false
-	}
-	return st.Bavail * uint64(st.Bsize), st.Blocks * uint64(st.Bsize), true
-}
-
-func absPath(p string) string {
-	if a, err := filepath.Abs(p); err == nil {
-		return a
-	}
-	return p
 }
