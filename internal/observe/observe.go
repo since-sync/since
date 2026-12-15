@@ -345,6 +345,17 @@ func (o *Observer) FeedPostponed(n int) {
 	o.metrics.Set("since_feed_postponed_rows", float64(n))
 }
 
+// FeedHotRows counts rows a SQL Server poll delivered in a state newer than
+// its end version because they had been postponed feed poll after poll
+// (since_feed_hot_rows_total): rows updated faster than the poll can read
+// them, whose staleness this bounds.
+func (o *Observer) FeedHotRows(n int) {
+	if o == nil || n <= 0 {
+		return
+	}
+	o.metrics.Add("since_feed_hot_rows_total", float64(n))
+}
+
 // PushContended counts a push turned away for contention (a lost
 // serialization race, a lock wait past its limit, too many pushes in flight)
 // in since_push_contended_total, by reason (contended, locked, busy). It is

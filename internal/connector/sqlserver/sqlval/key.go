@@ -7,8 +7,6 @@ import (
 	"strings"
 	"time"
 
-	mssql "github.com/microsoft/go-mssqldb"
-
 	"github.com/since-sync/since/internal/connector"
 	"github.com/since-sync/since/internal/version"
 )
@@ -78,8 +76,9 @@ func JoinKey(values []any, types []string) (string, error) {
 // the parameter that finds the row. Only the canonical spelling is
 // accepted (no sign or leading zeros on numbers, lowercase hyphenated
 // UUIDs), so a key always reads back as the text it came from; anything
-// else is absent, never an error that ends a pull. A varchar or char key
-// gets an mssql.VarChar parameter so the comparison seeks the index.
+// else is absent, never an error that ends a pull. A string key is a plain
+// Go string, sent as nvarchar; the statement converts it to the column's
+// type with KeyExpr.
 func ParseKey(text, typ string) (any, error) {
 	name := TypeName(typ)
 	switch name {
@@ -98,9 +97,7 @@ func ParseKey(text, typ string) (any, error) {
 			return nil, errKey
 		}
 		return u, nil
-	case "char", "varchar":
-		return mssql.VarChar(text), nil
-	case "nchar", "nvarchar", "sysname":
+	case "char", "varchar", "nchar", "nvarchar", "sysname":
 		return text, nil
 	case "decimal", "numeric":
 		if !canonicalInteger(text) || len(strings.TrimPrefix(text, "-")) > maxDecimalDigits {

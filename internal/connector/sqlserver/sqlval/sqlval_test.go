@@ -8,8 +8,6 @@ import (
 	"testing"
 	"time"
 
-	mssql "github.com/microsoft/go-mssqldb"
-
 	"github.com/since-sync/since/internal/config"
 	"github.com/since-sync/since/internal/connector/sqlserver/sqlval"
 	"github.com/since-sync/since/internal/version"
@@ -207,8 +205,11 @@ func TestParam(t *testing.T) {
 		want any
 	}{
 		{"decimal(5,2)", json.Number("1.50"), "1.50"},
-		{"varchar(10)", "a", mssql.VarChar("a")},
-		{"char(2)", "a ", mssql.VarChar("a ")},
+		// Every string goes as nvarchar: the driver sends an mssql.VarChar
+		// as raw UTF-8, which the server reads in the column's code page.
+		{"varchar(10)", "café ñ", "café ñ"},
+		{"char(2)", "a ", "a "},
+		{"text", "Жук", "Жук"},
 		{"nvarchar(10)", "a", "a"},
 		{"date", version.Date(time.Date(2026, 10, 20, 0, 0, 0, 0, time.UTC)), "2026-10-20"},
 		{"datetime2(7)", time.Date(2026, 10, 17, 10, 0, 0, 123456700, time.UTC), "2026-10-17T10:00:00.1234567"},
@@ -267,17 +268,54 @@ func TestKeyText(t *testing.T) {
 	if _, err := sqlval.KeyText([]byte("1.50"), "decimal(5,2)"); err == nil {
 		t.Error("a decimal key with a scale was accepted")
 	}
-	if p, _ := sqlval.ParseKey("abc", "varchar(10)"); p != mssql.VarChar("abc") {
-		t.Errorf("a varchar key parameter is %#v, want mssql.VarChar", p)
+	for _, typ := range []string{"varchar(10)", "char(4)"} {
+		if p, _ := sqlval.ParseKey("café", typ); p != "café" {
+			t.Errorf("a %s key parameter is %#v, want the plain string", typ, p)
+		}
 	}
 }
 
 // unparam turns a ParseKey parameter back into a driver-like value.
-func unparam(v any) any {
-	if s, ok := v.(mssql.VarChar); ok {
-		return string(s)
+func unparam(v any) any { return v }
+
+// The SQL of the text helpers: a code page column converts the nvarchar
+// parameter in its own collation, a key comparison yields NULL for text
+// the code page cannot hold, and nothing but a collation name enters the
+// statement.
+func TestTextExpressions(t *testing.T) {
+	fits := "CAST(CAST(@p COLLATE Japanese_CI_AS AS varchar(12)) AS nvarchar(max)) COLLATE Latin1_General_BIN2 = @p COLLATE Latin1_General_BIN2"
+	if got := sqlval.Fits("@p", "varchar(12)", "Japanese_CI_AS"); got != fits {
+		t.Errorf("Fits = %s", got)
 	}
-	return v
+	for _, c := range []struct{ typ, coll, want string }{
+		{"varchar(12)", "Japanese_CI_AS", "(CASE WHEN " + fits + " THEN CAST(@p COLLATE Japanese_CI_AS AS varchar(12)) END)"},
+		{"char(3)", "", "(CASE WHEN CAST(CAST(@p AS char(3)) AS nvarchar(max)) COLLATE Latin1_General_BIN2 = @p COLLATE Latin1_General_BIN2 THEN CAST(@p AS char(3)) END)"},
+		{"nvarchar(20)", "Latin1_General_100_CS_AS", "(@p COLLATE Latin1_General_100_CS_AS)"},
+		{"nchar(4)", "", "@p"},
+		{"nvarchar(20)", "x'; DROP TABLE t; --", "@p"},
+		{"int", "", "@p"},
+		{"uniqueidentifier", "", "@p"},
+	} {
+		if got := sqlval.KeyExpr("@p", c.typ, c.coll); got != c.want {
+			t.Errorf("KeyExpr(%s, %s)\n got %s\nwant %s", c.typ, c.coll, got, c.want)
+		}
+	}
+	for typ, want := range map[string]string{
+		"nvarchar(50)": "CAST(@p AS nvarchar(max))", "varchar(10)": "CAST(@p COLLATE Cyrillic_General_CI_AS AS varchar(max))",
+		"char(3)": "CAST(@p COLLATE Cyrillic_General_CI_AS AS varchar(max))", "text": "CAST(@p COLLATE Cyrillic_General_CI_AS AS varchar(max))",
+		"nchar(3)": "CAST(@p AS nvarchar(max))", "varbinary(16)": "CAST(@p AS varbinary(max))", "binary(4)": "CAST(@p AS varbinary(max))",
+		"int": "CAST(@p AS int)", "decimal(9,2)": "CAST(@p AS decimal(9,2))", "datetime2(7)": "CAST(@p AS datetime2(7))",
+		"uniqueidentifier": "CAST(@p AS uniqueidentifier)", "xml": "CAST(@p AS xml)",
+	} {
+		if got := sqlval.ValueExpr("@p", typ, "Cyrillic_General_CI_AS"); got != want {
+			t.Errorf("ValueExpr(%s) = %s, want %s", typ, got, want)
+		}
+	}
+	for typ, want := range map[string]bool{"char(2)": true, "varchar(max)": true, "text": true, "nvarchar(5)": false, "nchar(1)": false, "int": false} {
+		if sqlval.CodePage(typ) != want {
+			t.Errorf("CodePage(%s) = %v", typ, !want)
+		}
+	}
 }
 
 func TestCompositeKey(t *testing.T) {

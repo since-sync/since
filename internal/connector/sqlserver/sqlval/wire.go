@@ -10,8 +10,6 @@ import (
 	"strings"
 	"time"
 
-	mssql "github.com/microsoft/go-mssqldb"
-
 	"github.com/since-sync/since/internal/config"
 	"github.com/since-sync/since/internal/version"
 )
@@ -210,11 +208,11 @@ func FromWire(v any, col config.Column) (any, error) {
 }
 
 // Param is a value FromWire returned as the parameter push sends for a
-// column of col's type. The statement converts it with CAST(@p AS <the
-// declared type>) (design 7.3), so decimals and bigints never pass
-// through a float: decimals, times and UUIDs go as text. A varchar column
-// gets an mssql.VarChar, never the driver's default nvarchar, so a
-// comparison with a varchar key seeks instead of converting the column.
+// column of col's type. The statement converts it with ValueExpr (design
+// 7.3), so decimals and bigints never pass through a float: decimals,
+// times and UUIDs go as text. Every string goes as the driver's default
+// nvarchar, for a varchar column too: the server converts it in the
+// column's collation (text.go), never the driver.
 func Param(v any, col config.Column) (any, error) {
 	if v == nil {
 		return nil, nil
@@ -230,12 +228,6 @@ func Param(v any, col config.Column) (any, error) {
 			return x.UTC().Format("2006-01-02T15:04:05.9999999Z07:00"), nil
 		}
 		return x.UTC().Format("2006-01-02T15:04:05.9999999"), nil
-	case string:
-		switch name {
-		case "char", "varchar", "text":
-			return mssql.VarChar(x), nil
-		}
-		return x, nil
 	case map[string]any, []any:
 		b, err := json.Marshal(x)
 		if err != nil {

@@ -8,6 +8,7 @@ package sqlserver
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"maps"
 	"time"
 
@@ -182,4 +183,44 @@ func (f *Feed) PurgeNow(ctx context.Context) (changes.PurgeResult, error) {
 		return err
 	})
 	return res, err
+}
+
+// feedFor is a feed on this connector's database writing since_changes
+// through store as owner, for `since rebuild` and `since purge`: they take
+// the writer lease as serve does, so the fence and the generation rules of
+// every other write hold, and a running serve makes them wait.
+func (c *Connector) feedFor(store changes.Store, owner string, log *slog.Logger) (*Feed, error) {
+	if c.poll == nil {
+		return nil, errors.New("the SQL Server connector has no connection")
+	}
+	f := NewFeed(c.poll, c.cfg, c.tables, log)
+	f.WriteChanges(store, owner)
+	return f, nil
+}
+
+// RebuildChanges runs `since rebuild` on this connector's database.
+func (c *Connector) RebuildChanges(ctx context.Context, store changes.Store, owner string, log *slog.Logger) (rebuild.Result, error) {
+	f, err := c.feedFor(store, owner, log)
+	if err != nil {
+		return rebuild.Result{}, err
+	}
+	return f.RebuildNow(ctx)
+}
+
+// PurgeChanges runs `since purge` on this connector's database.
+func (c *Connector) PurgeChanges(ctx context.Context, store changes.Store, owner string, log *slog.Logger) (changes.PurgeResult, error) {
+	f, err := c.feedFor(store, owner, log)
+	if err != nil {
+		return changes.PurgeResult{}, err
+	}
+	return f.PurgeNow(ctx)
+}
+
+// ConfigChanges says what the next start of serve rebuilds because of the
+// configuration (feedcore.ConfigChanges); it changes nothing.
+func (c *Connector) ConfigChanges(ctx context.Context) ([]string, error) {
+	if c.store == nil {
+		return nil, errors.New("the SQL Server connector has no connection")
+	}
+	return feedcore.ConfigChanges(ctx, c.ChangeStore(c.cfg.Changes.Lease()), c.cfg, c.cfg.Hash(c.tables))
 }
