@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -198,7 +199,15 @@ func TestCheckLogFile(t *testing.T) {
 	}
 	big := fileLog(filepath.Join(dir, "since.log"))
 	big.MaxSizeMB, big.MaxFiles = 1<<40, 9
-	if w, err := checkLogFile(big); err != nil || len(w) != 1 {
-		t.Errorf("warnings = %v, err = %v", w, err)
+	w, err := checkLogFile(big)
+	if err != nil {
+		t.Errorf("err = %v", err)
+	}
+	// Free space is measured on Linux and macOS only; elsewhere there is no
+	// warning to expect.
+	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
+		if len(w) != 1 {
+			t.Errorf("expected one free-space warning, got %v", w)
+		}
 	}
 }

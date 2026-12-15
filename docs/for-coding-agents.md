@@ -5,7 +5,7 @@ How to stand up a Since server on a local machine, point a client at it, check y
 ## What you need
 
 - Go 1.24 or later and a C compiler (the local journal's SQLite driver uses cgo).
-- PostgreSQL 16 or 17 with `wal_level = logical`, and a superuser to set up the database. `SHOW wal_level;` tells you; changing it needs a restart. For a throwaway database use `docker compose up -d --wait` from the repository root: it starts Postgres with logical replication on port 54329 (user and password `postgres`). Set `PGHOST=localhost PGPORT=54329 PGUSER=postgres PGPASSWORD=postgres` and use the `SYNC_DB_PORT=54329` line below.
+- PostgreSQL 16 or 17 with `wal_level = logical`, and a superuser to set up the database. `SHOW wal_level;` tells you; changing it needs a restart. For a throwaway database use `make dev-up` from the repository root: it starts Postgres with logical replication on port 54329 (user and password `postgres`). Set `PGHOST=localhost PGPORT=54329 PGUSER=postgres PGPASSWORD=postgres` and use the `SYNC_DB_PORT=54329` line below.
 - `psql`, `curl`, `openssl` and `python3`.
 - Node 22.6 or later, for the client.
 
@@ -99,7 +99,7 @@ Then `psql -d todo -c "select title, done from tasks"` shows the edit. Rules the
 | Where | Command | What it proves |
 | --- | --- | --- |
 | repository root | `go vet ./... && go test ./...` | Go code; tests needing a database are skipped without one |
-| repository root | `docker compose up -d --wait && make test-integration` | The same against Postgres and MongoDB |
+| repository root | `make dev-up && make test-integration` | The same against Postgres and MongoDB |
 | repository root | `make lint` | `go vet` and no em-dashes anywhere |
 | repository root | `./since check-config --config examples/todo/since.json` | The config is valid and the database matches it (`--offline` checks the file alone) |
 | client repository | `npm run check && npm test` | The SDK type-checks and replays the conformance fixtures (https://github.com/since-sync/since-js) |

@@ -15,15 +15,19 @@ vet:
 	go vet ./...
 
 lint: vet
-	@if grep -rn $$'\xe2\x80\x94' --exclude-dir=.git --exclude-dir=node_modules . ; then echo "em-dash found" >&2; exit 1; fi
+	@if grep -rn "$$(printf '\342\200\224')" --exclude-dir=.git --exclude-dir=node_modules . ; then echo "em-dash found" >&2; exit 1; fi
 
 clean:
 	rm -f since
 
 # Integration tests against the databases in docker-compose.yml.
 .PHONY: test-integration dev-up dev-down
+# mongo-init is a one-shot container that exits when it is done, and
+# `up --wait` treats any exited container as a failure. So the long-running
+# databases are started with --wait, and the one-shot runs on its own after.
 dev-up:
-	docker compose up -d --wait
+	docker compose up -d --wait postgres mongo
+	docker compose run --rm mongo-init
 
 dev-down:
 	docker compose down -v
