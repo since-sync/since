@@ -1,0 +1,37 @@
+---
+title: Status and roadmap
+nav_order: 9
+---
+
+# Status and roadmap
+
+Every feature, with its status. Statuses follow the project's own design notes. The labels are:
+
+- <span class="label label-green">Available</span> works today, for the scope stated.
+- <span class="label label-yellow">In development</span> code exists, but it is experimental or not finished.
+- <span class="label label-blue">Planned</span> designed or decided, not built. Never describe a planned feature as working.
+
+| Feature | Status | Notes |
+| --- | --- | --- |
+| Server on Postgres: check, pull, push | <span class="label label-green">Available</span> | Tested on Postgres 16 and 17. |
+| Server config checks (`check-config`, `--offline`) | <span class="label label-green">Available</span> | |
+| Server logs, log file with rotation, `/metrics` | <span class="label label-green">Available</span> | |
+| Response compression (zstd or gzip) | <span class="label label-green">Available</span> | |
+| Client SDK for Node (better-sqlite3) | <span class="label label-green">Available</span> | Preview. Build from source. |
+| Client SDK for React Native (op-sqlite), Expo (expo-sqlite) | <span class="label label-green">Available</span> | Drivers written against op-sqlite 15 and expo-sqlite 16. |
+| Client SDK for the browser (`BrowserConnectivity`) | <span class="label label-green">Available</span> | |
+| Server on MongoDB | <span class="label label-yellow">In development</span> | Experimental. Replica set, MongoDB 7.0 or later. |
+| Server on SQL Server (Change Tracking) | <span class="label label-yellow">In development</span> | Experimental. SQL Server 2016 or later, Azure SQL. |
+| Server on MySQL | <span class="label label-blue">Planned</span> | |
+| Client SDK in Kotlin (Android) and Swift (iOS) | <span class="label label-blue">Planned</span> | Ports of the client core. |
+| Large rows: paging by size | <span class="label label-blue">Planned</span> | Decided, not built. Pages are capped by row count only. |
+| Disconnected serving (stale copy on a small box) | <span class="label label-blue">Planned</span> | Decided by the owner, not built. |
+| Database-to-database replication (hub and spoke) | <span class="label label-blue">Planned</span> | Milestone 6 in the roadmap. |
+| Peer carrying: server side (`carry.enabled`, relay, certificates) | <span class="label label-blue">Planned</span> | Design only. |
+| Peer carrying: client core (rules, receipts, provisional rows) | <span class="label label-blue">Planned</span> | Design only. |
+| Carrier SDK: links, manager, test kit | <span class="label label-yellow">In development</span> | Tested on fakes and on one computer. Never run on a real phone. |
+| Carrier SDK: iOS and Android radio adapters | <span class="label label-blue">Planned</span> | Not written. |
+| Per-column delta push | <span class="label label-blue">Planned</span> | An add-on, later. |
+| Resolver functions for conflicts | <span class="label label-blue">Planned</span> | Later. |
+
+The roadmap in the repository has the full list: `design/roadmap.md` on the `main` branch.
