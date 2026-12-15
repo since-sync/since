@@ -87,6 +87,15 @@ type ForeignKey struct {
 	TargetColumns []string
 }
 
+// MoneyNumbers is implemented by catalogs whose money columns travel as
+// exact JSON numbers (SQL Server money and smallmoney: four fractional
+// digits, the form of a numeric(19,4)), not as the database's money text
+// (Postgres). Their money columns get no money warning: a device can
+// compose an amount for them like any decimal.
+type MoneyNumbers interface {
+	MoneyNumbers() bool
+}
+
 // Warner is implemented by catalogs that have warnings of their own beyond
 // the index checks, such as a collection with no schema validator.
 type Warner interface {
@@ -252,7 +261,7 @@ func (c *Config) validateCatalog(cat Catalog, dialect IndexDialect, scan bool) (
 
 		// Columns the file names must exist, when the database can say.
 		known := !info.ColumnsUnknown
-		if known && c.PushEnabled() && t.IsWritable() {
+		if mn, ok := cat.(MoneyNumbers); known && c.PushEnabled() && t.IsWritable() && !(ok && mn.MoneyNumbers()) {
 			warnings = append(warnings, moneyWarnings(name, t, info)...)
 		}
 		exists := func(col string) bool {
@@ -400,9 +409,10 @@ func (c *Config) validateCatalog(cat Catalog, dialect IndexDialect, scan bool) (
 	return warnings, v.orNil()
 }
 
-// moneyWarnings flags each synced money column of a writable table. Pull
-// delivers money as the database prints it ("$1,234.56", locale text, not
-// a number), so a device can only send back that string unchanged and can
+// moneyWarnings flags each synced money column of a writable table, on a
+// database whose money is text (Postgres; not a MoneyNumbers catalog).
+// Pull delivers money as the database prints it ("$1,234.56", locale
+// text, not a number), so a device can only send back that string unchanged and can
 // never compose a new amount reliably; a numeric column syncs as a number.
 func moneyWarnings(table string, t Table, info TableInfo) []Warning {
 	names := make([]string, 0, len(info.Columns))

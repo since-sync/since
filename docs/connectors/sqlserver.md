@@ -108,7 +108,7 @@ SQL Server sorts `uniqueidentifier` by its own byte order, which is not the orde
 ## What is supported
 
 - Tables with a primary key. A read-only table may have any single-column key Since can show as text. A writable table needs a single `uniqueidentifier` key.
-- `bit`, the integer types, `decimal`, `numeric`, `money`, `float`, `real`, the date and time types, `char`, `varchar`, `nchar`, `nvarchar`, `binary`, `varbinary` and `uniqueidentifier`. Decimals and money travel with every digit.
+- `bit`, the integer types, `decimal`, `numeric`, `money`, `float`, `real`, the date and time types, `char`, `varchar`, `nchar`, `nvarchar`, `binary`, `varbinary` and `uniqueidentifier`. Decimals and money travel as JSON numbers with every digit and the column's scale: `decimal(5,2)` as `1.50`, `money` and `smallmoney` always with four fractional digits (`1234.5600`, `-0.5000`), the form of a `numeric(19,4)` on Postgres. Devices may compose amounts for a writable money column like any decimal; there is no currency text such as `"$1,234.56"`, which is a Postgres `money` form only.
 - `rowversion` and computed columns are read, never written.
 - Triggers on your tables run as usual. A trigger that raises an error refuses that write only.
 - Azure SQL Database and Managed Instance (a `sqlserver://` URL), and Express (mind its 10 GB size cap: `since_changes` counts toward it).

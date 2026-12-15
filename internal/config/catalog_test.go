@@ -341,4 +341,13 @@ func TestCatalogMoneyOnWritableTableWarns(t *testing.T) {
 	if warnings, _ := catalogProblems(t, mustParse(t, excluded), withMoney()); len(warnings) != 0 {
 		t.Errorf("excluded columns: %v", warnings)
 	}
+	// A database whose money travels as exact numbers (SQL Server) has
+	// nothing to warn about.
+	if warnings, _ := catalogProblems(t, mustParse(t, twoTables), moneyNumbersCatalog{withMoney()}); len(warnings) != 0 {
+		t.Errorf("money as numbers: %v", warnings)
+	}
 }
+
+type moneyNumbersCatalog struct{ fakeCatalog }
+
+func (moneyNumbersCatalog) MoneyNumbers() bool { return true }
