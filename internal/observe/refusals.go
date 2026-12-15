@@ -5,17 +5,25 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"net"
+	"slices"
 	"strings"
 	"time"
 )
 
 // Refusal limits: a flood of refused tokens from one address logs at most
-// refusalBurst lines a minute, then one summary line a minute.
+// refusalBurst lines a minute, then one summary line a minute. Across all
+// addresses at most refusalGlobalBurst lines a minute are written, then
+// one summary line for the minute: many addresses (IPv6, a botnet) cannot
+// write lines without bound either.
 const (
-	refusalBurst  = 20
-	refusalWindow = time.Minute
+	refusalBurst       = 20
+	refusalGlobalBurst = 100
+	refusalWindow      = time.Minute
 	// maxRefusalAddrs bounds the addresses tracked; the oldest go first.
 	maxRefusalAddrs = 1024
+	// maxForwardedKept bounds the X-Forwarded-For values an address's
+	// summary names.
+	maxForwardedKept = 8
 )
 
 // Refusal is a request the server turned away for its token or its tier
@@ -84,14 +92,29 @@ type refusalState struct {
 	// off until a window ends with no more than the burst in it.
 	flooding bool
 	total    int // every refusal in this window
-	timer    *time.Timer
-	elem     *list.Element
+	// forwarded holds the distinct X-Forwarded-For values of this
+	// window, at most maxForwardedKept; more is set when others came.
+	// Behind a reverse proxy every client shares the proxy's address,
+	// which stays the bucket (anyone can send the header), and the
+	// summary names the clients the proxy reported.
+	forwarded []string
+	more      bool
+	timer     *time.Timer
+	elem      *list.Element
 }
 
-// refusals keeps the per-address state. Guarded by Observer.refMu.
+// refusals keeps the per-address state and the global window. Guarded by
+// Observer.refMu.
 type refusals struct {
 	byAddr map[string]*refusalState
 	order  *list.List // oldest window first
+	// The global window: its start, the lines written in it, and the
+	// refusals in it that the global cap held back.
+	gStart   time.Time
+	gLogged  int
+	gDropped int
+	gTotal   int
+	gTimer   *time.Timer
 }
 
 // TokenRefused counts a refused request and logs it at warn level, with
@@ -130,6 +153,16 @@ func (o *Observer) TokenRefused(r Refusal) {
 		o.ref.byAddr[addr] = st
 	}
 	st.total++
+	if r.ForwardedFor != "" {
+		fw := CleanText(r.ForwardedFor, 256)
+		switch {
+		case slices.Contains(st.forwarded, fw):
+		case len(st.forwarded) < maxForwardedKept:
+			st.forwarded = append(st.forwarded, fw)
+		default:
+			st.more = true
+		}
+	}
 	line := !st.flooding && st.logged < refusalBurst
 	if line {
 		st.logged++
@@ -139,6 +172,12 @@ func (o *Observer) TokenRefused(r Refusal) {
 		if st.timer == nil {
 			st.timer = time.AfterFunc(st.start.Add(refusalWindow).Sub(now), func() { o.windowEnded(st) })
 		}
+	}
+	if line && !o.globalLineLocked(now) {
+		// The address is within its own limit but the minute's lines
+		// across all addresses are spent: counted in the global summary.
+		line = false
+		st.logged--
 	}
 	o.refMu.Unlock()
 	if !line {
@@ -170,6 +209,54 @@ func (o *Observer) TokenRefused(r Refusal) {
 		attrs = append(attrs, "token_fingerprint", TokenFingerprint(r.Token))
 	}
 	o.log.Warn("token refused", attrs...)
+}
+
+// globalLineLocked reports whether a line may be written under the global
+// cap, counting it. A window that has ended is closed first, with its
+// summary.
+func (o *Observer) globalLineLocked(now time.Time) bool {
+	g := &o.ref
+	if !g.gStart.IsZero() && now.Sub(g.gStart) >= refusalWindow {
+		o.closeGlobalLocked()
+	}
+	if g.gStart.IsZero() {
+		g.gStart = now
+	}
+	g.gTotal++
+	if g.gLogged < refusalGlobalBurst {
+		g.gLogged++
+		return true
+	}
+	g.gDropped++
+	if g.gTimer == nil {
+		g.gTimer = time.AfterFunc(g.gStart.Add(refusalWindow).Sub(now), o.globalEnded)
+	}
+	return false
+}
+
+// globalEnded runs when a minute the global cap held lines back in is over.
+func (o *Observer) globalEnded() {
+	now := o.refNow()
+	o.refMu.Lock()
+	defer o.refMu.Unlock()
+	if !o.ref.gStart.IsZero() && now.Sub(o.ref.gStart) >= refusalWindow {
+		o.closeGlobalLocked()
+	}
+}
+
+// closeGlobalLocked ends the global window, writing its summary when the
+// cap held lines back.
+func (o *Observer) closeGlobalLocked() {
+	g := &o.ref
+	if g.gTimer != nil {
+		g.gTimer.Stop()
+		g.gTimer = nil
+	}
+	if g.gDropped > 0 {
+		o.log.Warn("token refused, lines held back across addresses", "count", g.gTotal, "held_back", g.gDropped,
+			"addresses_tracked", len(g.byAddr), "window_seconds", int(refusalWindow.Seconds()))
+	}
+	g.gStart, g.gLogged, g.gDropped, g.gTotal = time.Time{}, 0, 0, 0
 }
 
 // refNow is the clock for the rate rule; tests replace it.
@@ -206,6 +293,7 @@ func (o *Observer) closeWindowLocked(st *refusalState, now time.Time) {
 	if st.total > refusalBurst {
 		st.start = now
 		st.logged, st.dropped, st.total = 0, 0, 0
+		st.forwarded, st.more = nil, false
 		st.flooding = true
 		o.ref.order.MoveToBack(st.elem)
 		st.timer = time.AfterFunc(refusalWindow, func() { o.windowEnded(st) })
@@ -233,5 +321,12 @@ func (o *Observer) removeLocked(st *refusalState) {
 
 // summaryLocked writes the one line a flooding address gets a minute.
 func (o *Observer) summaryLocked(st *refusalState) {
-	o.log.Warn("token refused, lines held back", "remote_addr", st.addr, "count", st.total, "held_back", st.dropped, "window_seconds", int(refusalWindow.Seconds()))
+	attrs := []any{"remote_addr", st.addr, "count", st.total, "held_back", st.dropped, "window_seconds", int(refusalWindow.Seconds())}
+	if len(st.forwarded) > 0 {
+		attrs = append(attrs, "forwarded_for", st.forwarded)
+		if st.more {
+			attrs = append(attrs, "forwarded_for_more", true)
+		}
+	}
+	o.log.Warn("token refused, lines held back", attrs...)
 }

@@ -85,3 +85,50 @@ func TestRefusalStateIsBounded(t *testing.T) {
 		t.Error("the oldest address was kept")
 	}
 }
+
+// Many addresses (IPv6, a botnet) still log at most refusalGlobalBurst
+// lines a minute in all, then one summary line for the rest.
+func TestRefusalGlobalCap(t *testing.T) {
+	o, out, now := refusalObserver()
+	for i := 0; i < 3*refusalGlobalBurst; i++ {
+		o.TokenRefused(Refusal{Reason: "missing", RemoteAddr: "[2001:db8::" + strconv.FormatInt(int64(i), 16) + "]:443"})
+	}
+	if n := lines(out, "token refused"); n != refusalGlobalBurst {
+		t.Fatalf("lines = %d, want %d", n, refusalGlobalBurst)
+	}
+	*now = now.Add(61 * time.Second)
+	o.TokenRefused(Refusal{Reason: "missing", RemoteAddr: "192.0.2.1:1"})
+	if n := lines(out, "token refused, lines held back across addresses"); n != 1 {
+		t.Fatalf("global summaries = %d: %s", n, out.String())
+	}
+	want := `"held_back":` + strconv.Itoa(2*refusalGlobalBurst)
+	if !strings.Contains(out.String(), want) {
+		t.Errorf("no %s in %s", want, out.String())
+	}
+	if n := lines(out, "token refused"); n != refusalGlobalBurst+1 {
+		t.Errorf("a new minute logs again: %d lines", n)
+	}
+}
+
+// Behind a reverse proxy every client shares the proxy's address: the
+// bucket stays the TCP peer, and its summary names the forwarded clients
+// (a bounded few), so one bad client is told apart.
+func TestRefusalSummaryNamesForwardedClients(t *testing.T) {
+	o, out, now := refusalObserver()
+	for i := 0; i < 40; i++ {
+		o.TokenRefused(Refusal{Reason: "expired", RemoteAddr: "10.0.0.1:5000", ForwardedFor: "198.51.100." + strconv.Itoa(i%12)})
+	}
+	*now = now.Add(61 * time.Second)
+	o.TokenRefused(Refusal{Reason: "expired", RemoteAddr: "10.0.0.1:5000"})
+	s := out.String()
+	i := strings.Index(s, `"msg":"token refused, lines held back"`)
+	if i < 0 {
+		t.Fatalf("no summary: %s", s)
+	}
+	summary := s[i:]
+	summary = summary[:strings.IndexByte(summary, '\n')]
+	if !strings.Contains(summary, `"remote_addr":"10.0.0.1"`) || !strings.Contains(summary, "198.51.100.") ||
+		strings.Count(summary, "198.51.100.") > maxForwardedKept || !strings.Contains(summary, `"forwarded_for_more":true`) {
+		t.Errorf("summary = %s", summary)
+	}
+}
