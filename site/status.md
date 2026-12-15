@@ -34,4 +34,13 @@ Every feature, with its status. Statuses follow the project's own design notes. 
 | Per-column delta push | <span class="label label-blue">Planned</span> | An add-on, later. |
 | Resolver functions for conflicts | <span class="label label-blue">Planned</span> | Later. |
 
+## Things a tester may expect that are not there
+
+| What you may expect | Status | Notes |
+| --- | --- | --- |
+| Sending a delete made on a device to the server | Not available, by design | A device delete is never sent. Use a soft-delete column. See [Deleting rows]({% link client/deleting-rows.md %}). A delete made in the database does reach devices. |
+| Files or attachments | Not available | The preview has no attachment path. A page is limited by row count, never by size, so wide rows (large binary values) make very large pages. Large rows with paging by size are Planned. |
+| Encrypting the data stored on the device | Not covered by the docs | The docs describe encrypting the scope claim inside the token (`auth.scopeCipher`). They say nothing about encrypting the device's SQLite file. |
+| Native clients in Kotlin (Android) and Swift (iOS) | <span class="label label-blue">Planned</span> | Ports of the client core. Not built. Today the SDK runs in Node, React Native, Expo and the browser. |
+
 The roadmap in the repository has the full list: `design/roadmap.md` on the `main` branch.

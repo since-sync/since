@@ -23,6 +23,12 @@ Since is for apps that already have a database. It adds no tables, columns or tr
 {: .status }
 Peer carrying is Planned. The carrier SDK is In development and has never run on a real phone.
 
+## Things to know before you start
+
+1. **Deletes go one way.** A delete made on a device is never sent to the server. To delete for everyone, set a soft-delete column and hide such rows in the app. A delete made in the database does reach devices. See [Deleting rows]({% link client/deleting-rows.md %}).
+2. **Both repositories are private.** You need a GitHub account with access to `since-sync` before you clone. [Try it all on one Mac]({% link examples/try-on-mac.md %}) shows how to check.
+3. **Not everything exists yet.** Peer carrying and the native Kotlin and Swift clients are Planned. See [Status and roadmap]({% link status.md %}).
+
 ## Pick your path
 
 1. **Try it on one Mac.** Run the server and two clients on your own computer: [Try it all on one Mac]({% link examples/try-on-mac.md %}).

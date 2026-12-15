@@ -11,7 +11,10 @@ nav_order: 1
 In about ten minutes you run Since against a Postgres database and pull a team's rows with `curl`.
 
 {: .note }
-You need Go 1.24 or later, a C compiler, `psql`, `curl`, `openssl`, `python3`, and a Postgres with `wal_level = logical`. Check the level with `SHOW wal_level;`. Changing it needs a restart. On a Mac, Step 0 of [Try it all on one Mac]({% link examples/try-on-mac.md %}) installs all of these, with a check for each.
+You need Go 1.24 or later (higher is fine), a C compiler, `git`, `psql`, `curl`, `openssl`, `python3`, and a Postgres with `wal_level = logical`. Check the level with `SHOW wal_level;`. Changing it needs a restart. On a Mac, Step 0 of [Try it all on one Mac]({% link examples/try-on-mac.md %}) shows how to check each tool and install only the ones that are missing. If `psql` is missing and you do not want to install it, Step 0 below has a way to use `psql` inside Docker.
+
+{: .note }
+**Ports:** this page uses 5432 (Postgres) and 8080 (the Since server). Check each is free with `lsof -nP -iTCP:5432 -sTCP:LISTEN` and `lsof -nP -iTCP:8080 -sTCP:LISTEN`. Nothing printed means the port is free. If 5432 is busy, see Step 0. If 8080 is busy, start the server with `--listen :8081` in Step 6 and use `localhost:8081` in the `curl` commands.
 
 ## Step 0: A Postgres to use
 
@@ -23,12 +26,48 @@ docker run -d --name since-pg -p 5432:5432 -e POSTGRES_PASSWORD=postgres \
 export PGHOST=localhost PGPORT=5432 PGUSER=postgres PGPASSWORD=postgres
 ```
 
+If `psql --version` prints `command not found`, you have two choices. Option A: install it (on a Mac, `brew install postgresql@16`; see Step 0 of [Try it all on one Mac]({% link examples/try-on-mac.md %})). Option B: install nothing, and paste this block once in every terminal you use for this page. It runs `psql` inside the `since-pg` container, so every `psql` command below works as written. Files are sent through the keyboard input because the container cannot see your folders, and `-h` and `-p` flags are dropped. This option is not tested on a Mac.
+
+```sh
+_since_pg() { docker exec -i -e PGPASSWORD=postgres since-pg "$@"; }
+psql() {
+  local file="" ; local -a keep ; keep=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -f|--file) file="$2"; shift 2 ;;
+      --file=*) file="${1#--file=}"; shift ;;
+      -f?*) file="${1#-f}"; shift ;;
+      -h|-p|--host|--port) shift 2 ;;
+      -h?*|-p?*|--host=*|--port=*) shift ;;
+      *) keep+=("$1"); shift ;;
+    esac
+  done
+  if [ -n "$file" ]; then
+    _since_pg psql -U postgres "${keep[@]}" -f - < "$file"
+  else
+    _since_pg psql -U postgres "${keep[@]}"
+  fi
+}
+```
+
+You should see: nothing printed.
+
 Wait a few seconds, then run `psql -d postgres -c "SHOW wal_level;"`. You should see a row with the value `logical`. If port 5432 is already in use (for example by a Postgres you installed with Homebrew), stop that one, or use `-p 5433:5432` and set `PGPORT=5433` and, in Step 3, `SYNC_DB_PORT=5433`. To remove the container later: `docker rm -f since-pg`.
 
 {: .note }
 This page uses the `todo` example from the repository's `examples/todo` folder. Words used here are explained on the [Words page]({% link words.md %}).
 
 ## Step 1: Build the server
+
+The repository is private. Check your access first:
+
+```sh
+git ls-remote https://github.com/since-sync/since
+```
+
+You should see: a list of branches. If you see `repository not found` or a password prompt, sign in with `gh auth login` (install the GitHub CLI with `brew install gh`), or use the SSH address `git@github.com:since-sync/since.git` in the `git clone` line below.
+
+Then:
 
 ```sh
 git clone https://github.com/since-sync/since
@@ -40,12 +79,12 @@ make build
 You should see: the command ends with no error text, and a file named `since` appears in the folder. The build takes about a minute the first time, because it downloads the Go libraries.
 
 {: .note }
-The branch `feature/sqlserver` is used because the `main` branch does not yet have the pull, push and token log lines, the log file, or SQL Server. The pages here describe `feature/sqlserver`.
+The branch `feature/sqlserver` is used because it is simply the newest development branch and holds the latest logging and fixes. The `main` branch does not yet have the pull, push and token log lines or the log file, and the pages here describe `feature/sqlserver`. Nothing about SQL Server is needed for this page.
 
 ## Step 2: Create the example database
 
 ```sh
-createdb todo
+psql -c "CREATE DATABASE todo"
 psql -d todo -f examples/todo/setup.sql
 ```
 

@@ -32,6 +32,10 @@ Pages in this section:
 5. [Rejected rows]({% link client/rejected-rows.md %}): what to do when the server refuses an edit.
 6. [Tokens and your tables]({% link client/tokens-and-tables.md %}): tokens, adopting tables, and the rules that keep data intact.
 7. [Platforms]({% link client/platforms.md %}): Node, React Native, Expo, and what is Planned.
+8. [Deleting rows]({% link client/deleting-rows.md %}): why a delete on a device is not sent, and how to delete for everyone.
+
+{: .warning }
+A delete made on a device is never sent to the server. To delete for everyone, set a soft-delete column. See [Deleting rows]({% link client/deleting-rows.md %}).
 
 {: .warning }
 Your migrations must never change the columns of a synced table or touch the `since_` tables. Adding indexes is fine.

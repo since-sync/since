@@ -14,6 +14,7 @@ This example runs the whole sync path with the to-do example from the repository
 
 - The [quick start]({% link server/quick-start.md %}) done: the `todo` database exists, and the server is built as `./since`.
 - The [client SDK]({% link client/install.md %}) installed in `/tmp/since-app`.
+- `psql` working in this terminal. If you use the Docker option (Option B in Step 0 of [Try it all on one Mac]({% link examples/try-on-mac.md %}), or the block in the [quick start]({% link server/quick-start.md %})), paste its block in this terminal first.
 
 ## Step 1: The server config
 

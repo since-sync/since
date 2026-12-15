@@ -8,7 +8,7 @@ nav_order: 2
 
 <span class="label label-green">Available</span>
 
-This page makes a device pull the rows of the `todo` example, change one of them, and push the change back. It uses the server from the [quick start]({% link server/quick-start.md %}), which must be running.
+This page makes a device pull the rows of the `todo` example, change one of them, and push the change back. It uses the server from the [quick start]({% link server/quick-start.md %}), which must be running. If you use `psql` through Docker, paste its block in each terminal first (see the quick start, Step 0).
 
 {: .note }
 Words used here: a **row** is one record. The **key** is its id. A **push** sends your change to the server. A **pull** fetches changes from the server.
