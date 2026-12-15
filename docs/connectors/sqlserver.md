@@ -71,6 +71,10 @@ Change Tracking forgets entries older than `CHANGE_RETENTION` (the setup script 
 
 `feed.publication`, `feed.slot` and `feed.maxAwaitMillis` mean nothing on SQL Server. `check-config` warns when they are set. The [configuration reference](../reference/configuration.md) has every key.
 
+## Purge and rebuild
+
+`since purge` and `since rebuild` work on SQL Server as on the other databases. Both take the writer lease, so while a running `serve` holds it they wait until that serve stops, and every write they make is fenced like the feed's own. `since purge` runs one pass: it removes deleted entries older than `changes.retentionDays` and moves the purge horizon; a device whose cursor is below the horizon gets `409` with reason `purged` and syncs again from the start, ending with exactly the rows of its scope. `since rebuild` compares every synced row with its entry and writes only what differs (or finishes a pending rebuild of some tables, when one is marked); it records the Change Tracking version it started at, so the feed reads every change made during the rebuild when `serve` resumes. `serve` also purges on its own timer and rebuilds by itself when it needs to.
+
 ## What your DBA will ask
 
 - **What does `ALLOW_SNAPSHOT_ISOLATION` cost?** 14 bytes per row version and old row versions kept in `tempdb`. Size `tempdb` for it. Since's own snapshots last seconds.
