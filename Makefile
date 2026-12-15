@@ -1,6 +1,6 @@
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 
-.PHONY: build test vet lint clean
+.PHONY: build test vet lint clean dev-up-postgres
 
 # cgo: the SQLite journal driver is C. The binary links the C library of the
 # build machine, so build on (or for) the system it will run on.
@@ -20,8 +20,10 @@ lint: vet
 clean:
 	rm -f since
 
-# Integration tests against the databases in docker-compose.yml.
-.PHONY: test-integration dev-up dev-down
+# Integration tests against the databases in docker-compose.yml. They are
+# for contributors: they need Docker, mongosh, psql and a PostgreSQL 16
+# pg_dump (see CONTRIBUTING.md).
+.PHONY: test-integration dev-up dev-down preflight preflight-tools
 # mongo-init is a one-shot container that exits when it is done, and
 # `up --wait` treats any exited container as a failure. So the long-running
 # databases are started with --wait, and the one-shot runs on its own after.
@@ -29,8 +31,22 @@ dev-up:
 	docker compose up -d --wait postgres mongo
 	docker compose run --rm mongo-init
 
+# Postgres only: enough for trying Since with Postgres.
+dev-up-postgres:
+	docker compose up -d --wait postgres
+
 dev-down:
 	docker compose down -v
 
-test-integration: dev-up
-	SINCE_TEST_PG=localhost:54329 SINCE_TEST_MONGO=localhost:27019 go test ./... -count=1
+# One line per problem, each with its fix for macOS and Linux, then exit 1.
+# preflight-tools needs no Docker; preflight also checks the services.
+preflight-tools:
+	@dev/preflight.sh tools
+
+preflight:
+	@dev/preflight.sh
+
+# CI uses the same 30 minute timeout; the MongoDB suites run longer than the
+# default 10 minutes.
+test-integration: preflight-tools dev-up preflight
+	SINCE_TEST_PG=localhost:54329 SINCE_TEST_MONGO=localhost:27019 go test ./... -count=1 -timeout 30m

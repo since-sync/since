@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -261,8 +262,20 @@ func TestServeLifecycle(t *testing.T) {
 	for {
 		body := get(t, "http://"+addr+"/metrics")
 		if strings.Contains(body, "since_feed_up 1") {
-			if !strings.Contains(body, "since_process_memory_bytes") && !strings.Contains(body, "since_disk_free_bytes") {
-				t.Errorf("stats gauges missing:\n%s", body)
+			// Memory is read from /proc, so only Linux reports it; disk
+			// space is known on Linux and macOS. The test config keeps a
+			// local journal, so its disk is watched.
+			var wantGauges []string
+			if runtime.GOOS == "linux" {
+				wantGauges = append(wantGauges, "since_process_memory_bytes")
+			}
+			if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
+				wantGauges = append(wantGauges, "since_disk_free_bytes", "since_disk_total_bytes")
+			}
+			for _, g := range wantGauges {
+				if !strings.Contains(body, g) {
+					t.Errorf("stats gauge %s missing:\n%s", g, body)
+				}
 			}
 			// The feed also writes since_changes: this instance takes the
 			// lease and the three gauges say so.
