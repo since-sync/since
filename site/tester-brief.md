@@ -23,15 +23,16 @@ This test covers steps 1 and 4 with two client devices on one Mac. Step 2 and 3 
 
 ## What to set up
 
-Follow [Try it all on one Mac]({% link examples/try-on-mac.md %}), from Step 0 (the tools) up to Step 12. Step 13 of that page (the logs) is check 11 below, and Steps 14 to 17 (the four test runs) are check 15 below. Do not install the carrier SDK.
+Follow [Try it all on one Mac]({% link examples/try-on-mac.md %}), from Step 0 (the tools) up to Step 12. Step 13 of that page (the logs) is check 11 below, and Steps 14 to 16 (the three test runs) are check 15 below. Do not install the carrier SDK.
 
 Before you start, know these points. The Mac page explains each one in full:
 
 1. **Your Mac may not be new.** Step 0 is "check first, install only what is missing". Run each check command, and install a tool only if you see `command not found`. Write down which tools you already had and which you installed. The Homebrew installer asks for the Mac's admin password, so a person must run it in the Terminal app. If Homebrew is already there, skip it.
-2. **`psql` has two options.** Option A is `brew install postgresql@16`. Option B needs nothing installed: you paste one block at Step 4 (in every terminal) that runs `psql` inside the database's Docker container. Option B is not tested on a Mac. Write down which option you used, and whether any `psql` command on this brief behaved differently. With Option B, the client's end-to-end test (check 15, item 4) needs the extra step shown in Step 17 of the Mac page.
+2. **`psql` has two options.** Option A is `brew install postgresql@16`. Option B needs nothing installed: you paste one block at Step 4 (in every terminal) that runs `psql` inside the database's Docker container. Option B is not tested on a Mac. Write down which option you used, and whether any `psql` command on this brief behaved differently. With Option B, the client's end-to-end test (check 15, item 3) needs the extra step shown in Step 16 of the Mac page.
 3. **Both repositories are private.** Before the first `git clone`, run `git ls-remote https://github.com/since-sync/since` and `git ls-remote https://github.com/since-sync/since-js`. You should see a list of branches. If you see `repository not found` or a password prompt, sign in with `gh auth login` (install it with `brew install gh`), or use the SSH addresses `git@github.com:since-sync/since.git` and `git@github.com:since-sync/since-js.git` in every clone command.
 4. **The server branch is `feature/sqlserver`** because it is simply the newest development branch and holds the latest logging and fixes. Nothing about SQL Server is needed for this test.
-5. **Ports 8080, 54329 and 27019 must be free.** The Mac page has a table with the check command for each and the exact file and value to change if one is busy. If you change a port, the commands in this brief that use `localhost:8080`, `54329` or `27019` change to match.
+5. **Ports 8080, 54329 and 27019 must be free.** The Mac page has a table with the check command for each and the exact file and value to change if one is busy. If you pick a different port, for example 8082, check that it is free too. If you change a port, the commands in this brief that use `localhost:8080`, `54329` or `27019` change to match.
+6. **A second copy of `since` takes over the first copy's Docker containers.** If another copy of the repository is already on the Mac, read the warning at Step 3 of the Mac page before you run `make dev-up`.
 
 Then build the to-do app: do [Install]({% link client/install.md %}) and save the file from [First sync]({% link client/first-sync.md %}) as `/tmp/since-app/app.ts`. Keep two terminals open. Terminal 1 runs the server. Terminal 2 is for everything else, and needs the `export` lines from Steps 4 and 7 of the Mac page (and the Option B block from Step 4, if you use Option B), the folder of the `since` repository as its current folder, and `TOKEN` set with `export TOKEN=$(python3 examples/todo/token.py red)`. The checks below change the database and the device file, so do them in order.
 
@@ -148,23 +149,22 @@ since.stop();
 - [ ] Run it in `/tmp/since-app` with `rm -f loop.db*; node --experimental-strip-types loop.ts`. About 12 seconds in, open a third terminal and stop the server with `kill -TERM $(pgrep -f "since serve")`. Wait about six seconds, then start it again in terminal 1 with `./since serve --config examples/todo/since.json`.
 - You should see: the script finishes by itself with `last note on the device: { notes: 'n11' }`, and `psql -d todo -c "select notes from tasks where title = 'Fix the gate'"` shows `n11`. In terminal 1 the lines after the restart include `since starting` and `since listening`, then `push` lines with `"status":200`. The next `pull` line has `from_position` set to a number, not `start`. A `start` value would mean a first sync.
 
-**15. The automated tests of both repositories**
+**15. The automated tests**
 
-Do these as separate steps, in this order. The page [Try it all on one Mac]({% link examples/try-on-mac.md %}) has the same commands as Steps 14 to 17.
-1. [ ] In `since`: `go vet ./...` and `go test ./...`. The server may keep running for this one.
+Do these as separate steps, in this order. The page [Try it all on one Mac]({% link examples/try-on-mac.md %}) has the same commands as Steps 14 to 16.
+1. [ ] Server unit tests, in `since`: `go vet ./...` and `go test ./...`. The server may keep running for this one.
    - You should see: `ok` or `no test files` for each package, and no `FAIL`.
-2. [ ] Integration tests, in `since`: stop the example server (Control-C in terminal 1), run `psql -d todo -c "SELECT pg_drop_replication_slot('since')"`, then `make test-integration`. Step 15 of the Mac page says why.
-   - You should see: the tests finish with no `FAIL` for Postgres and MongoDB. This takes several minutes.
-3. [ ] Client unit tests, in `since-js`: `npm ci`, `npm run check`, `npm test`.
+2. [ ] Client unit tests, in `since-js`: `npm ci`, `npm run check`, `npm test`.
    - You should see: `npm run check` ends with no error. `npm test` shows `# fail 0`. The count of tests grows over time, so do not compare it with a number. Write the count you saw in the report.
-4. [ ] Client end-to-end test, in `since-js`: `SINCE_BIN=$PWD/../since/since PGHOST=localhost PGPORT=54329 PGUSER=postgres PGPASSWORD=postgres npm run e2e`.
+3. [ ] Client end-to-end test, in `since-js`: `SINCE_BIN=$PWD/../since/since PGHOST=localhost PGPORT=54329 PGUSER=postgres PGPASSWORD=postgres npm run e2e`.
    - You should see: the run ends with `7/7 steps passed`.
+
+The server's integration tests are for contributors and need extra tools; see `CONTRIBUTING.md`.
 
 ## Optional extras
 
 Mark these as optional in your report. Do them only after the checklist.
 
-- **MongoDB sync tests.** The compose file starts MongoDB. The CI workflow runs `go test -timeout 30m ./internal/connector/mongodb/... ./internal/changes/...` with `SINCE_TEST_MONGO=localhost:27019`. Your report should say whether it passed.
 - **SQL Server in Docker.** Follow [SQL Server]({% link examples/sql-server.md %}). Its Docker command is the only way to get SQL Server on a Mac. On Apple chips the image may need Rosetta enabled in Docker Desktop. This is not tested. If you do not try it, write "not tried" in the report.
 
 ## Report back
@@ -190,7 +190,7 @@ Anything in the docs that was unclear or wrong (page, step or line):
 -
 -
 
-Optional extras run (MongoDB, SQL Server):
+Optional extras run (SQL Server):
 
 Anything else:
 ```

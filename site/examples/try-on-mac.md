@@ -122,13 +122,12 @@ If a check fails, fix it before you go on. Every later step assumes these tools 
 
 ## Ports this walk-through uses
 
-Three ports must be free on your Mac. Check them before Step 3. If a check prints nothing, the port is free.
+Three ports must be free on your Mac. Check them before Step 3. If a check prints nothing, the port is free. If you choose a different port from the table, check that one too before you use it.
 
 | Port | Used for | Check | If it is busy |
 | --- | --- | --- | --- |
-| 8080 | The Since server (Step 9). Every `curl` command on this page uses `localhost:8080`. | `lsof -nP -iTCP:8080 -sTCP:LISTEN` | Easiest: stop the program that uses it (the check shows its name and `PID`). Or start the server with `--listen 127.0.0.1:8081` in Step 9 and use `localhost:8081` instead of `localhost:8080` in every `curl` command and in every `baseUrl` line in your app files. The two-device demo (Step 12) reads its server address from its own folder, which the docs do not cover: read `examples/node-demo/README.md` in `since-js`. |
-| 54329 | Postgres, from `docker-compose.yml` (it listens on 5432 inside Docker). Used in Steps 4, 7 and 17. | `lsof -nP -iTCP:54329 -sTCP:LISTEN` | In `docker-compose.yml`, change the number on the left of `"54329:5432"`. In `Makefile`, change `SINCE_TEST_PG=localhost:54329` to the same number. Then use the new number for `PGPORT` in Steps 4 and 17 and for `SYNC_DB_PORT` in Step 7. |
-| 27019 | MongoDB, from `docker-compose.yml`. `make dev-up` starts it. Used by the integration tests in Step 15. | `lsof -nP -iTCP:27019 -sTCP:LISTEN` | In `docker-compose.yml`, change the number on the left of `"27019:27017"`. In `Makefile`, change `SINCE_TEST_MONGO=localhost:27019` to the same number. |
+| 8080 | The Since server (Step 9). Every `curl` command on this page uses `localhost:8080`. | `lsof -nP -iTCP:8080 -sTCP:LISTEN` | Easiest: stop the program that uses it (the check shows its name and `PID`). Or pick any free port, for example 8082. First check that the port you pick is free too, with the same command (`lsof -nP -iTCP:8082 -sTCP:LISTEN` prints nothing when it is free): a tester found 8080 and 8081 both busy. Then start the server with `--listen 127.0.0.1:8082` in Step 9 and use `localhost:8082` instead of `localhost:8080` in every `curl` command and in every `baseUrl` line in your app files. The two-device demo (Step 12) reads its server address from its own folder, which the docs do not cover: read `examples/node-demo/README.md` in `since-js`. |
+| 54329 | Postgres, from `docker-compose.yml` (it listens on 5432 inside Docker). Used in Steps 4, 7 and 16. | `lsof -nP -iTCP:54329 -sTCP:LISTEN` | In `docker-compose.yml`, change the number on the left of `"54329:5432"`. In `Makefile`, change `SINCE_TEST_PG=localhost:54329` to the same number. Then use the new number for `PGPORT` in Steps 4 and 16 and for `SYNC_DB_PORT` in Step 7. |
 
 You should see: nothing printed for each check before you start. After Step 3, the checks for 54329 and 27019 show `com.docke` (Docker), and that is correct.
 
@@ -198,14 +197,21 @@ Both repositories, `since` and `since-js`, are private. Check your access first.
 
 ```sh
 cd ../since
-make dev-up
+make dev-up-postgres
 docker compose ps
 ```
 
-You should see: the command returns with no error. The first run downloads the images, so allow a few minutes. `docker compose ps` lists `postgres` and `mongo` as running (healthy). `make dev-up` also runs a one-time MongoDB setup container, which prints `mongo ready` and then exits. It does not appear in the list, and that is correct. You do not need MongoDB for sync, but the integration tests in Step 15 do.
+You should see: the command returns with no error. The first run downloads the image, so allow a few minutes. `docker compose ps` lists `postgres` as running (healthy). This starts Postgres only, which is all this page needs.
+
+{: .warning }
+Do you have another copy of `since` on this Mac, for example from an earlier try? Docker names its containers after the folder name, so a second copy in a folder with the same name (two folders called `since`) uses the same names. `make dev-up-postgres` in the new copy then takes over the first copy's containers, and `make dev-down` in either one deletes the data of both. To avoid it, run `make dev-down` in the first copy's folder before you start, or give the new copy its own name first and use the same line in every terminal where you run `make dev-up-postgres`, `make dev-down` or `docker compose`:
+
+```sh
+export COMPOSE_PROJECT_NAME=since-try2
+```
 
 {: .note }
-Do not use `docker compose up -d --wait` on its own. The one-time setup container exits when it is done, and that command reports an exited container as a failure.
+Use `make dev-up-postgres` as written. Plain `make dev-up` also starts MongoDB, which this page does not use.
 
 ## Step 4: Check the Postgres setting
 
@@ -242,7 +248,7 @@ What the block does, so nothing surprises you:
 - `-f file` is turned into reading the file from the keyboard input, because the container cannot see the folders on your Mac. So `psql -f examples/todo/setup.sql`, `psql < file` and `command | psql` all work.
 - `-h` and `-p` flags (such as `-h localhost`) are dropped, because inside the container Postgres is on its own default address and port.
 - The `PGHOST`, `PGPORT`, `PGUSER` and `PGPASSWORD` variables on your Mac are not passed into the container, and the block does not need them. Setting them is harmless.
-- One command cannot work through it: the client's end-to-end test in Step 17 starts its own `psql`. That step says what to do.
+- One command cannot work through it: the client's end-to-end test in Step 16 starts its own `psql`. That step says what to do.
 
 Then, in every case:
 
@@ -363,27 +369,9 @@ go test ./...
 
 You should see: `ok` for each package, or `no test files`, and no `FAIL`. Tests that need a database are skipped without one.
 
-## Step 15: Run the server's integration tests
+The server's integration tests are for contributors and need extra tools; see `CONTRIBUTING.md`.
 
-These run against the Postgres and MongoDB containers from Step 3. They use the same Postgres as your example server, and a replication slot named `since` can belong to one database only. In terminal 1, stop the server (Control-C). Then, in the `since` folder:
-
-1. Remove the example's slot:
-
-   ```sh
-   psql -d todo -c "SELECT pg_drop_replication_slot('since')"
-   ```
-
-   You should see: `psql` prints a table with one empty row. If you skip this, the tests fail with `replication slot "since" belongs to database "todo"`.
-
-2. Run the tests:
-
-   ```sh
-   make test-integration
-   ```
-
-   You should see: the tests finish with no `FAIL` for Postgres and MongoDB. This needs the containers from Step 3, and it takes several minutes. The command starts the containers again if they are stopped.
-
-## Step 16: Run the client's unit tests
+## Step 15: Run the client's unit tests
 
 In the `since-js` folder:
 
@@ -395,7 +383,7 @@ npm test
 
 You should see: `npm run check` ends with no error. `npm test` prints a summary that ends with `# fail 0`. The number of tests grows as tests are added, so do not compare the count with this page. A `fail` count above 0 is the problem.
 
-## Step 17: Run the client's end-to-end test
+## Step 16: Run the client's end-to-end test
 
 This runs the client against a real server and Postgres. It needs the server you built in Step 6, the containers from Step 3, and `psql` and `python3` on the `PATH`. In the `since-js` folder, with the `since` and `since-js` folders side by side as in Steps 1 and 2:
 
