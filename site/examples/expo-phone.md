@@ -73,12 +73,12 @@ You should see: one long line with two dots in it. Copy the whole line. It is a 
 
 ## Step 4: Get the app and install it
 
-The app is in the `since-js` repository, on the branch `examples/expo-todo`. In terminal 2:
+The app is in the `since-js` repository, on the branch `beta/integration`. In terminal 2:
 
 ```sh
 cd /path/to/since-js
 git fetch origin
-git checkout examples/expo-todo
+git checkout beta/integration
 git branch --show-current
 npm ci
 cd examples/expo-todo
@@ -86,7 +86,7 @@ npm install
 npm run link-client
 ```
 
-You should see: the branch name `examples/expo-todo`; then `npm run link-client` ends with `The client is installed in node_modules/@since-sync/client`. It builds the SDK, packs it, and installs the packed copy into the app. The first run takes a few minutes.
+You should see: the branch name `beta/integration`; then `npm run link-client` ends with `The client is installed in node_modules/@since-sync/client`. It builds the SDK, packs it, and installs the packed copy into the app. The first run takes a few minutes.
 
 {: .warning }
 Run `npm run link-client` again after every `npm install` (a plain `npm install` removes the SDK from the app) and after every change to the SDK.
@@ -133,6 +133,8 @@ npm start
 ```
 
 You should see: a QR code in the terminal. On the phone, open the Camera app, point it at the code, and tap the banner that appears. Expo Go opens and loads the app. The first time, iOS asks whether Expo Go may find and connect to devices on your local network. Tap **Allow**. If you tapped Don't Allow, turn it on in Settings, then Expo Go, then Local Network.
+
+On an Android phone, install **Expo Go** from the Play Store, open it, and tap **Scan QR code**. Everything else on this page is the same; Airplane mode is in the quick settings you pull down from the top.
 
 If Expo Go says the project needs a newer version or a different SDK version, update Expo Go in the App Store and scan again.
 
