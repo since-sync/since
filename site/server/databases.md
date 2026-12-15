@@ -19,7 +19,7 @@ nav_order: 2
 
 Every table that devices write needs a single-column UUID primary key. Devices create rows offline and make their own keys, so the key must not depend on the server.
 
-Tables that devices only read (`writable: false`) keep any single-column key.
+Tables that devices only read (`writable: false`) keep any single-column key. On SQL Server the same rule reads: a writable table needs a single `uniqueidentifier` key, other single keys are read-only, and composite keys are not supported.
 
 ## What Since adds to your database
 

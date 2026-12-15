@@ -41,7 +41,11 @@ CREATE TABLE dbo.tasks (
 INSERT INTO dbo.tasks (team_id, title) VALUES ('red', 'Buy milk'), ('red', 'Fix the gate'), ('blue', 'Not yours');"
 ```
 
-You should see `(3 rows affected)`. For your own tables, a table that devices write needs a single `uniqueidentifier` primary key.
+You should see `(3 rows affected)`.
+
+### The key rule
+
+A table that devices write needs a single `uniqueidentifier` primary key. A table with any other single-column key (an `int`, a `varchar`, and so on) can be synced, but only read-only (`writable: false`). A composite key is not supported on any table.
 
 ## Step 1: The config
 
@@ -72,7 +76,14 @@ export SYNC_DB_TYPE=sqlserver SYNC_DB_HOST=your-server SYNC_DB_PORT=1433 SYNC_DB
 export SINCE_JWT_SECRET=$(openssl rand -hex 32)
 ```
 
-The config reference gives the default port for SQL Server as 1433. Encryption is on by default (`SYNC_DB_TLS` defaults to `true`). The Docker image uses a certificate that it made itself, so `check-config` stops with `x509: certificate is not valid for any names`. For the Docker try-out only, add `SYNC_DB_TLS=false` to the variables above. A real server keeps encryption on.
+The config reference gives the default port for SQL Server as 1433.
+
+### Connecting
+
+The connection is encrypted by default (`SYNC_DB_TLS` defaults to `true`), and Since checks the server's certificate. The Docker image uses a certificate that it made itself, so the first `check-config` stops with `x509: certificate ... not valid for any names`. The error message names the fixes. There are two:
+
+- **Trust the server's certificate authority (use this for a real server).** Use a `DATABASE_URL` in place of the separate variables, with the authority's file in its query: `export DATABASE_URL='sqlserver://since:your-password@your-server:1433?database=app&certificate=/path/to/ca.pem'`. If the certificate names another host than the one you connect to, add `hostNameInCertificate=NAME`.
+- **Turn the check off (labs only).** For the Docker try-out, add `TrustServerCertificate=true` to the query of `DATABASE_URL` (the connection stays encrypted but accepts any certificate), or set `SYNC_DB_TLS=false` (no encryption at all). Both are for a lab or a laptop. Never use either against a server with real data.
 
 ## Step 2: Create the login and user
 
@@ -114,6 +125,12 @@ sqlcmd -b -S "$SERVER" -d app -i since-setup.sql
 ```
 
 Each check that fails prints the answer to what your database administrator will ask. On the sample table, `check-config` ends with `catalog: ok` and a few warnings (for example, no index on `team_id`, and `READ_COMMITTED_SNAPSHOT` off). They are advice, not errors. Then pull with a token as on the [quick start]({% link server/quick-start.md %}): the `red` token should list `Buy milk` and `Fix the gate`.
+
+## Money, purge and rebuild, and retention
+
+- **Money.** A `money` or `smallmoney` column reaches devices as a number with four decimals, such as `1234.5600`, never as text like `"$1,234.56"`. Devices send amounts back the same way.
+- **Purge and rebuild.** `since purge` and `since rebuild` work on SQL Server as on Postgres. They take the writer lease, so they wait until a running `serve` has stopped.
+- **Retention.** The setup script keeps 2 days of Change Tracking history. If Since is down for longer than that, it rebuilds the affected tables when it starts again (devices do not download everything again). Raise it with `ALTER DATABASE CURRENT SET CHANGE_TRACKING (CHANGE_RETENTION = 7 DAYS)` if Since may be down over a long weekend.
 
 ## Limits
 

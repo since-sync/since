@@ -22,6 +22,7 @@ Every feature, with its status. Statuses follow the project's own design notes. 
 | Client SDK for the browser (`BrowserConnectivity`) | <span class="label label-green">Available</span> | |
 | Server on MongoDB | <span class="label label-yellow">In development</span> | Experimental. Replica set, MongoDB 7.0 or later. |
 | Server on SQL Server (Change Tracking) | <span class="label label-yellow">In development</span> | Experimental. SQL Server 2016 or later, Azure SQL. |
+| SQL Server: text in `varchar` columns | <span class="label label-yellow">In development</span> | Text keeps its characters; a character the column cannot hold is rejected for that row. |
 | Server on MySQL | <span class="label label-blue">Planned</span> | |
 | Client SDK in Kotlin (Android) and Swift (iOS) | <span class="label label-blue">Planned</span> | Ports of the client core. |
 | Large rows: paging by size | <span class="label label-blue">Planned</span> | Decided, not built. Pages are capped by row count only. |
