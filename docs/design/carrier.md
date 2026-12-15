@@ -17,11 +17,11 @@ Some devices have no route to the server for an hour, a day or weeks. Other devi
 
 The server still decides. A peer can only pass on what the server signed or what a device signed; it cannot invent, change or roll back either.
 
-Carriers are an **optional add-on**: a separate SDK package with its own storage, and a server feature switched on by config (`carry.enabled`, off by default). Apps that do not install the package, and servers that do not switch it on, are unchanged. The core client keeps its "hooks only, no storage" design.
+Carrying is logic and state, so the **core SDK** owns all of it: tokens, device keys, rules, checks, receipts, the store and the scheduler. It is a server feature switched on by config (`carry.enabled`, off by default), and the core uses it only when the server says so and a link is registered. With carrying off the core behaves exactly as today. In the SQLite host the carry store is a set of extra tables beside the ones the core already keeps; with hooks-only hosts, carrying is not available in the first version.
 
-**The main SDK starts every sync.** The scheduler in the main SDK decides when to sync and by which route. The add-on does not run on its own: it registers a peer route with the main SDK, and the SDK uses it when a peer is near, to hand over and take in what each side lacks, in both directions. App code never calls the add-on directly; `syncOnce()`, `notifyChanged()` and the event helper work the same with or without it.
+**The core SDK starts every sync.** Its scheduler decides when to sync and by which route, and it is the transport initiator. The **carrier package** is only a helper for the native local link: it finds nearby devices, opens a connection over Wi-Fi or Bluetooth, and moves the bytes the core gives it. It holds no tokens, keys, rules or data, makes no decisions and never talks to the server. It registers itself with the core as a link, and the core calls it when a peer is near, to hand over and take in what each side lacks, in both directions. App code never calls the carrier package directly; `syncOnce()`, `notifyChanged()` and the event helper work the same with or without it.
 
-The add-on is installed by the developer at build time (it carries native Bluetooth and Wi-Fi code and the permissions for them, which an app cannot add after it is built). After that nothing else is needed: the main SDK reads `carry.enabled` from the server's ordinary answers and turns the peer route on or off by itself. If the server has carrying on and the app lacks the add-on, the SDK raises one `carry-unavailable` event naming the package.
+The carrier package is a separate package only because native Bluetooth and Wi-Fi code, and the permissions for them, must be in the app at build time and should not be forced on apps that do not carry. The developer installs it when building. After that nothing else is needed: the core reads `carry.enabled` from the server's ordinary answers and turns carrying on or off by itself. If the server has carrying on and no link is registered, the core raises one `carry-unavailable` event naming the package. Where a link needs no helper (for example two devices on the same Wi-Fi network through an ordinary local connection, if the platform allows it without native code), the core can carry over it directly; this is a possibility to confirm in step 1, not a promise.
 
 ## 1. Words used here
 
@@ -38,7 +38,7 @@ The add-on is installed by the developer at build time (it carries native Blueto
 
 ### 2.1 The edit
 
-Before handing on a local change, the add-on seals it into an edit: origin device id, a sequence number per origin (never reused), table and key, the whole row (the same body a push sends today), the base version the origin last received, the time it was made, the rule set version in force (section 4), and the origin's signature over all of it. The edit id is (origin, sequence number).
+Before handing on a local change, the core seals it into an edit: origin device id, a sequence number per origin (never reused), table and key, the whole row (the same body a push sends today), the base version the origin last received, the time it was made, the rule set version in force (section 4), and the origin's signature over all of it. The edit id is (origin, sequence number).
 
 The origin keeps every edit it made until it holds the receipt. That is the guarantee that nothing is lost; every other copy only makes delivery faster.
 
@@ -52,7 +52,7 @@ Every outcome is final. An edit is never sent again after its receipt, whatever 
 
 ### 2.3 What a device does with a receipt
 
-In one local transaction: take the receipt's server record as in section 3 (it replaces the confirmed row only if its position is higher than the one held), drop the edit, and work out the shown row again (2.5). If the row had shown the edit as provisional and the server did not apply it, the row goes back to the server's row and the add-on raises a `reversed` event, so the app can say "the change from Device 14 was not accepted; the row is back to the office's version".
+In one local transaction: take the receipt's server record as in section 3 (it replaces the confirmed row only if its position is higher than the one held), drop the edit, and work out the shown row again (2.5). If the row had shown the edit as provisional and the server did not apply it, the row goes back to the server's row and the core raises a `reversed` event, so the app can say "the change from Device 14 was not accepted; the row is back to the office's version".
 
 On the origin, the receipt settles the edit as a push result does today, including the rejected list: the operator's values are kept for the app to show, not wiped.
 
@@ -76,7 +76,7 @@ Devices that hold the same edits and the same server records must show the same 
 - `create-only` tables: only when no confirmed row exists; the earliest timestamp wins, same tie breaks.
 - `client` tables: never merged. The server writes whatever arrives last, and no device can know that order across hops. `check-config` refuses `merge` on them.
 
-When a newer confirmed row arrives (from a pull, a receipt or a peer) and a provisional edit no longer beats it, the edit stops showing and the add-on raises `reversed` with reason `server-newer`; the edit is still carried until its receipt. When the server decides differently (a back-office write no device saw, an exact timestamp tie, a rejection), the server wins and the receipt puts every device right.
+When a newer confirmed row arrives (from a pull, a receipt or a peer) and a provisional edit no longer beats it, the edit stops showing and the core raises `reversed` with reason `server-newer`; the edit is still carried until its receipt. When the server decides differently (a back-office write no device saw, an exact timestamp tie, a rejection), the server wins and the receipt puts every device right.
 
 ## 3. Server data going across and down
 
@@ -84,7 +84,7 @@ A device that holds newer server data gives it to any device it meets that is al
 
 ### 3.1 The server record
 
-On every pull by a device with the add-on (request header `Since-Carry: 1`), each change carries its **position**. A change also carries a **signature** when the row changed within `itemDays` and its change is recorded in `since_changes` exactly as it stands (the live entry's version equals the row's). Such a change is a server record:
+On every pull by a device with carrying on (request header `Since-Carry: 1`), each change carries its **position**. A change also carries a **signature** when the row changed within `itemDays` and its change is recorded in `since_changes` exactly as it stands (the live entry's version equals the row's). Such a change is a server record:
 
 ```json
 { "table": "dispatch", "key": { "id": "…" }, "op": "upsert", "version": "h:…", "row": { … },
@@ -101,13 +101,13 @@ Decisions, and the failure each prevents:
 - **Signed only for rows changed within `itemDays`.** No device keeps older records to share (3.2), so a first sync of old data pays only for positions.
 - **The row hash is over the bytes as sent.** The version is computed from the database's own types and cannot be recomputed from the wire form, so the record covers both the version (the device stores it for its next push) and the exact row bytes.
 
-Cost with carrying on: about 50,000 signatures a second per server core, spent once per row change. On the wire, about 100 bytes per signed row after compression (a signature does not compress) and a few bytes of position per other row, only for devices with the add-on. Devices without it, and servers with `carry.enabled` off, see no change.
+Cost with carrying on: about 50,000 signatures a second per server core, spent once per row change. On the wire, about 100 bytes per signed row after compression (a signature does not compress) and a few bytes of position per other row, only for devices with carrying on. Devices with carrying off, and servers with `carry.enabled` off, see no change.
 
 A caught-up page (`more: false`, `openGroup: false`) also carries `through`: the position up to which the page's snapshot held every change. The device stores it as its through point in the same transaction that commits the page.
 
 ### 3.2 What a device keeps to serve others
 
-The app's tables hold current rows, but not signatures or the exact bytes, and a host need not keep bytes exactly. So the add-on keeps its own **server copy**: the newest record per row, from its own pulls, from receipts and from peers, with the scope the row was held under before (so a row that left a scope can be reported, 3.4).
+The app's tables hold current rows, but not signatures or the exact bytes, and a host need not keep bytes exactly. So the core keeps its own **server copy**, in its carry tables,: the newest record per row, from its own pulls, from receipts and from peers, with the scope the row was held under before (so a row that left a scope can be reported, 3.4).
 
 It keeps a record while any of these holds: the change is within `itemDays` (30) of now; its position is above the device's through point (needed for ordering); or the row has undecided edits (needed for 2.5). That is the rows of shared tables changed in the last month, not the whole data set. Under the storage cap (section 7) records are freed oldest change first, before other devices' edits; revocations, rule sets and the device's own edits are never freed.
 
@@ -128,12 +128,12 @@ At the start of the exchange B tells A its through point; A sends only records a
 
 For each record above B's through point, A sends the whole record if its scope key is one of B's. If not, but A held the row before under a scope of B's, A sends the header only (the record without the row body; the signature still checks against the body hash), so B can remove a row that left its scope. A sends the records of referenced rows it holds before the rows that refer to them.
 
-B applies a batch through the main SDK as a new `Apply` kind, `peer`: the rules of a pull commit for each change (a pending row is skipped; a delete removes non-pending children; a pending child of a deleted parent goes to the rejected list with `parent-deleted`), and the versions are stored, but the cursor and staging are not touched. In addition:
+B applies a batch in the core as a new `Apply` kind, `peer`: the rules of a pull commit for each change (a pending row is skipped; a delete removes non-pending children; a pending child of a deleted parent goes to the rejected list with `parent-deleted`), and the versions are stored, but the cursor and staging are not touched. In addition:
 
 - **Deleted rows travel as deletions.** B deletes its row and keeps the position, so an older upsert of that key is refused (rule 3). Only a server record with a higher position, a real re-creation on the server, can bring the key back.
 - **Rows that left B's scope** (a `moved` header, or a header whose scope is not B's) are deleted as a pull deletes a row that left the scope, when their position is higher than the one B holds.
-- **No child without its parent.** A change whose referenced rows B does not hold after the batch is held back, not written, and returned by the host as `held`. The references come from the rule set (copied from the server's foreign keys among synced tables). The add-on offers held changes again after every later batch or commit.
-- **After every commit of B's own pull**, the add-on puts back, at once, any record it holds that is newer than what the commit wrote for that row. A caught-up commit is complete up to its through point, so this matters only when a visit happened while a pull pass was half done, or in fallback past the staging limit; it keeps "never newer replaced by older" true there too.
+- **No child without its parent.** A change whose referenced rows B does not hold after the batch is held back, not written, and returned by the host as `held`. The references come from the rule set (copied from the server's foreign keys among synced tables). The core offers held changes again after every later batch or commit.
+- **After every commit of B's own pull**, the core puts back, at once, any record it holds that is newer than what the commit wrote for that row. A caught-up commit is complete up to its through point, so this matters only when a visit happened while a pull pass was half done, or in fallback past the staging limit; it keeps "never newer replaced by older" true there too.
 - **A row B settled from its own direct push** has no position until a pull gives it one (normally the pull in the same cycle). Peer records for that row wait until then.
 
 ### 3.5 B's cursor
@@ -158,7 +158,7 @@ Since applies groups at caught-up points and sends parents before children. From
 
 ### 3.8 What the app sees
 
-- **Per row:** a source of `server` (own sync), `server-via-peer` (with the peer's device id, the time of the change on the server, and when it arrived), `provisional` (with the origin) or `local` (pending). So an app can show "dispatch from the office via Supervisor 2, as of 10:42". The SQLite host keeps this in `since_row_source` and answers `rowSource(table, key)`; a hooks host gets it on each change of a `peer` batch. A caught-up commit clears it.
+- **Per row:** a source of `server` (own sync), `server-via-peer` (with the peer's device id, the time of the change on the server, and when it arrived), `provisional` (with the origin) or `local` (pending). So an app can show "dispatch from the office via Supervisor 2, as of 10:42". The SQLite host keeps this in `since_row_source` and answers `rowSource(table, key)`; hooks-only hosts do not carry in the first version. A caught-up commit clears it.
 - **Per table:** `partial` (true from the first peer row until the next caught-up commit), `held` (children waiting for a parent), and the time of the last caught-up commit.
 - **Events:** `peer-data` (from which device, which tables, how many rows, newest change time), `table-state` when `partial` or `held` changes, and the existing `tables-changed`.
 
@@ -176,7 +176,7 @@ A seeded simulator with the real server engine and several devices with differen
 
 ## 4. Rules from the server
 
-How devices merge and share is set by the server as a signed **rule set** and applied by the add-on. Settings only: no conditions, no expressions, no code.
+How devices merge and share is set by the server as a signed **rule set** and applied by the core. Settings only: no conditions, no expressions, no code.
 
 ### 4.1 What a rule set holds
 
@@ -206,21 +206,22 @@ Merging is opt-in per table, and which tables merge is each app's choice. The de
 - When a device adopts a new set, it works out the shown rows again. A table turned from `merge` to `carry` loses its provisional rows (they go back to confirmed, with a `reversed` event); a table turned to `merge` starts showing peer edits it already holds.
 - After a database restore the lost generations leave the lineage. A device that adopts such a set drops the server records it holds from them and stops sharing them; its own next real sync answers 409 `restored` as today.
 - Edits made under old rules are not changed or re-signed. They are carried as usual and the server decides them under the rules it holds when they arrive. The rule version in the edit is for the logs only.
-- In carry mode the app stamps the timestamp column of every table with the add-on's `now()` (section 5), so edits made before a table was turned to `merge` are safe to show.
+- In carry mode the app stamps the timestamp column of every table with the core's `now()` (section 5), so edits made before a table was turned to `merge` are safe to show.
 
 ## 5. Clocks
 
 `latest` compares a timestamp the device writes, and a device that has not seen the server for weeks drifts. (Server records are ordered by position, never by clock.)
 
 - Each device keeps an offset from server time. It takes it from every server answer, and at each visit from the peer that heard from the server more recently.
-- The add-on's `now()` returns corrected time and never runs backwards. Its write helper never stamps an edit earlier than the row it was made from, so a change made after seeing a peer's edit beats it everywhere.
+- The core's `now()` returns corrected time and never runs backwards. Its write helper never stamps an edit earlier than the row it was made from, so a change made after seeing a peer's edit beats it everywhere.
 - An edit stamped more than 10 minutes ahead of the receiver's time is carried but not shown, and the server refuses it (`refused`, reason `clock`). One device set to next year cannot win every row on site.
 
 Drift rates and uncertainty tracking are left out of the first version (tune later, from field logs).
 
 ## 6. Trust
 
-- Each device makes a key pair in hardware (Android Keystore, iOS Secure Enclave) and registers the public key with `POST /sync/device`. The server answers with a signed certificate (device id, scope claims, the scope keys those claims match, expiry 7 days), the rule set and server time. Renewal is a small item carried up and back like an edit; an anchor visited by any carrier that reached the server within the week never lapses. A lapsed device keeps working and its edits are still carried, but peers do not show them. When a device's token scope changes (a 409 `scope`), it registers again and takes no server records until the new certificate arrives.
+- The core makes each device's key pair in hardware (Android Keystore, iOS Secure Enclave) and registers the public key with `POST /sync/device`, using its normal token handling and server calls; the carrier package never sees a key. The server answers with a signed certificate (device id, scope claims, the scope keys those claims match, expiry 7 days), the rule set and server time. Renewal is made by the core, as a small item carried up and back like an edit; an anchor visited by any carrier that reached the server within the week never lapses. A lapsed device keeps working and its edits are still carried, but peers do not show them. When a device's token scope changes (a 409 `scope`), it registers again and takes no server records until the new certificate arrives.
+- **The app and database match is a filter, not security.** An identifier or name can be claimed by anyone. After connecting, the core still checks the peer's certificate from the same server before exchanging anything, as set out above.
 - A device hands a peer an edit, receipt or server record in readable form only if the row is inside the peer's scope. Otherwise edits and receipts are locked to the server's public key and carried blind, and server records are not handed over (except a header for a row that left the peer's scope, 3.4). A device outside site 12 can carry site 12's edits without reading them.
 - Server records need no trust in the peer: the server signed them, and the receiver checks the scope and position itself. A peer can withhold records, never forge, widen or roll back.
 - Server pages for an anchor are fetched by a carrier while online, encrypted to that anchor, and carried; only the anchor can read them. Unlike server records, they are complete for the anchor's scope and move its cursor, but need a carrier that relayed for it.
@@ -240,13 +241,16 @@ A server rejection works the same way, one edit at a time: the receipt arrives, 
 
 ## 7. Moving hop to hop
 
-- **A visit:** devices find each other over Bluetooth Low Energy, connect over the best local link with TLS, exchange time, then say what they hold (rule set version, through point, item ids), then send what the other lacks in this order: revocation notices; rule set; receipts and certificates; server records; the peer's sealed server pages; own edits; other devices' edits. Notices first, so a cut-off device is dropped before anything else. The rule set before records, so keys, lineage, data tag and references are current. Server data before edits, so a device judges peers' provisional edits against the newest confirmed rows and never shows one for a moment that a newer server row already beats. Each item is acknowledged on its own, so a visit cut short keeps what went across.
+- **Same app only:** two devices connect only when they run the same app. The core gives the link helper a short hash of the app id, the server id and the local database name the core was opened with to advertise (the name the app passes to the core, or the core's default when the core creates the database; the file path is never used, only the name); the helper ignores any advert whose hash differs and never opens a connection to it, so different apps that both use Since do not find each other or waste battery on each other. The app id defaults to the platform's own identifier (Android package name, iOS bundle id). The same app often has different identifiers on Android and iOS, so the developer can set one `appId` in the SDK options so both builds match, for example `appId: "com.example.fleet"` on both. Caution: an app that names its database per user (for example `fleet-ana.db`) would make no two devices match, so such an app sets one shared `carry.database` name in the SDK options, the same way `appId` can be set. After connecting and checking certificates, the two cores compare the table names each syncs and exchange data only for tables both have under the same name; a table only one side has is skipped silently, so two versions of the same app (one with a newly added table) still carry everything they share.
+- **A visit:** the link finds nearby devices over Bluetooth Low Energy and opens a connection over the best local link; the core secures it with TLS over the bytes the link moves, exchanges time, then say what they hold (rule set version, through point, item ids), then send what the other lacks in this order: revocation notices; rule set; receipts and certificates; server records; the peer's sealed server pages; own edits; other devices' edits. Notices first, so a cut-off device is dropped before anything else. The rule set before records, so keys, lineage, data tag and references are current. Server data before edits, so a device judges peers' provisional edits against the newest confirmed rows and never shows one for a moment that a newer server row already beats. Each item is acknowledged on its own, so a visit cut short keeps what went across.
 - **Both directions in every visit.** Each side gives and takes; a device does not need to have reached the server, or to have relayed for the other, to give it server data.
 - **Duplicates and loops:** every item has an id (an edit its origin and sequence number; a server record its table, key and position), and a device never takes an item it holds or has held, or a server record not newer than the one it holds. An item going round a loop stops at the first device that already has it. No hop counts or routing.
 - **How long a copy lives:** an edit until its receipt, until a newer edit of the same row from the same origin arrives, or for `itemDays` (30); a server record as in 3.2. `check-config` refuses an `itemDays` that is not below `changes.retentionDays` (90), so the server still remembers every edit a late copy could repeat.
 - **Storage:** each device has a cap for what it keeps for others (default 256 MB on larger devices, 64 MB on phones, tune later). When full it frees receipted items, sealed pages and the oldest server records; if still full it takes no more of other devices' edits until space frees, rather than dropping copies it holds.
 
 ## 8. Devices and links
+
+The links below are the carrier package's job; everything said to cross them is decided and checked by the core.
 
 | Device | Role | Links | Background |
 | --- | --- | --- | --- |
@@ -266,7 +270,7 @@ All behind `carry.enabled` (off by default):
 - Config: `carry.enabled`, `carry.itemDays`, `carry.certDays`, per table `carry.mode` and `carry.share`. Admin: `since device list`, `since device revoke`.
 - A log line and metrics per relayed edit; counters of records signed and served from cache.
 
-Protocol 3 devices and devices without the add-on are answered exactly as today. On the device side the main SDK gains the `peer` kind of `Apply` (with `held` rows back), a position on each pulled change, and the through point stored with the cursor; the client core and the device contract are updated with them before step 1 is built.
+Protocol 3 devices and devices with carrying off are answered exactly as today. On the device side the core gains the `peer` kind of `Apply` (with `held` rows back), a position on each pulled change, and the through point stored with the cursor; the device contract and client-core docs need this apply step and the carry tables added before any port, and before step 1 is built.
 
 ## 10. Phasing
 
@@ -274,7 +278,7 @@ Built on the client core and the Android port, which come first. Sizes are for o
 
 | Step | What ships | How it is proved | Size |
 | --- | --- | --- | --- |
-| 1. Both directions, carry only, Android | `carry.enabled`, device registration, signed pages, receipts and server records, `POST /sync/relay`, the add-on's store and server copy, visits over Wi-Fi and Bluetooth. An anchor's edits leave the dead zone on a carrier and its receipts and pages come back; any device gives server data to any device it meets, and that passes on device to device. No merging. | Each edit delivered several times by different carriers is decided once; a tampered edit or record is refused; a visit cut at any point loses nothing; the simulator of 3.9. **Then a trial on two or three real devices of the kinds the SDK supports**, measuring real visit lengths and transfer sizes, with the supervisor and digger case among the scenarios. | 9 weeks |
+| 1. Both directions, carry only, Android | `carry.enabled`, device registration, signed pages, receipts and server records, `POST /sync/relay`, the core's carry tables and server copy, the carrier package as the Wi-Fi and Bluetooth link for visits (and, to confirm, plain same-network links without it). An anchor's edits leave the dead zone on a carrier and its receipts and pages come back; any device gives server data to any device it meets, and that passes on device to device. No merging. | Each edit delivered several times by different carriers is decided once; a tampered edit or record is refused; a visit cut at any point loses nothing; the simulator of 3.9. **Then a trial on two or three real devices of the kinds the SDK supports**, measuring real visit lengths and transfer sizes, with the supervisor and digger case among the scenarios. | 9 weeks |
 | 2. Many hops for edits, revocation, rules | Edits passed on through any number of devices, expiry and storage cap, revocation notices, certificate renewal by hop, rule sets by hop, clock correction from peers | A simulated ring and mesh deliver each edit once; a revoked device's edits are refused and dropped on every device the notice reaches | 4 weeks |
 | 3. Merging | Provisional rows for `merge` tables, the shown-row rule, put-back on receipts, notices and newer server rows, the future-clock guard | A seeded simulator with random visits: devices holding the same items show the same row, and after the server has seen everything every device shows the server's row | 4 weeks |
 | 4. iPhone carrier | Foreground visits over Wi-Fi | The tests of steps 1 to 3 against the iOS port | 3 weeks |
@@ -300,7 +304,7 @@ Accepted for the first version, to be revisited from field use:
 - Only rows changed within `itemDays` pass between devices; a device further behind gets the rest at its next real sync or from sealed pages.
 - A peer can withhold server records. It cannot forge them, widen the receiver's scope or roll a row back.
 - A header for a row that left the receiver's scope tells the receiver the scope the row moved to, not its contents.
-- Devices with the add-on keep a second copy of recently changed rows of shared tables, and their pulls are about 100 bytes larger per recently changed row.
+- Devices with carrying on keep a second copy of recently changed rows of shared tables, and their pulls are about 100 bytes larger per recently changed row.
 - A row a device just pushed directly takes no peer data until a pull gives its position.
 - A stolen device can have its edits shown on peers that have not yet heard of the revocation, for at most 7 days.
 - If an operator edits a row while it shows a peer's provisional edit, their edit carries the peer's values too, and stands even if the peer's edit is later refused.
@@ -327,7 +331,7 @@ Accepted for the first version, to be revisited from field use:
 
 Where it differs from the first sitting, the second sitting wins.
 
-1. Carriers are an optional SDK add-on with its own storage, and a server feature off by default. The core client's "hooks only" design is unchanged.
+1. Carriers were first decided as an optional add-on with its own storage; the owner replaced this (see "Decided by the owner"). Carrying is a server feature off by default.
 2. Merge behaviour comes from a server-signed, versioned rule set: per table `mode` (`carry` or `merge`, default `carry`) plus the strategy, timestamp and scope the server already has. Delivered at registration, with server answers and by hop. The newest version a device holds always applies; old edits are decided under the server's current rules.
 3. Rejection and revocation both work the plain way: a receipt or notice arrives, the row is put back, the app is told. Applied edits are never undone by sync.
 4. One cut-off command, `revoke`; the separate `retire` is dropped.
@@ -350,6 +354,13 @@ Where it differs from the earlier sittings, the third sitting wins.
 7. Receipts carry the row's current server record, answered once the feed has recorded the write, so they follow the same order rule. The rule set's version is its issue time and it carries the lineage, so a database restore cannot confuse the order.
 8. Each device keeps a server copy of rows changed within `itemDays`; tables can be kept out with `share`.
 9. Server data across ships in step 1, which grows from 6 to 9 weeks.
+
+### Decided by the owner (2026-12-15)
+
+Where it differs from the sittings above, this wins.
+
+1. Peer carrying is general, not mining only; the main SDK starts every sync; server data travels peer to peer as well as edits going up; the core owns tokens and all carrying logic, and the carrier package is a link helper only (find devices, open a connection, move bytes).
+2. The carrier only connects if both package names match, plus the local database name the core mentions: devices connect only when they run the same app and database name (section 7), with one `appId` option for apps whose Android and iOS identifiers differ and one `carry.database` option for apps that name the database per user. Only tables both sides have under the same name are exchanged.
 
 ## For the owner
 
