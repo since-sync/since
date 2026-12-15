@@ -62,6 +62,9 @@ jobs:
         env: { PGPASSWORD: postgres }
       - run: go test -timeout 30m ./internal/connector/postgres/...
         env: { SINCE_TEST_PG: "localhost:5432" }
+      - name: Acceptance matrix (the real server and real clients)
+        run: go test -count=1 -timeout 30m -v ./internal/acceptance/...
+        env: { SINCE_TEST_PG: "localhost:5432" }
 
   # Blocking: the MongoDB 7.0 suite on a real single-node replica set.
   mongodb:
@@ -101,6 +104,9 @@ jobs:
           sudo apt-get install -y mongodb-mongosh
           mongosh --version
       - run: go test -timeout 30m ./internal/connector/mongodb/... ./internal/changes/...
+        env: { SINCE_TEST_MONGO: "localhost:27017" }
+      - name: Acceptance matrix (the real server and real clients)
+        run: go test -count=1 -timeout 30m -v ./internal/acceptance/...
         env: { SINCE_TEST_MONGO: "localhost:27017" }
 
   # NON-BLOCKING: the same suite on MongoDB 8. GitHub runners with a very new
@@ -146,6 +152,49 @@ jobs:
           mongosh --version
       - run: go test -timeout 30m ./internal/connector/mongodb/... ./internal/changes/...
         env: { SINCE_TEST_MONGO: "localhost:27017" }
+
+  # SQL Server 2022 Developer is blocking. 2019 runs the same suites and may
+  # fail without failing the workflow (design 11.2 lists it as a further
+  # gating job once it has been green for a while).
+  sqlserver:
+    name: sqlserver ${{ matrix.version }}
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { version: "2022", image: "mcr.microsoft.com/mssql/server:2022-latest", experimental: false }
+          - { version: "2019", image: "mcr.microsoft.com/mssql/server:2019-latest", experimental: true }
+    env:
+      MSSQL_SA_PASSWORD: "Since2026CiPassw0rd"
+      # The URL form the tests read (internal/connector/sqlserver/mssql_test.go).
+      SINCE_TEST_MSSQL: "sqlserver://sa:Since2026CiPassw0rd@localhost:1433?encrypt=disable"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Start SQL Server ${{ matrix.version }} Developer
+        run: |
+          docker run -d --name mssql -p 1433:1433 \
+            -e ACCEPT_EULA=Y -e MSSQL_PID=Developer -e MSSQL_SA_PASSWORD="$MSSQL_SA_PASSWORD" \
+            ${{ matrix.image }}
+          ok=0
+          for i in $(seq 1 60); do
+            if docker exec mssql /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "$MSSQL_SA_PASSWORD" -C -Q "SELECT 1" >/dev/null 2>&1; then ok=1; break; fi
+            sleep 2
+          done
+          [ "$ok" = 1 ] || { docker logs mssql 2>&1 | tail -50; echo "SQL Server did not answer" >&2; exit 1; }
+          docker exec mssql /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "$MSSQL_SA_PASSWORD" -C -h -1 -Q "SELECT @@VERSION"
+      - run: go build ./...
+      - name: SQL Server and change-table tests
+        run: go test -count=1 -timeout 30m ./internal/connector/sqlserver/... ./internal/changes/...
+      - name: Acceptance matrix (the real server and real clients)
+        run: go test -count=1 -timeout 30m -v ./internal/acceptance/...
+      - name: Show the server log after a failure
+        if: failure()
+        run: docker logs mssql 2>&1 | tail -80
 
   # NON-BLOCKING: the fault-injection layer (design 11.1) on a three-member
   # replica set: a killed primary during a feed write and during a push, a
