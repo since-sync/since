@@ -129,7 +129,7 @@ Three ports must be free on your Mac. Check them before Step 3. If a check print
 | 8080 | The Since server (Step 9). Every `curl` command on this page uses `localhost:8080`. | `lsof -nP -iTCP:8080 -sTCP:LISTEN` | Easiest: stop the program that uses it (the check shows its name and `PID`). Or pick any free port, for example 8082. First check that the port you pick is free too, with the same command (`lsof -nP -iTCP:8082 -sTCP:LISTEN` prints nothing when it is free): a tester found 8080 and 8081 both busy. Then start the server with `--listen 127.0.0.1:8082` in Step 9 and use `localhost:8082` instead of `localhost:8080` in every `curl` command and in every `baseUrl` line in your app files. The two-device demo (Step 12) reads its server address from its own folder, which the docs do not cover: read `examples/node-demo/README.md` in `since-js`. |
 | 54329 | Postgres, from `docker-compose.yml` (it listens on 5432 inside Docker). Used in Steps 4, 7 and 16. | `lsof -nP -iTCP:54329 -sTCP:LISTEN` | In `docker-compose.yml`, change the number on the left of `"54329:5432"`. In `Makefile`, change `SINCE_TEST_PG=localhost:54329` to the same number. Then use the new number for `PGPORT` in Steps 4 and 16 and for `SYNC_DB_PORT` in Step 7. |
 
-You should see: nothing printed for each check before you start. After Step 3, the checks for 54329 and 27019 show `com.docke` (Docker), and that is correct.
+You should see: nothing printed for each check before you start. After Step 3, the check for 54329 shows `com.docke` (Docker), and that is correct.
 
 ## What you cannot test yet
 
