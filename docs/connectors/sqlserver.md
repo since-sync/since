@@ -91,6 +91,12 @@ These columns keep text in the code page of their collation: Windows-1252 for `S
 
 A character the column's code page cannot hold, such as a Cyrillic letter or an emoji in a Windows-1252 column, would be stored by SQL Server as `?` or as a similar letter ("ā" as "a") without an error. Since refuses such a change instead: that row of the push is refused, naming the column (the same answer as a value that does not convert), and the other rows go on. To store any text, use `nvarchar` or a `_UTF8` collation.
 
+## `char(n)` and `nchar(n)` keys
+
+SQL Server pads a `char(n)` or `nchar(n)` value with spaces to its full length, and its `=` ignores trailing spaces. Since uses the stored value, padding included, as the key: a `char(6)` key `ab` reaches devices as `"ab    "`, and rows, the feed and rebuilds all use that same text, so every row has exactly one key. Since does not trim it, because `ab` and `ab    ` would then be two texts for one row.
+
+A table with such a key can be synced read-only only. `since check-config` refuses `writable: true` for it, naming the key column, because a device could create `ab` and `ab    ` as two local rows that are one row in SQL Server. To make the table writable, change the key column to `varchar` or `nvarchar` (with a case- and accent-sensitive collation), or keep the table read-only.
+
 ## The uuid key order caveat
 
 SQL Server sorts `uniqueidentifier` by its own byte order, which is not the order of the text. A rebuild reads a table in pages in SQL Server's order, and Since never compares that order with the order of `doc_id` strings. Do not write code, on the client or in a report, that expects pages of a rebuild to arrive sorted by key text.

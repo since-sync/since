@@ -264,7 +264,7 @@ Page selection is the Postgres query on `since_changes_scope_position_idx` with 
 | `IDENTITY` integer | decimal | read-only only (writing one needs `ALTER` on the table for `IDENTITY_INSERT`) |
 | `uniqueidentifier` | lowercase hyphenated, in the textual byte order (the driver's `mssql.UniqueIdentifier` undoes SQL Server's mixed-endian storage) | yes |
 | `varchar`, `nvarchar` | as stored | yes, under a case-sensitive and accent-sensitive or binary collation; read-only otherwise |
-| `char`, `nchar` | as stored, padding included | read-only only |
+| `char`, `nchar` | as stored, padding included (never trimmed, so a row has one key text; a lookup by the text without its padding still finds the row, which comes back under the padded text) | read-only only; check-config refuses `writable: true` naming the column |
 | `decimal(p,0)`, `numeric(p,0)` | decimal | read-only only |
 | anything else | | check-config error |
 
