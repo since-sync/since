@@ -25,6 +25,16 @@ The script creates `since_changes` (with the simple collation and five indexes) 
 
 Create the user first (`db.getSiblingDB("admin").createUser({user: "since", pwd: "...", roles: []})`). The connection never comes from the config file: use `SYNC_DB_TYPE=mongodb` with the other `SYNC_DB_*` variables, or a `mongodb://` or `mongodb+srv://` URL in `DATABASE_URL`. The database name is the path of the URL, or `SYNC_DB_NAME`.
 
+### Declare the `_id` type of a collection that does not use ObjectIds
+
+Since assumes a collection's `_id` is an ObjectId unless its `$jsonSchema` validator says otherwise. A read-only collection with a string, int32 or int64 `_id` (and a writable one with a binary UUID) must declare it, in the validator, before `since serve` is started. If it does not, `since serve` refuses to start as soon as documents exist (`has a document with an _id of type string, but the collection's _id type is objectId`), and `check-config` reports the same on a collection that has documents. On an empty collection `check-config` can only warn, because it cannot see the future documents. Add the property to the collection's existing validator (keep its other rules; this call shows only the `_id` part, so merge it in):
+
+```js
+db.runCommand({ collMod: "lookup", validator: { $jsonSchema: { bsonType: "object", properties: { _id: { bsonType: "string" } } } } })
+```
+
+Use `bsonType: "int"`, `"long"` or `"binData"` for the other types. The `check-config` message prints this call with your collection's name.
+
 ### The role and its privileges
 
 | Resource | Actions | Why |

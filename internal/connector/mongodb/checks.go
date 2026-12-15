@@ -289,7 +289,7 @@ func (c *Catalog) TableProblems(table string, t config.Table, writable bool) []s
 		if err != nil {
 			probs = append(probs, err.Error())
 		} else if other := c.otherID[table]; other != "" {
-			probs = append(probs, fmt.Sprintf("has a document with an _id of type %s, but the collection's _id type is %s; mixed _id types in one collection are not supported. Fix or remove those documents, or declare the type in the validator", other, want))
+			probs = append(probs, fmt.Sprintf("has a document with an _id of type %s, but the collection's _id type is %s; mixed _id types in one collection are not supported. Fix or remove those documents, or declare the type in the validator: %s", other, want, idValidatorFix(table, other)))
 		}
 	}
 	for _, sc := range t.ScopeColumns() {
@@ -303,6 +303,14 @@ func (c *Catalog) TableProblems(table string, t config.Table, writable bool) []s
 	return probs
 }
 
+// idValidatorFix is the collMod that declares the _id type of a collection
+// (kind is the $type alias: string, int, long, binData). It keeps the
+// collection's other validator rules: merge the _id property into the
+// existing $jsonSchema, do not replace it.
+func idValidatorFix(collection, kind string) string {
+	return fmt.Sprintf(`db.runCommand({ collMod: %q, validator: { $jsonSchema: { bsonType: "object", properties: { _id: { bsonType: %q } } } } }) // merge this _id property into the collection's existing $jsonSchema`, collection, kind)
+}
+
 // Warnings implements config.Warner.
 func (c *Catalog) Warnings() []config.Warning {
 	var ws []config.Warning
@@ -313,6 +321,16 @@ func (c *Catalog) Warnings() []config.Warning {
 			Message: "collection has no $jsonSchema validator; nothing checks the shape of documents clients push, and misspelled scope or exclude fields cannot be detected",
 			Fix:     fmt.Sprintf(`db.runCommand({ collMod: %q, validator: { $jsonSchema: { bsonType: "object", required: [...], properties: {...} } } })`, name),
 		})
+	}
+	var undeclared []string
+	for name := range c.idUndeclaredEmpty {
+		undeclared = append(undeclared, name)
+	}
+	sort.Strings(undeclared)
+	for _, name := range undeclared {
+		ws = append(ws, config.Warning{Table: name,
+			Message: "the collection is empty and its validator does not declare _id, so Since assumes an ObjectId _id. If its documents will have another _id (a string, a number or a UUID), the server refuses to start once they exist (a document with an _id of type X, but the collection's _id type is objectId); declare the type now",
+			Fix:     idValidatorFix(name, "string")})
 	}
 	names := make([]string, 0, len(c.idProbeErr))
 	for name := range c.idProbeErr {

@@ -24,6 +24,8 @@ type fakeSource struct {
 	// declared one; otherErr makes the probe fail.
 	other    map[string]string
 	otherErr map[string]error
+	// empty names the collections that hold no document.
+	empty map[string]bool
 	// missing is, by child collection, the missing-parent count.
 	missing map[string]MissingResult
 }
@@ -38,6 +40,9 @@ func (f fakeSource) Settings(context.Context) (Settings, error)      { return f.
 func (f fakeSource) Since(context.Context) (SinceInfo, error)        { return f.since, nil }
 func (f fakeSource) OtherIDType(_ context.Context, c string, _ bsonval.IDType) (string, error) {
 	return f.other[c], f.otherErr[c]
+}
+func (f fakeSource) IsEmpty(_ context.Context, c string) (bool, error) {
+	return f.empty[c], nil
 }
 func (f fakeSource) MissingParents(_ context.Context, child, _, _ string, _ bsonval.IDType, _ int64) (MissingResult, error) {
 	return f.missing[child], nil
@@ -292,5 +297,35 @@ func TestIDMustBeMintableByClients(t *testing.T) {
 		if got := cols["_id"].Kind; got != want {
 			t.Errorf("_id %s: kind %q, want %q", typ, got, want)
 		}
+	}
+}
+
+// A collection whose validator does not declare _id, with no document yet,
+// gets a warning with the collMod that declares it; with a document of
+// another type the error names the same fix; a declared _id says nothing.
+func TestUndeclaredIDOfAnEmptyCollection(t *testing.T) {
+	src := goodSource()
+	src.empty = map[string]bool{"employees": true, "shift_types": true}
+	cat, cfg := load(t, src, cfgSrc)
+	_ = cfg
+	var got []string
+	for _, w := range cat.Warnings() {
+		if strings.Contains(w.Message, "does not declare _id") {
+			got = append(got, w.Table+": "+w.Fix)
+		}
+	}
+	if len(got) != 2 || !strings.Contains(got[0], `collMod: "employees"`) || !strings.Contains(got[1], `bsonType: "string"`) {
+		t.Fatalf("want a warning with the validator snippet for employees and shift_types, got %q", got)
+	}
+
+	src = goodSource()
+	src.other = map[string]string{"shift_types": "string"}
+	cat, cfg = load(t, src, cfgSrc)
+	var probs []string
+	for _, p := range cat.TableProblems("shift_types", cfg.Tables["shift_types"], false) {
+		probs = append(probs, p)
+	}
+	if len(probs) != 1 || !strings.Contains(probs[0], "_id of type string") || !strings.Contains(probs[0], `collMod: "shift_types"`) {
+		t.Fatalf("the error must carry the fix: %q", probs)
 	}
 }
