@@ -36,7 +36,9 @@ What it runs: `go vet` and every unit test; the PostgreSQL, MongoDB and SQL Serv
 
 **Disk and memory (estimates, not measured on every platform).** Free about 10 GB before the first run, and more if Docker's disk image is small. Roughly: the test runner image about 1.5 GB (Ubuntu, Go, `psql`, `mongosh`; the Go base image it copies from adds about 0.8 GB while it is pulled), PostgreSQL 16 about 0.5 GB, MongoDB 7 about 0.8 GB, SQL Server 2022 about 1.6 GB (the largest), and the Go module and build caches in the two volumes about 1 to 3 GB. Give Docker at least 4 GB of memory for SQL Server (it refuses to start with less than 2 GB), and 6 GB if you run everything. The start of a run prints the Docker and Compose versions, Docker's memory and your free disk, so a report from your machine carries them.
 
-Run times: not measured yet. (CI is switched off for now, so there is no CI figure; the first full run also downloads the images, the Go modules and the apt packages.)
+Run times, measured once on an Apple M5 with 8 GB of memory given to Docker and the images already pulled: about 15 minutes for everything (unit tests 1 minute, PostgreSQL 7, SQL Server 2, MongoDB 4; MongoDB now runs one package at a time, so expect it to take longer than that). The first run also downloads the images, the Go modules and the apt packages.
+
+A failed part names its log as `.test-output/<part>.log`, a path inside the repository folder on your machine.
 
 **Troubleshooting**
 

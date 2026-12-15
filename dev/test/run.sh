@@ -29,7 +29,7 @@ phase() {
   if [ "$st" -eq 0 ]; then
     echo "$name: PASS (${took}s)" | tee -a "$OUT/summary.txt"
   else
-    echo "$name: FAIL (${took}s), see $OUT/$name.log" | tee -a "$OUT/summary.txt"
+    echo "$name: FAIL (${took}s), see .test-output/$name.log in the repository folder" | tee -a "$OUT/summary.txt"
     rc=1
   fi
 }
@@ -44,8 +44,12 @@ for k in $KINDS; do
       phase postgres env SINCE_TEST_PG=postgres:5432 PGPASSWORD=postgres \
         go test -count=1 -timeout 30m ./internal/connector/postgres/... ./internal/changes/... ./cmd/... ./internal/acceptance/... ;;
     mongodb)
+      # One package at a time (-p 1): a test of the connector package lowers
+      # a limit of the whole MongoDB server for a few seconds
+      # (transactionLifetimeLimitSeconds), and a Since server that another
+      # package starts in those seconds rightly refuses to start.
       phase mongodb env SINCE_TEST_MONGO=localhost:27019 \
-        go test -count=1 -timeout 30m ./internal/connector/mongodb/... ./internal/changes/... ./cmd/... ./internal/acceptance/... ;;
+        go test -p 1 -count=1 -timeout 30m ./internal/connector/mongodb/... ./internal/changes/... ./cmd/... ./internal/acceptance/... ;;
     sqlserver)
       phase sqlserver env "SINCE_TEST_MSSQL=sqlserver://sa:${MSSQL_SA_PASSWORD}@mssql:1433?encrypt=disable" \
         go test -count=1 -timeout 30m ./internal/connector/sqlserver/... ./internal/changes/... ./internal/acceptance/... ;;

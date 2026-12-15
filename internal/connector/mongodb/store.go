@@ -188,9 +188,19 @@ func fence(owner string, gen int64) bson.D {
 	return append(f, bson.E{Key: "$expr", Value: bson.D{{Key: "$gt", Value: bson.A{"$data.expires", "$$NOW"}}}})
 }
 
-// extend sets the lease's expiry to $$NOW plus ttl.
+// extend sets the lease's expiry to $$NOW plus ttl and counts the write in
+// the document's top-level tick field. The count is what makes every fence
+// a real write: $$NOW has millisecond precision, so without it a fence in
+// the same millisecond as the one before would set the expiry to the value
+// it already has, and an update that changes nothing takes no write intent.
+// That transaction would then not hold the lease document, and a second one
+// could pass its own fence beside it. tick is outside data, so the lease
+// keeps its documented shape.
 func extend(ttl time.Duration) mongo.Pipeline {
-	return mongo.Pipeline{{{Key: "$set", Value: bson.D{{Key: "data.expires", Value: now(ttl)}}}}}
+	return mongo.Pipeline{{{Key: "$set", Value: bson.D{
+		{Key: "data.expires", Value: now(ttl)},
+		{Key: "tick", Value: bson.D{{Key: "$add", Value: bson.A{bson.D{{Key: "$ifNull", Value: bson.A{"$tick", int64(0)}}}, int64(1)}}}},
+	}}}}
 }
 
 // txnOptions are every write transaction's: a snapshot, majority commit,
@@ -896,8 +906,14 @@ func (w *writeTx) fail(ctx context.Context, err error) error {
 	if lerr := coll.FindOne(cctx, fence(w.owner, w.gen)).Err(); errors.Is(lerr, mongo.ErrNoDocuments) {
 		return fmt.Errorf("%w (the transaction did not commit: %v)", changes.ErrLeaseLost, storeErr(err))
 	}
+	// The guard is read before the counter. Another transaction of this
+	// process (the feed's, beside a purge step that conflicted with it) may
+	// commit and raise the guard at any moment; a guard read after the
+	// counter could then be higher than a counter that never went back, and
+	// a plain conflict would be taken for a restore.
+	high := w.s.highest()
 	pos, cerr := counter(cctx, coll, changes.DocPosition)
-	if cerr == nil && pos < w.s.highest() {
+	if cerr == nil && pos < high {
 		return fmt.Errorf("%w (the transaction did not commit: %v)", changes.ErrRestored, storeErr(err))
 	}
 	if errors.Is(cerr, changes.ErrNotSetUp) {
