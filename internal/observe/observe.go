@@ -367,6 +367,16 @@ func (o *Observer) PushContended(reason string) {
 	o.metrics.Inc("since_push_contended_total", "reason", reason)
 }
 
+// RequestCancelled counts a request its client cancelled while it ran (a
+// device that went offline) in since_requests_cancelled_total, by route. It
+// is not an error and not a source-unavailable event.
+func (o *Observer) RequestCancelled(route string) {
+	if o == nil {
+		return
+	}
+	o.metrics.Inc("since_requests_cancelled_total", "route", route)
+}
+
 // HTTP counts one API response.
 func (o *Observer) HTTP(route string, code int) {
 	if o == nil {

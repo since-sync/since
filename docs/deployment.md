@@ -87,6 +87,7 @@ Devices learn what happened to their pushes from the response, but a response ca
 | `since_changes_purge_horizon`, `since_changes_purged_total` | The purge horizon and the entries purged. |
 | `since_local_journal_behind_positions` | How far the local copy lags `since_changes`. |
 | `since_push_contended_total{reason}` | Pushes answered 503 `contended`, `locked` or `busy`. |
+| `since_requests_cancelled_total{route}` | Requests the device cancelled while they ran (it went offline). Logged at info as `request cancelled by the client`; not an error and not `source-unavailable`. |
 
   Device ids are never metric labels: a label per device would turn thousands of devices into thousands of series and burden whatever scrapes them. Counts live on `/metrics`; names live in the log and the email report.
 
