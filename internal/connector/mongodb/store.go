@@ -1282,10 +1282,9 @@ func (s *Store) replicaSet(ctx context.Context) (string, error) {
 	return hello.SetName, nil
 }
 
-// Vouch implements changes.Store. Everything it compares is read in one
+// Vouch implements changes.Store. It reads changes.VouchFacts in one
 // snapshot session, so a generation starting between two reads cannot
-// make a good cursor look restored. A generation's range ends before the
-// lowest start of every later generation (see the Postgres store).
+// make a good cursor look restored, and answers by its rule.
 func (s *Store) Vouch(ctx context.Context, identity, genID string, pos int64) (string, error) {
 	set, err := s.replicaSet(ctx)
 	if err != nil {
@@ -1314,28 +1313,33 @@ func (s *Store) Vouch(ctx context.Context, identity, genID string, pos int64) (s
 	if err != nil {
 		return "", err
 	}
-	// Restored is decided first: against another history the horizon says
-	// nothing about the cursor's position.
+	return vouchFacts(set+"/"+id, horizon, top, gens, genID).Reason(identity, pos), nil
+}
+
+// vouchFacts are the facts of changes.VouchFacts for generation id genID,
+// from the generation documents gens (in doc_id order). The last document
+// with the id is the one, as on the other stores.
+func vouchFacts(cluster string, horizon, top int64, gens []changes.Generation, genID string) changes.VouchFacts {
+	f := changes.VouchFacts{Identity: cluster, Horizon: horizon, Counter: top}
 	at := -1
 	for i, g := range gens {
 		if g.ID == genID {
 			at = i
 		}
+		if !f.HasOldest || g.Start < f.Oldest {
+			f.Oldest, f.HasOldest = g.Start, true
+		}
 	}
-	if identity != set+"/"+id || at < 0 {
-		return changes.ReasonRestored, nil
+	if at < 0 {
+		return f
 	}
-	end := top
+	f.Known = true
 	for _, g := range gens[at+1:] {
-		end = min(end, g.Start-1)
+		if !f.HasLater || g.Start < f.Later {
+			f.Later, f.HasLater = g.Start, true
+		}
 	}
-	if pos > end {
-		return changes.ReasonRestored, nil
-	}
-	if pos < horizon {
-		return changes.ReasonPurged, nil
-	}
-	return "", nil
+	return f
 }
 
 // KeyColumns implements engine.KeyColumnSource: a MongoDB collection's key

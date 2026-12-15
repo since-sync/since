@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -305,6 +306,7 @@ func (p *Puller) ScopeKeys(set scope.Set) []string {
 // then what the voucher says (purged or restored). A first sync's cursor
 // (FirstSync set) is not purged by a purge horizon at or below its A0:
 // the deleted entries a purge removes there are ones a first sync skips.
+// That holds only while its generation is recorded.
 func (p *Puller) readCursor(ctx context.Context, v CheckSource, cursor, fingerprint string) (changes.Cursor, error) {
 	c, err := changes.DecodeCursor(cursor)
 	if err != nil {
@@ -322,8 +324,17 @@ func (p *Puller) readCursor(ctx context.Context, v CheckSource, cursor, fingerpr
 		if err != nil {
 			return changes.Cursor{}, err
 		}
+		// A0 excuses only the entries the horizon removed. A cursor whose
+		// generation row was purged was vouched for by nothing, so it
+		// stays purged.
 		if horizon <= c.FirstSync {
-			reason = ""
+			gens, err := p.store.Generations(ctx)
+			if err != nil {
+				return changes.Cursor{}, err
+			}
+			if slices.ContainsFunc(gens, func(g changes.Generation) bool { return g.ID == c.Generation }) {
+				reason = ""
+			}
 		}
 	}
 	if reason != "" {

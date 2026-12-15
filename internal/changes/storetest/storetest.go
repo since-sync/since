@@ -110,6 +110,7 @@ func Run(t *testing.T, h Harness) {
 		{"IdleWriterFreesTheLease", idleWriterFreesTheLease},
 		{"GenerationPerAcquisition", generationPerAcquisition},
 		{"Vouch", vouch},
+		{"VouchAfterGenerationPurge", vouchAfterGenerationPurge},
 		{"RenewByNonOwnerFails", renewByNonOwnerFails},
 		{"AppliedThroughNeverMovesBack", appliedThroughNeverMovesBack},
 		{"RollbackLeavesNoGap", rollbackLeavesNoGap},
@@ -453,6 +454,191 @@ func vouch(t *testing.T, h Harness) {
 	check(g2, 13, changes.ReasonRestored)
 	check(g2, 15, changes.ReasonRestored)
 	check(g1, 10, "")
+}
+
+// A generation row removed by the purge is not a restore: a cursor of a
+// purged generation answers purged, a cursor of a generation the database
+// never had (or lost to a restore) answers restored. Each Acquire is a
+// server start.
+func vouchAfterGenerationPurge(t *testing.T, h Harness) {
+	const ttl = 5 * time.Second
+	ctx := context.Background()
+	type world struct {
+		w       changes.Store
+		p       changes.Purger
+		cluster string
+		db      Database
+	}
+	open := func(t *testing.T) world {
+		db := h.Database(t, SetUp)
+		w := db.Open(t, ttl)
+		p, ok := w.(changes.Purger)
+		if !ok {
+			t.Skip("the store does not purge")
+		}
+		cluster, err := w.Identity(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return world{w, p, cluster, db}
+	}
+	// start is a server start: a new generation, then n positions.
+	start := func(t *testing.T, x world, n int) string {
+		t.Helper()
+		g := mustAcquire(t, x.w, "w", ttl).GenerationID
+		writeMany(t, x.w, "w", n)
+		return g
+	}
+	// purge moves the horizon to n, as purged entries would, and purges
+	// the generation rows; it returns how many went.
+	purge := func(t *testing.T, x world, n int64) int {
+		t.Helper()
+		tx, err := x.w.Begin(ctx, "w")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Set(ctx, changes.DocPurgeHorizon, json.RawMessage(fmt.Sprintf(`{"n": %d}`, n))); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		gone, err := x.p.PurgeGenerations(ctx, "w", ttl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return gone
+	}
+	check := func(t *testing.T, x world, gen string, pos int64, want string) {
+		t.Helper()
+		if got, err := x.w.Vouch(ctx, x.cluster, gen, pos); err != nil || got != want {
+			t.Errorf("Vouch(%s, %d) = %q %v, want %q", gen, pos, got, err, want)
+		}
+	}
+	const never = "0123456789abcdef"
+
+	t.Run("restart then purge", func(t *testing.T) {
+		x := open(t)
+		g1 := start(t, x, 10) // 1..10, the device's cursor at 10
+		g2 := start(t, x, 10) // 11..20
+		if n := purge(t, x, 15); n != 1 {
+			t.Fatalf("purged %d generations, want 1", n)
+		}
+		check(t, x, g1, 10, changes.ReasonPurged)
+		check(t, x, g1, 3, changes.ReasonPurged)
+		check(t, x, g2, 15, "")
+		check(t, x, g2, 14, changes.ReasonPurged)
+		check(t, x, g2, 21, changes.ReasonRestored)
+		check(t, x, never, 18, changes.ReasonRestored) // inside a kept generation's range
+		check(t, x, never, 21, changes.ReasonRestored) // past the counter
+	})
+
+	t.Run("several restarts then purge", func(t *testing.T) {
+		x := open(t)
+		g1 := start(t, x, 10) // 1..10
+		g2 := start(t, x, 10) // 11..20
+		g3 := start(t, x, 10) // 21..30
+		g4 := start(t, x, 10) // 31..40
+		if n := purge(t, x, 35); n != 3 {
+			t.Fatalf("purged %d generations, want 3", n)
+		}
+		check(t, x, g1, 7, changes.ReasonPurged)
+		check(t, x, g2, 15, changes.ReasonPurged)
+		check(t, x, g3, 30, changes.ReasonPurged)
+		check(t, x, g4, 34, changes.ReasonPurged)
+		check(t, x, g4, 35, "")
+		check(t, x, never, 31, changes.ReasonRestored)
+	})
+
+	t.Run("purge then restart", func(t *testing.T) {
+		x := open(t)
+		start(t, x, 10)       // 1..10
+		g2 := start(t, x, 10) // 11..20, the device's cursor at 20
+		if n := purge(t, x, 12); n != 1 {
+			t.Fatalf("first purge: %d generations, want 1", n)
+		}
+		check(t, x, g2, 20, "")
+		start(t, x, 10) // 21..30
+		if n := purge(t, x, 25); n != 1 {
+			t.Fatalf("second purge: %d generations, want 1", n)
+		}
+		check(t, x, g2, 20, changes.ReasonPurged)
+		check(t, x, never, 20, changes.ReasonPurged) // indistinguishable from a purged one, and below the horizon
+		check(t, x, never, 26, changes.ReasonRestored)
+	})
+
+	t.Run("the horizon set back below a purged generation", func(t *testing.T) {
+		x := open(t)
+		g1 := start(t, x, 10)
+		start(t, x, 10)
+		purge(t, x, 15)
+		check(t, x, g1, 10, changes.ReasonPurged)
+		// The horizon goes back by hand, as a restore of the purge_horizon
+		// row alone would: the purge no longer explains the cursor.
+		if err := x.db.SetDoc(changes.DocPurgeHorizon, `{"n": 0}`); err != nil {
+			t.Fatal(err)
+		}
+		check(t, x, g1, 10, changes.ReasonRestored)
+	})
+
+	t.Run("a real restore after a purge", func(t *testing.T) {
+		x := open(t)
+		g1 := start(t, x, 10) // 1..10
+		start(t, x, 10)       // 11..20
+		purge(t, x, 15)       // generation 1 goes
+		restore := x.db.Backup(t)
+		g3 := start(t, x, 20) // 21..40, the device's cursor at 35
+		check(t, x, g3, 35, "")
+		restore()
+		check(t, x, g3, 35, changes.ReasonRestored)
+		check(t, x, g1, 10, changes.ReasonPurged) // still explained by the purge
+		// The restored database writes the lost positions again, from a
+		// fresh process (the old one's counter guard refuses).
+		w := x.db.Open(t, ttl)
+		g3b := mustAcquire(t, w, "w", ttl).GenerationID
+		writeMany(t, w, "w", 20)
+		check(t, x, g3, 35, changes.ReasonRestored)
+		check(t, x, g3b, 35, "")
+	})
+
+	t.Run("a restore to before the device's generation existed", func(t *testing.T) {
+		x := open(t)
+		start(t, x, 10)       // 1..10
+		g2 := start(t, x, 10) // 11..20
+		purge(t, x, 15)       // generation 1 goes
+		restore := x.db.Backup(t)
+		g3 := start(t, x, 20) // 21..40
+		if n := purge(t, x, 38); n != 1 {
+			t.Fatalf("purged %d generations, want 1", n)
+		}
+		check(t, x, g3, 30, changes.ReasonPurged)
+		check(t, x, g2, 18, changes.ReasonPurged)
+		restore() // counter 20, horizon 15, only generation 2 recorded
+		check(t, x, g3, 30, changes.ReasonRestored)
+		check(t, x, g3, 21, changes.ReasonRestored)
+		check(t, x, g2, 18, "")
+		// The restored database starts again and purges generation 2: the
+		// device's position lies inside the new generation, not below it.
+		w := x.db.Open(t, ttl)
+		mustAcquire(t, w, "w", ttl)
+		writeMany(t, w, "w", 20) // 21..40 again
+		p := w.(changes.Purger)
+		tx, err := w.Begin(ctx, "w")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Set(ctx, changes.DocPurgeHorizon, json.RawMessage(`{"n": 25}`)); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := p.PurgeGenerations(ctx, "w", ttl); err != nil || n != 1 {
+			t.Fatalf("purge on the restored database: %d %v", n, err)
+		}
+		check(t, x, g3, 30, changes.ReasonRestored)
+		check(t, x, g2, 18, changes.ReasonPurged)
+	})
 }
 
 func renewByNonOwnerFails(t *testing.T, h Harness) {

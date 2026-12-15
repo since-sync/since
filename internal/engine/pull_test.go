@@ -748,6 +748,31 @@ func TestFirstSyncBelowPurgeHorizon(t *testing.T) {
 	}
 }
 
+// A first sync's cursor whose generation row was purged is answered
+// purged, A0 or not: A0 only excuses entries the horizon removed, and the
+// store vouched for no generation.
+func TestFirstSyncOfAPurgedGeneration(t *testing.T) {
+	w := newWorld(t)
+	w.row("employees", "e1", emp(7))
+	w.pos = 100
+	w.entry("employees", "e1", k7, false)
+	w.store.docs[changes.DocAppliedThrough] = `{"n": 100}`
+	w.store.horizon = 50
+	keys := []string{k7}
+	c := changes.Cursor{Identity: "cluster", Generation: "00000000000000b7", Pos: 40, FirstSync: 60, Fingerprint: fingerprint(keys)}
+	w.store.vouch = changes.ReasonPurged // the store's answer for a purged generation
+	var ce *CursorError
+	if _, err := w.p.pull(context.Background(), keys, fingerprint(keys), changes.EncodeCursor(c), 50); !errors.As(err, &ce) || ce.Reason != changes.ReasonPurged {
+		t.Errorf("a first-sync cursor of a purged generation: %v, want 409 purged", err)
+	}
+	// The same cursor in a recorded generation: A0 excuses the horizon.
+	w.store.vouch = ""
+	c.Generation = w.store.gens[0].ID
+	if _, err := w.p.pull(context.Background(), keys, fingerprint(keys), changes.EncodeCursor(c), 50); err != nil {
+		t.Errorf("a first-sync cursor below the horizon in a recorded generation: %v", err)
+	}
+}
+
 // A first sync sends no deletes for rows deleted before it began (the
 // device never held them), on any page; a delete after A0 is sent, even
 // when a purge ran meanwhile; bootstrap is false on its last page.
