@@ -222,3 +222,50 @@ func TestStartWithoutStoredMinimumValidVersions(t *testing.T) {
 		t.Errorf("restart from a first-format position: %d rebuild events, counter %d to %d:\n%s", n, counter, x.counter(), logs.String())
 	}
 }
+
+// hotSource commits an update of a row right after every read of the
+// current version, before the poll's snapshot starts: the row then always
+// carries a version above @to.
+type hotSource struct {
+	ctSource
+	after func()
+}
+
+func (h hotSource) current(ctx context.Context) (int64, time.Time, bool, error) {
+	v, at, ok, err := h.ctSource.current(ctx)
+	h.after()
+	return v, at, ok, err
+}
+
+// A row updated between every poll's @to and its snapshot is postponed
+// poll after poll; after HotRowPolls polls in a row it is delivered in its
+// newest state, with a warning, so its staleness is bounded.
+func TestHotRowIsDeliveredAfterRepeatedPostponement(t *testing.T) {
+	x := newFeedFixture(t)
+	exec(t, x.admin, "INSERT INTO dbo.notes VALUES (N'hot', N'0', NULL)")
+	x.begin()
+	first, _ := x.entry("notes", "hot")
+	logs := &syncBuffer{}
+	x.f.log = slog.New(slog.NewTextHandler(logs, nil))
+	n := 0
+	x.f.src = hotSource{x.f.src, func() {
+		n++
+		exec(t, x.admin, "UPDATE dbo.notes SET body = N'"+strconv.Itoa(n)+"' WHERE id = N'hot'")
+	}}
+	// The first poll finds the position as the start left it and is idle;
+	// the update after its @to is what the next polls keep postponing.
+	x.poll()
+	for i := 0; i < HotRowPolls-1; i++ {
+		x.poll()
+		if e, _ := x.entry("notes", "hot"); e.Position != first.Position {
+			t.Fatalf("poll %d delivered the hot row, before %d postponements", i+1, HotRowPolls)
+		}
+	}
+	x.poll()
+	if e, _ := x.entry("notes", "hot"); e.Position == first.Position {
+		t.Fatalf("the hot row was still postponed after %d polls in a row", HotRowPolls)
+	}
+	if logs.count("level=WARN") != 1 || logs.count("postponed") != 1 {
+		t.Errorf("want one warning:\n%s", logs.String())
+	}
+}

@@ -423,7 +423,10 @@ func TestStartSeesATruncateWhileStopped(t *testing.T) {
 	src.live["notes"]["m"] = map[string]any{"id": "m"}
 	src.mu.Unlock()
 	src.commit(func(v int64) { src.set(v, "notes", "m", map[string]any{"id": "m"}) })
-	run(func() bool { _, ok := db.Live("notes", "m"); return ok && recorded(t, db) == FeedPosition(src.version, src.version) })
+	run(func() bool {
+		_, ok := db.Live("notes", "m")
+		return ok && recorded(t, db) == FeedPosition(src.version, src.version)
+	})
 	data, _ := json.Marshal(map[string]int64{"version": src.version, "from": src.version})
 	db.Mu.Lock()
 	db.Docs[changes.DocFeedPosition] = data
@@ -666,8 +669,8 @@ func TestPollPostponesRowsAfterTo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.postponed != 1 || len(got.rows) != 1 || got.rows[0].key != "1" {
-		t.Fatalf("read %d rows, %d postponed", len(got.rows), got.postponed)
+	if len(got.postponed) != 1 || len(got.rows) != 1 || got.rows[0].key != "1" {
+		t.Fatalf("read %d rows, %d postponed", len(got.rows), len(got.postponed))
 	}
 	src.afterCurrent = func() {
 		src.afterCurrent = nil

@@ -47,6 +47,13 @@ const (
 	DefaultPollSnapshot = 60 * time.Second
 )
 
+// HotRowPolls is how many polls in a row may postpone the same row because
+// it changed again after the poll's @to (design 4.4): the poll after that
+// many delivers it in the state its snapshot reads, newer than @to, and
+// warns. A row updated faster than a poll can read it is then at most
+// HotRowPolls poll intervals stale.
+const HotRowPolls = 10
+
 // historyLostReason starts the rebuild mark of tables whose Change Tracking
 // history no longer reaches the recorded position (design 4.8).
 const historyLostReason = "Change Tracking history lost: the minimum valid version of a synced table moved past the recorded feed position " +
@@ -181,6 +188,10 @@ type Feed struct {
 	restoreNow bool
 	startLost  []string
 	startSeen  map[string]int64
+	// hot counts, per row the last poll postponed, the polls in a row that
+	// postponed it (HotRowPolls). It holds only the last poll's postponed
+	// rows, so it stays as small as one poll.
+	hot map[rowRef]int
 	// splitWarned keeps the poll-split event to one per episode;
 	// untracked holds the tables the untracked event was raised for.
 	splitWarned bool
@@ -228,7 +239,7 @@ func newFeed(src ctSource, cfg *config.Config, tables map[string]config.TableInf
 		MinBackoff: time.Second, MaxBackoff: time.Duration(config.DefaultMaxBackoffSeconds) * time.Second,
 		StatusInterval: 10 * time.Second, DownAlert: 2 * time.Minute,
 		progress: feedcore.NewProgress(), wake: make(chan struct{}, 1),
-		floors: map[string]int64{}, minSeen: map[string]int64{}, untracked: map[string]bool{}}
+		floors: map[string]int64{}, minSeen: map[string]int64{}, untracked: map[string]bool{}, hot: map[rowRef]int{}}
 	slices.Sort(f.order)
 	if cfg.Feed.MaxBackoffSeconds > 0 {
 		f.MaxBackoff = time.Duration(cfg.Feed.MaxBackoffSeconds) * time.Second
@@ -651,11 +662,17 @@ type pollRead struct {
 	lost, untracked []string
 	// minValid is the minimum valid version seen per table.
 	minValid map[string]int64
-	// postponed counts rows left to the next poll because they changed
-	// after @to; split is true when the poll outlasted its snapshot.
-	postponed int
+	// postponed lists the rows left to the next poll because they changed
+	// after @to; delivered those taken in their newer state instead,
+	// having been postponed HotRowPolls polls in a row. split is true when
+	// the poll outlasted its snapshot.
+	postponed []rowRef
+	delivered []rowRef
 	split     bool
 }
+
+// rowRef names a row of a configured table.
+type rowRef struct{ table, key string }
 
 // read reads the change lists of every table since from, up to to, in one
 // snapshot (design 4.2, steps 3 to 6). Past PollSnapshot it commits the
@@ -733,8 +750,16 @@ func (f *Feed) read(ctx context.Context, from, to int64) (out pollRead, err erro
 				if r.version > to {
 					// Changed again after @to: its state is not the one
 					// as of @to, and the next poll reads it (design 4.4).
-					out.postponed++
-					continue
+					// A row postponed by HotRowPolls polls in a row is
+					// taken now in the state the snapshot reads, as the
+					// split fallback reads one: the next poll reports it
+					// again, so it settles.
+					ref := rowRef{t, r.key}
+					if f.hot[ref]+1 < HotRowPolls {
+						out.postponed = append(out.postponed, ref)
+						continue
+					}
+					out.delivered = append(out.delivered, ref)
 				}
 				r.table = t
 				out.rows = append(out.rows, r)
@@ -882,7 +907,17 @@ func (f *Feed) poll(ctx context.Context) error {
 		}
 	}
 	f.Observe.FeedPoll(time.Since(began), len(got.rows))
-	f.Observe.FeedPostponed(got.postponed)
+	f.Observe.FeedPostponed(len(got.postponed))
+	if len(got.delivered) > 0 {
+		f.Observe.FeedHotRows(len(got.delivered))
+		tables := map[string]bool{}
+		for _, r := range got.delivered {
+			tables[r.table] = true
+		}
+		// The key is not logged: it may be personal data.
+		f.log.Warn(fmt.Sprintf("rows changed again after every poll's end version were postponed %d polls in a row; this poll delivers them in their newest state, and later polls settle them", HotRowPolls),
+			"event", "hot-rows", "rows", len(got.delivered), "tables", slices.Sorted(maps.Keys(tables)))
+	}
 	if got.split {
 		f.Observe.FeedSplitPoll()
 		if !f.splitWarned {
@@ -946,8 +981,14 @@ func (f *Feed) poll(ctx context.Context) error {
 		f.recorded, f.keptAt, f.progressed = f.pos, time.Now(), time.Now()
 	}
 	// The poll and any rebuild it needed are done: what it saw of each
-	// table's minimum valid version is now the reference for the next.
+	// table's minimum valid version is now the reference for the next,
+	// and the rows it postponed count one more poll in a row.
 	maps.Copy(f.minSeen, got.minValid)
+	hot := make(map[rowRef]int, len(got.postponed))
+	for _, r := range got.postponed {
+		hot[r] = f.hot[r] + 1
+	}
+	f.hot = hot
 	f.progress.Keepalive(fresh == 0)
 	return nil
 }

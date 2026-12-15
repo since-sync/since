@@ -76,6 +76,7 @@ Devices learn what happened to their pushes from the response, but a response ca
 | `since_feed_poll_seconds`, `since_feed_poll_rows` | SQL Server only. How long the last poll of Change Tracking took and how many changed rows it read. |
 | `since_feed_split_polls_total` | SQL Server only. Polls that kept their snapshot open longer than `feed.pollSnapshotSeconds` and read the rest in fresh short snapshots. Rises after an outage. |
 | `since_feed_postponed_rows` | SQL Server only. Changed rows the last poll left to the next one because they changed again while it read. Zero is normal; a number that stays above zero names a row updated faster than the poll can read it. |
+| `since_feed_hot_rows_total` | SQL Server only. Rows delivered in their newest state after ten polls in a row postponed them, each with a `hot-rows` warning. Such a row is at most ten poll intervals late. |
 | `since_critical_events_total{kind}` | Feed down or stopped, rebuilds needed (`rebuild-needed`), schema changes, disk low, slot at risk, and `source-unavailable`: requests failing with 503 because the source database refused or did not answer (unreachable, a revoked grant, a read-only database). |
 | `since_warnings_total` | Warnings such as missing indexes. |
 | `since_alert_emails_total{result}` | Alert emails sent and failed. |
