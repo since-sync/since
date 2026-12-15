@@ -122,7 +122,7 @@ If a check fails, fix it before you go on. Every later step assumes these tools 
 
 ## Ports this walk-through uses
 
-Three ports must be free on your Mac. Check them before Step 3. If a check prints nothing, the port is free. If you choose a different port from the table, check that one too before you use it.
+Two ports must be free on your Mac. Check them before Step 3. If a check prints nothing, the port is free. If you choose a different port from the table, check that one too before you use it.
 
 | Port | Used for | Check | If it is busy |
 | --- | --- | --- | --- |
@@ -204,7 +204,7 @@ docker compose ps
 You should see: the command returns with no error. The first run downloads the image, so allow a few minutes. `docker compose ps` lists `postgres` as running (healthy). This starts Postgres only, which is all this page needs.
 
 {: .warning }
-Do you have another copy of `since` on this Mac, for example from an earlier try? Docker names its containers after the folder name, so a second copy in a folder with the same name (two folders called `since`) uses the same names. `make dev-up-postgres` in the new copy then takes over the first copy's containers, and `make dev-down` in either one deletes the data of both. To avoid it, run `make dev-down` in the first copy's folder before you start, or give the new copy its own name first and use the same line in every terminal where you run `make dev-up-postgres`, `make dev-down` or `docker compose`:
+Do you have another copy of `since` on this Mac, for example from an earlier try? Docker names its containers after the folder name, so a second copy in a folder with the same name (two folders called `since`) uses the same names. `make dev-up-postgres` in the new copy then takes over the first copy's containers, and `make dev-down` in either one deletes the data of both. To avoid it, run `make dev-down` in the first copy's folder before you start (this deletes that copy's test data), or give the new copy its own name first and use the same line in every terminal where you run `make dev-up-postgres`, `make dev-down` or `docker compose`:
 
 ```sh
 export COMPOSE_PROJECT_NAME=since-try2

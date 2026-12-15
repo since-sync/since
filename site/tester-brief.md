@@ -32,7 +32,7 @@ Before you start, know these points. The Mac page explains each one in full:
 3. **Both repositories are private.** Before the first `git clone`, run `git ls-remote https://github.com/since-sync/since` and `git ls-remote https://github.com/since-sync/since-js`. You should see a list of branches. If you see `repository not found` or a password prompt, sign in with `gh auth login` (install it with `brew install gh`), or use the SSH addresses `git@github.com:since-sync/since.git` and `git@github.com:since-sync/since-js.git` in every clone command.
 4. **The server branch is `feature/sqlserver`** because it is simply the newest development branch and holds the latest logging and fixes. Nothing about SQL Server is needed for this test.
 5. **Ports 8080 and 54329 must be free.** The Mac page has a table with the check command for each and the exact file and value to change if one is busy. If you pick a different port, for example 8082, check that it is free too. If you change a port, the commands in this brief that use `localhost:8080` or `54329` change to match.
-6. **A second copy of `since` takes over the first copy's Docker containers.** If another copy of the repository is already on the Mac, read the warning at Step 3 of the Mac page before you run `make dev-up`.
+6. **A second copy of `since` takes over the first copy's Docker containers.** If another copy of the repository is already on the Mac, read the warning at Step 3 of the Mac page before you run `make dev-up-postgres`.
 
 Then build the to-do app: do [Install]({% link client/install.md %}) and save the file from [First sync]({% link client/first-sync.md %}) as `/tmp/since-app/app.ts`. Keep two terminals open. Terminal 1 runs the server. Terminal 2 is for everything else, and needs the `export` lines from Steps 4 and 7 of the Mac page (and the Option B block from Step 4, if you use Option B), the folder of the `since` repository as its current folder, and `TOKEN` set with `export TOKEN=$(python3 examples/todo/token.py red)`. The checks below change the database and the device file, so do them in order.
 
@@ -146,7 +146,7 @@ console.log("last note on the device:", db.prepare("SELECT notes FROM tasks WHER
 since.stop();
 ```
 
-- [ ] Run it in `/tmp/since-app` with `rm -f loop.db*; node --experimental-strip-types loop.ts`. About 12 seconds in, open a third terminal and stop the server with `kill -TERM $(pgrep -f "since serve")`. Wait about six seconds, then start it again in terminal 1 with `./since serve --config examples/todo/since.json`.
+- [ ] Run it in `/tmp/since-app` with `rm -f loop.db loop.db-wal loop.db-shm; node --experimental-strip-types loop.ts`. About 12 seconds in, open a third terminal and stop the server with `kill -TERM $(pgrep -f "since serve")`. Wait about six seconds, then start it again in terminal 1 with `./since serve --config examples/todo/since.json`.
 - You should see: the script finishes by itself with `last note on the device: { notes: 'n11' }`, and `psql -d todo -c "select notes from tasks where title = 'Fix the gate'"` shows `n11`. In terminal 1 the lines after the restart include `since starting` and `since listening`, then `push` lines with `"status":200`. The next `pull` line has `from_position` set to a number, not `start`. A `start` value would mean a first sync.
 
 **15. The automated tests**
