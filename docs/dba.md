@@ -84,6 +84,17 @@ It needs free disk of about one index's size while it runs (it builds the new in
 - **Failover that loses nothing** (a promoted standby that had every change) keeps the generations and gives no 409. With Postgres 17 failover slots keep the replication slot across the failover; otherwise the slot is missing on the new primary, Since logs `rebuild-needed`, and rebuilds from your tables. Devices keep their cursors through a rebuild, and receive only the rows that changed. The minimum Postgres version is 14; 17 is recommended.
 - **A failover that loses writes** looks like a restore to any device that had seen the lost positions.
 
+## A replication slot left behind
+
+Since keeps WAL for its replication slot until it has read it. If a Since server is retired, or stopped for a long time, its slot stays and Postgres keeps every WAL file after it until the disk is full and the database stops. Look for slots that are not active:
+
+```sql
+SELECT slot_name, active, pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)) AS retained
+FROM pg_replication_slots;
+```
+
+Drop one that no server will use again with `SELECT pg_drop_replication_slot('NAME')`. To cap the damage, set `max_slot_wal_keep_size` (Postgres 13 and later; for example `ALTER SYSTEM SET max_slot_wal_keep_size = '50GB'; SELECT pg_reload_conf();`), sized for the longest outage you accept. When a slot passes the cap, Postgres invalidates it. Since notices at its next start, drops the slot, creates a new one and rebuilds `since_changes` from your tables; devices keep their cursors and receive only what changed. `since check-config` warns when the setting is -1 (unlimited): the trade-off is that a cap protects the disk, and an outage longer than the cap costs a rebuild.
+
 ## What to watch
 
 | Where | What |
