@@ -11,6 +11,7 @@ Each page is a complete, copy-paste path. Most need the [quick start]({% link se
 | Example | Status |
 | --- | --- |
 | [Try it all on one Mac]({% link examples/try-on-mac.md %}) | <span class="label label-green">Available</span> sync only |
+| [On a phone with Expo]({% link examples/expo-phone.md %}) | <span class="label label-yellow">In development</span> |
 | [To-do app, end to end]({% link examples/todo-app.md %}) | <span class="label label-green">Available</span> |
 | [Node script that prints rows]({% link examples/node-script.md %}) | <span class="label label-green">Available</span> |
 | [React Native: open, sync, show status]({% link examples/react-native.md %}) | <span class="label label-green">Available</span> |
