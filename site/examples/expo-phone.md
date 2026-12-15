@@ -24,7 +24,15 @@ You will test six things at the end: the first sync, a task added on the phone, 
    You should see: a list with lines such as `iPhone 16 (...)`. If it prints nothing, open Xcode, then Settings, then Platforms, and install an iOS simulator.
 3. For a **real phone**: the **Expo Go** app from the App Store, on a phone that is on the **same Wi-Fi as the Mac**. Do not use a guest Wi-Fi: those often stop devices from seeing each other.
 
-You can do the simulator, the phone, or both. The steps say which parts are for which.
+4. For the **Android emulator**: Android Studio, opened once, with one virtual device made in its Device Manager. Check:
+
+   ```sh
+   ~/Library/Android/sdk/emulator/emulator -list-avds
+   ```
+
+   You should see: at least one name, such as `Pixel_8`. If the file is not there, Android Studio is not installed. If it prints nothing, open Android Studio, then More Actions, then Virtual Device Manager, and create a device.
+
+You can do the simulator, the emulator, the phone, or any of them. The steps say which parts are for which.
 
 {: .note }
 Expo Go works for a first try. A development build (Step 6, option C) is closer to a real app, and is the better test if you have a free Apple developer account set up in Xcode.
@@ -110,6 +118,7 @@ const TOKEN = "PASTE_THE_TOKEN_HERE";
 
 - Simulator: leave `SERVER_URL` as it is.
 - Real phone: change it to the Mac address from Step 2, for example `"http://192.168.1.23:8080"`. Do not use `localhost` on a phone: on the phone, `localhost` means the phone itself.
+- Android emulator: change it to `"http://10.0.2.2:8080"`. Inside the emulator, `localhost` means the emulator itself, and `10.0.2.2` is the Mac.
 - Replace `PASTE_THE_TOKEN_HERE` with the token from Step 3, inside the quotes.
 
 You should see: nothing yet. Save the file.
@@ -137,6 +146,18 @@ You should see: a QR code in the terminal. On the phone, open the Camera app, po
 On an Android phone, install **Expo Go** from the Play Store, open it, and tap **Scan QR code**. Everything else on this page is the same; Airplane mode is in the quick settings you pull down from the top.
 
 If Expo Go says the project needs a newer version or a different SDK version, update Expo Go in the App Store and scan again.
+
+**D. The Android emulator**
+
+```sh
+export ANDROID_HOME=~/Library/Android/sdk
+export PATH=$PATH:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator
+npm run android
+```
+
+You should see: the emulator window opens (Expo starts the first virtual device if none is running), Expo Go is installed in it, and the app opens with the title **Tasks**. The first start of an emulator takes a few minutes.
+
+In the checks below, do what the page says for a real phone, with these differences. Airplane mode: pull down twice from the top of the emulator screen and tap the airplane, or run `adb shell cmd connectivity airplane-mode enable` (and `disable` to end it). Home: the circle button, or `adb shell input keyevent KEYCODE_HOME`. Force-quit: the square button, then flick the app up.
 
 **C. A development build (optional, not tested)**
 
