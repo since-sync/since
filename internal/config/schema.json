@@ -542,27 +542,15 @@
         }
       }
     },
-    "rule": {
-      "type": "string",
-      "enum": [
-        "server",
-        "client",
-        "reject"
-      ],
-      "description": "server: keep the current value and report the client's. client: write the client's. reject: write nothing from the push and return a conflict. Rules pick a side and never judge or alter values."
-    },
-    "fieldRule": {
-      "$ref": "#/$defs/rule"
-    },
     "resolution": {
-      "description": "How a push against a row that changed since the client saw it is resolved. Detection uses the row version, not a clock. An object, or a bare strategy name.",
+      "description": "How a push against a row whose key already exists is resolved. An object, or a bare strategy name.",
       "oneOf": [
         {
           "type": "string",
           "enum": [
-            "server",
+            "latest",
             "client",
-            "latest"
+            "create-only"
           ]
         },
         {
@@ -570,29 +558,19 @@
           "additionalProperties": false,
           "properties": {
             "strategy": {
-              "description": "Whose values the colliding columns without a rule take. server keeps the row as the server has it (the first sync to land); client takes the push (the last sync to land); latest compares the timestamp column and takes the later side. None of them knows which edit a person meant; use column rules where that matters.",
+              "description": "What happens to a pushed row whose key already exists. latest compares the timestamp column and takes the later side; client always writes the pushed row; create-only never writes over an existing row (devices create rows but never change them). A new key is inserted under every strategy. Each one picks a whole row and never alters values.",
               "type": "string",
               "enum": [
-                "server",
+                "latest",
                 "client",
-                "latest"
+                "create-only"
               ],
-              "default": "server"
+              "default": "latest"
             },
             "timestamp": {
-              "description": "Column, or column.key path into a json column, that carries the edit time. Required for latest; a timestamp or a number.",
+              "description": "Column, or column.key path into a json column, that carries the edit time. Required for latest on a table devices write; a timestamp or a number.",
               "type": "string",
               "minLength": 1
-            },
-            "columns": {
-              "description": "Rule per column, for columns both sides changed. Columns only the client changed are always written. A column rule applies whatever the strategy.",
-              "type": "object",
-              "propertyNames": {
-                "minLength": 1
-              },
-              "additionalProperties": {
-                "$ref": "#/$defs/fieldRule"
-              }
             }
           }
         }
