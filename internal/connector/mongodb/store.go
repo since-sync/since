@@ -28,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	mrand "math/rand/v2"
 	"slices"
 	"strings"
 	"sync"
@@ -624,7 +625,36 @@ func (s *Store) Release(ctx context.Context, owner string) error {
 // statement: from it on this transaction holds the lease document, so no
 // one can acquire the lease and no other writer can pass its own fence
 // until it ends.
+//
+// The fence is a write to the lease document, so two transactions of one
+// process (the feed's and a purge step) cannot hold it at once: the second
+// gets WriteConflict at once. That is the documented transient failure of
+// a transaction that has done nothing yet, and it is retried here with a
+// short backoff (up to beginConflictWait), so neither side fails because
+// the other was committing.
 func (s *Store) Begin(ctx context.Context, owner string) (changes.WriteTx, error) {
+	deadline := time.Now().Add(beginConflictWait)
+	wait := 5 * time.Millisecond
+	for {
+		tx, err := s.begin(ctx, owner)
+		if !isConflict(err) || ctx.Err() != nil || time.Now().Add(wait).After(deadline) {
+			return tx, err
+		}
+		s.log().Debug("the write fence conflicted with another transaction; trying again", "in", wait.String())
+		select {
+		case <-ctx.Done():
+			return nil, err
+		case <-time.After(wait/2 + time.Duration(mrand.Int64N(int64(wait)))/2):
+		}
+		wait = min(2*wait, 100*time.Millisecond)
+	}
+}
+
+// beginConflictWait is how long Begin keeps retrying a WriteConflict on the
+// fence.
+const beginConflictWait = 5 * time.Second
+
+func (s *Store) begin(ctx context.Context, owner string) (changes.WriteTx, error) {
 	gen := s.generation(owner)
 	sess, err := s.startTxn()
 	if err != nil {

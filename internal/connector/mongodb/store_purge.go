@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	mrand "math/rand/v2"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -81,15 +82,48 @@ func (s *Store) PurgeBatch(ctx context.Context, owner string, o changes.PurgeOpt
 	if o.BatchRows < 1 {
 		return changes.PurgeBatchResult{}, fmt.Errorf("changes: purge batch of %d rows", o.BatchRows)
 	}
-	w, tctx, cancel, err := s.purgeTx(ctx, owner, o.TxLimit)
-	if err != nil {
-		return changes.PurgeBatchResult{}, err
-	}
-	defer cancel()
-	defer w.Rollback(ctx)
-	res, err := s.purgeBatch(tctx, w, o)
-	return res, tooSlow(ctx, tctx, err)
+	var res changes.PurgeBatchResult
+	err := s.retryConflict(ctx, func() error {
+		w, tctx, cancel, err := s.purgeTx(ctx, owner, o.TxLimit)
+		if err != nil {
+			return err
+		}
+		defer cancel()
+		defer w.Rollback(ctx)
+		r, err := s.purgeBatch(tctx, w, o)
+		if err == nil {
+			res = r
+		}
+		return tooSlow(ctx, tctx, err)
+	})
+	return res, err
 }
+
+// retryConflict runs one purge step again, with a growing pause, while it
+// fails with WriteConflict (another transaction, such as a writer's, held a
+// document it needed). Each attempt is a whole fenced transaction that either
+// commits entirely or changes nothing, so the horizon only moves for what
+// was removed. A conflict that a later attempt gets past is not an error and
+// is logged at debug.
+func (s *Store) retryConflict(ctx context.Context, step func() error) error {
+	wait := 10 * time.Millisecond
+	for attempt := 1; ; attempt++ {
+		err := step()
+		if !isConflict(err) || attempt >= purgeConflictAttempts || ctx.Err() != nil {
+			return err
+		}
+		s.log().Debug("a purge step conflicted with a writer; trying again", "attempt", attempt, "in", wait.String())
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(wait/2 + time.Duration(mrand.Int64N(int64(wait)))/2):
+		}
+		wait = min(2*wait, time.Second)
+	}
+}
+
+// purgeConflictAttempts bounds the retries of one purge step.
+const purgeConflictAttempts = 30
 
 func (s *Store) purgeBatch(ctx context.Context, w *writeTx, o changes.PurgeOptions) (changes.PurgeBatchResult, error) {
 	coll := s.wc()
@@ -171,14 +205,21 @@ func (s *Store) purgeBatch(ctx context.Context, w *writeTx, o changes.PurgeOptio
 // minus one, as Vouch reads it) lies below the horizon, as a prefix. The
 // newest is never removed.
 func (s *Store) PurgeGenerations(ctx context.Context, owner string, limit time.Duration) (int, error) {
-	w, tctx, cancel, err := s.purgeTx(ctx, owner, limit)
-	if err != nil {
-		return 0, err
-	}
-	defer cancel()
-	defer w.Rollback(ctx)
-	n, err := s.purgeGenerations(tctx, w)
-	return n, tooSlow(ctx, tctx, err)
+	var n int
+	err := s.retryConflict(ctx, func() error {
+		w, tctx, cancel, err := s.purgeTx(ctx, owner, limit)
+		if err != nil {
+			return err
+		}
+		defer cancel()
+		defer w.Rollback(ctx)
+		k, err := s.purgeGenerations(tctx, w)
+		if err == nil {
+			n = k
+		}
+		return tooSlow(ctx, tctx, err)
+	})
+	return n, err
 }
 
 func (s *Store) purgeGenerations(ctx context.Context, w *writeTx) (int, error) {
