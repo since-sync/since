@@ -85,6 +85,12 @@ A push is one transaction at READ COMMITTED. Each write runs behind a savepoint,
 
 A push locks the row it writes with `UPDLOCK, HOLDLOCK`, which also locks the gap where a missing key would go, so two devices creating the same key cannot both succeed. A parent row a child refers to is held with a share lock until the push commits, so an application transaction cannot move the parent underneath it.
 
+## Text in `char`, `varchar` and `text` columns
+
+These columns keep text in the code page of their collation: Windows-1252 for `SQL_Latin1_General_CP1_CI_AS` and the other Latin1 collations, Windows-1251 for `Cyrillic_General_CI_AS`, Shift JIS for `Japanese_CI_AS`, and UTF-8 for a collation whose name ends in `_UTF8` (SQL Server 2019 and later). Since sends every pushed text as Unicode and SQL Server converts it with the column's own collation, so accented and other non-ASCII letters are stored as written, and keys with such letters are found by pushes, pulls and the feed. Reading works for every code page.
+
+A character the column's code page cannot hold, such as a Cyrillic letter or an emoji in a Windows-1252 column, would be stored by SQL Server as `?` or as a similar letter ("ā" as "a") without an error. Since refuses such a change instead: that row of the push is refused, naming the column (the same answer as a value that does not convert), and the other rows go on. To store any text, use `nvarchar` or a `_UTF8` collation.
+
 ## The uuid key order caveat
 
 SQL Server sorts `uniqueidentifier` by its own byte order, which is not the order of the text. A rebuild reads a table in pages in SQL Server's order, and Since never compares that order with the order of `doc_id` strings. Do not write code, on the client or in a report, that expects pages of a rebuild to arrive sorted by key text.

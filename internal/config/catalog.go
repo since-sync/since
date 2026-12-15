@@ -58,6 +58,10 @@ type Column struct {
 	// out). Devices cannot write it that way: push refuses such a change
 	// as read-only, naming the column, before it reaches the database.
 	NoInsert, NoUpdate bool
+	// Collation is the column's collation, for a database that keeps one
+	// per text column (SQL Server); empty otherwise. It never enters the
+	// configuration hash.
+	Collation string
 }
 
 // Kind is the broad type category a conflict rule applies to.

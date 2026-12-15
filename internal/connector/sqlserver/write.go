@@ -27,6 +27,8 @@ import (
 	"strings"
 	"time"
 
+	mssql "github.com/microsoft/go-mssqldb"
+
 	"github.com/since-sync/since/internal/changes"
 	"github.com/since-sync/since/internal/config"
 	"github.com/since-sync/since/internal/connector"
@@ -149,44 +151,61 @@ func (t *pushTx) entries(ctx context.Context, table string, keys []string) (map[
 
 func sqlNamed(name string, v any) sql.NamedArg { return sql.Named(name, v) }
 
-// castType is the type a pushed value is converted to on its way into a
-// statement. Character and binary values are converted to the longest
-// form of their kind, so the table's own column is what refuses a value
-// that is too long (error 8152), instead of CAST cutting it short without
-// a word. Every other type is converted to the declared type.
-func castType(typ string) string {
-	switch sqlval.TypeName(typ) {
-	case "char", "varchar", "text":
-		return "varchar(max)"
-	case "nchar", "nvarchar", "sysname", "ntext":
-		return "nvarchar(max)"
-	case "binary", "varbinary", "image":
-		return "varbinary(max)"
-	}
-	return typ
-}
+// errUnrepresentable is the error a write raises, before it changes
+// anything, when a pushed text has a character its code page column cannot
+// hold. Its message is the index of the column in the write's columns.
+const errUnrepresentable = 50601
 
-// columnParams renders the assignments of values as CAST(@p AS type)
+// columnParams renders the assignments of values as sqlval.ValueExpr
 // expressions, in column order, with their parameters starting at @p0.
-func (m *tableMeta) columnParams(info config.TableInfo, values map[string]any) (cols, exprs []string, args []any, err error) {
+// guard is the statement that must run before the write in the same batch:
+// it raises errUnrepresentable for the first text value its code page
+// column cannot hold exactly, which SQL Server would otherwise store with
+// '?' or a look-alike in its place (design 7.3).
+func (m *tableMeta) columnParams(info config.TableInfo, values map[string]any) (cols, exprs []string, args []any, guard string, err error) {
 	cols = make([]string, 0, len(values))
 	for name := range values {
 		cols = append(cols, name)
 	}
 	slices.Sort(cols)
+	var g strings.Builder
 	for i, name := range cols {
 		col, ok := info.Columns[name]
 		if !ok {
-			return nil, nil, nil, badKey{&connector.ConstraintError{Constraint: "column", Detail: fmt.Sprintf("column %s does not exist", name), LogDetail: "an unknown column"}}
+			return nil, nil, nil, "", badKey{&connector.ConstraintError{Constraint: "column", Detail: fmt.Sprintf("column %s does not exist", name), LogDetail: "an unknown column"}}
 		}
 		p, err := sqlval.Param(values[name], col)
 		if err != nil {
-			return nil, nil, nil, badKey{&connector.ConstraintError{Constraint: "22P02", Detail: fmt.Sprintf("column %s: %v", name, err), LogDetail: "a value that does not convert to " + col.Type}}
+			return nil, nil, nil, "", badKey{&connector.ConstraintError{Constraint: "22P02", Detail: fmt.Sprintf("column %s: %v", name, err), LogDetail: "a value that does not convert to " + col.Type}}
 		}
-		exprs = append(exprs, "CAST(@p"+strconv.Itoa(i)+" AS "+castType(col.Type)+")")
+		ref := "@p" + strconv.Itoa(i)
+		if _, text := p.(string); text && sqlval.CodePage(col.Type) {
+			g.WriteString("IF NOT (" + sqlval.Fits(ref, "varchar(max)", col.Collation) + ") THROW " +
+				strconv.Itoa(errUnrepresentable) + ", N'" + strconv.Itoa(i) + "', 1;\n")
+		}
+		exprs = append(exprs, sqlval.ValueExpr(ref, col.Type, col.Collation))
 		args = append(args, sql.Named("p"+strconv.Itoa(i), p))
 	}
-	return cols, exprs, args, nil
+	return cols, exprs, args, g.String(), nil
+}
+
+// unrepresentable is the refusal of a write whose guard raised
+// errUnrepresentable: it names the column and its collation, never the
+// value.
+func unrepresentable(err error, cols []string, info config.TableInfo) error {
+	var me mssql.Error
+	if !errors.As(err, &me) {
+		return err
+	}
+	name := "a text column"
+	coll := ""
+	if i, perr := strconv.Atoi(me.Message); perr == nil && i >= 0 && i < len(cols) {
+		name = "column " + cols[i]
+		coll = info.Columns[cols[i]].Collation
+	}
+	detail := fmt.Sprintf("%s: the text has a character the column's code page (collation %s) cannot hold; SQL Server would store it changed, so the change is refused. Store such text in an nvarchar column or a UTF-8 collation", name, coll)
+	return &dbError{state: "22P02", msg: "SQL Server: " + name + " cannot hold a pushed character in its code page", err: &connector.ConstraintError{
+		Constraint: "22P02", Detail: detail, LogDetail: name + ": a character the column's code page cannot hold"}}
 }
 
 // keyWhere is the condition that names the row of key, with its parameters
@@ -199,7 +218,7 @@ func (m *tableMeta) keyWhere(key string) (string, []any, error) {
 	var parts []string
 	var args []any
 	for i, k := range m.keys {
-		parts = append(parts, ctIdent(k)+" = @k"+strconv.Itoa(i))
+		parts = append(parts, ctIdent(k)+" = "+m.keyArg(i, "@k"+strconv.Itoa(i)))
 		args = append(args, sql.Named("k"+strconv.Itoa(i), vals[i]))
 	}
 	return strings.Join(parts, " AND "), args, nil
@@ -227,7 +246,7 @@ func (t *pushTx) write(ctx context.Context, w connector.Write) (connector.Row, e
 	if err := sqlval.WritableKey(w.Key); err != nil {
 		return connector.Row{}, badKey{&connector.ConstraintError{Constraint: "malformed", Detail: err.Error(), LogDetail: "a key the table cannot hold"}}
 	}
-	cols, exprs, args, err := m.columnParams(info, w.Values)
+	cols, exprs, args, guard, err := m.columnParams(info, w.Values)
 	if err != nil {
 		return connector.Row{}, err
 	}
@@ -263,8 +282,11 @@ func (t *pushTx) write(ctx context.Context, w connector.Write) (connector.Row, e
 		return connector.Row{}, classify(err)
 	}
 	if stmt != "" {
-		res, err := t.tx.ExecContext(octx, stmt, args...)
+		res, err := t.tx.ExecContext(octx, guard+stmt, args...)
 		if err != nil {
+			if errorNumber(err) == errUnrepresentable {
+				return connector.Row{}, t.refused(octx, save, unrepresentable(err, cols, info))
+			}
 			return connector.Row{}, t.refused(octx, save, classify(err))
 		}
 		if n, err := res.RowsAffected(); err == nil && n == 0 {

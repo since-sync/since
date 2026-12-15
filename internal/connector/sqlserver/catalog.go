@@ -206,7 +206,7 @@ func tableInfo(def TableDef) config.TableInfo {
 		// column, a rowversion; and one the login has no right on.
 		never := c.Identity || c.Computed || sqlval.Excluded(c.Type)
 		info.Columns[c.Name] = config.Column{
-			Kind: kindOf(c.Type), Type: c.Type,
+			Kind: kindOf(c.Type), Type: c.Type, Collation: c.Collation,
 			NoInsert: never || !c.CanInsert, NoUpdate: never || !c.CanUpdate,
 		}
 	}

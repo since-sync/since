@@ -79,9 +79,11 @@ type tableMeta struct {
 	// ident is the quoted schema and table.
 	ident string
 	// keys are the primary key columns in key order, keyTypes their
-	// declared types.
+	// declared types and keyColls their collations ("" for a type
+	// without one).
 	keys     []string
 	keyTypes []string
+	keyColls []string
 	// cols are the synced columns read from the live row, sorted; types
 	// holds each one's declared type.
 	cols  []string
@@ -117,6 +119,7 @@ func newTableMeta(schema, name string, t config.Table, info config.TableInfo) (*
 		}
 		m.keys = append(m.keys, k)
 		m.keyTypes = append(m.keyTypes, col.Type)
+		m.keyColls = append(m.keyColls, col.Collation)
 	}
 	for c, col := range info.Columns {
 		if t.Excluded(c) || sqlval.Excluded(col.Type) {
@@ -132,6 +135,16 @@ func newTableMeta(schema, name string, t config.Table, info config.TableInfo) (*
 	return m, nil
 }
 
+// keyArg is the parameter p compared with key column i: every statement
+// on the application's tables compares a key through it (sqlval.KeyExpr),
+// so a string key reaches the server as nvarchar and is converted there
+// to the column's own type and collation. The comparison then seeks the
+// key's index, and a resume predicate orders as the ORDER BY on the
+// column does.
+func (m *tableMeta) keyArg(i int, p string) string {
+	return sqlval.KeyExpr(p, m.keyTypes[i], m.keyColls[i])
+}
+
 // afterCondition is the row comparison "key > @a0, @a1, ..." written out
 // for the key columns of alias (SQL Server has no row value comparison).
 func (m *tableMeta) afterCondition(alias string) string {
@@ -139,9 +152,9 @@ func (m *tableMeta) afterCondition(alias string) string {
 	for i := range m.keys {
 		var and []string
 		for j := 0; j < i; j++ {
-			and = append(and, alias+ctIdent(m.keys[j])+" = @a"+strconv.Itoa(j))
+			and = append(and, alias+ctIdent(m.keys[j])+" = "+m.keyArg(j, "@a"+strconv.Itoa(j)))
 		}
-		and = append(and, alias+ctIdent(m.keys[i])+" > @a"+strconv.Itoa(i))
+		and = append(and, alias+ctIdent(m.keys[i])+" > "+m.keyArg(i, "@a"+strconv.Itoa(i)))
 		or = append(or, "("+strings.Join(and, " AND ")+")")
 	}
 	return "(" + strings.Join(or, " OR ") + ")"
@@ -230,7 +243,7 @@ func (m *tableMeta) existsQuery(n int) string {
 			if j > 0 {
 				b.WriteString(", ")
 			}
-			b.WriteString("@p" + strconv.Itoa(p))
+			b.WriteString(m.keyArg(j, "@p"+strconv.Itoa(p)))
 			p++
 		}
 		b.WriteString(")")
