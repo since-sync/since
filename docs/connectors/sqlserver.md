@@ -15,7 +15,7 @@ It adds a small cost to each write to a tracked table (one extra row in an inter
 - **SQL Server 2016 or later**, database compatibility level 130 or later.
 - **`ALLOW_SNAPSHOT_ISOLATION ON`** for the database. Since reads each poll and each pull page in a short snapshot so it never blocks your application and is never blocked by it. It keeps old row versions in `tempdb` while a snapshot is open, so size `tempdb` for it. Since's own snapshots last seconds.
 - **Change Tracking on the database and on every table in `tables`**, with a retention long enough (see [Retention](#retention)).
-- **A primary key on every table.** A writable table needs a single `uniqueidentifier` key, because the shared rule for writable tables wants a UUID the client can create offline. A read-only table needs a single-column key.
+- **A primary key on every table.** A writable table needs a single `uniqueidentifier` key, because devices create rows offline and must create the key themselves. Integer (`IDENTITY` or not), `varchar`, `nvarchar` (under any collation, binary included), `char`, `nchar` and `decimal(p,0)` keys are allowed on read-only tables only. A composite key is refused on every table.
 - **A connection to the primary.** `ApplicationIntent=ReadOnly` is refused, because a readable secondary cannot give Since a consistent poll.
 - **A login and database user for Since** with the rights below. `since setup` prints them.
 
@@ -99,7 +99,7 @@ A character the column's code page cannot hold, such as a Cyrillic letter or an 
 
 SQL Server pads a `char(n)` or `nchar(n)` value with spaces to its full length, and its `=` ignores trailing spaces. Since uses the stored value, padding included, as the key: a `char(6)` key `ab` reaches devices as `"ab    "`, and rows, the feed and rebuilds all use that same text, so every row has exactly one key. Since does not trim it, because `ab` and `ab    ` would then be two texts for one row.
 
-A table with such a key can be synced read-only only. `since check-config` refuses `writable: true` for it, naming the key column, because a device could create `ab` and `ab    ` as two local rows that are one row in SQL Server. To make the table writable, change the key column to `varchar` or `nvarchar` (with a case- and accent-sensitive collation), or keep the table read-only.
+A table with such a key can be synced read-only only, like every table whose key is not a single `uniqueidentifier`. `since check-config` refuses `writable: true` for it, naming the key column. To make the table writable, give it a `uniqueidentifier` primary key; a `varchar` or `nvarchar` key does not help, whatever its collation.
 
 ## The uuid key order caveat
 

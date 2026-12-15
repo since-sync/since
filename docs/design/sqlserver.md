@@ -43,7 +43,7 @@ CDC stays a possible later source: a second feed reading `cdc.fn_cdc_get_all_cha
 | SQL Server before 2016 | `OPENJSON`, `JSON_VALUE` and `JSON_MODIFY` on bookkeeping rows arrive in 2016; 2014 and older are out of support. | check-config error naming the version (13.2) |
 | Database compatibility level below 130 | `OPENJSON` and `JSON_VALUE` on bookkeeping rows need 130. | check-config error with the `ALTER DATABASE ... SET COMPATIBILITY_LEVEL` line |
 | Columns of type `sql_variant`, `geometry`, `geography`, `hierarchyid` or a CLR type | No single canonical value; the driver returns their internal bytes. | check-config error naming the column, with the `exclude` hint |
-| Writable tables with an `IDENTITY` key, a `char`/`nchar` key, or a string key under a case-insensitive or accent-insensitive collation | The device must supply the key, and two key texts must never name one row (7.1). | check-config error; read-only is allowed |
+| Writable tables whose key is not a single `uniqueidentifier` (an integer, `IDENTITY`, string, `char`/`nchar` or decimal key, whatever the collation) | Devices create rows offline and must mint the key themselves, the Postgres rule (7.1). | check-config error naming the column; read-only is allowed |
 | Key text longer than 1,000 bytes, scope text longer than 500 bytes | Index key size limit of 1,700 bytes (2.3). | The feed raises a critical event naming the table and stops before the poll, as MongoDB does for an unsupported `_id` |
 | Readable secondaries of an availability group as the source | Pulls are served from the primary ([since_changes](since-changes.md) section 3); Change Tracking functions run on the primary. | check-config error when `ApplicationIntent=ReadOnly` is in the URL |
 | Temporal history tables, memory-optimized tables, external and graph tables | No Change Tracking on them. | check-config error naming the table |
@@ -260,17 +260,19 @@ Page selection is the Postgres query on `since_changes_scope_position_idx` with 
 
 | Key column type | Key text | Writable table allowed |
 | --- | --- | --- |
-| `tinyint`, `smallint`, `int`, `bigint` (not `IDENTITY`) | decimal | yes |
-| `IDENTITY` integer | decimal | read-only only (writing one needs `ALTER` on the table for `IDENTITY_INSERT`) |
+| `tinyint`, `smallint`, `int`, `bigint` (not `IDENTITY`) | decimal | read-only only |
+| `IDENTITY` integer | decimal | read-only only |
 | `uniqueidentifier` | lowercase hyphenated, in the textual byte order (the driver's `mssql.UniqueIdentifier` undoes SQL Server's mixed-endian storage) | yes |
-| `varchar`, `nvarchar` | as stored | yes, under a case-sensitive and accent-sensitive or binary collation; read-only otherwise |
-| `char`, `nchar` | as stored, padding included (never trimmed, so a row has one key text; a lookup by the text without its padding still finds the row, which comes back under the padded text) | read-only only; check-config refuses `writable: true` naming the column |
+| `varchar`, `nvarchar` | as stored | read-only only, under any collation |
+| `char`, `nchar` | as stored, padding included (never trimmed, so a row has one key text; a lookup by the text without its padding still finds the row, which comes back under the padded text) | read-only only |
 | `decimal(p,0)`, `numeric(p,0)` | decimal | read-only only |
 | anything else | | check-config error |
 
-Composite keys join the parts with `connector.KeySep`. The same function renders a `scopeFk` column's value as the parent's key text. In `since_changes` the key text is stored as its UTF-8 bytes (`varbinary`, 2.2), so two key texts that differ only in case or trailing spaces are two entries there, whatever the application table's collation says; the rules below keep writable tables from ever producing such a pair.
+**The writable rule (decided 2026-12-15).** A writable table needs a single `uniqueidentifier` key, the Postgres rule unchanged (the shared check, `keyProblem` in `internal/config/catalog.go`): devices create rows offline and must mint the key without asking the server, and only a UUID can be minted on any device without a collision. Every other key type with a key text is read-only only; check-config refuses `writable: true` naming the column and type, and suggests no other key type. A composite key is refused for every table, read-only included, as on Postgres. An earlier draft of this table allowed writable integer keys and string keys under a case- and accent-sensitive collation; the shared rule never did, and the connector's own messages no longer suggest them.
 
-**Collation and case.** Most databases use a case-insensitive collation (`SQL_Latin1_General_CP1_CI_AS` is the installer default). There, `abc` and `ABC` are one row to SQL Server but two key texts to a device. Key text is always the stored value, so pulls are consistent; a push could create a second local row on the device under another case, which is why writable tables need a case- and accent-sensitive key collation. SQL Server also ignores trailing spaces in `=` for every collation: push refuses a string key ending in a space as `malformed`. Scope text is the stored value, compared exactly; a token claim of `A` does not match a stored `a`, which the connector page states.
+Composite keys, were the configuration to allow them, join the parts with `connector.KeySep`. The same function renders a `scopeFk` column's value as the parent's key text. In `since_changes` the key text is stored as its UTF-8 bytes (`varbinary`, 2.2), so two key texts that differ only in case or trailing spaces are two entries there, whatever the application table's collation says; a writable table's `uniqueidentifier` key has one text per row, so it never produces such a pair.
+
+**Collation and case.** Most databases use a case-insensitive collation (`SQL_Latin1_General_CP1_CI_AS` is the installer default). There, `abc` and `ABC` are one row to SQL Server but two key texts to a device. Key text is always the stored value, so pulls are consistent; a push could create a second local row on the device under another case, one more reason a string key is read-only only. SQL Server also ignores trailing spaces in `=` for every collation: push refuses a string key ending in a space as `malformed` (a guard; no writable table has a string key). Scope text is the stored value, compared exactly; a token claim of `A` does not match a stored `a`, which the connector page states.
 
 ### 7.2 Values for the version
 
@@ -536,7 +538,7 @@ Seven packages. Packages 0, 3, 4 and 5 are correctness-sensitive: they touch the
 9. **Identity is a random seeded id**, no server name (3.4).
 10. **A hung writer is ended only with optional rights**; without them, a critical event with the `KILL` line (3.5).
 11. **`datetimeoffset` syncs the instant**, not the offset; `rowversion` is excluded automatically (7.2).
-12. **Writable string keys need a case- and accent-sensitive collation**; trailing-space keys refused (7.1).
+12. **A writable table needs a single `uniqueidentifier` key**, the Postgres rule; string keys of any collation are read-only only (7.1, decided 2026-12-15).
 
 ### 13.2 Decided by the owner (2026-12-13)
 

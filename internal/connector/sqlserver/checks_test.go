@@ -239,70 +239,71 @@ func TestCheckTable(t *testing.T) {
 	})
 }
 
-// A table devices write needs a key that cannot name one row twice (design
-// 7.1); a read-only table may have any key text. The shared check also asks
-// for a single-column uuid key on a writable table (config keyProblem), so
-// only the uniqueidentifier case passes as a whole; the others show the
-// connector's own reason, or the lack of it.
-func TestCheckWritableKeys(t *testing.T) {
+// The key rule (design 7.1, the Postgres rule): a table devices write
+// needs a single uniqueidentifier key, because devices create rows offline
+// and must mint the key themselves; a read-only table may have any single
+// column key with a key text; a composite key is refused either way. Each
+// refusal is the shared rule's, naming the column, and the connector
+// suggests no other key type.
+func TestCheckKeyShapes(t *testing.T) {
 	push := parse(t, "pull-push", "", "")
+	pull := parse(t, "pull", "", "")
+	readOnly := parse(t, "pull-push", `, "writable": false`, "")
 	rw := func(name, typ, collation string) ColumnDef {
 		return ColumnDef{Name: name, Type: typ, Collation: collation, CanSelect: true, CanInsert: true, CanUpdate: true}
 	}
+	const uuidRule = "Since requires a single-column UUID primary key on every table devices write"
 	cases := []struct {
-		name  string
-		key   ColumnDef
-		mine  string // the connector's own problem; empty: it finds none
-		whole bool   // the whole check passes
+		name     string
+		key      []ColumnDef
+		writable string // "" when allowed, else what the refusal says
+		readable string // "" when allowed read-only, else what the refusal says
 	}{
-		{"uniqueidentifier", rw("id", "uniqueidentifier", ""), "", true},
-		{"int", rw("id", "int", ""), "", false},
-		{"identity", ColumnDef{Name: "id", Type: "int", Identity: true, CanSelect: true}, "IDENTITY column", false},
-		{"char", rw("id", "char(10)", ""), "pads its text with spaces", false},
-		{"decimal", rw("id", "decimal(9,0)", ""), "cannot mint", false},
-		{"nvarchar, case insensitive", rw("id", "nvarchar(20)", "SQL_Latin1_General_CP1_CI_AS"), "collation SQL_Latin1_General_CP1_CI_AS", false},
-		{"nvarchar, accent insensitive", rw("id", "nvarchar(20)", "Latin1_General_CS_AI"), "collation Latin1_General_CS_AI", false},
-		{"nvarchar, Japanese case insensitive", rw("id", "nvarchar(20)", "Japanese_CI_AS"), "collation Japanese_CI_AS", false},
-		{"varchar, case insensitive", rw("id", "varchar(20)", "Latin1_General_100_CI_AS_SC"), "collation Latin1_General_100_CI_AS_SC", false},
-		{"nchar", rw("id", "nchar(10)", "Latin1_General_100_BIN2"), "pads its text with spaces", false},
-		{"nvarchar, case and accent sensitive", rw("id", "nvarchar(20)", "Latin1_General_CS_AS_KS_WS"), "", false},
-		{"nvarchar, binary", rw("id", "nvarchar(20)", "Latin1_General_100_BIN2"), "", false},
-		{"varchar, case sensitive", rw("id", "varchar(20)", "Latin1_General_CS_AS"), "", false},
+		{"uniqueidentifier", []ColumnDef{rw("id", "uniqueidentifier", "")}, "", ""},
+		{"int", []ColumnDef{rw("id", "int", "")}, `primary key "id" is int; ` + uuidRule, ""},
+		{"bigint identity", []ColumnDef{{Name: "id", Type: "bigint", Identity: true, CanSelect: true}}, `primary key "id" is bigint; ` + uuidRule, ""},
+		{"composite", []ColumnDef{rw("id", "uniqueidentifier", ""), rw("n", "int", "")}, "primary key is composite (id, n)", "primary key is composite (id, n)"},
+		{"nvarchar, binary collation", []ColumnDef{rw("id", "nvarchar(20)", "Latin1_General_100_BIN2")}, `primary key "id" is nvarchar(20); ` + uuidRule, ""},
+		{"nvarchar, case and accent sensitive", []ColumnDef{rw("id", "nvarchar(20)", "Latin1_General_CS_AS")}, `primary key "id" is nvarchar(20); ` + uuidRule, ""},
+		{"nvarchar, case insensitive", []ColumnDef{rw("id", "nvarchar(20)", "SQL_Latin1_General_CP1_CI_AS")}, `primary key "id" is nvarchar(20); ` + uuidRule, ""},
+		{"char(n)", []ColumnDef{rw("id", "char(10)", "Latin1_General_CS_AS")}, `primary key "id" is char(10); ` + uuidRule, ""},
+		{"decimal(p,0)", []ColumnDef{rw("id", "decimal(9,0)", "")}, `primary key "id" is decimal(9,0); ` + uuidRule, ""},
+		{"no key text", []ColumnDef{rw("id", "varbinary(16)", "")}, "key column id is of type varbinary, which has no key text", "key column id is of type varbinary, which has no key text"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			f := newFake()
 			d := f.tables["employees"]
-			d.Columns[0] = c.key
+			d.Columns[0] = c.key[0]
+			d.Columns = append(d.Columns, c.key[1:]...)
+			d.PrimaryKey = nil
+			for _, k := range c.key {
+				d.PrimaryKey = append(d.PrimaryKey, k.Name)
+			}
 			f.tables["employees"] = d
-			got, _ := check(t, f, push, nil)
-			switch {
-			case c.whole && got != "":
-				t.Errorf("failed: %s", got)
-			case c.mine != "" && !strings.Contains(got, c.mine):
-				t.Errorf("error lacks %q:\n%s", c.mine, got)
-			case c.mine == "" && !c.whole && !strings.Contains(got, "Since requires a single-column UUID primary key"):
-				t.Errorf("the shared rule did not speak:\n%s", got)
-			}
-			if c.mine == "" && strings.Contains(got, "key column id") {
-				t.Errorf("the connector found a problem with a key it allows:\n%s", got)
-			}
-			// Read-only is allowed.
-			if got, _ := check(t, f, parse(t, "pull", "", ""), nil); got != "" {
-				t.Errorf("a read-only table failed: %s", got)
+			for _, mode := range []struct {
+				what string
+				cfg  *config.Config
+				want string
+			}{{"writable", push, c.writable}, {"read-only", readOnly, c.readable}, {"pull-only", pull, c.readable}} {
+				got, ws := check(t, f, mode.cfg, nil)
+				switch {
+				case mode.want == "" && got != "":
+					t.Errorf("%s: refused: %s", mode.what, got)
+				case mode.want != "" && !strings.Contains(got, mode.want):
+					t.Errorf("%s: the refusal lacks %q:\n%s", mode.what, mode.want, got)
+				}
+				// Nothing points at a key type that would still be refused.
+				for _, text := range append([]string{got}, fmt.Sprint(ws)) {
+					for _, bad := range []string{"use varchar or nvarchar", "accent-sensitive or binary collation", "would need a case- and accent-sensitive key"} {
+						if strings.Contains(text, bad) {
+							t.Errorf("%s: suggests %q:\n%s", mode.what, bad, text)
+						}
+					}
+				}
 			}
 		})
 	}
-	t.Run("read-only with a case-insensitive key warns", func(t *testing.T) {
-		f := newFake()
-		d := f.tables["employees"]
-		d.Columns[0] = ColumnDef{Name: "id", Type: "nvarchar(20)", Collation: "SQL_Latin1_General_CP1_CI_AS", CanSelect: true}
-		f.tables["employees"] = d
-		_, ws := check(t, f, parse(t, "pull", "", ""), nil)
-		if !warned(ws, "case-insensitive collation SQL_Latin1_General_CP1_CI_AS") {
-			t.Errorf("warnings = %v", ws)
-		}
-	})
 	t.Run("the role cannot write", func(t *testing.T) {
 		f := newFake()
 		d := f.tables["employees"]

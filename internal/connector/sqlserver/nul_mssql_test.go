@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
@@ -86,29 +87,38 @@ const codesConfig = `{
   }
 }`
 
-// check-config reads the key collation and type from the real catalog: a
-// writable table with a case-insensitive nvarchar key or a char key is
-// refused, a case-sensitive one is not, and read-only is allowed (7.1).
+// check-config reads the key types from the real catalog: a writable
+// table with a string or char key is refused whatever the collation, binary
+// included, naming the column (only uniqueidentifier is writable, 7.1); the
+// same tables read-only pass.
 func TestCheckConfigStringKeysOnAServer(t *testing.T) {
-	x := newConnFixtureCfg(t, codesConfig,
-		"CREATE TABLE dbo.ci_codes (id nvarchar(20) COLLATE SQL_Latin1_General_CP1_CI_AS NOT NULL PRIMARY KEY, v int NULL)",
-		"CREATE TABLE dbo.cs_codes (id nvarchar(20) COLLATE Latin1_General_100_BIN2 NOT NULL PRIMARY KEY, v int NULL)",
-		"CREATE TABLE dbo.fixed_codes (id char(10) COLLATE Latin1_General_100_BIN2 NOT NULL PRIMARY KEY, v int NULL)")
-	problems := func(table string, writable bool) string {
-		return strings.Join(x.c.TableProblems(table, x.cfg.Tables[table], writable), "\n")
+	ddl := []string{
+		"CREATE TABLE dbo.ci_codes (id nvarchar(20) COLLATE SQL_Latin1_General_CP1_CI_AS NOT NULL PRIMARY KEY, tenant_id int NOT NULL, v int NULL)",
+		"CREATE TABLE dbo.cs_codes (id nvarchar(20) COLLATE Latin1_General_100_BIN2 NOT NULL PRIMARY KEY, tenant_id int NOT NULL, v int NULL)",
+		"CREATE TABLE dbo.fixed_codes (id char(10) COLLATE Latin1_General_100_BIN2 NOT NULL PRIMARY KEY, tenant_id int NOT NULL, v int NULL)",
+		"CREATE INDEX ix_ci ON dbo.ci_codes (tenant_id)", "CREATE INDEX ix_cs ON dbo.cs_codes (tenant_id)", "CREATE INDEX ix_fixed ON dbo.fixed_codes (tenant_id)",
 	}
-	if got := problems("ci_codes", true); !strings.Contains(got, "key column id uses the collation SQL_Latin1_General_CP1_CI_AS") || !strings.Contains(got, "set writable: false") {
-		t.Errorf("case-insensitive key, writable: %q", got)
-	}
-	if got := problems("fixed_codes", true); !strings.Contains(got, "key column id is of type char, which pads its text with spaces") {
-		t.Errorf("char key, writable: %q", got)
-	}
-	if got := problems("cs_codes", true); got != "" {
-		t.Errorf("binary-collated key, writable: %q", got)
+	// Scoped tables: an unscoped table is read-only whatever it says.
+	conf := strings.ReplaceAll(codesConfig, `"scopes": false`, `"scopes": { "tenant_id": true }`)
+	x := newConnFixtureCfg(t, conf, ddl...)
+	_, err := x.cfg.ValidateCatalog(x.c, x.c.IndexStatement)
+	got := fmt.Sprint(err)
+	for _, want := range []string{
+		`tables.ci_codes: primary key "id" is nvarchar(20); Since requires a single-column UUID primary key`,
+		`tables.cs_codes: primary key "id" is nvarchar(20); Since requires a single-column UUID primary key`,
+		`tables.fixed_codes: primary key "id" is char(10); Since requires a single-column UUID primary key`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("writable: the refusal lacks %q:\n%s", want, got)
+		}
 	}
 	for _, table := range []string{"ci_codes", "cs_codes", "fixed_codes"} {
-		if got := problems(table, false); got != "" {
-			t.Errorf("%s read-only: %q", table, got)
+		if probs := x.c.TableProblems(table, x.cfg.Tables[table], true); len(probs) != 0 {
+			t.Errorf("%s: the connector adds its own key reasons: %q", table, probs)
 		}
+	}
+	ro := newConnFixtureCfg(t, strings.ReplaceAll(conf, `"conflictResolution": "client"`, `"conflictResolution": "client", "writable": false`), ddl...)
+	if _, err := ro.cfg.ValidateCatalog(ro.c, ro.c.IndexStatement); err != nil {
+		t.Errorf("read-only: %v", err)
 	}
 }
