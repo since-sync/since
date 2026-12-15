@@ -97,7 +97,12 @@ func New(opts Options) *Writer {
 	}
 	w := &Writer{opts: opts, now: time.Now, stop: make(chan struct{}), done: make(chan struct{})}
 	w.open = func(path string) (io.WriteCloser, error) {
-		return os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+		// A new file is created 0600 (less under a stricter umask). An
+		// existing file keeps the mode its owner gave it, so a log
+		// shipper granted group read keeps it. O_NOFOLLOW, where the
+		// platform has it, refuses a symbolic link at the path instead of
+		// writing to whatever it points at.
+		return os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE|oNoFollow, 0o600)
 	}
 	return w
 }
@@ -317,8 +322,12 @@ func (w *Writer) openFile() (io.WriteCloser, int64, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	_ = os.Chmod(w.opts.Path, 0o600)
-	st, err := os.Stat(w.opts.Path)
+	var st os.FileInfo
+	if sf, ok := f.(interface{ Stat() (os.FileInfo, error) }); ok {
+		st, err = sf.Stat()
+	} else {
+		st, err = os.Stat(w.opts.Path)
+	}
 	if err != nil {
 		f.Close()
 		return nil, 0, err
