@@ -2,6 +2,8 @@ package observe
 
 import (
 	"container/list"
+	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"net"
@@ -56,12 +58,25 @@ type Refusal struct {
 	Token string
 }
 
-// TokenFingerprint is the first 12 hex characters of the SHA-256 of a
-// token: enough to tell repeated attempts with one token from attempts
-// with different tokens, and not enough to recover or use the token.
+// fingerprintKey is the HMAC key of TokenFingerprint, random for each
+// process: fingerprints compare only within one run of the server.
+var fingerprintKey = func() (k [32]byte) {
+	if _, err := rand.Read(k[:]); err != nil {
+		panic("token fingerprint key: " + err.Error())
+	}
+	return k
+}()
+
+// TokenFingerprint is the first 12 hex characters of HMAC-SHA-256 of a
+// token under a key made at process start: enough to tell repeated
+// attempts with one token from attempts with different tokens within one
+// server run, and not enough to recover or use the token. An unkeyed hash
+// would let anyone holding the logs test guesses of a low-entropy secret
+// sent as a bearer token by mistake; the key never leaves the process.
 func TokenFingerprint(token string) string {
-	sum := sha256.Sum256([]byte(token))
-	return hex.EncodeToString(sum[:])[:12]
+	mac := hmac.New(sha256.New, fingerprintKey[:])
+	mac.Write([]byte(token))
+	return hex.EncodeToString(mac.Sum(nil))[:12]
 }
 
 // CleanText makes text from a request safe to log: printable characters

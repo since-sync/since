@@ -2,6 +2,8 @@ package observe
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"log/slog"
 	"strconv"
 	"strings"
@@ -130,5 +132,23 @@ func TestRefusalSummaryNamesForwardedClients(t *testing.T) {
 	if !strings.Contains(summary, `"remote_addr":"10.0.0.1"`) || !strings.Contains(summary, "198.51.100.") ||
 		strings.Count(summary, "198.51.100.") > maxForwardedKept || !strings.Contains(summary, `"forwarded_for_more":true`) {
 		t.Errorf("summary = %s", summary)
+	}
+}
+
+// The fingerprint is an HMAC under a key made at process start: a guessed
+// low-entropy secret cannot be checked against a logged fingerprint
+// offline, and within one run one token always gives one fingerprint.
+func TestTokenFingerprintIsKeyed(t *testing.T) {
+	tok := "hunter2"
+	sum := sha256.Sum256([]byte(tok))
+	fp := TokenFingerprint(tok)
+	if fp == hex.EncodeToString(sum[:])[:12] {
+		t.Fatal("the fingerprint is an unkeyed SHA-256 prefix")
+	}
+	if len(fp) != 12 || fp != TokenFingerprint(tok) || fp == TokenFingerprint(tok+"x") {
+		t.Errorf("fingerprints %q %q %q", fp, TokenFingerprint(tok), TokenFingerprint(tok+"x"))
+	}
+	if bytes.Equal(fingerprintKey[:], make([]byte, len(fingerprintKey))) {
+		t.Error("the key is all zero")
 	}
 }
