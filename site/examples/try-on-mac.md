@@ -100,11 +100,14 @@ The since-js repository is private. If `git clone` asks for a password or fails 
 
 ```sh
 cd ../since
-docker compose up -d --wait
+make dev-up
 docker compose ps
 ```
 
-You should see: the command returns with no error. The first run downloads the images, so allow a few minutes. `docker compose ps` lists `postgres` as running (healthy). This compose file also starts a MongoDB container. You do not need it for sync.
+You should see: the command returns with no error. The first run downloads the images, so allow a few minutes. `docker compose ps` lists `postgres` and `mongo` as running (healthy). `make dev-up` also runs a one-time MongoDB setup container, which prints `mongo ready` and then exits. It does not appear in the list, and that is correct. You do not need MongoDB for sync, but the integration tests in Step 15 do.
+
+{: .note }
+Do not use `docker compose up -d --wait` on its own. The one-time setup container exits when it is done, and that command reports an exited container as a failure.
 
 ## Step 4: Check the Postgres setting
 
@@ -214,42 +217,64 @@ The demo's own description is in `examples/node-demo/README.md`.
 
 In terminal 1, the demo causes `pull` and `push` lines. A good pull line has `"msg":"pull"`, `"status":200` and a `rows` count. A good push line has `"msg":"push"`, `"status":200`, and `applied` at least 1. The [logs page]({% link server/logs.md %}) explains every field.
 
-## Step 14: Run the tests
+## Step 14: Run the server's unit tests
 
-In the `since` folder, the server's tests:
+In the `since` folder:
 
 ```sh
 go vet ./...
 go test ./...
 ```
 
-You should see: `ok` for each package, or `no test files`. Tests that need a database are skipped without one.
+You should see: `ok` for each package, or `no test files`, and no `FAIL`. Tests that need a database are skipped without one.
 
-The integration tests use the same Postgres as your example server, and a replication slot named `since` can belong to one database only. Stop the server first (Control-C in terminal 1), then remove the example's slot:
+## Step 15: Run the server's integration tests
 
-```sh
-psql -d todo -c "SELECT pg_drop_replication_slot('since')"
-make test-integration
-```
+These run against the Postgres and MongoDB containers from Step 3. They use the same Postgres as your example server, and a replication slot named `since` can belong to one database only. In terminal 1, stop the server (Control-C). Then, in the `since` folder:
 
-You should see: `psql` prints a table with one empty row, then the tests pass against Postgres and MongoDB in the compose file. This needs Step 3 to be running, and it takes several minutes. If you skip the first line, tests fail with `replication slot "since" belongs to database "todo"`.
+1. Remove the example's slot:
 
-In the `since-js` folder, the client's tests:
+   ```sh
+   psql -d todo -c "SELECT pg_drop_replication_slot('since')"
+   ```
+
+   You should see: `psql` prints a table with one empty row. If you skip this, the tests fail with `replication slot "since" belongs to database "todo"`.
+
+2. Run the tests:
+
+   ```sh
+   make test-integration
+   ```
+
+   You should see: the tests finish with no `FAIL` for Postgres and MongoDB. This needs the containers from Step 3, and it takes several minutes. The command starts the containers again if they are stopped.
+
+## Step 16: Run the client's unit tests
+
+In the `since-js` folder:
 
 ```sh
 npm ci
 npm run check
 npm test
+```
+
+You should see: `npm run check` ends with no error. `npm test` prints a summary that ends with `# fail 0`. The number of tests grows as tests are added, so do not compare the count with this page. A `fail` count above 0 is the problem.
+
+## Step 17: Run the client's end-to-end test
+
+This runs the client against a real server and Postgres. It needs the server you built in Step 6, the containers from Step 3, and `psql` and `python3` on the `PATH`. In the `since-js` folder, with the `since` and `since-js` folders side by side as in Steps 1 and 2:
+
+```sh
 SINCE_BIN=$PWD/../since/since PGHOST=localhost PGPORT=54329 PGUSER=postgres PGPASSWORD=postgres npm run e2e
 ```
 
-You should see: `npm run check` ends with no error. `npm test` prints a summary with `# fail 0`. `npm run e2e` runs the client against a real server and Postgres, and ends with `7/7 steps passed`. It makes its own database and slot, so the example server can keep running. It needs `psql` and `python3` on the `PATH`.
+You should see: the run ends with `7/7 steps passed`. It makes its own database and slot, so the example server can keep running.
 
-Commands for the test steps come from the repositories' `CONTRIBUTING.md`, `Makefile`, `package.json`, and their CI workflow files.
+The commands for the test steps come from the repositories' `CONTRIBUTING.md`, `Makefile`, `package.json`, and their CI workflow files.
 
 ## Stop
 
-In terminal 1, press Control-C. Stop the databases with `docker compose down -v` from the `since` folder. That deletes the test data.
+In terminal 1, press Control-C. Stop the databases with `make dev-down` from the `since` folder. That deletes the test data.
 
 ## Next
 

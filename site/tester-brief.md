@@ -23,7 +23,7 @@ This test covers steps 1 and 4 with two client devices on one Mac. Step 2 and 3 
 
 ## What to set up
 
-Follow [Try it all on one Mac]({% link examples/try-on-mac.md %}), from Step 0 (the tools) up to Step 12. Do not install the carrier SDK.
+Follow [Try it all on one Mac]({% link examples/try-on-mac.md %}), from Step 0 (the tools) up to Step 12. Step 13 of that page (the logs) is check 11 below, and Steps 14 to 17 (the four test runs) are check 15 below. Do not install the carrier SDK.
 
 Then build the to-do app: do [Install]({% link client/install.md %}) and save the file from [First sync]({% link client/first-sync.md %}) as `/tmp/since-app/app.ts`. Keep two terminals open. Terminal 1 runs the server. Terminal 2 is for everything else, and needs the `export` lines from Steps 4 and 7 of the Mac page, the folder of the `since` repository as its current folder, and `TOKEN` set with `export TOKEN=$(python3 examples/todo/token.py red)`. The checks below change the database and the device file, so do them in order.
 
@@ -75,8 +75,8 @@ Three rules can be set: `latest`, `client` and `create-only`. First save `/tmp/s
 - You should see: the `red` list has `Buy milk` and `Fix the gate`, plus any rows that earlier checks added, and never `Not yours`. The `blue` list is only `Not yours`.
 
 **8. A rejected row, and the app being told**
-- [ ] Run the rejected-row example from [Handling a rejected row]({% link examples/rejected-row.md %}).
-- You should see: a line `refused:` with reason `scope`, and a row in `since_rejected` for `tasks`.
+- [ ] Run the rejected-row example from [Handling a rejected row]({% link examples/rejected-row.md %}), starting with its Step 1, which clears the earlier entries. Check 6 already put two `conflict` entries in `since_rejected` (the `latest` and `create-only` runs), so without the clear you would see three rows.
+- You should see: a line `refused:` with reason `scope`, and exactly one row with reason `scope` in `since_rejected` for `tasks`.
 
 **9. Deleting a row**
 - [ ] Save the cursor of a red pull: `CUR=$(curl -s localhost:8080/sync/pull -H "Authorization: Bearer $TOKEN" | python3 -c "import json,sys; print(json.load(sys.stdin)['cursor'])")`.
@@ -141,12 +141,16 @@ since.stop();
 - You should see: the script finishes by itself with `last note on the device: { notes: 'n11' }`, and `psql -d todo -c "select notes from tasks where title = 'Fix the gate'"` shows `n11`. In terminal 1 the lines after the restart include `since starting` and `since listening`, then `push` lines with `"status":200`. The next `pull` line has `from_position` set to a number, not `start`. A `start` value would mean a first sync.
 
 **15. The automated tests of both repositories**
-- [ ] In `since`: `go vet ./...` and `go test ./...`. The server may keep running for this one.
-- You should see: `ok` or `no test files` for each package, and no `FAIL`.
-- [ ] In `since`, with the compose containers running: stop the example server first, run `psql -d todo -c "SELECT pg_drop_replication_slot('since')"`, then `make test-integration`. Step 14 of the Mac page says why.
-- You should see: the tests finish with no `FAIL` for Postgres and MongoDB. This takes several minutes.
-- [ ] In `since-js`: `npm ci`, `npm run check`, `npm test`, then the `npm run e2e` line from [Try it all on one Mac]({% link examples/try-on-mac.md %}), Step 14.
-- You should see: `npm run check` ends with no error. `npm test` shows `fail 0`. The e2e run ends with `7/7 steps passed`.
+
+Do these as separate steps, in this order. The page [Try it all on one Mac]({% link examples/try-on-mac.md %}) has the same commands as Steps 14 to 17.
+1. [ ] In `since`: `go vet ./...` and `go test ./...`. The server may keep running for this one.
+   - You should see: `ok` or `no test files` for each package, and no `FAIL`.
+2. [ ] Integration tests, in `since`: stop the example server (Control-C in terminal 1), run `psql -d todo -c "SELECT pg_drop_replication_slot('since')"`, then `make test-integration`. Step 15 of the Mac page says why.
+   - You should see: the tests finish with no `FAIL` for Postgres and MongoDB. This takes several minutes.
+3. [ ] Client unit tests, in `since-js`: `npm ci`, `npm run check`, `npm test`.
+   - You should see: `npm run check` ends with no error. `npm test` shows `# fail 0`. The count of tests grows over time, so do not compare it with a number. Write the count you saw in the report.
+4. [ ] Client end-to-end test, in `since-js`: `SINCE_BIN=$PWD/../since/since PGHOST=localhost PGPORT=54329 PGUSER=postgres PGPASSWORD=postgres npm run e2e`.
+   - You should see: the run ends with `7/7 steps passed`.
 
 ## Optional extras
 

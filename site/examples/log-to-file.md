@@ -69,7 +69,7 @@ for i in $(seq 1 8000); do curl -s -o /dev/null localhost:8080/sync/pull -H "Aut
 
 This takes about a minute and a half. Each pull line is about 230 bytes, so 8000 pulls are about 1.8 MB, which is more than the 1 MB limit. With fewer pulls the file stays under the limit and nothing rotates.
 
-You should see: `ls -l` on the log folder (the folder from Step 1) shows `since.log` and at least one `since.log.1.gz`. A rotated file is a gzip copy, so `zcat since.log.1.gz | tail -1` prints one JSON line.
+You should see: `ls -l` on the log folder (the folder from Step 1) shows `since.log` and at least one `since.log.1.gz`. A rotated file is a gzip copy, so `gunzip -c since.log.1.gz | tail -1` prints one JSON line.
 
 ## Step 5: Read the lines
 

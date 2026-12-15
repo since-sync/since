@@ -14,7 +14,18 @@ This example makes the server refuse one edit, then shows how the app is told an
 
 The token is for team `red`. An edit that moves a row to team `blue` is outside the token's scope. The server refuses it with reason `scope`. The troubleshooting page lists this case: "a change to a scope column".
 
-## Step 1: Run the app with a refusal
+## Step 1: Clear the earlier entries
+
+The device file keeps every refused edit and every conflict in the table `since_rejected`, and the SDK never removes them. If you ran other examples first, the table already holds entries (each `conflict:` line from [Each conflict rule]({% link examples/conflict-rules.md %}) left one), so the count in Step 4 would be wrong. In `/tmp/since-app`, clear the table:
+
+```sh
+cd /tmp/since-app
+node -e 'const D=require("better-sqlite3"); new D("app.db").prepare("DELETE FROM since_rejected").run()'
+```
+
+You should see: no output and no error. The device file `app.db` must exist already, from the [To-do app]({% link examples/todo-app.md %}) run.
+
+## Step 2: Run the app with a refusal
 
 Start from the [To-do app]({% link examples/todo-app.md %}) client, and replace the `UPDATE` line with:
 
@@ -26,7 +37,7 @@ since.notifyChanged();
 
 Keep the `onEvent` handler from the to-do example. It already prints a `rejected:` line. Add the lines below to it, so you get a `refused:` line as well.
 
-## Step 2: Handle the event
+## Step 3: Handle the event
 
 Add this inside `onEvent`:
 
@@ -39,7 +50,7 @@ if (e.kind === "rejected") {
 
 You should see, after the push: `refused: tasks { id: ... } reason: scope`.
 
-## Step 3: See where the values are kept
+## Step 4: See where the values are kept
 
 After the run, read the table the SDK keeps for refused edits:
 
@@ -47,9 +58,9 @@ After the run, read the table the SDK keeps for refused edits:
 console.log(db.prepare("SELECT tbl, reason, row_values FROM since_rejected").all());
 ```
 
-You should see one row for `tasks` with reason `scope`. The `row_values` column holds the values the device sent, so the user can see what was refused.
+You should see one row, for `tasks`, with reason `scope`. This is exactly one row because Step 1 cleared the table, and you ran the app once. Run the app a second time and you get a second row, because each edit is kept on its own. The `row_values` column holds the values the device sent, so the user can see what was refused.
 
-## Step 4: Clear it when the user has seen it
+## Step 5: Clear it when the user has seen it
 
 ```ts
 db.prepare("DELETE FROM since_rejected WHERE tbl = ? AND key = ? AND rev = ?")
@@ -58,7 +69,7 @@ db.prepare("DELETE FROM since_rejected WHERE tbl = ? AND key = ? AND rev = ?")
 
 The SDK never deletes these rows itself.
 
-## Step 5: Check the row is back
+## Step 6: Check the row is back
 
 The SDK puts the device's copy back to the last row the server sent. Run `SELECT title, team_id FROM tasks` and you should see `Buy milk` with `team_id` `red`.
 
