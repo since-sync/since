@@ -242,6 +242,18 @@ func (s *driverSource) OtherIDType(ctx context.Context, collection string, decla
 	return typeAlias(id.Type), nil
 }
 
+// IsEmpty implements Source.
+func (s *driverSource) IsEmpty(ctx context.Context, collection string) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, probeTime)
+	defer cancel()
+	err := s.db.Collection(collection).FindOne(ctx, bson.D{}, options.FindOne().
+		SetProjection(bson.D{{Key: "_id", Value: 1}}).SetHint(bson.D{{Key: "_id", Value: 1}})).Err()
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return true, nil
+	}
+	return false, err
+}
+
 // MissingParents counts the documents of child, among the first limit with
 // the field set, whose value names no document of parent. The distinct
 // values are grouped on the server and looked up in batches, so a value is

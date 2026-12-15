@@ -177,3 +177,67 @@ func TestStorePurgeGenerations(t *testing.T) {
 		}
 	}
 }
+
+// A purge that runs while a writer commits transactions without a pause
+// (the feed under load) finishes: its fence conflicts with the writer's are
+// retried, nothing is lost, and the horizon covers exactly what was removed.
+func TestStorePurgeCompletesUnderContinuousWriters(t *testing.T) {
+	s := purgeStore(t)
+	ctx := context.Background()
+	stop := make(chan struct{})
+	done := make(chan error, 1)
+	writes := 0
+	go func() {
+		var werr error
+		defer func() { done <- werr }()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			tx, err := s.Begin(ctx, "w")
+			if err != nil {
+				werr = fmt.Errorf("writer Begin: %w", err)
+				return
+			}
+			first, _, err := tx.NextPositions(ctx, 1)
+			if err == nil {
+				err = tx.Upsert(ctx, []changes.Entry{{SourceTable: "live", DocID: fmt.Sprintf("l%d", i), Scope: "*", Edits: 1, Position: first, Txn: first, ChangedAt: time.Now()}})
+			}
+			if err == nil {
+				time.Sleep(5 * time.Millisecond) // a writer holds the fence while it works
+				err = tx.Commit(ctx)
+			} else {
+				tx.Rollback(ctx)
+			}
+			if err != nil {
+				werr = fmt.Errorf("writer: %w", err)
+				return
+			}
+			writes++
+		}
+	}()
+	var logs bytes.Buffer
+	o := changes.PurgeOptions{Retention: 24 * time.Hour, BatchRows: 2, TxLimit: 10 * time.Second}
+	res, err := changes.RunPurge(ctx, s, "w", o, slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})), nil)
+	close(stop)
+	if werr := <-done; werr != nil {
+		t.Fatalf("the writer failed: %v\n%s", werr, logs.String())
+	}
+	if err != nil {
+		t.Fatalf("purge under writers: %v\n%s", err, logs.String())
+	}
+	if res.Rows != 12 || res.Horizon != 10 {
+		t.Fatalf("purge removed %d rows, horizon %d, want 12 and 10", res.Rows, res.Horizon)
+	}
+	if h, _ := s.PurgeHorizon(ctx); h != 10 {
+		t.Errorf("stored horizon %d", h)
+	}
+	if strings.Contains(logs.String(), "level=ERROR") || strings.Contains(logs.String(), "level=WARN") {
+		t.Errorf("a retried conflict was logged as a problem:\n%s", logs.String())
+	}
+	if writes == 0 {
+		t.Error("the writer never ran")
+	}
+}

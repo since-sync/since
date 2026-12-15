@@ -25,6 +25,16 @@ The script creates `since_changes` (with the simple collation and five indexes) 
 
 Create the user first (`db.getSiblingDB("admin").createUser({user: "since", pwd: "...", roles: []})`). The connection never comes from the config file: use `SYNC_DB_TYPE=mongodb` with the other `SYNC_DB_*` variables, or a `mongodb://` or `mongodb+srv://` URL in `DATABASE_URL`. The database name is the path of the URL, or `SYNC_DB_NAME`.
 
+### Declare the `_id` type of a collection that does not use ObjectIds
+
+Since assumes a collection's `_id` is an ObjectId unless its `$jsonSchema` validator says otherwise. A read-only collection with a string, int32 or int64 `_id` (and a writable one with a binary UUID) must declare it, in the validator, before `since serve` is started. If it does not, `since serve` refuses to start as soon as documents exist (`has a document with an _id of type string, but the collection's _id type is objectId`), and `check-config` reports the same on a collection that has documents. On an empty collection `check-config` can only warn, because it cannot see the future documents. Add the property to the collection's existing validator (keep its other rules; this call shows only the `_id` part, so merge it in):
+
+```js
+db.runCommand({ collMod: "lookup", validator: { $jsonSchema: { bsonType: "object", properties: { _id: { bsonType: "string" } } } } })
+```
+
+Use `bsonType: "int"`, `"long"` or `"binData"` for the other types. The `check-config` message prints this call with your collection's name.
+
 ### The role and its privileges
 
 | Resource | Actions | Why |
@@ -163,7 +173,7 @@ When the role holds `inprog` and `killAnySession`, a standby that finds the leas
 
 A rebuild writes only differences, in short transactions, and devices keep their cursors.
 
-`409 restored` means the change history was rebuilt (for example after a database restore) and the cursor is past the rebuilt range; the device downloads again. It can arrive a second or two before the rebuild shows in the server logs. The causes on MongoDB are a database restore (the whole database, or the replica set) and a stored resume token that no longer resumes; the device procedure is the same for all of them: download again. Dropping or renaming a collection does not produce `restored`: that collection's history is rebuilt under the same generation, so cursors stay valid, and the collection's rows reach devices as deletes and the rows of the name that replaces it. Every new generation is logged on the `writer lease acquired` line with the `generation` and `previous generation` numbers and a `cause` (`restore_detected`, `token_lost`, `operator_rebuild`, `operator_purge`, `first_acquire` or `lease_expired`); a rebuild of one collection is logged with `cause=collection_dropped` or `collection_renamed`. A 409 can be matched to the bump that caused it by those numbers and by the time. Stop Since before a restore if you can. See [For the database administrator](../dba.md#mongodb).
+`409 restored` means the change history was rebuilt (for example after a database restore) and the cursor is past the rebuilt range; the device downloads again. It can arrive a second or two before the rebuild shows in the server logs. The causes on MongoDB are a database restore (the whole database, or the replica set) and a stored resume token that no longer resumes; the device procedure is the same for all of them: download again. Dropping or renaming a collection does not produce `restored`: that collection's history is rebuilt under the same generation, so cursors stay valid, and the collection's rows reach devices as deletes and the rows of the name that replaces it. Every new generation is logged on the `writer lease acquired` line with the `generation` and `previous generation` numbers and a `cause` (`restore_detected`, `token_lost`, `operator_rebuild`, `operator_purge`, `first_acquire`, `restart`, `takeover` or `lease_expired`); a rebuild of one collection is logged with `cause=collection_dropped` or `collection_renamed`. A 409 can be matched to the bump that caused it by those numbers and by the time. Stop Since before a restore if you can. See [For the database administrator](../dba.md#mongodb).
 
 ## Getting a local mongod
 

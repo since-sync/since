@@ -74,8 +74,9 @@ const (
 // horizon. The newest generation is always kept. Vouch reads a
 // generation's range from the start of every later generation, so a gap
 // in the middle would widen the range before it and vouch for cursors it
-// should refuse; a purged prefix only turns those cursors' answer from
-// purged into restored, which costs the device the same full download.
+// should refuse. A cursor of a purged generation lies below the purge
+// horizon and below the oldest generation still recorded, which is how
+// Vouch tells it from a restore and answers it purged (VouchFacts).
 // With the lease held once per process (not per reconnect), a generation
 // row means a change of writer, so the rows grow slowly anyway.
 const (
@@ -133,11 +134,12 @@ func ParseGenerationDoc(doc string) (n int64, ok bool) {
 // `detail` of the 409 answer. The other two reasons of the wire spec,
 // scope and malformed, are found before the store is asked.
 const (
-	// ReasonPurged: the cursor's position is below the purge horizon.
+	// ReasonPurged: the cursor's position is below the purge horizon, or
+	// its generation row was purged (VouchFacts.Reason).
 	ReasonPurged = "purged"
-	// ReasonRestored: the cursor's generation is unknown, or its position
-	// lies beyond its generation's recorded range, which means the
-	// database went back to an earlier point.
+	// ReasonRestored: the cursor's position lies beyond its generation's
+	// recorded range, or its generation is unknown and the purge does not
+	// explain it, which means the database went back to an earlier point.
 	ReasonRestored = "restored"
 )
 
@@ -307,13 +309,16 @@ type Store interface {
 
 	// Vouch says whether a cursor made of the cluster identity, the
 	// generation id genID and position pos can be trusted. It returns
-	// ReasonRestored when identity is not this cluster's, when no
-	// generation has the id genID, or when pos lies beyond that
-	// generation's recorded range: the start of the next generation minus
-	// one, or the position counter for the newest one (a cursor past the
-	// live counter is restored too). Otherwise it returns ReasonPurged
-	// when pos is below the purge horizon, and "" when the cursor can be
-	// trusted. A device that has never pulled has no cursor; the caller
+	// ReasonRestored when identity is not this cluster's, or when pos lies
+	// beyond that generation's recorded range: the start of the next
+	// generation minus one, or the position counter for the newest one (a
+	// cursor past the live counter is restored too). Otherwise it returns
+	// ReasonPurged when pos is below the purge horizon, and "" when the
+	// cursor can be trusted. When no generation has the id genID, it
+	// returns ReasonPurged when the purge explains that (pos below the
+	// horizon and below the oldest recorded generation's start) and
+	// ReasonRestored otherwise. Every store reads VouchFacts in one
+	// snapshot and answers by VouchFacts.Reason. A device that has never pulled has no cursor; the caller
 	// treats it as a first pull and does not ask here.
 	Vouch(ctx context.Context, identity, genID string, pos int64) (reason string, err error)
 }

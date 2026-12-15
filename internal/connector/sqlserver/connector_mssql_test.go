@@ -16,6 +16,7 @@ import (
 	"github.com/since-sync/since/internal/changes"
 	"github.com/since-sync/since/internal/config"
 	"github.com/since-sync/since/internal/connector"
+	"github.com/since-sync/since/internal/connector/sqlserver/sqlval"
 	"github.com/since-sync/since/internal/version"
 )
 
@@ -453,5 +454,88 @@ func TestPushValuesAndKeys(t *testing.T) {
 	row := res[0].Row
 	if row.Values["qty"] != json.Number("12345.67") || row.Values["seen"] == nil {
 		t.Errorf("row = %+v", row.Values)
+	}
+}
+
+// Money and decimals at their limits, read from and pushed to a server:
+// one exact form, a JSON number with the column's scale (money and
+// smallmoney four digits), signs kept, and check-config does not give
+// money the Postgres warning about text such as "$1,234.56".
+func TestMoneyAndDecimalLimits(t *testing.T) {
+	ddl := append([]string{
+		`CREATE TABLE dbo.sites (id uniqueidentifier NOT NULL PRIMARY KEY, tenant_id int NOT NULL, name nvarchar(20) NULL, qty decimal(9,2) NULL, seen datetime2(3) NULL,
+			m money NULL, sm smallmoney NULL, big decimal(38,0) NULL, tiny decimal(38,38) NULL, mid decimal(38,10) NULL)`,
+	}, fixtureDDL[1:]...)
+	x := newConnFixture(t, ddl...)
+	ctx := context.Background()
+	warnings, err := x.cfg.ValidateCatalogScan(x.c, x.c.IndexStatement)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range warnings {
+		if strings.Contains(w.String(), "money") {
+			t.Errorf("check-config warns about money: %s", w)
+		}
+	}
+	cols := x.c.tables["sites"].Columns
+	for i, c := range []struct {
+		col, in, want string
+	}{
+		{"m", "1234.56", "1234.5600"},
+		{"m", "922337203685477.5807", "922337203685477.5807"},
+		{"m", "-922337203685477.5808", "-922337203685477.5808"},
+		{"m", "-0.5", "-0.5000"},
+		{"m", "0", "0.0000"},
+		{"sm", "214748.3647", "214748.3647"},
+		{"sm", "-214748.3648", "-214748.3648"},
+		{"big", "99999999999999999999999999999999999999", "99999999999999999999999999999999999999"},
+		{"big", "-99999999999999999999999999999999999999", "-99999999999999999999999999999999999999"},
+		{"tiny", "0.99999999999999999999999999999999999999", "0.99999999999999999999999999999999999999"},
+		{"tiny", "-0.00000000000000000000000000000000000001", "-0.00000000000000000000000000000000000001"},
+		{"mid", "-9999999999999999999999999999.9999999999", "-9999999999999999999999999999.9999999999"},
+		{"mid", "1e-10", "0.0000000001"},
+	} {
+		v, err := x.c.FromWire(json.Number(c.in), cols[c.col])
+		if err != nil {
+			t.Errorf("%s %s: FromWire: %v", c.col, c.in, err)
+			continue
+		}
+		id := uuidN('f', i)
+		b := x.batch()
+		res, err := b.Apply(ctx, []connector.Write{
+			{Table: "sites", Key: id, Insert: true, Values: map[string]any{"id": id, "tenant_id": int64(7), c.col: v}},
+		})
+		b.Rollback(ctx)
+		if err != nil || res[0].Err != nil {
+			t.Errorf("%s %s: Apply = %+v %v", c.col, c.in, res, err)
+			continue
+		}
+		got := res[0].Row.Values[c.col]
+		if got != json.Number(c.want) {
+			t.Errorf("%s %s: stored %#v, want %s", c.col, c.in, got, c.want)
+		}
+		if b, err := json.Marshal(sqlval.ToWire(got)); err != nil || string(b) != c.want {
+			t.Errorf("%s %s: wire %s %v, want the JSON number %s", c.col, c.in, b, err, c.want)
+		}
+	}
+	// Past the limits: refused, never rounded or wrapped.
+	for i, c := range []struct{ col, in string }{
+		{"m", "922337203685477.5808"},
+		{"sm", "214748.3648"},
+		{"big", "100000000000000000000000000000000000000"},
+	} {
+		v, err := x.c.FromWire(json.Number(c.in), cols[c.col])
+		if err != nil {
+			continue // refused before the database: fine
+		}
+		id := uuidN('e', 100+i)
+		b := x.batch()
+		res, err := b.Apply(ctx, []connector.Write{
+			{Table: "sites", Key: id, Insert: true, Values: map[string]any{"id": id, "tenant_id": int64(7), c.col: v}},
+		})
+		b.Rollback(ctx)
+		if err == nil && res[0].Err == nil {
+			t.Errorf("%s %s: stored %#v, want a refusal", c.col, c.in, res[0].Row.Values[c.col])
+		}
 	}
 }

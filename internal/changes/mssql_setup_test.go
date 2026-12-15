@@ -296,3 +296,70 @@ func TestSQLServerSetupScriptIdempotent(t *testing.T) {
 			ordersInsert, ordersUpdate, sitesInsert, sitesSelect, sinceRights)
 	}
 }
+
+// A configured table without a primary key stops the script before anything
+// changes, naming the table; and when the error is passed over (a tool that
+// does not stop at the first error), the schema, the role and the grants
+// are still in place because Change Tracking on the tables comes last.
+func TestSQLServerSetupScriptTableWithoutKey(t *testing.T) {
+	raw := mssqlURL(t)
+	ctx := context.Background()
+	admin, err := sql.Open("sqlserver", raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+	name := fmt.Sprintf("since_setup_nokey_%d", time.Now().UnixNano())
+	user := name + "_user"
+	if _, err := admin.ExecContext(ctx, "CREATE DATABASE "+sqlIdent(name)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		admin.Exec("ALTER DATABASE " + sqlIdent(name) + " SET SINGLE_USER WITH ROLLBACK IMMEDIATE")
+		admin.Exec("DROP DATABASE " + sqlIdent(name))
+	})
+	db, err := sql.Open("sqlserver", withDatabase(t, raw, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	for _, stmt := range []string{
+		"CREATE USER " + sqlIdent(user) + " WITHOUT LOGIN",
+		"CREATE TABLE dbo.orders (id int NOT NULL PRIMARY KEY)",
+		"CREATE TABLE dbo.audit_log (note varchar(20) NULL)",
+	} {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	script := SQLServerSetupScript(SQLServerSetup{Role: user, Tables: []string{"orders", "audit_log"}})
+	batches := SplitBatches(script)
+
+	// Stopping at the first error, as sqlcmd -b does.
+	var stopped error
+	for _, batch := range batches {
+		if _, err := db.ExecContext(ctx, batch); err != nil {
+			stopped = err
+			break
+		}
+	}
+	if stopped == nil || !strings.Contains(stopped.Error(), "[dbo].[audit_log] has no primary key") || !strings.Contains(stopped.Error(), "Nothing was changed") {
+		t.Fatalf("want one clear error naming the table, got %v", stopped)
+	}
+	var cnt int
+	if err := db.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM sys.change_tracking_databases WHERE database_id = DB_ID()) + (SELECT COUNT(*) FROM sys.schemas WHERE name = 'since')`).Scan(&cnt); err != nil || cnt != 0 {
+		t.Fatalf("something changed before the error: %d %v", cnt, err)
+	}
+
+	// Passing the error over: the grants do not depend on the failing statement.
+	for _, batch := range batches {
+		db.ExecContext(ctx, batch)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sys.database_permissions WHERE grantee_principal_id = DATABASE_PRINCIPAL_ID('since_sync') AND permission_name = 'SELECT'`).Scan(&cnt); err != nil || cnt < 2 {
+		t.Errorf("grants missing after a failed table: %d %v", cnt, err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sys.change_tracking_tables WHERE object_id = OBJECT_ID('dbo.orders')`).Scan(&cnt); err != nil || cnt != 1 {
+		t.Errorf("the table with a key is not tracked: %d %v", cnt, err)
+	}
+}

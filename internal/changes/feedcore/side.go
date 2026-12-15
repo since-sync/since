@@ -115,10 +115,16 @@ const (
 	CauseOperatorRebuild = "operator_rebuild"
 	// CauseOperatorPurge: `since purge`.
 	CauseOperatorPurge = "operator_purge"
-	// CauseFirstAcquire: the first lease this process takes, with no
-	// other cause behind it (a start of serve, or a command that needs
-	// the lease).
+	// CauseFirstAcquire: the very first lease of this since_changes
+	// (generation 1): the first start.
 	CauseFirstAcquire = "first_acquire"
+	// CauseRestart: a process with no generation of its own took the lease
+	// at once, because the last holder had released it or let it lapse
+	// before this process asked (a restart of serve, or a command).
+	CauseRestart = "restart"
+	// CauseTakeover: a process with no generation of its own had to wait for
+	// another instance's lease to be released or to lapse, and then took it.
+	CauseTakeover = "takeover"
 	// CauseLeaseExpired: the lease this process held ran out or was taken
 	// by another instance (a renewal, a fenced write or a purge found it
 	// gone, or a stopped process woke to find it gone); the lease is taken
@@ -259,15 +265,37 @@ func (c *Side) Acquire(ctx context.Context) (changes.Lease, error) {
 		}
 		if ok {
 			c.mu.Lock()
+			prevGen, prevID := c.gen, c.genID
+			memory := c.gen != 0
+			c.mu.Unlock()
+			if !memory && lease.Generation > 1 {
+				// A process that holds no earlier generation of its own
+				// (a start of serve, or a command) says which generation it
+				// takes over from, read from the recorded generations.
+				prevGen = lease.Generation - 1
+				if gens, gerr := c.store.Generations(ctx); gerr == nil {
+					for _, g := range gens {
+						if g.Number < lease.Generation && g.Number >= prevGen {
+							prevGen, prevID = g.Number, g.ID
+						}
+					}
+				}
+			}
+			c.mu.Lock()
 			attrs := []any{"owner", lease.Owner, "generation", lease.Generation, "generation id", lease.GenerationID,
-				"previous generation", c.gen, "previous generation id", c.genID}
+				"previous generation", prevGen, "previous generation id", prevID}
 			cause := c.cause
 			switch {
 			case cause != "":
 			case c.lost:
 				cause = CauseLeaseExpired
-			case c.gen == 0:
+			case memory:
+			case lease.Generation <= 1:
 				cause = CauseFirstAcquire
+			case logged:
+				cause = CauseTakeover
+			default:
+				cause = CauseRestart
 			}
 			if cause != "" {
 				attrs = append(attrs, "cause", cause)

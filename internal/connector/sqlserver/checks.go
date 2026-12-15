@@ -335,47 +335,15 @@ func sameSet(a, b []string) bool {
 	return slices.Equal(a, b)
 }
 
-// keyKind says what a primary key column's type allows.
-type keyKind int
-
-const (
-	keyNone     keyKind = iota // no key text exists for the type
-	keyRead                    // read-only tables only
-	keyWritable                // any table
-	keyString                  // writable under a case and accent sensitive or binary collation
-)
-
-// keyKindOf is design 7.1, per type. identity says the column is an
-// IDENTITY column.
-func keyKindOf(typ string, identity bool) keyKind {
+// hasKeyText is design 7.1, per type: whether a key column of type typ
+// has a key text at all. Which keys a writable table may have is the
+// shared rule (config keyProblem, as on Postgres): a single
+// uniqueidentifier, the one key type a device can mint offline.
+func hasKeyText(typ string) bool {
 	switch sqlval.TypeName(typ) {
-	case "tinyint", "smallint", "int", "bigint":
-		if identity {
-			return keyRead
-		}
-		return keyWritable
-	case "uniqueidentifier":
-		return keyWritable
-	case "varchar", "nvarchar", "sysname":
-		return keyString
-	case "char", "nchar", "decimal", "numeric":
-		return keyRead
-	}
-	return keyNone
-}
-
-// caseOrAccentInsensitive reports a collation that treats two key texts
-// as one row: case-insensitive (_CI) or accent-insensitive (_AI) and not
-// binary.
-func caseOrAccentInsensitive(collation string) bool {
-	u := strings.ToUpper(collation)
-	if collation == "" || strings.Contains(u, "_BIN") {
-		return false
-	}
-	for _, part := range strings.Split(u, "_") {
-		if part == "CI" || part == "AI" {
-			return true
-		}
+	case "tinyint", "smallint", "int", "bigint", "uniqueidentifier",
+		"varchar", "nvarchar", "sysname", "char", "nchar", "decimal", "numeric":
+		return true
 	}
 	return false
 }
@@ -392,9 +360,6 @@ func (c *Catalog) TableProblems(table string, t config.Table, writable bool) []s
 		probs = append(probs, fmt.Sprintf("is a %s; Change Tracking cannot follow it. Configure an ordinary table instead", def.Kind))
 		return probs
 	}
-	if len(def.PrimaryKey) == 0 {
-		probs = append(probs, with("has no primary key; Change Tracking cannot be enabled on a table without one (a unique index is not accepted). Add a primary key, or take the table out of the configuration", hintBreaks))
-	}
 	if !def.Tracked {
 		probs = append(probs, with(fmt.Sprintf("Change Tracking is not enabled on this table. Run ALTER TABLE %s ENABLE CHANGE_TRACKING WITH (TRACK_COLUMNS_UPDATED = OFF); as a login with ALTER on it, or %s",
 			c.qualified(table), setupFix), hintEnableCT))
@@ -408,36 +373,11 @@ func (c *Catalog) TableProblems(table string, t config.Table, writable bool) []s
 		}
 	}
 	for _, k := range def.PrimaryKey {
-		col, ok := def.column(k)
-		if !ok {
-			continue
-		}
-		switch keyKindOf(col.Type, col.Identity) {
-		case keyNone:
-			probs = append(probs, fmt.Sprintf("key column %s is of type %s, which has no key text; Since supports integer, uniqueidentifier, character and exact numeric keys", k, sqlval.TypeName(col.Type)))
-		case keyRead:
-			if writable {
-				probs = append(probs, c.readOnlyKeyReason(k, col))
-			}
-		case keyString:
-			if writable && caseOrAccentInsensitive(col.Collation) {
-				probs = append(probs, fmt.Sprintf("key column %s uses the collation %s, which treats texts that differ in case or accents as one row; a device could create a second local row. Give the column a case- and accent-sensitive or binary collation, or set writable: false", k, col.Collation))
-			}
+		if col, ok := def.column(k); ok && !hasKeyText(col.Type) {
+			probs = append(probs, fmt.Sprintf("key column %s is of type %s, which has no key text; Since supports integer, uniqueidentifier, character and exact numeric keys (a table devices write needs uniqueidentifier)", k, sqlval.TypeName(col.Type)))
 		}
 	}
 	return probs
-}
-
-// readOnlyKeyReason explains why a key column allows only a read-only
-// table.
-func (c *Catalog) readOnlyKeyReason(name string, col ColumnDef) string {
-	switch {
-	case col.Identity:
-		return fmt.Sprintf("key column %s is an IDENTITY column; a device supplies the key of a row it creates, and writing one needs ALTER on the table (IDENTITY_INSERT). Set writable: false, or use a key the device can mint", name)
-	case sqlval.TypeName(col.Type) == "char" || sqlval.TypeName(col.Type) == "nchar":
-		return fmt.Sprintf("key column %s is of type %s, which pads its text with spaces; two key texts could name one row. Set writable: false, or use varchar or nvarchar", name, sqlval.TypeName(col.Type))
-	}
-	return fmt.Sprintf("key column %s is of type %s, which a device cannot mint; set writable: false", name, col.Type)
 }
 
 // Warnings implements config.Warner.
@@ -518,14 +458,6 @@ func (c *Catalog) Warnings() []config.Warning {
 		}
 		if len(computed) > 0 {
 			ws = append(ws, config.Warning{Table: name, Message: fmt.Sprintf("computed column(s) %s are synced and read-only to devices", strings.Join(computed, ", "))})
-		}
-		readOnly := !c.cfg.PushEnabled() || !c.cfg.Tables[name].IsWritable()
-		if readOnly {
-			for _, k := range def.PrimaryKey {
-				if col, ok := def.column(k); ok && keyKindOf(col.Type, col.Identity) == keyString && caseOrAccentInsensitive(col.Collation) {
-					ws = append(ws, config.Warning{Table: name, Message: fmt.Sprintf("key column %s uses the case-insensitive collation %s: this table is read-only, so it works, but a table that devices write would need a case- and accent-sensitive key", k, col.Collation)})
-				}
-			}
 		}
 	}
 	return ws

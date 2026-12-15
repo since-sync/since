@@ -42,7 +42,7 @@ Any number of Since instances can serve devices. One at a time reads the change 
 
 A log line `the writer lease was lost; the feed stops writing and acquires it again` means this instance's renewal failed or another instance took over. The instance stays up, serves devices, and tries to acquire the lease again. In a rolling update the new process waits for the old one to release it.
 
-Each time an instance acquires the lease it starts a new **generation** and records the position at which it starts (`writer lease acquired` logs the generation). Generations are how Since recognizes a restore: a device cursor carries the generation it was issued under, and Since answers `409 restored` for a cursor whose generation it does not know or whose position lies beyond what that generation recorded. A normal handover between instances, or a failover that loses nothing, keeps every generation and gives no 409. Do not copy `since_changes` between databases or edit its bookkeeping rows.
+Each time an instance acquires the lease it starts a new **generation** and records the position at which it starts (`writer lease acquired` logs the generation). Generations are how Since recognizes a restore: a device cursor carries the generation it was issued under, and Since answers `409 restored` for a cursor whose position lies beyond what its generation recorded, or whose generation it does not know. The purge removes old generation records too; a cursor of a removed generation lies below the purge horizon, so it gets `409 purged`, not `restored`, however many restarts came between. A normal handover between instances, or a failover that loses nothing, keeps every generation and gives no 409. Do not copy `since_changes` between databases or edit its bookkeeping rows.
 
 ## The share lock a push takes
 
@@ -83,6 +83,17 @@ It needs free disk of about one index's size while it runs (it builds the new in
 - **Restoring while Since is running** is handled: the first write after the position counter goes back loses the lease, and the next session starts a new generation and rebuilds. Stopping Since first is still the cleaner order.
 - **Failover that loses nothing** (a promoted standby that had every change) keeps the generations and gives no 409. With Postgres 17 failover slots keep the replication slot across the failover; otherwise the slot is missing on the new primary, Since logs `rebuild-needed`, and rebuilds from your tables. Devices keep their cursors through a rebuild, and receive only the rows that changed. The minimum Postgres version is 14; 17 is recommended.
 - **A failover that loses writes** looks like a restore to any device that had seen the lost positions.
+
+## A replication slot left behind
+
+Since keeps WAL for its replication slot until it has read it. If a Since server is retired, or stopped for a long time, its slot stays and Postgres keeps every WAL file after it until the disk is full and the database stops. Look for slots that are not active:
+
+```sql
+SELECT slot_name, active, pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)) AS retained
+FROM pg_replication_slots;
+```
+
+Drop one that no server will use again with `SELECT pg_drop_replication_slot('NAME')`. To cap the damage, set `max_slot_wal_keep_size` (Postgres 13 and later; for example `ALTER SYSTEM SET max_slot_wal_keep_size = '50GB'; SELECT pg_reload_conf();`), sized for the longest outage you accept. When a slot passes the cap, Postgres invalidates it. Since notices at its next start, drops the slot, creates a new one and rebuilds `since_changes` from your tables; devices keep their cursors and receive only what changed. `since check-config` warns when the setting is -1 (unlimited): the trade-off is that a cap protects the disk, and an outage longer than the cap costs a rebuild.
 
 ## What to watch
 
@@ -223,7 +234,7 @@ The same ideas hold on SQL Server (one change table, a writer lease, generations
 
 ### What Since adds
 
-- **Database settings.** `ALLOW_SNAPSHOT_ISOLATION ON`, and Change Tracking on the database (retention 7 days, auto cleanup on) and on each synced table. Nothing else in your tables changes.
+- **Database settings.** `ALLOW_SNAPSHOT_ISOLATION ON`, and Change Tracking on the database (retention 2 days, auto cleanup on) and on each synced table. Nothing else in your tables changes.
 - **A `since` schema** with `since_changes`, its indexes and a few bookkeeping tables, and the `since_sync` role.
 - **Reads.** A poll every second (`feed.pollSeconds`) reads the Change Tracking version. When nothing changed that is all it does.
 
@@ -233,7 +244,7 @@ The same ideas hold on SQL Server (one change table, a writer lease, generations
 - **Is `ENABLE CHANGE_TRACKING` safe on a live table?** It takes a schema-modify lock on the table. Run it in a maintenance window.
 - **What breaks the feed?** A primary key change, or a nightly `TRUNCATE` and reload, costs a rebuild of that table each time.
 - **Do you need server-level rights?** No. `ALTER ANY CONNECTION` and `VIEW SERVER STATE` are optional. Without them, the hung-writer alert carries the `KILL` line for you to run.
-- **What retention?** 7 days survives a long weekend. An outage longer than retention costs a rebuild, never a device re-download.
+- **What retention?** The script sets 2 days. Raise it to 7 days to survive a long weekend (the server being down longer than the retention forces a rebuild). An outage longer than retention costs a rebuild, never a device re-download.
 
 ### Pushes
 

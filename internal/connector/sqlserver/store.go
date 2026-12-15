@@ -1066,9 +1066,9 @@ func (s *Store) Identity(ctx context.Context) (string, error) {
 	return id.String, nil
 }
 
-// Vouch implements changes.Store. Everything it compares is read in one
+// Vouch implements changes.Store: it reads changes.VouchFacts in one
 // snapshot, so a generation starting between two reads cannot make a good
-// cursor look restored.
+// cursor look restored, and answers by its rule.
 //
 // A generation's range ends before the lowest start of every later
 // generation, not only the next one: after the counter was set back by
@@ -1076,8 +1076,8 @@ func (s *Store) Identity(ctx context.Context) (string, error) {
 // generation from claiming positions a newer one handed out again.
 func (s *Store) Vouch(ctx context.Context, identity, genID string, pos int64) (string, error) {
 	var (
-		horizon, top, start, later sql.NullInt64
-		cluster                    sql.NullString
+		horizon, top, start, later, oldest sql.NullInt64
+		cluster                            sql.NullString
 	)
 	err := s.snap(ctx, func(q querier) error {
 		return q.QueryRowContext(ctx, "WITH g AS (\n"+
@@ -1087,8 +1087,9 @@ func (s *Store) Vouch(ctx context.Context, identity, genID string, pos int64) (s
 			"SELECT "+counterOf(changes.DocPurgeHorizon)+", "+counterOf(changes.DocPosition)+", ("+identityQuery+"),\n"+
 			"  (SELECT start FROM g),\n"+
 			"  (SELECT MIN(TRY_CAST(JSON_VALUE(data, '$.start') AS bigint)) FROM "+qualifiedTable+"\n"+
-			"    WHERE "+generationRows+" AND doc_id > (SELECT doc_id FROM g))",
-			sql.Named("id", genID)).Scan(&horizon, &top, &cluster, &start, &later)
+			"    WHERE "+generationRows+" AND doc_id > (SELECT doc_id FROM g)),\n"+
+			"  (SELECT MIN(TRY_CAST(JSON_VALUE(data, '$.start') AS bigint)) FROM "+qualifiedTable+" WHERE "+generationRows+")",
+			sql.Named("id", genID)).Scan(&horizon, &top, &cluster, &start, &later, &oldest)
 	})
 	if err != nil {
 		return "", err
@@ -1096,22 +1097,12 @@ func (s *Store) Vouch(ctx context.Context, identity, genID string, pos int64) (s
 	if !horizon.Valid || !top.Valid || !cluster.Valid {
 		return "", errNotSetUp
 	}
-	// Restored is decided first: against another history, the purge
-	// horizon says nothing about the cursor's position.
-	if identity != cluster.String || !start.Valid {
-		return changes.ReasonRestored, nil
+	f := changes.VouchFacts{
+		Identity: cluster.String, Horizon: horizon.Int64, Counter: top.Int64,
+		Known: start.Valid, Later: later.Int64, HasLater: later.Valid,
+		Oldest: oldest.Int64, HasOldest: oldest.Valid,
 	}
-	end := top.Int64
-	if later.Valid {
-		end = min(end, later.Int64-1)
-	}
-	if pos > end {
-		return changes.ReasonRestored, nil
-	}
-	if pos < horizon.Int64 {
-		return changes.ReasonPurged, nil
-	}
-	return "", nil
+	return f.Reason(identity, pos), nil
 }
 
 // readAcquireWait is how long BeginRead waits for a pool connection by

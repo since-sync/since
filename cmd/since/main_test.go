@@ -26,6 +26,7 @@ import (
 	_ "github.com/lib/pq"
 
 	"github.com/since-sync/since/internal/changes"
+	"github.com/since-sync/since/internal/changes/local"
 	"github.com/since-sync/since/internal/config"
 	"github.com/since-sync/since/internal/connector/postgres"
 	"github.com/since-sync/since/internal/observe"
@@ -312,7 +313,8 @@ func TestServeLifecycle(t *testing.T) {
 		t.Errorf("unauthenticated check = %d, Since-Version %q", resp.StatusCode, resp.Header.Get("Since-Version"))
 	}
 	// The local journal's file is private.
-	if fi, err := os.Stat(filepath.Join(dir, "data", "local.db")); err != nil || fi.Mode().Perm() != 0o600 {
+	// (Without cgo there is no local journal and so no file.)
+	if fi, err := os.Stat(filepath.Join(dir, "data", "local.db")); local.Available && (err != nil || fi.Mode().Perm() != 0o600) {
 		t.Errorf("local journal mode = %v %v", fi, err)
 	}
 
@@ -1024,6 +1026,15 @@ func TestWirePageSource(t *testing.T) {
 	wrapped := &observedStore{Store: origin}
 	if src, j := wirePageSource(context.Background(), wrapped, ch(config.LocalJournal{Off: true}), log); src != changes.PageSource(origin) || j != nil {
 		t.Errorf("off: %T %v", src, j)
+	}
+
+	// Built without cgo the journal cannot open: it stays off and pull
+	// reads since_changes, as the docs say.
+	if !local.Available {
+		if src, j := wirePageSource(context.Background(), wrapped, ch(config.LocalJournal{Path: filepath.Join(dir, "local.db")}), log); src != changes.PageSource(origin) || j != nil {
+			t.Errorf("no cgo: %T %v", src, j)
+		}
+		return
 	}
 
 	// On: the local journal, which copies and then answers without the

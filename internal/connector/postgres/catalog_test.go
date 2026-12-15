@@ -1287,3 +1287,22 @@ func TestFirstSetupAndRemovedTableWarnings(t *testing.T) {
 		}
 	}
 }
+
+// An unlimited max_slot_wal_keep_size is warned about, with the trade-off;
+// a cap is not.
+func TestSlotCapWarning(t *testing.T) {
+	db := testDB(t)
+	cat := openThrowaway(t, db)
+	var v string
+	if err := cat.db.QueryRow(`SELECT current_setting('max_slot_wal_keep_size', true)`).Scan(&v); err != nil {
+		t.Fatal(err)
+	}
+	ws := cat.slotCapWarnings(context.Background())
+	if v == "-1" {
+		if len(ws) != 1 || !strings.Contains(ws[0].Message, "unlimited") || !strings.Contains(ws[0].Message, "rebuilds since_changes") {
+			t.Fatalf("want one warning naming the trade-off, got %+v", ws)
+		}
+	} else if len(ws) != 0 {
+		t.Fatalf("a cap of %q must not warn: %+v", v, ws)
+	}
+}

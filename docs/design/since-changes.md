@@ -119,8 +119,8 @@ A cursor Since cannot vouch for answers 409 with a reason in `detail`:
 
 | Reason | When |
 | --- | --- |
-| `purged` | Its position is below the purge horizon |
-| `restored` | Its generation is unknown, or its position lies beyond its generation's recorded range (the database was restored to an earlier point, including from a disk snapshot) |
+| `purged` | Its position is below the purge horizon, or its generation row was purged: the generation is unknown, but the position lies below the purge horizon and below the start of the oldest generation still recorded |
+| `restored` | Its position lies beyond its generation's recorded range, or its generation is unknown and the purge does not explain it (the database was restored to an earlier point, including from a disk snapshot) |
 | `scope` | The token's scope changed |
 | `malformed` | The cursor cannot be read |
 

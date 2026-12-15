@@ -124,7 +124,7 @@ func TestTruncateWhileStopped(t *testing.T) {
 	if again, _ := x.entry("sites", "1"); again.Position != site.Position {
 		t.Error("a table that lost nothing was rewritten")
 	}
-	if n := logs.count("needs a rebuild"); n != 1 {
+	if n := logs.count("history was lost"); n != 1 {
 		t.Errorf("%d rebuild events, want 1:\n%s", n, logs.String())
 	}
 }
@@ -194,7 +194,7 @@ func TestStartWithoutStoredMinimumValidVersions(t *testing.T) {
 	}
 	counter := x.counter()
 	logs = x.restart(func() bool { return true })
-	if n := logs.count("needs a rebuild"); n != 0 || x.counter() != counter {
+	if n := logs.count("history was lost"); n != 0 || x.counter() != counter {
 		t.Errorf("restart of a quiet database: %d rebuild events, counter %d to %d:\n%s", n, counter, x.counter(), logs.String())
 	}
 	// The first format: {"version", "from"} only.
@@ -218,7 +218,7 @@ func TestStartWithoutStoredMinimumValidVersions(t *testing.T) {
 	}
 	x.f.side.Release()
 	logs = x.restart(func() bool { return true })
-	if n := logs.count("needs a rebuild"); n != 0 || x.counter() != counter {
+	if n := logs.count("history was lost"); n != 0 || x.counter() != counter {
 		t.Errorf("restart from a first-format position: %d rebuild events, counter %d to %d:\n%s", n, counter, x.counter(), logs.String())
 	}
 }

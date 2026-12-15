@@ -1154,7 +1154,23 @@ var crossScopeTimeout = 30 * time.Second
 func (c *Catalog) Warnings() []config.Warning {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	return c.publicationWarnings(ctx)
+	return append(c.slotCapWarnings(ctx), c.publicationWarnings(ctx)...)
+}
+
+// slotCapWarnings warns when max_slot_wal_keep_size is -1 (unlimited), on
+// Postgres 13 and later, where the setting exists: a replication slot that
+// stops advancing (a retired or long-stopped Since server) then keeps WAL
+// until the disk is full.
+func (c *Catalog) slotCapWarnings(ctx context.Context) []config.Warning {
+	var v string
+	if err := c.db.QueryRowContext(ctx, `SELECT current_setting('max_slot_wal_keep_size', true)`).Scan(&v); err != nil || v != "-1" {
+		return nil
+	}
+	return []config.Warning{{
+		Section: "feed.slot",
+		Message: "max_slot_wal_keep_size is -1 (unlimited): if Since stops for long, or a server is retired and its slot left behind, Postgres keeps WAL for the slot until the disk is full. A cap protects the disk, at the cost that a slot past it is invalidated and Since rebuilds since_changes from your tables (devices keep their cursors)",
+		Fix:     "ALTER SYSTEM SET max_slot_wal_keep_size = '50GB'; SELECT pg_reload_conf(); -- size it for the longest outage you accept; see pg_replication_slots for slots left behind",
+	}}
 }
 
 // ScanWarnings implements config.Scanner: rows that reference rows in

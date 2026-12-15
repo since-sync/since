@@ -483,6 +483,15 @@ func (s *Server) engineError(w http.ResponseWriter, r *http.Request, err error) 
 		w.Header().Set("Retry-After", retryAfter)
 		w.WriteHeader(http.StatusServiceUnavailable)
 		json.NewEncoder(w).Encode(errorBody{Error: "unavailable", Detail: cont.Detail})
+	case clientCancelled(r, err):
+		// The device went away (it went offline, or gave up) and its request
+		// was cancelled under the database call. That is not a fault of the
+		// server or of the database: no alert, not an error, counted on its
+		// own. Nothing reads the answer; 499 is the status the access
+		// counters keep apart from the 5xx errors.
+		s.Observe.RequestCancelled(r.URL.Path)
+		s.log.Info("request cancelled by the client", append([]any{"path", r.URL.Path}, who...)...)
+		w.WriteHeader(statusClientClosed)
 	case errors.Is(err, connector.ErrBusy):
 		// Every read connection stayed in use past the wait for one: the
 		// database is up, so no source-unavailable alert; the device asks
@@ -500,6 +509,27 @@ func (s *Server) engineError(w http.ResponseWriter, r *http.Request, err error) 
 		}
 		fail(w, http.StatusServiceUnavailable, "unavailable", "the source database is unavailable; retry")
 	}
+}
+
+// statusClientClosed is the status written for a request its client
+// cancelled (the nginx convention); the client is gone and never reads it.
+const statusClientClosed = 499
+
+// clientCancelled reports whether err is only the request's own
+// cancellation: the client disconnected (its context ended with Canceled)
+// and the database call that was running stopped because of it. A request
+// that ran out of time on the server's side (DeadlineExceeded) and any other
+// failure with the request still alive is not this.
+func clientCancelled(r *http.Request, err error) bool {
+	if !errors.Is(r.Context().Err(), context.Canceled) {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return true
+	}
+	// A driver may report the cancelled statement in its own words.
+	msg := err.Error()
+	return strings.Contains(msg, "context canceled") || strings.Contains(msg, "canceling statement due to user request")
 }
 
 // cursorTooOld is the 409 answer to a cursor Since cannot vouch for. The

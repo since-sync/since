@@ -18,6 +18,17 @@ SET QUOTED_IDENTIFIER ON;
 SET XACT_ABORT ON;
 GO
 
+-- 0. Checked before anything changes. Change Tracking cannot follow a table
+-- without a primary key, so a configured table that has none stops the
+-- script here (sqlcmd -b ends at the first error), naming the table.
+IF OBJECT_ID(N'[dbo].[Training Records]', N'U') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sys.key_constraints WHERE parent_object_id = OBJECT_ID(N'[dbo].[Training Records]') AND type = N'PK')
+  RAISERROR(N'since setup: table %s has no primary key, and Change Tracking needs one. Add a primary key to it, or remove the table from the config, then run this script again. Nothing was changed.', 16, 1, N'[dbo].[Training Records]');
+IF OBJECT_ID(N'[dbo].[employees]', N'U') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sys.key_constraints WHERE parent_object_id = OBJECT_ID(N'[dbo].[employees]') AND type = N'PK')
+  RAISERROR(N'since setup: table %s has no primary key, and Change Tracking needs one. Add a primary key to it, or remove the table from the config, then run this script again. Nothing was changed.', 16, 1, N'[dbo].[employees]');
+IF OBJECT_ID(N'[dbo].[shift_types]', N'U') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sys.key_constraints WHERE parent_object_id = OBJECT_ID(N'[dbo].[shift_types]') AND type = N'PK')
+  RAISERROR(N'since setup: table %s has no primary key, and Change Tracking needs one. Add a primary key to it, or remove the table from the config, then run this script again. Nothing was changed.', 16, 1, N'[dbo].[shift_types]');
+GO
+
 -- 1. Once per database; needs ALTER DATABASE (a database owner).
 -- Snapshot isolation lets pulls and the feed's polls read one point in
 -- time without taking locks. Turning it on waits for the transactions
@@ -34,19 +45,7 @@ IF NOT EXISTS (SELECT 1 FROM sys.change_tracking_databases WHERE database_id = D
   ALTER DATABASE CURRENT SET CHANGE_TRACKING = ON (CHANGE_RETENTION = 2 DAYS, AUTO_CLEANUP = ON);
 GO
 
--- 2. Once per synced table; needs ALTER on the table. Enabling Change
--- Tracking takes a schema-modify lock on the table for a moment: run it in
--- a maintenance window. Column tracking stays off: Since reads whole rows.
--- A table where it is already on is left as it is.
-IF NOT EXISTS (SELECT 1 FROM sys.change_tracking_tables WHERE object_id = OBJECT_ID(N'[dbo].[Training Records]'))
-  ALTER TABLE [dbo].[Training Records] ENABLE CHANGE_TRACKING WITH (TRACK_COLUMNS_UPDATED = OFF);
-IF NOT EXISTS (SELECT 1 FROM sys.change_tracking_tables WHERE object_id = OBJECT_ID(N'[dbo].[employees]'))
-  ALTER TABLE [dbo].[employees] ENABLE CHANGE_TRACKING WITH (TRACK_COLUMNS_UPDATED = OFF);
-IF NOT EXISTS (SELECT 1 FROM sys.change_tracking_tables WHERE object_id = OBJECT_ID(N'[dbo].[shift_types]'))
-  ALTER TABLE [dbo].[shift_types] ENABLE CHANGE_TRACKING WITH (TRACK_COLUMNS_UPDATED = OFF);
-GO
-
--- 3. The schema and table Since owns. Nothing is added to your tables, and
+-- 2. The schema and table Since owns. Nothing is added to your tables, and
 -- Change Tracking is never enabled on this one. Text columns hold UTF-8
 -- bytes so they compare byte by byte, with no collation involved.
 IF SCHEMA_ID(N'since') IS NULL
@@ -103,7 +102,7 @@ IF NOT EXISTS (SELECT 1 FROM [since].[since_changes] WHERE source_table = 0x7E73
   INSERT INTO [since].[since_changes] (source_table, doc_id, scope, data) VALUES (0x7E73696E6365 /* '~since' */, 0x6964656E74697479 /* 'identity' */, 0x, N'{"id": "' + LOWER(REPLACE(CONVERT(char(36), NEWID()), '-', '')) + N'"}');
 GO
 
--- 4. The role Since connects with: the least rights it needs (no ALTER
+-- 3. The role Since connects with: the least rights it needs (no ALTER
 -- DATABASE, no db_owner, no sysadmin). Grants that exist stay; nothing is
 -- revoked.
 IF DATABASE_PRINCIPAL_ID(N'since_sync') IS NULL
@@ -121,6 +120,21 @@ IF NOT EXISTS (SELECT 1 FROM sys.database_role_members AS rm
                  JOIN sys.database_principals AS m ON m.principal_id = rm.member_principal_id
                 WHERE r.name = N'since_sync' AND m.name = N'since_app')
   ALTER ROLE [since_sync] ADD MEMBER [since_app];
+GO
+
+-- 4. Once per synced table; needs ALTER on the table. Enabling Change
+-- Tracking takes a schema-modify lock on the table for a moment: run it in
+-- a maintenance window. Column tracking stays off: Since reads whole rows.
+-- One batch per table, so one table that fails does not skip the others.
+-- A table where it is already on is left as it is.
+IF NOT EXISTS (SELECT 1 FROM sys.change_tracking_tables WHERE object_id = OBJECT_ID(N'[dbo].[Training Records]'))
+  ALTER TABLE [dbo].[Training Records] ENABLE CHANGE_TRACKING WITH (TRACK_COLUMNS_UPDATED = OFF);
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.change_tracking_tables WHERE object_id = OBJECT_ID(N'[dbo].[employees]'))
+  ALTER TABLE [dbo].[employees] ENABLE CHANGE_TRACKING WITH (TRACK_COLUMNS_UPDATED = OFF);
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.change_tracking_tables WHERE object_id = OBJECT_ID(N'[dbo].[shift_types]'))
+  ALTER TABLE [dbo].[shift_types] ENABLE CHANGE_TRACKING WITH (TRACK_COLUMNS_UPDATED = OFF);
 GO
 
 -- Optional. Let check-config read the version store and log figures:

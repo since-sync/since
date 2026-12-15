@@ -215,7 +215,7 @@ The first column names the Postgres type, the second the MongoDB type that trave
 | `numeric` `NaN`, `Infinity`, `-Infinity` | `decimal128` `NaN`, `Infinity`, `-Infinity` | the string `"NaN"`, `"Infinity"`, `"-Infinity"` | the same string | `String` alongside the number, or `BigDecimal?` plus a flag | `String` alongside the number |
 | `real`, `double precision` | `double` | a JSON number: `0.1`, `1e+15`, `4949593300000000`, `-230691010` | the same number, verbatim, never through a `Float` (a number as a string is accepted too) | `Double` | `Double` |
 | `real`, `double precision` `NaN`, `Infinity`, `-Infinity` | `double` `NaN`, `Infinity`, `-Infinity` | the string `"NaN"`, `"Infinity"`, `"-Infinity"` | the same string (JSON has no such numbers) | `Double` (`Double.NaN`, `Double.POSITIVE_INFINITY`), mapped back to the string | `Double` (`.nan`, `.infinity`), mapped back to the string |
-| `money` | none | text as the database prints it: `"$1,234.56"`, `"-$0.50"` | **only** the string pull delivered, unchanged | `String` | `String` |
+| `money` (Postgres; SQL Server `money` and `smallmoney` travel as `numeric`, with four fractional digits: `1234.5600`) | none | text as the database prints it: `"$1,234.56"`, `"-$0.50"` | **only** the string pull delivered, unchanged | `String` | `String` |
 | `boolean` | `bool` | `true`, `false` | `true` or `false` | `Boolean` | `Bool` |
 | `text`, `varchar`, `char(n)` | `string` | a string; `char(n)` keeps its trailing spaces | a string | `String` | `String` |
 | `uuid` | `binData` subtype 4 | lowercase, hyphenated: `"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"` | a UUID string (capitals and braces are accepted) | `String` or `UUID` | `UUID` or `String` |

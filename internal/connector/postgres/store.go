@@ -956,9 +956,9 @@ const systemIdentifier = `SELECT system_identifier::text FROM pg_control_system(
 // generationRows is the condition for generation rows.
 var generationRows = `source_table = ` + pq.QuoteLiteral(changes.Bookkeeping) + ` AND scope = '' AND doc_id ~ '^generation:[0-9]{20}$'`
 
-// Vouch implements changes.Store. Everything it compares is read in one
-// statement, so one snapshot: a generation starting between two reads
-// cannot make a good cursor look restored.
+// Vouch implements changes.Store: it reads changes.VouchFacts in one
+// statement, so one snapshot (a generation starting between two reads
+// cannot make a good cursor look restored), and answers by its rule.
 //
 // A generation's range ends before the lowest start of every later
 // generation, not only the next one. In a consistent history the two are
@@ -967,8 +967,8 @@ var generationRows = `source_table = ` + pq.QuoteLiteral(changes.Bookkeeping) + 
 // positions a newer one handed out again.
 func (s *Store) Vouch(ctx context.Context, identity, genID string, pos int64) (string, error) {
 	var (
-		horizon, counter, start, later sql.NullInt64
-		cluster                        string
+		horizon, counter, start, later, oldest sql.NullInt64
+		cluster                                string
 	)
 	row := func(doc string) string {
 		return `(SELECT (data->>'n')::bigint FROM ` + qualifiedTable + ` WHERE ` + bk(pq.QuoteLiteral(doc)) + `)`
@@ -980,33 +980,21 @@ func (s *Store) Vouch(ctx context.Context, identity, genID string, pos int64) (s
 		SELECT `+row(changes.DocPurgeHorizon)+`, `+row(changes.DocPosition)+`, (`+systemIdentifier+`),
 			(SELECT start FROM g),
 			(SELECT min((data->>'start')::bigint) FROM `+qualifiedTable+`
-			  WHERE `+generationRows+` AND doc_id COLLATE "C" > (SELECT doc_id FROM g))`,
-		genID).Scan(&horizon, &counter, &cluster, &start, &later)
+			  WHERE `+generationRows+` AND doc_id COLLATE "C" > (SELECT doc_id FROM g)),
+			(SELECT min((data->>'start')::bigint) FROM `+qualifiedTable+` WHERE `+generationRows+`)`,
+		genID).Scan(&horizon, &counter, &cluster, &start, &later, &oldest)
 	if err != nil {
 		return "", storeErr(err)
 	}
 	if !horizon.Valid || !counter.Valid {
 		return "", errNotSetUp
 	}
-	// Restored is decided first: against another history, the purge
-	// horizon says nothing about the cursor's position.
-	if identity != cluster || !start.Valid {
-		return changes.ReasonRestored, nil
+	f := changes.VouchFacts{
+		Identity: cluster, Horizon: horizon.Int64, Counter: counter.Int64,
+		Known: start.Valid, Later: later.Int64, HasLater: later.Valid,
+		Oldest: oldest.Int64, HasOldest: oldest.Valid,
 	}
-	// The newest generation runs up to the live counter; an older one up
-	// to the next one's start. A counter set back by a restore leaves
-	// cursors from the lost stretch beyond either bound.
-	end := counter.Int64
-	if later.Valid {
-		end = min(end, later.Int64-1)
-	}
-	if pos > end {
-		return changes.ReasonRestored, nil
-	}
-	if pos < horizon.Int64 {
-		return changes.ReasonPurged, nil
-	}
-	return "", nil
+	return f.Reason(identity, pos), nil
 }
 
 // entryColumns are the columns of an entry, in the order scanEntry reads.

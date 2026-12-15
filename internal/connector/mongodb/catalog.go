@@ -40,6 +40,10 @@ type Source interface {
 	// returns "" for none. The probe is time bounded; a timeout is an
 	// error.
 	OtherIDType(ctx context.Context, collection string, declared bsonval.IDType) (string, error)
+	// IsEmpty reports whether the collection holds no document. The _id
+	// probe finds nothing in an empty collection, so check-config says so
+	// and tells the operator to declare the _id type.
+	IsEmpty(ctx context.Context, collection string) (bool, error)
 	// MissingParents counts, among at most limit documents of child whose
 	// field is set, those whose value names no document of parent. parentID
 	// is the _id type of parent.
@@ -152,6 +156,10 @@ type Catalog struct {
 	// not tell.
 	otherID    map[string]string
 	idProbeErr map[string]error
+	// idUndeclaredEmpty are the configured collections that are empty and
+	// whose validator does not declare _id: the type Since assumes
+	// (ObjectId) is a guess nothing has checked.
+	idUndeclaredEmpty map[string]bool
 	// params are the query parameters of the connection URL.
 	params map[string]string
 
@@ -168,7 +176,7 @@ func (c *Catalog) SetURLParams(params map[string]string) { c.params = params }
 // Load introspects the configured collections through src.
 func Load(ctx context.Context, src Source, dbName, user string, cfg *config.Config) (*Catalog, error) {
 	c := &Catalog{db: dbName, user: user, cfg: cfg, src: src, tables: map[string]config.TableInfo{},
-		colls: map[string]Collection{}, otherID: map[string]string{}, idProbeErr: map[string]error{}}
+		colls: map[string]Collection{}, otherID: map[string]string{}, idProbeErr: map[string]error{}, idUndeclaredEmpty: map[string]bool{}}
 
 	colls, err := src.Collections(ctx)
 	if err != nil {
@@ -233,6 +241,10 @@ func Load(ctx context.Context, src Source, dbName, user string, cfg *config.Conf
 		}
 		if found != "" {
 			c.otherID[name] = found
+		} else if !idDeclared(col.Schema) {
+			if empty, err := src.IsEmpty(ctx, name); err == nil && empty {
+				c.idUndeclaredEmpty[name] = true
+			}
 		}
 	}
 	return c, nil
@@ -264,6 +276,13 @@ func quoteKey(k string) string {
 		}
 	}
 	return k
+}
+
+// idDeclared reports whether a validator's properties declare _id.
+func idDeclared(schema map[string]any) bool {
+	props, _ := schema["properties"].(map[string]any)
+	_, ok := props["_id"]
+	return ok
 }
 
 // property with no bsonType, or a union, is KindUnknown.

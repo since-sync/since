@@ -51,6 +51,10 @@ func wirePageSource(ctx context.Context, store changes.Store, ch config.Changes,
 		log.Info("the local journal is off; pull and check read since_changes")
 		return origin, nil
 	}
+	if !local.Available {
+		log.Info("the local journal is off: this binary was built without cgo (CGO_ENABLED=0); pull and check read since_changes, which works and is only slower")
+		return origin, nil
+	}
 	path := ch.LocalJournal.Path
 	// The directory is made on the way, as the old journal's was.
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {

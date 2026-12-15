@@ -284,8 +284,11 @@ func TestPurgeGenerationsBelowTheHorizon(t *testing.T) {
 	if got, err := w.Vouch(ctx, cluster, gens[5].GenerationID, 50); err != nil || got != "" {
 		t.Errorf("the newest generation vouches for its own: %q %v", got, err)
 	}
+	// The horizon set back by hand no longer explains the missing
+	// generation row: restored. (At the real horizon it is purged; the
+	// store suite covers that.)
 	if got, err := w.Vouch(ctx, cluster, gens[0].GenerationID, 5); err != nil || got != changes.ReasonRestored {
-		t.Errorf("a purged generation's cursor = %q %v, want restored", got, err)
+		t.Errorf("a purged generation's cursor under a horizon set back = %q %v, want restored", got, err)
 	}
 	// Other bookkeeping rows are untouched.
 	for _, doc := range []string{"lease", "position", "applied_through", "purge_horizon"} {

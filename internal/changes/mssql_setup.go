@@ -149,6 +149,17 @@ func SQLServerSetupScript(o SQLServerSetup) string {
 	w("SET CONCAT_NULL_YIELDS_NULL ON;\nSET NUMERIC_ROUNDABORT OFF;\nSET QUOTED_IDENTIFIER ON;\n")
 	w("SET XACT_ABORT ON;\nGO\n\n")
 
+	if len(tables) > 0 {
+		w("-- 0. Checked before anything changes. Change Tracking cannot follow a table\n")
+		w("-- without a primary key, so a configured table that has none stops the\n")
+		w("-- script here (sqlcmd -b ends at the first error), naming the table.\n")
+		for _, t := range tables {
+			w("IF OBJECT_ID(%s, N'U') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sys.key_constraints WHERE parent_object_id = OBJECT_ID(%s) AND type = N'PK')\n", sqlString(table(t)), sqlString(table(t)))
+			w("  RAISERROR(N'since setup: table %%s has no primary key, and Change Tracking needs one. Add a primary key to it, or remove the table from the config, then run this script again. Nothing was changed.', 16, 1, %s);\n", sqlString(table(t)))
+		}
+		w("GO\n\n")
+	}
+
 	w("-- 1. Once per database; needs ALTER DATABASE (a database owner).\n")
 	w("-- Snapshot isolation lets pulls and the feed's polls read one point in\n")
 	w("-- time without taking locks. Turning it on waits for the transactions\n")
@@ -162,21 +173,29 @@ func SQLServerSetupScript(o SQLServerSetup) string {
 	w("IF NOT EXISTS (SELECT 1 FROM sys.change_tracking_databases WHERE database_id = DB_ID())\n")
 	w("  ALTER DATABASE CURRENT SET CHANGE_TRACKING = ON (CHANGE_RETENTION = %d DAYS, AUTO_CLEANUP = ON);\nGO\n\n", days)
 
-	if len(tables) == 0 {
-		w("-- 2. No tables are configured, so Change Tracking is enabled on none.\n\n")
-	} else {
-		w("-- 2. Once per synced table; needs ALTER on the table. Enabling Change\n")
-		w("-- Tracking takes a schema-modify lock on the table for a moment: run it in\n")
-		w("-- a maintenance window. Column tracking stays off: Since reads whole rows.\n")
-		w("-- A table where it is already on is left as it is.\n")
-		for _, t := range tables {
-			w("IF NOT EXISTS (SELECT 1 FROM sys.change_tracking_tables WHERE object_id = OBJECT_ID(%s))\n", sqlString(table(t)))
-			w("  ALTER TABLE %s ENABLE CHANGE_TRACKING WITH (TRACK_COLUMNS_UPDATED = OFF);\n", table(t))
+	// Change Tracking on the tables comes last: it is the one step that can
+	// fail for a single table (no primary key, no ALTER right), and the
+	// schema, the role and the grants must not wait behind it.
+	enableTables := func() {
+		if len(tables) == 0 {
+			w("-- 4. No tables are configured, so Change Tracking is enabled on none.\n\n")
+		} else {
+			w("-- 4. Once per synced table; needs ALTER on the table. Enabling Change\n")
+			w("-- Tracking takes a schema-modify lock on the table for a moment: run it in\n")
+			w("-- a maintenance window. Column tracking stays off: Since reads whole rows.\n")
+			w("-- One batch per table, so one table that fails does not skip the others.\n")
+			w("-- A table where it is already on is left as it is.\n")
+			for _, t := range tables {
+				w("IF NOT EXISTS (SELECT 1 FROM sys.change_tracking_tables WHERE object_id = OBJECT_ID(%s))\n", sqlString(table(t)))
+				w("  ALTER TABLE %s ENABLE CHANGE_TRACKING WITH (TRACK_COLUMNS_UPDATED = OFF);\n", table(t))
+				w("GO\n")
+			}
+			w("\n")
 		}
-		w("GO\n\n")
+
 	}
 
-	w("-- 3. The schema and table Since owns. Nothing is added to your tables, and\n")
+	w("-- 2. The schema and table Since owns. Nothing is added to your tables, and\n")
 	w("-- Change Tracking is never enabled on this one. Text columns hold UTF-8\n")
 	w("-- bytes so they compare byte by byte, with no collation involved.\n")
 	w("IF SCHEMA_ID(%s) IS NULL\n", sqlString(Schema))
@@ -229,11 +248,12 @@ func SQLServerSetupScript(o SQLServerSetup) string {
 
 	if o.Role == "" {
 		w("-- No role was given, so no role and no grants are printed. Run\n")
-		w("-- `since setup -role NAME` for the database user Since connects as.\n")
+		w("-- `since setup -role NAME` for the database user Since connects as.\n\n")
+		enableTables()
 		return b.String()
 	}
 	role := sqlIdent(SQLServerRole)
-	w("-- 4. The role Since connects with: the least rights it needs (no ALTER\n")
+	w("-- 3. The role Since connects with: the least rights it needs (no ALTER\n")
 	w("-- DATABASE, no db_owner, no sysadmin). Grants that exist stay; nothing is\n")
 	w("-- revoked.\n")
 	w("IF DATABASE_PRINCIPAL_ID(%s) IS NULL\n", sqlString(SQLServerRole))
@@ -250,6 +270,8 @@ func SQLServerSetupScript(o SQLServerSetup) string {
 	w("                 JOIN sys.database_principals AS m ON m.principal_id = rm.member_principal_id\n")
 	w("                WHERE r.name = %s AND m.name = %s)\n", sqlString(SQLServerRole), sqlString(o.Role))
 	w("  ALTER ROLE %s ADD MEMBER %s;\nGO\n\n", role, sqlIdent(o.Role))
+
+	enableTables()
 
 	w("-- Optional. Let check-config read the version store and log figures:\n")
 	w("-- GRANT VIEW DATABASE STATE TO %s;\n", role)

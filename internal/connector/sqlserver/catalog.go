@@ -244,6 +244,10 @@ func (c *Catalog) Table(name string) (config.TableInfo, bool) {
 // DeclaresForeignKeys implements config.Catalog.
 func (c *Catalog) DeclaresForeignKeys() bool { return true }
 
+// MoneyNumbers implements config.MoneyNumbers: money and smallmoney travel
+// as exact JSON numbers with four fractional digits (design 7.2, 7.3).
+func (c *Catalog) MoneyNumbers() bool { return true }
+
 // qualified is the quoted schema and name of a synced table.
 func (c *Catalog) qualified(table string) string {
 	return ctIdent(c.schema) + "." + ctIdent(table)

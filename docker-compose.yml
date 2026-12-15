@@ -6,8 +6,17 @@
 # Postgres runs with logical replication on and the test schema loaded.
 # MongoDB runs as a single-node replica set, which change streams require.
 #
+# This file publishes no port on the host. `make dev-up` adds
+# docker-compose.dev.yml, which publishes PostgreSQL and MongoDB on 127.0.0.1
+# only, on ports that are not the defaults (54329 and 27019), for the tests
+# that run with Go on the host. `make test-docker` never uses that file: its
+# tests run in a container in the same network and reach the databases by
+# service name, so nothing on the host (a MongoDB on 27017, say) can be
+# reached by mistake.
+#
 # The replica set names its one member "localhost:27019", and mongod listens
-# on that same port inside the container (published as 27019 on the host).
+# on that same port inside the container (published as 27019 on the host by
+# the dev file).
 # A client that connects to a replica set is told the members' names and
 # reconnects to them, so the name must work from the host and from the
 # container alike. "localhost:27019" does, with no /etc/hosts line and no
@@ -21,7 +30,6 @@ services:
     environment:
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: app
-    ports: ["54329:5432"]
     volumes:
       - ./internal/connector/postgres/testdata/schema.sql:/docker-entrypoint-initdb.d/10-schema.sql:ro
       - ./internal/connector/postgres/testdata/seed.sql:/docker-entrypoint-initdb.d/20-seed.sql:ro
@@ -35,7 +43,6 @@ services:
     image: mongo:7
     # enableTestCommands lets the tests use fail points, as CI does.
     command: ["mongod", "--replSet", "rs0", "--bind_ip_all", "--port", "27019", "--setParameter", "enableTestCommands=1"]
-    ports: ["27019:27019"]
     healthcheck:
       test: ["CMD", "mongosh", "--port", "27019", "--quiet", "--eval", "db.adminCommand('ping').ok"]
       interval: 3s
@@ -80,16 +87,31 @@ services:
       retries: 60
       start_period: 20s
 
-  # The test runner (dev/test/Dockerfile). It runs in the network of the
-  # mongo service, because the replica set names its member localhost:27019
-  # and a client is told to reconnect to that name: from here "localhost"
-  # is mongod. postgres and mssql still resolve by their service names.
+  # The test runner (dev/test/Dockerfile), in the compose network: it reaches
+  # postgres and mssql by their service names. It is used for the unit,
+  # PostgreSQL and SQL Server phases, so those do not start MongoDB.
   # dev/test/docker.sh starts it; plain `make dev-up` never does.
   tests:
     build:
       context: .
       dockerfile: dev/test/Dockerfile
     image: since-test-runner
+    profiles: ["test"]
+    working_dir: /src
+    environment:
+      MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:-Since2026CiPassw0rd}
+    volumes:
+      - .:/src
+      - since-test-gomod:/cache/go-mod
+      - since-test-gobuild:/cache/go-build
+
+  # The same runner for the MongoDB phase only. It runs in the network of the
+  # mongo service, because the replica set names its member localhost:27019
+  # and a client is told to reconnect to that name: from here "localhost" is
+  # mongod.
+  tests-mongo:
+    image: since-test-runner
+    pull_policy: never
     profiles: ["test"]
     network_mode: "service:mongo"
     working_dir: /src
