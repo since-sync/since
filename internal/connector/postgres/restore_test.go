@@ -2,11 +2,13 @@ package postgres
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"math/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"testing"
 	"time"
@@ -34,6 +36,30 @@ func checkCursors(t *testing.T, s *Store, cluster string, cases []cursorCase) {
 	}
 }
 
+// skipIfDumpToolTooNew skips the test when pg_dump is a newer major version
+// than the server: its dump can set parameters the older server does not
+// know (for example transaction_timeout from version 17), so the restore
+// would fail for a reason that is not in the product.
+func skipIfDumpToolTooNew(t *testing.T, admin *sql.DB) {
+	t.Helper()
+	var num int
+	if err := admin.QueryRow("SHOW server_version_num").Scan(&num); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command("pg_dump", "--version").CombinedOutput()
+	if err != nil {
+		t.Fatalf("pg_dump --version: %v\n%s", err, out)
+	}
+	m := regexp.MustCompile(`(\d+)(?:\.\d+)*`).FindStringSubmatch(string(out))
+	if m == nil {
+		t.Fatalf("cannot read the pg_dump version from %q", out)
+	}
+	client, _ := strconv.Atoi(m[1])
+	if server := num / 10000; client > server {
+		t.Skipf("pg_dump is version %d but the server is version %d: its dump may not restore on the older server; put the version %d client tools first on PATH", client, server, server)
+	}
+}
+
 // dumpAndRestore copies the since schema of database from (data and
 // grants) into a new database in the same cluster with pg_dump and psql,
 // which is what a restore from a logical backup does, and returns how
@@ -51,6 +77,7 @@ func dumpAndRestore(t *testing.T, from *config.Database) *config.Database {
 	t.Cleanup(func() {
 		admin.Exec("DROP DATABASE IF EXISTS " + pq.QuoteIdentifier(name) + " WITH (FORCE)")
 	})
+	skipIfDumpToolTooNew(t, admin)
 	file := filepath.Join(t.TempDir(), "since.sql")
 	env := append(os.Environ(), "PGPASSWORD=postgres")
 	port := strconv.Itoa(from.Port)
