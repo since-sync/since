@@ -23,7 +23,7 @@ Each server keeps a local copy of `since_changes` in a SQLite file, `changes.loc
 | Integrity | On open, SQLite's `PRAGMA quick_check` runs over the whole file when it is up to 128 MiB, and over its header only above that, so the server starts quickly. A failed read later is followed by the whole check. |
 | Damage | A damaged, unreadable or mismatched file is replaced and refilled from `since_changes`; the log says `local journal: ... rebuilding it`. Meanwhile pulls read the database. |
 | Missing directory | The server creates it. If it cannot, the server warns and runs without the copy. |
-| No cgo | A binary built without cgo (`CGO_ENABLED=0`) runs with the local journal off. |
+| No cgo | A binary built without cgo (`CGO_ENABLED=0`, `make build-nocgo`) has no local journal at all: it needs no C compiler and can be built for any system Go supports (a Mac from Linux, a small router with `GOOS=linux GOARCH=arm`), and it starts with the line `the local journal is off: this binary was built without cgo`. Pull and check read `since_changes` in the database, which gives the same answers and costs the database more reads. Nothing else is missing; the databases' own drivers are pure Go. |
 | Containers | The file can live on the container's own filesystem: losing it costs speed for a moment, nothing else. |
 
 **Do not back it up.** It is rebuilt from the database. Back up the config, the secrets and the database (which includes `since.since_changes`).

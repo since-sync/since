@@ -18,7 +18,7 @@ cd since
 make build
 ```
 
-The build needs Go 1.24 or later and a C compiler (`gcc` or `clang`): the local journal's SQLite driver uses cgo, so a binary built with `CGO_ENABLED=0` runs with the local journal off. It still works; it is only slower.
+The build needs Go 1.24 or later and a C compiler (`gcc` or `clang`): the local journal's SQLite driver uses cgo, so a binary built with `CGO_ENABLED=0` (`make build-nocgo`, no C compiler needed) has no local journal: pull and check read `since_changes` in your database instead. That lacks nothing else, and is only slower and a heavier read load on the database.
 
 ## 2. Prepare the database
 

@@ -1,12 +1,20 @@
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 
-.PHONY: build test vet lint clean dev-up-postgres
+.PHONY: build build-nocgo test vet lint clean dev-up-postgres
 
 # cgo: the SQLite journal driver is C. The binary links the C library of the
 # build machine, so build on (or for) the system it will run on.
 build:
 	CGO_ENABLED=1 go build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o since ./cmd/since
 	SINCE_JWT_SECRET=smoke-test-secret-smoke-test-secret ./since check-config --offline --config examples/todo/since.json >/dev/null
+
+# Without cgo: no C compiler needed, and the binary can be cross-built for any
+# system Go supports (a small router, or a Mac from Linux). It runs with the
+# local journal off: pull and check read since_changes. The same flags build
+# for another system, for example GOOS=linux GOARCH=arm.
+build-nocgo:
+	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o since-nocgo ./cmd/since
+	CGO_ENABLED=0 go vet ./...
 
 test:
 	go test ./...

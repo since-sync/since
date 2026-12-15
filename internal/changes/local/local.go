@@ -19,10 +19,11 @@ import (
 	"time"
 	"unsafe"
 
-	sqlite3 "github.com/mattn/go-sqlite3"
-
 	"github.com/since-sync/since/internal/changes"
 )
+
+// ErrNoCGO is why Open fails in a binary built without cgo.
+var ErrNoCGO = errors.New("this binary was built without cgo (CGO_ENABLED=0), and the local journal's SQLite driver needs cgo")
 
 // Origin is the database side of the copy: where entries are copied from
 // and what the copy is checked against. It is also the PageSource the
@@ -200,6 +201,9 @@ const formatVersion = "3"
 // repaired. It returns an error only when no usable file can be made; the
 // caller then runs without a local journal. Nothing is copied until Run.
 func Open(ctx context.Context, path string, origin Origin, opt Options) (*Journal, error) {
+	if !Available {
+		return nil, ErrNoCGO
+	}
 	j := &Journal{origin: origin, path: path, opt: opt.withDefaults()}
 	db, err := j.openFile(ctx)
 	if err != nil {
@@ -306,17 +310,6 @@ func openDB(ctx context.Context, path string) (*sql.DB, error) {
 	}
 	secure(path)
 	return db, nil
-}
-
-// damage reports whether err says the file is corrupt or is not a
-// database at all (SQLITE_CORRUPT, SQLITE_NOTADB): the copy is derived
-// data, so such a file is replaced like a missing one.
-func damage(err error) bool {
-	var se sqlite3.Error
-	if errors.As(err, &se) {
-		return se.Code == sqlite3.ErrCorrupt || se.Code == sqlite3.ErrNotADB
-	}
-	return false
 }
 
 // fullCheckLimit is the largest file whose whole is checked at open
