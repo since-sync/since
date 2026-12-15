@@ -57,7 +57,7 @@ Two cases where you may want it slower:
 
 ## Retention
 
-Change Tracking forgets entries older than `CHANGE_RETENTION` (the setup script sets 7 days). If Since is down for longer than that, it cannot know what changed. It then rebuilds the affected tables from the current rows. Devices do not download everything again: the rebuild writes only what differs. Raise retention if Since may be down over a long weekend. `check-config` fails below one hour and warns below one day, or when `AUTO_CLEANUP` is off (the tracking tables then grow without limit).
+Change Tracking forgets entries older than `CHANGE_RETENTION` (the setup script sets 2 days; Since being down longer than the retention forces a rebuild). If Since is down for longer than that, it cannot know what changed. It then rebuilds the affected tables from the current rows. Devices do not download everything again: the rebuild writes only what differs. Raise retention to 7 days (`ALTER DATABASE CURRENT SET CHANGE_TRACKING (CHANGE_RETENTION = 7 DAYS)`) if Since may be down over a long weekend. `check-config` fails below one hour and warns below one day, or when `AUTO_CLEANUP` is off (the tracking tables then grow without limit).
 
 ## Configuration
 

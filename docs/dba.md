@@ -223,7 +223,7 @@ The same ideas hold on SQL Server (one change table, a writer lease, generations
 
 ### What Since adds
 
-- **Database settings.** `ALLOW_SNAPSHOT_ISOLATION ON`, and Change Tracking on the database (retention 7 days, auto cleanup on) and on each synced table. Nothing else in your tables changes.
+- **Database settings.** `ALLOW_SNAPSHOT_ISOLATION ON`, and Change Tracking on the database (retention 2 days, auto cleanup on) and on each synced table. Nothing else in your tables changes.
 - **A `since` schema** with `since_changes`, its indexes and a few bookkeeping tables, and the `since_sync` role.
 - **Reads.** A poll every second (`feed.pollSeconds`) reads the Change Tracking version. When nothing changed that is all it does.
 
@@ -233,7 +233,7 @@ The same ideas hold on SQL Server (one change table, a writer lease, generations
 - **Is `ENABLE CHANGE_TRACKING` safe on a live table?** It takes a schema-modify lock on the table. Run it in a maintenance window.
 - **What breaks the feed?** A primary key change, or a nightly `TRUNCATE` and reload, costs a rebuild of that table each time.
 - **Do you need server-level rights?** No. `ALTER ANY CONNECTION` and `VIEW SERVER STATE` are optional. Without them, the hung-writer alert carries the `KILL` line for you to run.
-- **What retention?** 7 days survives a long weekend. An outage longer than retention costs a rebuild, never a device re-download.
+- **What retention?** The script sets 2 days. Raise it to 7 days to survive a long weekend (the server being down longer than the retention forces a rebuild). An outage longer than retention costs a rebuild, never a device re-download.
 
 ### Pushes
 
