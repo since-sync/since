@@ -252,6 +252,11 @@ func (c *Config) validateCatalog(cat Catalog, dialect IndexDialect, scan bool) (
 		}
 		if msg := keyProblem(info, c.PushEnabled() && c.Tables[name].IsWritable()); msg != "" {
 			v.addf("%s: %s", p, msg)
+			if len(info.PrimaryKey) == 0 {
+				// Nothing else about a table without a key can be fixed
+				// first; it is the one problem reported for it.
+				continue
+			}
 		}
 		if tc, ok := cat.(TableChecker); ok {
 			for _, prob := range tc.TableProblems(name, t, c.PushEnabled() && t.IsWritable()) {
@@ -448,7 +453,7 @@ func keyProblem(info TableInfo, writable bool) string {
 	}
 	switch {
 	case len(info.PrimaryKey) == 0:
-		return "table has no primary key; " + fix
+		return "table has no primary key; " + fix + ". Add a primary key to the table, or remove the table from the config"
 	case len(info.PrimaryKey) > 1:
 		return fmt.Sprintf("primary key is composite (%s); %s", strings.Join(info.PrimaryKey, ", "), fix)
 	}

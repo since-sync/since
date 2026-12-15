@@ -186,7 +186,7 @@ func TestCheckTable(t *testing.T) {
 		{"Change Tracking off on the table", func(d *TableDef) { d.Tracked = false },
 			[]string{"tables.employees: Change Tracking is not enabled on this table", "ENABLE CHANGE_TRACKING WITH (TRACK_COLUMNS_UPDATED = OFF)", "schema-modify lock"}},
 		{"no primary key", func(d *TableDef) { d.PrimaryKey = nil },
-			[]string{"tables.employees: has no primary key", "a unique index is not accepted", "TRUNCATE"}},
+			[]string{"tables.employees: table has no primary key", "remove the table from the config"}},
 		{"a view", func(d *TableDef) { d.Kind = "view" }, []string{"is a view; Change Tracking cannot follow it"}},
 		{"a temporal history table", func(d *TableDef) { d.Kind = "temporal history table" }, []string{"is a temporal history table"}},
 		{"an unsupported column", func(d *TableDef) { d.Columns = append(d.Columns, col("area", "geometry")) },
@@ -209,6 +209,26 @@ func TestCheckTable(t *testing.T) {
 			wantProblem(t, got, c.wants...)
 		})
 	}
+	t.Run("no primary key is the only problem for the table", func(t *testing.T) {
+		f := newFake()
+		d := f.tables["employees"]
+		d.PrimaryKey = nil
+		d.Tracked = false
+		f.tables["employees"] = d
+		got, _ := check(t, f, cfg, nil)
+		var mine []string
+		for _, p := range strings.Split(got, "\n") {
+			if strings.Contains(p, "tables.employees") {
+				mine = append(mine, p)
+			}
+		}
+		if len(mine) != 1 || !strings.Contains(mine[0], "has no primary key") || !strings.Contains(mine[0], "Add a primary key to the table, or remove the table from the config") {
+			t.Fatalf("want one no-primary-key problem with its fix, got %q", mine)
+		}
+		if strings.Contains(mine[0], "ENABLE CHANGE_TRACKING") {
+			t.Errorf("must not advise enabling Change Tracking: %s", mine[0])
+		}
+	})
 	t.Run("an unsupported column that is excluded", func(t *testing.T) {
 		f := newFake()
 		d := f.tables["employees"]

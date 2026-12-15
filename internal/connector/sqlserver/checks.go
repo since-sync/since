@@ -360,9 +360,6 @@ func (c *Catalog) TableProblems(table string, t config.Table, writable bool) []s
 		probs = append(probs, fmt.Sprintf("is a %s; Change Tracking cannot follow it. Configure an ordinary table instead", def.Kind))
 		return probs
 	}
-	if len(def.PrimaryKey) == 0 {
-		probs = append(probs, with("has no primary key; Change Tracking cannot be enabled on a table without one (a unique index is not accepted). Add a primary key, or take the table out of the configuration", hintBreaks))
-	}
 	if !def.Tracked {
 		probs = append(probs, with(fmt.Sprintf("Change Tracking is not enabled on this table. Run ALTER TABLE %s ENABLE CHANGE_TRACKING WITH (TRACK_COLUMNS_UPDATED = OFF); as a login with ALTER on it, or %s",
 			c.qualified(table), setupFix), hintEnableCT))
