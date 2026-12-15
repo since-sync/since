@@ -46,7 +46,7 @@ Optional: `VIEW DATABASE STATE`, and at server level `VIEW SERVER STATE` with `A
 
 ## The idle poll
 
-Since asks Change Tracking for news once a second by default (`feed.pollSeconds`). When nothing changed, a poll is one small read of the current version, so an idle database does almost no work. That is the price of a feed that needs no log reader.
+Since asks Change Tracking for news once a second by default (`feed.pollSeconds`). When nothing changed, a poll is one small read of the current version and one of each table's minimum valid version (that is how a `TRUNCATE`, which moves no version, is seen), so an idle database does almost no work. That is the price of a feed that needs no log reader.
 
 Two cases where you may want it slower:
 
@@ -75,7 +75,7 @@ Change Tracking forgets entries older than `CHANGE_RETENTION` (the setup script 
 
 - **What does `ALLOW_SNAPSHOT_ISOLATION` cost?** 14 bytes per row version and old row versions kept in `tempdb`. Size `tempdb` for it. Since's own snapshots last seconds.
 - **Is `ENABLE CHANGE_TRACKING` safe on a live table?** It takes a schema-modify lock on the table. Run it in a maintenance window.
-- **What breaks the feed?** A primary key change, or a nightly `TRUNCATE` and reload, costs a rebuild of that table each time. List such jobs before go-live.
+- **What breaks the feed?** A primary key change, or a nightly `TRUNCATE` and reload, costs a rebuild of that table each time, whether Since is running or stopped when it happens. List such jobs before go-live.
 - **Do you need server-level rights?** No. `ALTER ANY CONNECTION` and `VIEW SERVER STATE` are optional. Without them, the hung-writer alert carries the `KILL` line for you to run.
 - **What retention?** Raise `CHANGE_RETENTION` to 7 days if Since can be down over a long weekend. An outage longer than retention costs a rebuild, never a device re-download.
 

@@ -53,9 +53,10 @@ type fakeCT struct {
 	hidden map[string]bool
 	// afterCurrent runs right after current() answered: a commit between
 	// @to and the snapshot.
-	afterCurrent func()
-	snapshots    int
-	currents     int
+	afterCurrent  func()
+	snapshots     int
+	currents      int
+	minValidReads int
 }
 
 func newFakeCT(tables ...string) *fakeCT {
@@ -154,6 +155,19 @@ func (f *fakeCT) exists(_ context.Context, table string, keys []string) (map[str
 	return out, nil
 }
 
+func (f *fakeCT) minValidAll(_ context.Context, tables []string) (map[string]int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.minValidReads++
+	out := map[string]int64{}
+	for _, t := range tables {
+		if !f.untracked[t] {
+			out[t] = f.minValid[t]
+		}
+	}
+	return out, nil
+}
+
 type fakeSnap struct{ f *fakeCT }
 
 func (s fakeSnap) minValid(_ context.Context, table string) (int64, bool, error) {
@@ -194,7 +208,7 @@ func (s fakeSnap) rollback()     {}
 
 // fakeStore is a changes.Store over changestest's since_changes: the lease
 // is always granted, and the feed position is kept as the SQL Server store
-// keeps it, {"version", "from"}.
+// keeps it, {"version", "from", "minValid"}.
 type fakeStore struct {
 	changes.Store
 	db *changestest.DB
@@ -230,11 +244,10 @@ func (s *fakeStore) AppliedThrough(context.Context) (int64, error) {
 type posTx struct{ changes.WriteTx }
 
 func (t posTx) SetFeedPosition(ctx context.Context, p string) error {
-	v, f, err := ParseFeedPosition(p)
+	data, err := feedPositionDoc(p)
 	if err != nil {
 		return err
 	}
-	data, _ := json.Marshal(map[string]int64{"version": v, "from": f})
 	return t.Set(ctx, changes.DocFeedPosition, data)
 }
 
@@ -272,10 +285,20 @@ func testFeed(t *testing.T, src *fakeCT) (*Feed, *changestest.DB) {
 	f.pos = ctPosition{src.version, src.version}
 	f.recorded = f.pos
 	f.keptAt = time.Now()
+	for _, tb := range f.order {
+		f.minSeen[tb] = src.minValid[tb]
+	}
 	return f, db
 }
 
+// recorded is the recorded position's version:from, without the tables'
+// minimum valid versions (recordedMinValid has them).
 func recorded(t *testing.T, db *changestest.DB) string {
+	t.Helper()
+	return head(recordedText(t, db))
+}
+
+func recordedText(t *testing.T, db *changestest.DB) string {
 	t.Helper()
 	data, ok := db.Doc(changes.DocFeedPosition)
 	if !ok {
@@ -286,6 +309,12 @@ func recorded(t *testing.T, db *changestest.DB) string {
 		t.Fatal(err)
 	}
 	return pos
+}
+
+// head is a position text without the tables' minimum valid versions.
+func head(pos string) string {
+	h, _, _ := strings.Cut(pos, "|")
+	return h
 }
 
 func mustPoll(t *testing.T, f *Feed) {
@@ -312,6 +341,142 @@ func TestRecordedPosition(t *testing.T) {
 		if _, err := recordedPosition(json.RawMessage(bad)); err == nil {
 			t.Errorf("recordedPosition(%s) was accepted", bad)
 		}
+	}
+}
+
+// The position records each table's minimum valid version (design 4.8);
+// a position of the first format, without them, still reads.
+func TestRecordedPositionWithMinimumValidVersions(t *testing.T) {
+	pos, err := recordedPosition(json.RawMessage(`{"version": 12, "from": 10, "minValid": {"a|b": 3, "notes": 10}}`))
+	if err != nil || pos != `12:10|{"a|b":3,"notes":10}` {
+		t.Fatalf("recordedPosition = %q %v", pos, err)
+	}
+	v, from, mv, err := parseFeedPositionText(pos)
+	if err != nil || v != 12 || from != 10 || len(mv) != 2 || mv["a|b"] != 3 || mv["notes"] != 10 {
+		t.Fatalf("parseFeedPositionText = %d %d %v %v", v, from, mv, err)
+	}
+	if p, err := parsePosition(pos); err != nil || p != (ctPosition{12, 10}) {
+		t.Fatalf("parsePosition = %+v %v", p, err)
+	}
+	doc, err := feedPositionDoc(pos)
+	if err != nil || string(doc) != `{"from":10,"minValid":{"a|b":3,"notes":10},"version":12}` {
+		t.Fatalf("feedPositionDoc = %s %v", doc, err)
+	}
+	if doc, _ := feedPositionDoc("12:10"); string(doc) != `{"from":10,"version":12}` {
+		t.Fatalf("first-format doc = %s", doc)
+	}
+	if _, _, _, err := parseFeedPositionText("12:10|{not json"); err == nil {
+		t.Fatal("a malformed position was accepted")
+	}
+}
+
+// A TRUNCATE while Since is stopped on a quiet database leaves the current
+// version where the recorded position is and sets the table's minimum
+// valid version onto it. The start compares it with the version recorded
+// with the position and rebuilds that table; a position of the first
+// format, without it, takes a minimum valid version equal to the resume
+// point as lost.
+func TestStartSeesATruncateWhileStopped(t *testing.T) {
+	src := newFakeCT("sites", "rooms", "notes")
+	src.live["notes"]["n"] = map[string]any{"id": "n"}
+	src.live["sites"]["1"] = site(1)
+	cfg, cat := feedTestConfig()
+	db := changestest.New()
+	run := func(until func() bool) *bytes.Buffer {
+		t.Helper()
+		var logged bytes.Buffer
+		var mu sync.Mutex
+		f := newFeed(src, cfg, cat, slog.New(slog.NewTextHandler(lockedWriter{&mu, &logged}, nil)))
+		f.WriteChanges(&fakeStore{db: db}, "w")
+		f.PollInterval = time.Millisecond
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- f.Run(ctx) }()
+		waitFor(t, until)
+		time.Sleep(20 * time.Millisecond)
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		return &logged
+	}
+	run(func() bool { _, ok := db.Live("notes", "n"); return ok })
+	if !strings.Contains(recordedText(t, db), `"notes":`) {
+		t.Fatalf("the recorded position %q has no minimum valid versions", recordedText(t, db))
+	}
+	truncate := func() {
+		src.mu.Lock()
+		delete(src.live["notes"], "n")
+		clear(src.ct["notes"])
+		src.minValid["notes"] = src.version
+		src.mu.Unlock()
+	}
+	truncate()
+	site1, _ := db.Live("sites", "1")
+	run(func() bool { _, ok := db.Live("notes", "n"); return !ok })
+	if again, _ := db.Live("sites", "1"); again.Position != site1.Position {
+		t.Fatal("a table that lost nothing was rebuilt")
+	}
+
+	// A first-format position: the same TRUNCATE is taken as lost.
+	src.mu.Lock()
+	src.live["notes"]["m"] = map[string]any{"id": "m"}
+	src.mu.Unlock()
+	src.commit(func(v int64) { src.set(v, "notes", "m", map[string]any{"id": "m"}) })
+	run(func() bool { _, ok := db.Live("notes", "m"); return ok && recorded(t, db) == FeedPosition(src.version, src.version) })
+	data, _ := json.Marshal(map[string]int64{"version": src.version, "from": src.version})
+	db.Mu.Lock()
+	db.Docs[changes.DocFeedPosition] = data
+	db.Mu.Unlock()
+	truncate()
+	src.mu.Lock()
+	delete(src.live["notes"], "m")
+	src.mu.Unlock()
+	run(func() bool { _, ok := db.Live("notes", "m"); return !ok })
+}
+
+// lockedWriter serializes writes to a buffer a running feed logs to.
+type lockedWriter struct {
+	mu *sync.Mutex
+	b  *bytes.Buffer
+}
+
+func (w lockedWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.b.Write(p)
+}
+
+// An idle poll, with the current version unmoved, still sees a table's
+// minimum valid version move onto the poll's start: a TRUNCATE on a quiet
+// database is rebuilt at the next poll, not at the next tracked commit.
+func TestIdlePollSeesATruncate(t *testing.T) {
+	src := newFakeCT("sites", "rooms", "notes")
+	f, db := testFeed(t, src)
+	src.commit(func(v int64) { src.set(v, "notes", "a", map[string]any{"id": "a"}) })
+	mustPoll(t, f)
+	mustPoll(t, f)
+	mustPoll(t, f)
+	if _, ok := db.Live("notes", "a"); !ok || f.pos.from != f.pos.version {
+		t.Fatalf("not quiet: %v", f.pos)
+	}
+	snaps := src.snapshots
+	src.mu.Lock()
+	delete(src.live["notes"], "a")
+	clear(src.ct["notes"])
+	src.minValid["notes"] = src.version
+	src.mu.Unlock()
+	mustPoll(t, f)
+	if _, ok := db.Live("notes", "a"); ok {
+		t.Fatal("a row truncated on a quiet database survived the next poll")
+	}
+	if !strings.Contains(recordedText(t, db), fmt.Sprintf(`"notes":%d`, src.version)) {
+		t.Errorf("the recorded position %q does not hold the new minimum valid version", recordedText(t, db))
+	}
+	snaps = src.snapshots
+	mustPoll(t, f)
+	if src.snapshots != snaps {
+		t.Error("an idle poll after the rebuild read again")
 	}
 }
 
@@ -372,8 +537,9 @@ func TestPollIdleAndUnsyncedProgress(t *testing.T) {
 	f, db := testFeed(t, src)
 	f.StatusInterval = time.Hour
 	mustPoll(t, f)
-	if src.snapshots != 0 || db.Commits != 0 {
-		t.Fatalf("an idle poll opened %d snapshots and committed %d", src.snapshots, db.Commits)
+	if src.snapshots != 0 || db.Commits != 0 || src.minValidReads != 1 {
+		t.Fatalf("an idle poll opened %d snapshots, committed %d and read the minimum valid versions %d times, want 0, 0, 1",
+			src.snapshots, db.Commits, src.minValidReads)
 	}
 	if !f.CaughtUp() {
 		t.Error("not caught up after an idle poll")
@@ -692,7 +858,7 @@ func TestRestoreDetection(t *testing.T) {
 	// ahead of the database: lost, with a new generation.
 	f.lastTo = 0
 	pos, lost, err := f.streamStart(context.Background(), FeedPosition(src.version+5, src.version+1), true)
-	if err != nil || !lost || !f.restoreNow || pos != FeedPosition(src.version, src.version) {
+	if err != nil || !lost || !f.restoreNow || head(pos) != FeedPosition(src.version, src.version) {
 		t.Fatalf("streamStart = %q %v %v (restore %v)", pos, lost, err, f.restoreNow)
 	}
 	if !strings.HasPrefix(f.starter.LostReason(pos, "x"), restoredReason) {
@@ -708,7 +874,7 @@ func TestStreamStart(t *testing.T) {
 	ctx := context.Background()
 	src := newFakeCT("sites", "rooms", "notes")
 	f, _ := testFeed(t, src)
-	if pos, lost, err := f.streamStart(ctx, "", false); err != nil || lost || pos != "10:10" {
+	if pos, lost, err := f.streamStart(ctx, "", false); err != nil || lost || pos != `10:10|{"notes":0,"rooms":0,"sites":0}` {
 		t.Fatalf("first start: %q %v %v", pos, lost, err)
 	}
 	src.version = 20
@@ -720,7 +886,7 @@ func TestStreamStart(t *testing.T) {
 		t.Fatalf("partial loss: %q %v %v %v", pos, lost, err, f.startLost)
 	}
 	src.minValid["rooms"], src.minValid["notes"] = 13, 14
-	if pos, lost, err := f.streamStart(ctx, "15:12", true); err != nil || !lost || pos != "20:20" {
+	if pos, lost, err := f.streamStart(ctx, "15:12", true); err != nil || !lost || pos != `20:20|{"notes":14,"rooms":13,"sites":13}` {
 		t.Fatalf("every table lost: %q %v %v", pos, lost, err)
 	}
 	src.untracked["notes"] = true

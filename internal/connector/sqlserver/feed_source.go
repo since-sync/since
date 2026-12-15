@@ -39,6 +39,10 @@ type ctSource interface {
 	// exists reports which of keys are rows of table now. A key that does
 	// not fit the key columns' types is absent.
 	exists(ctx context.Context, table string, keys []string) (map[string]bool, error)
+	// minValidAll reads CHANGE_TRACKING_MIN_VALID_VERSION of each of
+	// tables in one statement, outside any snapshot. A table whose version
+	// is NULL (not tracked, or gone) is absent.
+	minValidAll(ctx context.Context, tables []string) (map[string]int64, error)
 }
 
 // ctSnapshot is one snapshot transaction of a poll.
@@ -450,6 +454,51 @@ func (s *sqlSource) exists(ctx context.Context, table string, keys []string) (ma
 		return nil
 	})
 	return out, err
+}
+
+func (s *sqlSource) minValidAll(ctx context.Context, tables []string) (map[string]int64, error) {
+	out := make(map[string]int64, len(tables))
+	for i := 0; i < len(tables); i += maxParams {
+		part := tables[i:min(i+maxParams, len(tables))]
+		var b strings.Builder
+		b.WriteString("SELECT v.i, CHANGE_TRACKING_MIN_VALID_VERSION(OBJECT_ID(v.t)) FROM (VALUES ")
+		args := make([]any, len(part))
+		for j, t := range part {
+			m, err := s.meta(t)
+			if err != nil {
+				return nil, err
+			}
+			if j > 0 {
+				b.WriteString(", ")
+			}
+			b.WriteString("(" + strconv.Itoa(j) + ", @t" + strconv.Itoa(j) + ")")
+			args[j] = sql.Named("t"+strconv.Itoa(j), m.ident)
+		}
+		b.WriteString(") AS v(i, t)")
+		rows, err := s.db.QueryContext(ctx, b.String(), args...)
+		if err != nil {
+			return nil, srcErr(err)
+		}
+		for rows.Next() {
+			var (
+				j int
+				v sql.NullInt64
+			)
+			if err := rows.Scan(&j, &v); err != nil {
+				rows.Close()
+				return nil, srcErr(err)
+			}
+			if v.Valid && j >= 0 && j < len(part) {
+				out[part[j]] = v.Int64
+			}
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, srcErr(err)
+		}
+	}
+	return out, nil
 }
 
 // sqlSnapshot is a poll's snapshot transaction.

@@ -72,11 +72,14 @@ func parsePosition(s string) (ctPosition, error) {
 }
 
 // recordedPosition reads the feed position since_changes recorded,
-// {"version": int, "from": int}, as FeedPosition's text.
+// {"version": int, "from": int, "minValid": {table: int}}, as
+// feedPositionText's text. A position of the first format has no
+// minValid and reads as FeedPosition's text.
 func recordedPosition(data json.RawMessage) (string, error) {
 	var st struct {
-		Version *int64 `json:"version"`
-		From    *int64 `json:"from"`
+		Version  *int64           `json:"version"`
+		From     *int64           `json:"from"`
+		MinValid map[string]int64 `json:"minValid"`
 	}
 	if err := json.Unmarshal(data, &st); err != nil {
 		return "", fmt.Errorf("since_changes feed position %s: %w", data, err)
@@ -84,7 +87,7 @@ func recordedPosition(data json.RawMessage) (string, error) {
 	if st.Version == nil || st.From == nil {
 		return "", fmt.Errorf("since_changes feed position %s has no version and from", data)
 	}
-	pos := FeedPosition(*st.Version, *st.From)
+	pos := feedPositionText(*st.Version, *st.From, st.MinValid)
 	if _, _, err := ParseFeedPosition(pos); err != nil {
 		return "", fmt.Errorf("since_changes feed position %s: %w", data, err)
 	}
@@ -158,11 +161,26 @@ type Feed struct {
 	// too. Retention cleanup also moves it, but to a version far below a
 	// recent poll start; when it lands exactly there the cost is one
 	// rebuild that writes nothing.
+	//
+	// It is recorded with every feed position (feedPositionText) and read
+	// back at start, so a TRUNCATE or Change Tracking turned off and on
+	// while Since was stopped is seen too: the minimum valid version then
+	// moved past or onto the position the feed resumes from (design 4.8).
+	// A poll compares it even when the current version did not move, since
+	// on a quiet database the minimum valid version is the only thing that
+	// does.
 	minSeen map[string]int64
+	// legacyStart is true while a start compares against a recorded
+	// position of the first format, which has no minimum valid versions:
+	// a table whose minimum valid version equals the resume point is then
+	// taken as lost, at the cost of at most one rebuild of it.
+	legacyStart bool
 	// restoreNow and startLost are what streamStart found: the database
-	// went back, or some tables lost their history.
+	// went back, or some tables lost their history. startSeen is the
+	// minimum valid version of each table the start read.
 	restoreNow bool
 	startLost  []string
+	startSeen  map[string]int64
 	// splitWarned keeps the poll-split event to one per episode;
 	// untracked holds the tables the untracked event was raised for.
 	splitWarned bool
@@ -428,10 +446,13 @@ func (f *Feed) session(ctx context.Context) (streamed bool, err error) {
 	}
 	f.pos, f.recorded, f.keptAt = pos, pos, time.Now()
 	if len(f.startLost) > 0 {
-		r, err := f.markLost(ctx, f.withChildren(f.startLost), start)
+		r, err := f.markLost(ctx, f.withChildren(f.startLost), f.positionText(pos, f.startSeen))
 		if err != nil {
 			return false, sideErr(err)
 		}
+		// The rebuild is marked: the lost tables' versions as now seen
+		// are the reference from here on.
+		maps.Copy(f.minSeen, f.startSeen)
 		reason = r
 	}
 	if reason != "" {
@@ -481,25 +502,44 @@ func (f *Feed) streamStart(ctx context.Context, recorded string, found bool) (st
 		return "", false, fmt.Errorf("%w: Change Tracking's current version %d is below %d, which this feed has read: the database went back (a restore, or a failover that lost its tail)",
 			changes.ErrRestored, cur, f.lastTo)
 	}
-	here := FeedPosition(cur, cur)
-	if !found {
-		return here, false, nil
+	// here is the current version, with every table's minimum valid
+	// version as it stands, for a start that rebuilds everything.
+	here := func() (string, error) {
+		seen, err := f.src.minValidAll(ctx, f.order)
+		if err != nil {
+			return "", err
+		}
+		return feedPositionText(cur, cur, seen), nil
 	}
-	pos, err := parsePosition(recorded)
+	if !found {
+		h, err := here()
+		return h, false, err
+	}
+	version, from, stored, err := parseFeedPositionText(recorded)
 	if err != nil {
 		return "", false, err
 	}
-	if pos.version > cur {
+	if version > cur {
 		f.restoreNow = true
 		clear(f.minSeen)
-		return here, true, nil
+		h, err := here()
+		return h, true, err
 	}
-	lost, err := f.tableStates(ctx, pos.from)
+	// What this process saw is at least as recent as what was recorded;
+	// the recorded versions stand in for what it has not seen.
+	for t, v := range stored {
+		if _, known := f.minSeen[t]; !known && slices.Contains(f.order, t) {
+			f.minSeen[t] = v
+		}
+	}
+	f.legacyStart = stored == nil
+	lost, err := f.tableStates(ctx, from)
+	f.legacyStart = false
 	if err != nil {
 		return "", false, err
 	}
 	if len(lost) > 0 && len(lost) == len(f.order) {
-		return here, true, nil
+		return feedPositionText(cur, cur, f.startSeen), true, nil
 	}
 	f.startLost = lost
 	return recorded, false, nil
@@ -535,12 +575,14 @@ func (f *Feed) tableStates(ctx context.Context, from int64) ([]string, error) {
 		return nil, err
 	}
 	// The tables that lost history are rebuilt; the others start from what
-	// was seen now. A lost table is seen again by the first poll.
+	// was seen now. A lost table's version becomes the reference once its
+	// rebuild is marked (session).
 	for t, mv := range seen {
 		if !slices.Contains(lost, t) {
 			f.minSeen[t] = mv
 		}
 	}
+	f.startSeen = seen
 	return lost, nil
 }
 
@@ -557,9 +599,9 @@ const (
 // rebuild of it in this process started at or after that minimum valid
 // version: the change list is then read from there. A minimum valid
 // version that moved since the last poll and now equals from is lost
-// history as well: that is a TRUNCATE on a quiet database (Feed.minSeen).
-// The version seen is put in seen, for the caller to keep once the poll
-// has succeeded.
+// history as well: that is a TRUNCATE on a quiet database (Feed.minSeen),
+// while running or while stopped. The version seen is put in seen, for the
+// caller to keep once the poll has succeeded.
 func (f *Feed) startOf(ctx context.Context, snap ctSnapshot, table string, from int64, seen map[string]int64) (int64, int, error) {
 	mv, ok, err := snap.minValid(ctx, table)
 	if err != nil {
@@ -570,7 +612,7 @@ func (f *Feed) startOf(ctx context.Context, snap ctSnapshot, table string, from 
 	}
 	seen[table] = mv
 	prev, known := f.minSeen[table]
-	moved := known && mv > prev
+	moved := (known && mv > prev) || (!known && f.legacyStart)
 	if mv < from || (mv == from && !moved) {
 		return from, tableOK, nil
 	}
@@ -812,9 +854,17 @@ func (f *Feed) poll(ctx context.Context) error {
 		// whose overlap has been read too. A poll after one that read
 		// changes reads again from its start even when the version did not
 		// move: a commit at or below @to that was not visible then is read
-		// now, not at the next commit, whenever that comes.
-		f.progress.Keepalive(true)
-		return nil
+		// now, not at the next commit, whenever that comes. A TRUNCATE
+		// moves no version but a table's minimum valid version, so that is
+		// checked, in one statement, before the poll counts as idle.
+		quiet, err := f.minValidQuiet(ctx)
+		if err != nil {
+			return err
+		}
+		if quiet {
+			f.progress.Keepalive(true)
+			return nil
+		}
 	}
 	from := f.pos.from
 	got, err := f.read(ctx, from, to)
@@ -854,7 +904,7 @@ func (f *Feed) poll(ctx context.Context) error {
 	}
 	if len(got.rows) > 0 {
 		f.progress.Began(at)
-		txn := apply.Txn{Changes: pollChanges(got.rows), CommitAt: at, FeedPosition: next.String()}
+		txn := apply.Txn{Changes: pollChanges(got.rows), CommitAt: at, FeedPosition: f.positionText(next, got.minValid)}
 		applyBegan := time.Now()
 		first, _, err := f.applier.Apply(ctx, f.side, txn)
 		if err != nil {
@@ -879,7 +929,7 @@ func (f *Feed) poll(ctx context.Context) error {
 		}
 	}
 	if len(got.lost) > 0 {
-		reason, err := f.markLost(ctx, f.withChildren(got.lost), f.pos.String())
+		reason, err := f.markLost(ctx, f.withChildren(got.lost), f.positionText(f.pos, got.minValid))
 		if err != nil {
 			return sideErr(err)
 		}
@@ -890,7 +940,7 @@ func (f *Feed) poll(ctx context.Context) error {
 	} else if len(got.rows) == 0 && f.recorded != f.pos && time.Since(f.keptAt) >= f.StatusInterval {
 		// Writes to unsynced tables moved the version: record it now and
 		// then, so retention is measured from a recent point (design 4.6).
-		if err := f.side.SetFeedPosition(ctx, f.pos.String(), ""); err != nil {
+		if err := f.side.SetFeedPosition(ctx, f.positionText(f.pos, got.minValid), ""); err != nil {
 			return sideErr(err)
 		}
 		f.recorded, f.keptAt, f.progressed = f.pos, time.Now(), time.Now()
@@ -900,6 +950,40 @@ func (f *Feed) poll(ctx context.Context) error {
 	maps.Copy(f.minSeen, got.minValid)
 	f.progress.Keepalive(fresh == 0)
 	return nil
+}
+
+// positionText is the text of p as recorded: with the minimum valid
+// version of each configured table as this feed knows it, updated by seen
+// (what the poll being recorded read).
+func (f *Feed) positionText(p ctPosition, seen map[string]int64) string {
+	mv := make(map[string]int64, len(f.order))
+	for _, t := range f.order {
+		if v, ok := seen[t]; ok {
+			mv[t] = v
+		} else if v, ok := f.minSeen[t]; ok {
+			mv[t] = v
+		}
+	}
+	return feedPositionText(p.version, p.from, mv)
+}
+
+// minValidQuiet reports whether every table's minimum valid version is
+// the one last seen, read in one statement: an idle poll is idle only
+// then. Anything else (a moved version, a table no longer tracked, one
+// not seen yet) makes the poll read, which decides what it means.
+func (f *Feed) minValidQuiet(ctx context.Context) (bool, error) {
+	now, err := f.src.minValidAll(ctx, f.order)
+	if err != nil {
+		return false, err
+	}
+	for _, t := range f.order {
+		v, ok := now[t]
+		prev, known := f.minSeen[t]
+		if !ok || !known || v != prev {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // withChildren adds to tables every configured table whose scope comes
