@@ -1,10 +1,15 @@
 # Carriers: moving and merging sync through dead zones
 
-Status: design, decided in two sittings of the review on 2026-12-15. Nothing is built. The first version is to be tried on real equipment and improved from field use; defaults marked "tune later" are expected to change.
+Status: design, decided in two sittings of the review on 2026-12-15. Peer carrying is a general capability of Since, for any app in any industry. Nothing is built. The first version is to be tried on real devices and improved from field use; defaults marked "tune later" are expected to change.
 
 ## In short
 
-On a mine some machines sit for weeks with no network: a digger at a face. Trucks, fitters and the supervisor pass them all the time and reach the network later, at the portal or the crib room.
+Some devices have no route to the server for days or weeks. Devices that pass by do reach it later, so the stuck device can sync through them. Examples:
+
+- Field service: a phone in a basement or a rural area, visited by a technician who is back online later.
+- Ships and remote sites: a device on a vessel or a remote site, passed by crew or a supply run.
+- Clinics and disaster response: a device in a remote clinic or a disaster area, passed by staff or relief workers.
+- Underground mining: a machine at a face for weeks, passed by vehicles and crews.
 
 With carriers:
 
@@ -16,8 +21,8 @@ Carriers are an **optional add-on**: a separate SDK package with its own storage
 
 ## 1. Words used here
 
-- **Anchor:** a device that stays in a dead zone (the digger's tablet).
-- **Carrier:** a device that moves (a truck's tablet, the supervisor's phone). Any device can be both.
+- **Anchor:** a device that stays where it has no route to the server (a stationary device).
+- **Carrier:** a device that moves and reaches other devices (a passing device). Any device can be both.
 - **Edit:** one change a device made to one row, signed by that device.
 - **Origin:** the device that made an edit.
 - **Receipt:** the server's signed answer for one edit.
@@ -41,7 +46,7 @@ Every outcome is final. An edit is never sent again after its receipt, whatever 
 
 ### 2.3 What a device does with a receipt
 
-In one local transaction: store the server's row as the confirmed row (unless it already holds a newer one), drop the edit, and work out the shown row again (2.5). If the row had shown the edit as provisional and the server did not apply it, the row goes back to the server's row and the add-on raises a `reversed` event, so the app can say "the change from Truck 14 was not accepted; the row is back to the office's version".
+In one local transaction: store the server's row as the confirmed row (unless it already holds a newer one), drop the edit, and work out the shown row again (2.5). If the row had shown the edit as provisional and the server did not apply it, the row goes back to the server's row and the add-on raises a `reversed` event, so the app can say "the change from Device 14 was not accepted; the row is back to the office's version".
 
 On the origin, the receipt settles the edit as a push result does today, including the rejected list: the operator's values are kept for the app to show, not wiped.
 
@@ -80,7 +85,7 @@ How devices merge is set by the server as a signed **rule set** and applied by t
 | Per table: `mode` | Config, per table `carry.mode` | `carry` (carried, never shown provisionally) or `merge` (carried and shown provisionally) | `carry` |
 | Per table: strategy, timestamp column, scope columns | Copied from the table's existing sync config | | |
 
-Merging is opt-in per table; the rest is copied from existing config, not set twice.
+Merging is opt-in per table, and which tables merge is each app's choice. The developer docs advise leaving tables on `carry` where acting on a change the server may later reverse could cause harm. The rest is copied from existing config, not set twice.
 
 ### 3.2 Signing and delivery
 
@@ -98,18 +103,18 @@ Merging is opt-in per table; the rest is copied from existing config, not set tw
 
 ## 4. Clocks
 
-`latest` compares a timestamp the device writes, and a tablet that has not seen the server for weeks drifts.
+`latest` compares a timestamp the device writes, and a device that has not seen the server for weeks drifts.
 
 - Each device keeps an offset from server time. It takes it from every server answer, and at each visit from the peer that heard from the server more recently.
 - The add-on's `now()` returns corrected time and never runs backwards. Its write helper never stamps an edit earlier than the row it was made from, so a change made after seeing a peer's edit beats it everywhere.
-- An edit stamped more than 10 minutes ahead of the receiver's time is carried but not shown, and the server refuses it (`refused`, reason `clock`). One tablet set to next year cannot win every row on site.
+- An edit stamped more than 10 minutes ahead of the receiver's time is carried but not shown, and the server refuses it (`refused`, reason `clock`). One device set to next year cannot win every row on site.
 
 Drift rates and uncertainty tracking are left out of the first version (tune later, from field logs).
 
 ## 5. Trust
 
 - Each device makes a key pair in hardware (Android Keystore, iOS Secure Enclave) and registers the public key with `POST /sync/device`. The server answers with a signed certificate (device id, scope claims, expiry 7 days), the rule set and server time. Renewal is a small item carried up and back like an edit; an anchor visited by any carrier that reached the server within the week never lapses. A lapsed device keeps working and its edits are still carried, but peers do not show them.
-- A device hands a peer an edit or receipt in readable form only if the row is inside the peer's scope. Otherwise it locks it to the server's public key and the peer carries it blind. A contractor's truck can carry site 12's edits without reading them.
+- A device hands a peer an edit or receipt in readable form only if the row is inside the peer's scope. Otherwise it locks it to the server's public key and the peer carries it blind. A device outside site 12 can carry its edits without reading them.
 - Server pages for an anchor are fetched by a carrier while online, encrypted to that anchor, and carried; only the anchor can read them.
 
 ### 5.1 Cutting off a device, and what everyone sees
@@ -119,7 +124,7 @@ Drift rates and uncertainty tracking are left out of the first version (tune lat
 | Where | What happens |
 | --- | --- |
 | Server | Refuses every edit of that device not yet decided (`refused`, reason `revoked`). Edits it already applied stay; `since device revoke` lists them for the admin to check, and any correction is made in the back office and flows out as a normal change. |
-| A device that receives the notice | Stops talking to the device, drops its undecided edits, puts back any row that showed them, and raises `reversed` with reason `revoked`, so the app can say "changes from Truck 14 were withdrawn". |
+| A device that receives the notice | Stops talking to the device, drops its undecided edits, puts back any row that showed them, and raises `reversed` with reason `revoked`, so the app can say "changes from Device 14 were withdrawn". |
 | A device that has not yet received it | Keeps showing those edits as provisional until the notice arrives or the certificate lapses (at most 7 days). |
 | The revoked device, if it receives its own notice | Deletes its key, empties its carry store and stops carrying. The app's own tables are left to the app. |
 
@@ -128,19 +133,18 @@ A server rejection works the same way, one edit at a time: the receipt arrives, 
 ## 6. Moving hop to hop
 
 - **A visit:** devices find each other over Bluetooth Low Energy, connect over the best local link with TLS, exchange time, then say what they hold, then send what the other lacks in this order: revocation notices, rule set, receipts and certificates, the peer's server pages, own edits, other devices' edits. Each item is acknowledged on its own, so a visit cut short keeps what went across.
-- **Duplicates and loops:** every item has an id, and a device never takes an item it holds or has held. An edit going round a loop of trucks stops at the first device that already has it. No hop counts or routing.
+- **Duplicates and loops:** every item has an id, and a device never takes an item it holds or has held. An edit going round a loop of devices stops at the first device that already has it. No hop counts or routing.
 - **How long a copy lives:** until its receipt, until a newer edit of the same row from the same origin arrives, or for `itemDays` (30). `check-config` refuses an `itemDays` that is not below `changes.retentionDays` (90), so the server still remembers every edit a late copy could repeat.
-- **Storage:** each device has a cap for what it carries for others (default 256 MB on tablets, 64 MB on phones, tune later). When full it frees receipted items and server pages; if still full it takes no more of other devices' edits until space frees, rather than dropping copies it holds.
+- **Storage:** each device has a cap for what it carries for others (default 256 MB on larger devices, 64 MB on phones, tune later). When full it frees receipted items and server pages; if still full it takes no more of other devices' edits until space frees, rather than dropping copies it holds.
 
 ## 7. Devices and links
 
 | Device | Role | Links | Background |
 | --- | --- | --- | --- |
-| Rugged Android equipment tablet on machine power | Anchor and carrier | Wi-Fi (the machine's access point, a hotspot or Wi-Fi Direct); Bluetooth for small items | Always on, as a foreground service |
-| Android phone or truck tablet | Carrier | Joins the anchor's Wi-Fi; Bluetooth | Foreground service while set to carry |
-| iPhone | Carrier only | Joins the anchor's Wi-Fi with the app open | A locked iPhone in a pocket is not a visit |
+| Android phone or tablet | Anchor or carrier | Wi-Fi (a hotspot or Wi-Fi Direct); Bluetooth for small items | Foreground service while set to carry; a device on constant power can run it always |
+| iPhone or iPad | Carrier | Joins a peer's Wi-Fi with the app open; Bluetooth | A locked iPhone in a pocket is not a visit |
 
-Estimates, to be measured in step 1: a truck under a loader moves hundreds of MB over Wi-Fi; a drive-past over Bluetooth about 200 KB, a shift of edits. No dependence on Google Play services or on any vendor mesh library. Windows tablets are not supported for visits.
+Estimates, to be measured in step 1: a pass over Wi-Fi moves hundreds of MB; a brief pass over Bluetooth about 200 KB, a shift of edits. No dependence on Google Play services or on any vendor mesh library. Windows tablets are not supported for visits.
 
 ## 8. What the server adds
 
@@ -160,12 +164,12 @@ Built on the client core and the Android port, which come first. Sizes are for o
 
 | Step | What ships | How it is proved | Size |
 | --- | --- | --- | --- |
-| 1. One hop, carry only, Android | `carry.enabled`, device registration, signed pages and receipts, `POST /sync/relay`, the add-on's store, visits over Wi-Fi and Bluetooth. An anchor's edits leave the dead zone on a carrier and its receipts and pages come back. No merging. | Each edit delivered several times by different carriers is decided once; a tampered edit is refused; a visit cut at any point loses nothing. **Then a field trial on one machine and two carriers**, measuring real visit lengths and transfer sizes. | 6 weeks |
+| 1. One hop, carry only, Android | `carry.enabled`, device registration, signed pages and receipts, `POST /sync/relay`, the add-on's store, visits over Wi-Fi and Bluetooth. An anchor's edits leave the dead zone on a carrier and its receipts and pages come back. No merging. | Each edit delivered several times by different carriers is decided once; a tampered edit is refused; a visit cut at any point loses nothing. **Then a trial on two or three real devices of the kinds the SDK supports**, measuring real visit lengths and transfer sizes. | 6 weeks |
 | 2. Many hops, revocation, rules | Copies passed on through any number of devices, expiry and storage cap, revocation notices, certificate renewal by hop, rule sets by hop, clock correction from peers | A simulated ring and mesh deliver each edit once; a revoked device's edits are refused and dropped on every device the notice reaches | 4 weeks |
 | 3. Merging | Provisional rows for `merge` tables, the shown-row rule, put-back on receipts and notices, the future-clock guard | A seeded simulator with random visits: devices holding the same items show the same row, and after the server has seen everything every device shows the server's row | 4 weeks |
 | 4. iPhone carrier | Foreground visits over Wi-Fi | The tests of steps 1 to 3 against the iOS port | 3 weeks |
 
-About 17 weeks in all. Step 1 is useful alone and is the one to try on equipment. Merging comes after revocation, because merging is what gives a stolen device something to gain. Site boxes acting as carriers or deciding servers come later, with milestone 6.
+About 17 weeks in all. Step 1 is useful alone and is the one to try on real devices. Merging comes after revocation, because merging is what gives a stolen device something to gain. Site boxes acting as carriers or deciding servers come later, with milestone 6.
 
 ## 10. What the outside research changed
 
@@ -176,7 +180,7 @@ The research (`carrier-research.md`) found that a mesh sync product, an embedded
 | A rejected receipt settles an edit everywhere it travelled; never retry | Accepted (2.2, 2.3). This is the gap the research found in a document store. |
 | Carriers keep an edit until receipt or expiry | Accepted, with storage full meaning "take no more" rather than "drop" (section 6). |
 | Edit expiry below `retentionDays`, enforced by `check-config` | Accepted, for a different reason: deleted rows cannot come back, because Since already answers `gone` to an edit whose base version proves the row existed. The check keeps late copies inside the server's memory of decided edits. |
-| Build carry and receipts before merging | Accepted (step 1), with a field trial added to step 1, as the research also advised. |
+| Build carry and receipts before merging | Accepted (step 1), with a trial added to step 1, as the research also advised. |
 
 ## Known limits
 
@@ -189,7 +193,7 @@ Accepted for the first version, to be revisited from field use:
 - An anchor with no visitor for a month may be minutes off.
 - A lost phone exposes its own scope's rows, as today, plus the ids of locked items it carries.
 - iPhones carry only with the app open.
-- Real link speeds on equipment tablets are unknown until step 1's trial.
+- Real link speeds on the supported devices are unknown until step 1's trial.
 
 ## Decided in the review
 
@@ -200,7 +204,7 @@ Accepted for the first version, to be revisited from field use:
 3. A fixed shown-row rule over the server's own strategies; `client` tables are carried but never merged.
 4. Scope checks for anything readable; everything else locked to the server.
 5. Device keys in hardware; server-signed certificates renewed by hop; revocation notices go first in every visit.
-6. Android tablets as anchors; iPhones as carriers with the app open; no vendor mesh library.
+6. Android devices as anchors or carriers; iPhones as carriers with the app open; no vendor mesh library.
 7. Merging ships only after revocation by hop.
 
 ### Second sitting, 2026-12-15
@@ -215,10 +219,8 @@ Where it differs from the first sitting, the second sitting wins.
 6. The research's four proposals are accepted as in section 10.
 7. Cut for simplicity: hop limits, clock drift tracking, shared pages, site-box roles, "decided through" lists. Worries go under "Known limits".
 8. The first sitting's three unsafe findings: `client` tables stay never-merged (unchanged; the order of arrival over hops is unknowable); safety tables are handled by merging being opt-in per table, with no extra mechanism; the stolen-device window is shortened to 7 days and listed as a known limit.
-9. Phasing is four steps, and step 1 (one hop, carry only, Android) ends in a field trial.
+9. Phasing is four steps, and step 1 (one hop, carry only, Android) ends in a trial.
 
 ## For the owner
 
-1. **Which tables get `merge`.** Every table only carries unless you name it. The review advises leaving safety tables (isolations, permits, defect clearance, pre-start sign-off) on `carry`, so nobody acts on a change the server may later reverse.
-2. **The trial site and equipment.** For step 1: one machine in a dead zone and two carriers, and what the tablets are (Android version, maker, whether the machine has its own Wi-Fi access point).
-3. **A patent check.** The a third party mining relay patent ((number removed)) has expired, but a patent attorney should confirm no family member is still in force before carriers are described as a product feature.
+1. **A patent check.** The a third party mining relay patent ((number removed)) has expired, but a patent attorney should confirm no family member is still in force before carriers are described as a product feature.
