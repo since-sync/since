@@ -46,7 +46,7 @@ Optional: `VIEW DATABASE STATE`, and at server level `VIEW SERVER STATE` with `A
 
 ## The idle poll
 
-Since asks Change Tracking for news once a second by default (`feed.pollSeconds`). When nothing changed, a poll is one small read of the current version, so an idle database does almost no work. That is the price of a feed that needs no log reader.
+Since asks Change Tracking for news once a second by default (`feed.pollSeconds`). When nothing changed, a poll is one small read of the current version and one of each table's minimum valid version (that is how a `TRUNCATE`, which moves no version, is seen), so an idle database does almost no work. That is the price of a feed that needs no log reader.
 
 Two cases where you may want it slower:
 
@@ -71,11 +71,15 @@ Change Tracking forgets entries older than `CHANGE_RETENTION` (the setup script 
 
 `feed.publication`, `feed.slot` and `feed.maxAwaitMillis` mean nothing on SQL Server. `check-config` warns when they are set. The [configuration reference](../reference/configuration.md) has every key.
 
+## Purge and rebuild
+
+`since purge` and `since rebuild` work on SQL Server as on the other databases. Both take the writer lease, so while a running `serve` holds it they wait until that serve stops, and every write they make is fenced like the feed's own. `since purge` runs one pass: it removes deleted entries older than `changes.retentionDays` and moves the purge horizon; a device whose cursor is below the horizon gets `409` with reason `purged` and syncs again from the start, ending with exactly the rows of its scope. `since rebuild` compares every synced row with its entry and writes only what differs (or finishes a pending rebuild of some tables, when one is marked); it records the Change Tracking version it started at, so the feed reads every change made during the rebuild when `serve` resumes. `serve` also purges on its own timer and rebuilds by itself when it needs to.
+
 ## What your DBA will ask
 
 - **What does `ALLOW_SNAPSHOT_ISOLATION` cost?** 14 bytes per row version and old row versions kept in `tempdb`. Size `tempdb` for it. Since's own snapshots last seconds.
 - **Is `ENABLE CHANGE_TRACKING` safe on a live table?** It takes a schema-modify lock on the table. Run it in a maintenance window.
-- **What breaks the feed?** A primary key change, or a nightly `TRUNCATE` and reload, costs a rebuild of that table each time. List such jobs before go-live.
+- **What breaks the feed?** A primary key change, or a nightly `TRUNCATE` and reload, costs a rebuild of that table each time, whether Since is running or stopped when it happens. List such jobs before go-live.
 - **Do you need server-level rights?** No. `ALTER ANY CONNECTION` and `VIEW SERVER STATE` are optional. Without them, the hung-writer alert carries the `KILL` line for you to run.
 - **What retention?** Raise `CHANGE_RETENTION` to 7 days if Since can be down over a long weekend. An outage longer than retention costs a rebuild, never a device re-download.
 
@@ -84,6 +88,18 @@ Change Tracking forgets entries older than `CHANGE_RETENTION` (the setup script 
 A push is one transaction at READ COMMITTED. Each write runs behind a savepoint, so a refused write (a unique or foreign key violation, a failing trigger) undoes only itself and the rest of the batch goes on. A rule that dooms the transaction (an error that cannot be recovered from inside it) rolls everything back and Since reruns the writes one at a time. A deadlock (error 1205) is retried once. Since lowers its own deadlock priority, so your application wins. A row an application transaction holds for longer than `push.lockTimeoutSeconds` gives a 503 `locked`.
 
 A push locks the row it writes with `UPDLOCK, HOLDLOCK`, which also locks the gap where a missing key would go, so two devices creating the same key cannot both succeed. A parent row a child refers to is held with a share lock until the push commits, so an application transaction cannot move the parent underneath it.
+
+## Text in `char`, `varchar` and `text` columns
+
+These columns keep text in the code page of their collation: Windows-1252 for `SQL_Latin1_General_CP1_CI_AS` and the other Latin1 collations, Windows-1251 for `Cyrillic_General_CI_AS`, Shift JIS for `Japanese_CI_AS`, and UTF-8 for a collation whose name ends in `_UTF8` (SQL Server 2019 and later). Since sends every pushed text as Unicode and SQL Server converts it with the column's own collation, so accented and other non-ASCII letters are stored as written, and keys with such letters are found by pushes, pulls and the feed. Reading works for every code page.
+
+A character the column's code page cannot hold, such as a Cyrillic letter or an emoji in a Windows-1252 column, would be stored by SQL Server as `?` or as a similar letter ("ā" as "a") without an error. Since refuses such a change instead: that row of the push is refused, naming the column (the same answer as a value that does not convert), and the other rows go on. To store any text, use `nvarchar` or a `_UTF8` collation.
+
+## `char(n)` and `nchar(n)` keys
+
+SQL Server pads a `char(n)` or `nchar(n)` value with spaces to its full length, and its `=` ignores trailing spaces. Since uses the stored value, padding included, as the key: a `char(6)` key `ab` reaches devices as `"ab    "`, and rows, the feed and rebuilds all use that same text, so every row has exactly one key. Since does not trim it, because `ab` and `ab    ` would then be two texts for one row.
+
+A table with such a key can be synced read-only only. `since check-config` refuses `writable: true` for it, naming the key column, because a device could create `ab` and `ab    ` as two local rows that are one row in SQL Server. To make the table writable, change the key column to `varchar` or `nvarchar` (with a case- and accent-sensitive collation), or keep the table read-only.
 
 ## The uuid key order caveat
 

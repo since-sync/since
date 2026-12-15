@@ -6,8 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	mssql "github.com/microsoft/go-mssqldb"
-
 	"github.com/since-sync/since/internal/config"
 )
 
@@ -89,41 +87,66 @@ func TestKeyParams(t *testing.T) {
 		t.Errorf("params = %v", texts)
 	}
 	m = testMeta(t, "varchar(10)")
-	got, _ = m.keyParams([]string{"b", "a"})
-	if len(got) != 2 || got[0][0] != mssql.VarChar("a") {
-		t.Errorf("a varchar key must go as a varchar parameter, got %#v", got)
+	got, _ = m.keyParams([]string{"b", "café"})
+	if len(got) != 2 || got[0][0] != "b" || got[1][0] != "café" {
+		// The driver sends an mssql.VarChar as raw UTF-8, which the
+		// server reads in the column's code page: a key goes as nvarchar.
+		t.Errorf("a varchar key must go as a plain string, got %#v", got)
 	}
 }
 
-func TestCastTypeKeepsTheTableInCharge(t *testing.T) {
-	for typ, want := range map[string]string{
-		"nvarchar(50)": "nvarchar(max)", "varchar(10)": "varchar(max)", "char(3)": "varchar(max)", "nchar(3)": "nvarchar(max)",
-		"varbinary(16)": "varbinary(max)", "binary(4)": "varbinary(max)", "int": "int", "decimal(9,2)": "decimal(9,2)",
-		"datetime2(7)": "datetime2(7)", "uniqueidentifier": "uniqueidentifier", "xml": "xml",
-	} {
-		if got := castType(typ); got != want {
-			t.Errorf("castType(%s) = %s, want %s", typ, got, want)
-		}
+// Every key comparison converts the nvarchar parameter on the server to
+// the key column's own type and collation, and to NULL when the column's
+// code page cannot hold it.
+func TestKeyComparisonsUseTheColumnsCollation(t *testing.T) {
+	info := config.TableInfo{PrimaryKey: []string{"a", "b"}, Columns: map[string]config.Column{
+		"a": {Type: "varchar(20)", Collation: "Latin1_General_CS_AS"}, "b": {Type: "nvarchar(10)", Collation: "Latin1_General_BIN2"}}}
+	m, err := newTableMeta("dbo", "t", config.Table{}, info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := func(p string) string {
+		return "(CASE WHEN CAST(CAST(" + p + " COLLATE Latin1_General_CS_AS AS varchar(20)) AS nvarchar(max)) COLLATE Latin1_General_BIN2 = " + p +
+			" COLLATE Latin1_General_BIN2 THEN CAST(" + p + " COLLATE Latin1_General_CS_AS AS varchar(20)) END)"
+	}
+	b := func(p string) string { return "(" + p + " COLLATE Latin1_General_BIN2)" }
+	where, _, err := m.keyWhere("x\x1fy")
+	if err != nil || where != "[a] = "+a("@k0")+" AND [b] = "+b("@k1") {
+		t.Errorf("keyWhere = %s %v", where, err)
+	}
+	if q := m.keysQuery(1, ""); !strings.Contains(q, "(t.[a] = "+a("@p0")+" AND t.[b] = "+b("@p1")+")") {
+		t.Errorf("keysQuery = %s", q)
+	}
+	if q := m.afterCondition("ct."); q != "((ct.[a] > "+a("@a0")+") OR (ct.[a] = "+a("@a0")+" AND ct.[b] > "+b("@a1")+"))" {
+		t.Errorf("afterCondition = %s", q)
+	}
+	if q := m.existsQuery(1); !strings.Contains(q, "(VALUES ("+a("@p0")+", "+b("@p1")+"))") {
+		t.Errorf("existsQuery = %s", q)
 	}
 }
 
 func TestColumnParams(t *testing.T) {
 	info := config.TableInfo{Columns: map[string]config.Column{
-		"id": {Type: "uniqueidentifier"}, "name": {Type: "varchar(20)"}, "qty": {Type: "decimal(9,2)"},
+		"id": {Type: "uniqueidentifier"}, "name": {Type: "varchar(20)", Collation: "Cyrillic_General_CI_AS"}, "qty": {Type: "decimal(9,2)"},
+		"note": {Type: "nvarchar(20)", Collation: "Latin1_General_CI_AS"},
 	}}
 	m := &tableMeta{}
-	cols, exprs, args, err := m.columnParams(info, map[string]any{"qty": "1.50", "id": "0f8fad5b-d9cb-469f-a165-70867728950e", "name": "x"})
+	cols, exprs, args, guard, err := m.columnParams(info, map[string]any{"qty": "1.50", "id": "0f8fad5b-d9cb-469f-a165-70867728950e", "name": "x", "note": "y"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(cols, ",") != "id,name,qty" ||
-		strings.Join(exprs, "|") != "CAST(@p0 AS uniqueidentifier)|CAST(@p1 AS varchar(max))|CAST(@p2 AS decimal(9,2))" {
+	if strings.Join(cols, ",") != "id,name,note,qty" ||
+		strings.Join(exprs, "|") != "CAST(@p0 AS uniqueidentifier)|CAST(@p1 COLLATE Cyrillic_General_CI_AS AS varchar(max))|CAST(@p2 AS nvarchar(max))|CAST(@p3 AS decimal(9,2))" {
 		t.Errorf("cols %v exprs %v", cols, exprs)
 	}
-	if v := args[1].(sql.NamedArg).Value; v != mssql.VarChar("x") {
-		t.Errorf("a varchar column must get a varchar parameter, got %#v", v)
+	if v := args[1].(sql.NamedArg).Value; v != "x" {
+		t.Errorf("a varchar column must get a plain string (nvarchar) parameter, got %#v", v)
 	}
-	if _, _, _, err := m.columnParams(info, map[string]any{"nope": 1}); err == nil || !strings.Contains(err.Error(), "does not exist") {
+	want := "IF NOT (CAST(CAST(@p1 COLLATE Cyrillic_General_CI_AS AS varchar(max)) AS nvarchar(max)) COLLATE Latin1_General_BIN2 = @p1 COLLATE Latin1_General_BIN2) THROW 50601, N'1', 1;\n"
+	if guard != want {
+		t.Errorf("guard = %q, want %q", guard, want)
+	}
+	if _, _, _, _, err := m.columnParams(info, map[string]any{"nope": 1}); err == nil || !strings.Contains(err.Error(), "does not exist") {
 		t.Errorf("unknown column: %v", err)
 	}
 }

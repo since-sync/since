@@ -23,7 +23,7 @@ clean:
 # Integration tests against the databases in docker-compose.yml. They are
 # for contributors: they need Docker, mongosh, psql and a PostgreSQL 16
 # pg_dump (see CONTRIBUTING.md).
-.PHONY: test-integration dev-up dev-down preflight preflight-tools
+.PHONY: test-docker test-docker-down test-integration dev-up dev-down preflight preflight-tools
 # mongo-init is a one-shot container that exits when it is done, and
 # `up --wait` treats any exited container as a failure. So the long-running
 # databases are started with --wait, and the one-shot runs on its own after.
@@ -50,3 +50,14 @@ preflight:
 # default 10 minutes.
 test-integration: preflight-tools dev-up preflight
 	SINCE_TEST_PG=localhost:54329 SINCE_TEST_MONGO=localhost:27019 go test ./... -count=1 -timeout 30m
+
+# Everything in containers, nothing installed on the host but Docker: unit
+# tests, the integration tests of every database and the acceptance matrix.
+#   make test-docker                      all of it
+#   make test-docker DB=postgres          one of postgres, mongodb, sqlserver
+# Output: .test-output/ (git-ignored). Honours COMPOSE_PROJECT_NAME.
+test-docker:
+	@dev/test/docker.sh $(DB)
+
+test-docker-down:
+	docker compose --profile test --profile init down -v --remove-orphans

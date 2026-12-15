@@ -25,6 +25,7 @@ import (
 
 	"github.com/since-sync/since/internal/api"
 	"github.com/since-sync/since/internal/auth"
+	"github.com/since-sync/since/internal/changes"
 	"github.com/since-sync/since/internal/engine"
 	"github.com/since-sync/since/internal/observe"
 )
@@ -61,7 +62,17 @@ func newE2E(t *testing.T) *e2e {
 		stop()
 		<-done
 	})
+	e := x.serveAPI(store)
+	e.obs = obs
+	return e
+}
 
+// serveAPI serves the API over HTTP on the fixture's connector and store,
+// with no feed of its own.
+func (x *connFixture) serveAPI(store changes.Store) *e2e {
+	t := x.t
+	t.Helper()
+	obs := observe.New(quietLog(), nil)
 	key, _ := rsa.GenerateKey(rand.Reader, 2048)
 	enc := base64.RawURLEncoding.EncodeToString
 	jwks, _ := json.Marshal(map[string]any{"keys": []any{map[string]any{

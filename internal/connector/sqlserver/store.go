@@ -755,9 +755,30 @@ func FeedPosition(version, from int64) string {
 	return strconv.FormatInt(version, 10) + ":" + strconv.FormatInt(from, 10)
 }
 
-// ParseFeedPosition is the inverse of FeedPosition.
-func ParseFeedPosition(s string) (version, from int64, err error) {
-	a, b, ok := strings.Cut(s, ":")
+// feedPositionText is FeedPosition followed, when minValid is not empty,
+// by "|" and the minimum valid version the feed last saw of each table,
+// as a JSON object (design 4.8): a start compares them with the tables'
+// minimum valid versions now, which is how a TRUNCATE while Since was
+// stopped is seen.
+func feedPositionText(version, from int64, minValid map[string]int64) string {
+	pos := FeedPosition(version, from)
+	if len(minValid) == 0 {
+		return pos
+	}
+	b, err := json.Marshal(minValid)
+	if err != nil {
+		// Strings and integers only: Marshal cannot fail.
+		panic(err)
+	}
+	return pos + "|" + string(b)
+}
+
+// parseFeedPositionText is the inverse of feedPositionText. minValid is
+// nil for a position without the tables' versions, as the first format
+// wrote it.
+func parseFeedPositionText(s string) (version, from int64, minValid map[string]int64, err error) {
+	head, tail, hasTail := strings.Cut(s, "|")
+	a, b, ok := strings.Cut(head, ":")
 	if ok {
 		version, err = strconv.ParseInt(a, 10, 64)
 		if err == nil {
@@ -765,23 +786,45 @@ func ParseFeedPosition(s string) (version, from int64, err error) {
 		}
 	}
 	if !ok || err != nil || version < 0 || from < 0 || from > version {
-		return 0, 0, fmt.Errorf("changes: feed position %q is not version:from", s)
+		return 0, 0, nil, fmt.Errorf("changes: feed position %q is not version:from", s)
 	}
-	return version, from, nil
+	if hasTail {
+		if err := json.Unmarshal([]byte(tail), &minValid); err != nil {
+			return 0, 0, nil, fmt.Errorf("changes: feed position %q: the tables' minimum valid versions: %w", s, err)
+		}
+	}
+	return version, from, minValid, nil
+}
+
+// ParseFeedPosition is the inverse of FeedPosition; it also reads the
+// text of feedPositionText and leaves the tables' versions out.
+func ParseFeedPosition(s string) (version, from int64, err error) {
+	version, from, _, err = parseFeedPositionText(s)
+	return version, from, err
 }
 
 // SetFeedPosition implements changes.WriteTx. position is FeedPosition's
-// text; the row holds {"version": int, "from": int}.
+// or feedPositionText's text; the row holds {"version": int, "from": int},
+// with "minValid": {table: int} when the text has the tables' versions.
 func (w *writeTx) SetFeedPosition(ctx context.Context, position string) error {
-	version, from, err := ParseFeedPosition(position)
-	if err != nil {
-		return err
-	}
-	data, err := json.Marshal(map[string]int64{"version": version, "from": from})
+	data, err := feedPositionDoc(position)
 	if err != nil {
 		return err
 	}
 	return w.upsert(ctx, changes.DocFeedPosition, data)
+}
+
+// feedPositionDoc is the feed_position row of a position text.
+func feedPositionDoc(position string) ([]byte, error) {
+	version, from, minValid, err := parseFeedPositionText(position)
+	if err != nil {
+		return nil, err
+	}
+	doc := map[string]any{"version": version, "from": from}
+	if len(minValid) > 0 {
+		doc["minValid"] = minValid
+	}
+	return json.Marshal(doc)
 }
 
 // Get implements changes.Reader.

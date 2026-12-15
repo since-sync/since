@@ -72,7 +72,7 @@ func (m *tableMeta) keysQuery(n int, hint string) string {
 			if i > 0 {
 				b.WriteString(", ")
 			}
-			b.WriteString("@p" + strconv.Itoa(p))
+			b.WriteString(m.keyArg(0, "@p"+strconv.Itoa(p)))
 			p++
 		}
 		b.WriteString(")")
@@ -86,7 +86,7 @@ func (m *tableMeta) keysQuery(n int, hint string) string {
 				if j > 0 {
 					b.WriteString(" AND ")
 				}
-				b.WriteString("t." + ctIdent(k) + " = @p" + strconv.Itoa(p))
+				b.WriteString("t." + ctIdent(k) + " = " + m.keyArg(j, "@p"+strconv.Itoa(p)))
 				p++
 			}
 			b.WriteString(")")

@@ -18,7 +18,29 @@ go test ./...                        # everything that needs no database; the re
 
 The TypeScript client lives in its own repository, https://github.com/since-sync/since-js, with its own checks.
 
-### Running the integration tests
+### Running the whole suite with only Docker (recommended)
+
+```sh
+make test-docker                     # unit tests, PostgreSQL, MongoDB, SQL Server and the acceptance matrix
+make test-docker DB=postgres         # one database: postgres, mongodb or sqlserver
+make test-docker-down                # only if a run was killed and left containers behind
+```
+
+This needs only Docker with the compose plugin. Nothing else is installed on your machine: Go, a C compiler, `psql`, `pg_dump` (16) and `mongosh` live in a test container (`dev/test/Dockerfile`), and PostgreSQL, MongoDB and SQL Server run as containers next to it. The command builds the runner, starts the databases, waits until each is healthy, runs the tests, prints one line per database and stops and deletes everything it started. It exits non-zero if anything failed. The full output is in `.test-output/` (git-ignored): `full.log`, one log per database, and `summary.txt`. The Go module and build caches are kept in two Docker volumes, so the second run is much faster than the first. Every step prints a banner, so a failure says which step it was; a database that does not become healthy has its log printed for you.
+
+What it runs: `go vet` and every unit test; the PostgreSQL, MongoDB and SQL Server suites; the acceptance matrix (`internal/acceptance`), which starts the real server and drives it with real clients on each database. The MongoDB fault-injection tests stay skipped: they kill and restart members of a three-member replica set (the `mongodb-faults` CI job), which one container cannot do.
+
+Run times: not measured yet. (CI is switched off for now, so there is no CI figure; the first full run also downloads the images, the Go modules and the apt packages.)
+
+**Troubleshooting**
+
+- **Intel Homebrew on an Apple chip, or a Homebrew that cannot install `mongosh` or `psql`.** Use this command: it does not use Homebrew at all.
+- **A port is busy** (54329 or 27019). Another run, or `make dev-up` from this or another clone, holds it. Run `make dev-down` (or `make test-docker-down`) there, or stop the other containers (`docker ps`).
+- **SQL Server is slow or never becomes healthy on an Apple chip.** The image exists only for Intel (amd64), so Docker runs it under emulation. In Docker Desktop turn on Settings, General, "Use Rosetta for x86_64/amd64 emulation on Apple Silicon", and give Docker at least 4 GB of memory. It can take several minutes to start; `TEST_DOCKER_WAIT=900 make test-docker` waits longer. `make test-docker DB=postgres` skips it.
+- **A second clone on the same machine.** Compose names a project after the folder, so two folders both called `since` share containers and `down -v` in one deletes the other's databases. Give each its own name: `COMPOSE_PROJECT_NAME=since-two make test-docker`. Ports are fixed, so run one at a time.
+- **The image does not build.** The error names the download that failed (apt, Go or the module proxy). A network that blocks `apt.postgresql.org`, `repo.mongodb.org` or `mcr.microsoft.com` needs those allowed.
+
+### Running the integration tests on the host
 
 The integration tests are for people who change the server. They run against real PostgreSQL and MongoDB in Docker, so a user who only wants to try Since does not need them.
 
