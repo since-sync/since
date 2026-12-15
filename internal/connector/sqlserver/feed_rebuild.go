@@ -51,6 +51,7 @@ func (f *Feed) rebuilder() *rebuild.Rebuilder {
 		ProbeRows:     f.cfg.Changes.ProbeRows,
 		RemovedTables: f.cfg.Changes.RemovedTables,
 		Log:           f.log,
+		WarnReason:    historyLostReason,
 		Written:       f.progress.RebuildWrote,
 	})
 }

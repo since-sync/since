@@ -743,7 +743,7 @@ func TestPollTruncateOnAQuietDatabase(t *testing.T) {
 	}
 	var logged bytes.Buffer
 	f.log = slog.New(slog.NewTextHandler(&logged, nil))
-	marks := func() int { return strings.Count(logged.String(), "needs a rebuild") }
+	marks := func() int { return strings.Count(logged.String(), "history was lost") }
 	src.mu.Lock()
 	delete(src.live["sites"], "1")
 	clear(src.ct["sites"])
@@ -760,6 +760,20 @@ func TestPollTruncateOnAQuietDatabase(t *testing.T) {
 	// The move is seen once: the next polls do not rebuild again.
 	if marks() != 1 {
 		t.Fatalf("%d rebuild marks for one TRUNCATE:\n%s", marks(), logged.String())
+	}
+	// Since repaired it by itself: warnings that name the table and what
+	// was rewritten and removed, and no error.
+	for _, line := range strings.Split(logged.String(), "\n") {
+		if strings.Contains(line, "level=ERROR") {
+			t.Errorf("a repaired TRUNCATE is logged as an error: %s", line)
+		}
+	}
+	if !strings.Contains(logged.String(), "level=WARN msg=\"Change Tracking history was lost for table(s) rooms, sites") ||
+		!strings.Contains(logged.String(), "truncates or reloads a synced table") {
+		t.Errorf("no warning naming the table and what to check:\n%s", logged.String())
+	}
+	if !strings.Contains(logged.String(), "level=WARN msg=\"since_changes rebuild finished\"") || !strings.Contains(logged.String(), "written=") || !strings.Contains(logged.String(), "deleted=") {
+		t.Errorf("no warning with the rows rewritten and removed:\n%s", logged.String())
 	}
 	src.commit(func(v int64) { src.set(v, "notes", "c", map[string]any{"id": "c"}) })
 	mustPoll(t, f)

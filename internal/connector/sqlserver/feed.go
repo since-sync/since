@@ -1082,8 +1082,13 @@ func (f *Feed) markLost(ctx context.Context, tables []string, pos string) (strin
 	if len(union) >= len(f.order) && subset(f.order, union) {
 		union = nil
 	}
-	feedcore.Critical(f.Observe, f.log, observe.RebuildNeeded, feedcore.RebuildNeededMessage,
-		"why", reason, "cause", feedcore.CauseTokenLost, "tables", tables, "from", pos)
+	// Since repairs this itself (the tables are rebuilt from their current
+	// rows before the feed goes on), so it is a warning, not an error.
+	f.log.Warn(fmt.Sprintf("Change Tracking history was lost for table(s) %s (a TRUNCATE of a synced table, Change Tracking turned off and on, or Since down for longer than the retention). "+
+		"Since repairs it by rebuilding those tables from their current rows, and devices keep their cursors. Nothing needs doing; "+
+		"if you did not expect it, check for a job that truncates or reloads a synced table. The rebuild's \"rows written\" and \"deleted\" follow when it finishes",
+		strings.Join(tables, ", ")),
+		"event", string(observe.RebuildNeeded), "why", reason, "cause", feedcore.CauseTokenLost, "tables", tables, "from", pos)
 	if err := f.side.MarkRebuildAt(ctx, pos, reason, union); err != nil {
 		return "", err
 	}

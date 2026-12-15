@@ -114,6 +114,11 @@ type Options struct {
 	// Now is the clock that stamps each batch (the entries' changed_at is
 	// the scan time). Default time.Now.
 	Now func() time.Time
+	// WarnReason, when not empty, makes the end line of a rebuild whose
+	// reason starts with it a warning that names the tables and what was
+	// rewritten and removed (a repair Since made by itself, which the
+	// operator may want to look at), not an info line.
+	WarnReason string
 	// Written, when set, is called after each batch with the number of
 	// entry writes it made.
 	Written func(n int64)
@@ -327,7 +332,11 @@ func (r *Rebuilder) Run(ctx context.Context, src apply.Source, reason string, ha
 		return run.res, run.failed(err)
 	}
 	run.res.Took = time.Since(began)
-	r.opts.Log.Info("since_changes rebuild finished", "reason", mark.Reason, "rows compared", run.res.Scanned,
+	level := slog.LevelInfo
+	if r.opts.WarnReason != "" && strings.HasPrefix(mark.Reason, r.opts.WarnReason) {
+		level = slog.LevelWarn
+	}
+	r.opts.Log.Log(ctx, level, "since_changes rebuild finished", "reason", mark.Reason, "tables", r.tablesOf(mark), "rows compared", run.res.Scanned,
 		"entries checked for deletes", run.res.Checked, "written", run.res.Written, "deleted", run.res.Deleted,
 		"took", observe.Seconds(run.res.Took), "first setup", run.res.FirstSetup)
 	return run.res, nil
