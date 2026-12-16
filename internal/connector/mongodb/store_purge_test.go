@@ -241,3 +241,32 @@ func TestStorePurgeCompletesUnderContinuousWriters(t *testing.T) {
 		t.Error("the writer never ran")
 	}
 }
+
+// A transaction holds the lease document from its fence on, also when the
+// fence lands in the same millisecond as the fence before it (the commit of
+// the previous transaction). Then the expiry it sets is the value already
+// stored, and only the write count makes the update a real one. Without it
+// a second transaction passed its own fence beside the first, a few times
+// in some hundred, and the two met later as a WriteConflict in the middle
+// of a writer's transaction.
+func TestStoreFenceHoldsTheLeaseWithinOneMillisecond(t *testing.T) {
+	s, _ := entryStore(t)
+	ctx := context.Background()
+	for i := 0; i < 400; i++ {
+		inTx(t, s, func(changes.WriteTx) error { return nil })
+		first, err := s.begin(ctx, "w")
+		if err != nil {
+			t.Fatalf("round %d: %v", i, err)
+		}
+		second, err := s.begin(ctx, "w")
+		if err == nil {
+			second.Rollback(ctx)
+			first.Rollback(ctx)
+			t.Fatalf("round %d: a second transaction passed the fence while the first held it", i)
+		}
+		first.Rollback(ctx)
+		if !isConflict(err) {
+			t.Fatalf("round %d: the second fence failed with %v, want a write conflict", i, err)
+		}
+	}
+}

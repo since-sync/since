@@ -932,8 +932,23 @@ func TestFeedBatchesAndCrashes(t *testing.T) {
 		r.settle()
 		check(label, before)
 	}
+	// The fault store counts a move just after its commit, so a commit can be
+	// visible a moment before it is counted. Wait until the last one is
+	// counted before reading the count, and again before comparing; without
+	// that the settle before this point was sometimes counted late, as a
+	// fourth move.
+	counted := func() {
+		t.Helper()
+		r.waitFor("the last move to be counted", func() bool {
+			moves := r.fault.appliedMoves()
+			_, applied := r.counters()
+			return len(moves) > 0 && moves[len(moves)-1] >= applied
+		})
+	}
+	counted()
 	moves := len(r.fault.appliedMoves())
 	update("plain", "one")
+	counted()
 	// settle added two marker transactions after the update.
 	if got := len(r.fault.appliedMoves()) - moves; got != 3 {
 		t.Errorf("applied_through moved %d times for the update and two markers, want 3", got)

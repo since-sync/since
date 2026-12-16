@@ -136,9 +136,9 @@ func (t *pushTx) entries(ctx context.Context, table string, keys []string) (map[
 	octx, cancel := t.op(ctx)
 	defer cancel()
 	list, err := queryEntries(octx, t.tx, "WITH e AS (SELECT "+rawColumns+
-		", ROW_NUMBER() OVER (PARTITION BY doc_id ORDER BY deleted, position DESC) AS rn FROM "+qualifiedTable+
-		" WHERE source_table = @t AND doc_id IN "+inList("@ids", sqlval.MaxKeyBytes)+
-		") SELECT "+entryColumns+" FROM e WHERE rn = 1",
+		", ROW_NUMBER() OVER (PARTITION BY doc_id ORDER BY deleted, position DESC) AS rn FROM "+keyRows("@ids", sqlval.MaxKeyBytes)+
+		" JOIN "+qualifiedTable+" AS c WITH (FORCESEEK) ON c.source_table = @t AND c.doc_id = k.d"+
+		") SELECT "+entryColumns+" FROM e WHERE rn = 1"+seekByKey,
 		sqlNamed("t", vb(table)), sqlNamed("ids", hexList(keys)))
 	if err != nil {
 		return nil, classify(err)

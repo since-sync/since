@@ -55,7 +55,7 @@ func pgRefusal(code, message, constraint, where string) error {
 			name = code
 		}
 		detail := redactKey(message)
-		return &connector.ConstraintError{Constraint: name, Detail: detail, LogDetail: "SQLSTATE " + code + " " + name}
+		return &connector.ConstraintError{Constraint: name, Detail: detail, LogDetail: "SQLSTATE " + code + " " + name, Unique: code == "23505"}
 	case class == "22" && !inFunction:
 		return &connector.ConstraintError{Constraint: code, Detail: message, LogDetail: "SQLSTATE " + code + ": " + redactQuoted(message)}
 	}

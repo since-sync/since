@@ -61,6 +61,11 @@ type ConstraintError struct {
 	Constraint string
 	Detail     string
 	LogDetail  string
+	// Unique says the refusal is a duplicate key: a unique index or the
+	// primary key already holds the value. For an insert that can mean
+	// another transaction saved the same row a moment earlier, so the
+	// engine decides such a push once more before it rejects the change.
+	Unique bool
 }
 
 func (e *ConstraintError) Error() string { return "constraint " + e.Constraint + ": " + e.Detail }
