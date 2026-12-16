@@ -16,7 +16,7 @@ Your database ──change feed──▶ Since ──check / pull / push──�
 
 ## Quickstart, server
 
-Needs Go 1.24 and a C compiler, `psql`, and a Postgres with `wal_level = logical`. This uses the todo example; [Getting started](docs/getting-started.md) explains each step and shows how to point it at your own database.
+Needs Go 1.24, `psql`, a C compiler for the local journal (optional: `make build-nocgo` builds without one), and a Postgres with `wal_level = logical`. This uses the todo example; [Getting started](docs/getting-started.md) explains each step and shows how to point it at your own database.
 
 ```sh
 git clone https://github.com/since-sync/since && cd since && make build
@@ -101,10 +101,12 @@ The SDK created the `tasks` table in your file on the first pull; your update is
 
   | Database | Status |
   | --- | --- |
-  | PostgreSQL | Works. Logical replication (`wal_level = logical`). Tested on 16 and 17. |
-  | MongoDB | Experimental. A replica set (a single node is enough), version 7.0 or later; 8.0 runs in a non-blocking test job and is not yet listed as supported. Not supported: standalone servers, sharded clusters, views, time-series collections, and a writable collection whose `_id` is not an ObjectId or a UUID. See [the MongoDB page](docs/connectors/mongodb.md). |
-  | SQL Server | Experimental. SQL Server 2016 or later, Azure SQL Database and Managed Instance, with Change Tracking (no CDC and no Enterprise edition needed). A table needs a primary key. See [the SQL Server page](docs/connectors/sqlserver.md). |
+  | PostgreSQL | Supported in the beta. Logical replication (`wal_level = logical`). Tested on 16 and 17. |
+  | MongoDB | Experimental. It passes the same acceptance, client and restart-and-kill soak tests as PostgreSQL, but has far fewer hours of running behind it, and two fixes made on 2026-12-15 (the purge under load, and the write lease) have not yet been re-proven in a long run. A replica set (a single node is enough), version 7.0; 8.0 runs in a non-blocking test job. Not supported: standalone servers, sharded clusters, views, time-series collections, and a writable collection whose `_id` is not an ObjectId or a UUID. See [the MongoDB page](docs/connectors/mongodb.md). |
+  | SQL Server | Experimental. It passes the same tests as PostgreSQL. It first ran against a real server on 2026-12-13, and two data defects (text conversion and TRUNCATE detection) were found and fixed in the release review. Change Tracking (no CDC and no Enterprise edition needed). Tested on SQL Server 2022 (2019 in a non-blocking job); 2016, Azure SQL Database and Managed Instance are expected to work and not yet tested. A table devices write needs a single `uniqueidentifier` key. See [the SQL Server page](docs/connectors/sqlserver.md). |
   | MySQL | Planned. |
+
+  Experimental means: use it for trials and for data you can restore. It becomes supported when the checks listed in the [beta readiness notes](docs/design/beta-readiness.md) pass, which is a README change, not a new release. The [beta notes](docs/beta-notes.md) list what this beta was tested with and its known limits.
 - **A UUID primary key on every table devices write.** Devices create rows offline and mint their keys. [Migrating an integer key](docs/troubleshooting.md#migrating-to-uuid-keys) keeps the integer for existing code. Tables devices only read (`writable: false`) keep any single-column key, and a reference table every device receives in full (statuses, units) is declared with `"scopes": false`.
 - **A JWT issuer** you already use, or a shared secret for internal services.
 - **Persistent local or block storage** for the journal.
@@ -116,7 +118,7 @@ Since is a preview: the protocol only adds fields and never changes the meaning 
 ## Build
 
 ```sh
-make build                      # Go 1.24+ and a C compiler: the SQLite journal uses cgo
+make build                      # Go 1.24+ and a C compiler (the SQLite journal uses cgo); make build-nocgo needs none
 ./since check-config --config since.json
 ./since serve --config since.json
 ```
