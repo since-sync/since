@@ -55,7 +55,7 @@ const manager = new LinkManager([myLink], { maxConnections: 3 });
 
 `start` takes an advert and the two callbacks, `connected` and `unavailable`. The core does not call it yet. A custom link is a class with the methods from the carrier SDK README:
 
-The `Link` types come from the client's `src/link.ts`. That file is on the `feature/carrier-link` branch of since-js, not on `main`.
+The `Link` types come from the client's `src/link.ts`. That file is on the `main` branch of since-js.
 
 ```ts
 import type { Advert, Channel, Link, LinkEvents, PeerSighting } from "@since-sync/client";

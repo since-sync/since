@@ -163,13 +163,13 @@ Both repositories, `since` and `since-js`, are private. Check your access first.
    ```sh
    git clone https://github.com/since-sync/since
    cd since
-   git checkout feature/sqlserver
+   git checkout main
    git branch --show-current
    ```
 
-   You should see: the last line prints `feature/sqlserver`.
+   You should see: the last line prints `main`.
 
-   The server branch is `feature/sqlserver` because it is simply the newest development branch and holds the latest logging and fixes. Nothing about SQL Server is needed for this walk-through.
+   The `main` branch holds the beta (tag `v0.3.0-beta.1`).
 
 ## Step 2: Clone the client and check out its branch
 

@@ -73,7 +73,7 @@ Location is needed on Android 11 and older only. The README says to scope it wit
 
 ## The link contract
 
-The core and any link agree on a small contract. The contract is `src/link.ts` on the `feature/carrier-link` branch of since-js. The carrier SDK has its own copy in `src/contract.ts`. Its commit message says the contract was copied from the core.
+The core and any link agree on a small contract. The contract is `src/link.ts` on the `main` branch of since-js. The carrier SDK has its own copy in `src/contract.ts`. Its commit message says the contract was copied from the core.
 
 ## Known gaps
 

@@ -36,7 +36,7 @@ It runs one sync at a time. A request made during a sync runs once after it.
 Each write sets the timestamp column of the row. Every local write must set it, for example through one helper that every create and edit goes through. The SDK does not set it for you.
 
 - **With op-sqlite or expo-sqlite**, the SDK hears your writes by itself, so pushes start on their own. Expo needs the change listener, see [Platforms]({% link client/platforms.md %}).
-- **With better-sqlite3**, call `notifyChanged()` after your writes. It returns at once and never throws. The push goes out about two seconds later, and a burst of edits shares one push.
+- **With better-sqlite3**, call `notifyChanged()` after your writes. It returns at once and never throws. The push goes out about two seconds later (never more than four seconds after the first unsent write, even if the app keeps writing), and a burst of edits shares one push.
 
 ```ts
 db.prepare("UPDATE tasks SET done = ?, updated_at = ? WHERE id = ?").run(1, new Date().toISOString(), id);

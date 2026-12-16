@@ -72,14 +72,14 @@ Then:
 ```sh
 git clone https://github.com/since-sync/since
 cd since
-git checkout feature/sqlserver
+git checkout main
 make build
 ```
 
 You should see: the command ends with no error text, and a file named `since` appears in the folder. The build takes about a minute the first time, because it downloads the Go libraries.
 
 {: .note }
-The branch `feature/sqlserver` is used because it is simply the newest development branch and holds the latest logging and fixes. The `main` branch does not yet have the pull, push and token log lines or the log file, and the pages here describe `feature/sqlserver`. Nothing about SQL Server is needed for this page.
+The `main` branch holds the beta (tag `v0.3.0-beta.1`). Its [beta notes](https://github.com/since-sync/since/blob/main/docs/beta-notes.md) say what was tested and what the known limits are.
 
 ## Step 2: Create the example database
 

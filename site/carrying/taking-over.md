@@ -35,7 +35,7 @@ npm test
 
 You should see `npm run check` end with no error, and `npm test` print `# pass 153` and `# fail 0` (the count grows as tests are added). It needs Node 22 or later, as the repository's CI does. The package does not need the client repository to build or test.
 
-**The link contract** is in the client repository, `since-js`, branch `feature/carrier-link`, file `src/link.ts`. It defines the `Advert`, `PeerSighting`, `Channel`, `LinkEvents`, `Link`, `LinkSet` and `LinkSetEvents` types. The carrier SDK keeps a copy in `src/contract.ts`.
+**The link contract** is in the client repository, `since-js`, branch `main`, file `src/link.ts`. It defines the `Advert`, `PeerSighting`, `Channel`, `LinkEvents`, `Link`, `LinkSet` and `LinkSetEvents` types. The carrier SDK keeps a copy in `src/contract.ts`.
 
 ## What does not exist
 

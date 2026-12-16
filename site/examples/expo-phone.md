@@ -98,12 +98,12 @@ You should see: one long line with two dots in it. Copy the whole line. It is a 
 
 ## Step 4: Get the app and install it
 
-The app is in the `since-js` repository, on the branch `beta/integration`. In terminal 2:
+The app is in the `since-js` repository, on the branch `main`. In terminal 2:
 
 ```sh
 cd /path/to/since-js
 git fetch origin
-git checkout beta/integration
+git checkout main
 git branch --show-current
 npm ci
 cd examples/expo-todo
@@ -111,7 +111,7 @@ npm install
 npm run link-client
 ```
 
-You should see: the branch name `beta/integration`; then `npm run link-client` ends with `The client is installed in node_modules/@since-sync/client`. It builds the SDK, packs it, and installs the packed copy into the app. The first run takes a few minutes.
+You should see: the branch name `main`; then `npm run link-client` ends with `The client is installed in node_modules/@since-sync/client`. It builds the SDK, packs it, and installs the packed copy into the app. The first run takes a few minutes.
 
 {: .warning }
 Run `npm run link-client` again after every `npm install` (a plain `npm install` removes the SDK from the app) and after every change to the SDK.
