@@ -53,7 +53,26 @@ func hexList(ss []string) string {
 	return string(b)
 }
 
-// inList is the varbinary values of a hexList parameter, as a subquery.
+// keyRows is the distinct varbinary values of a hexList parameter as a
+// derived table k with one column d, to join since_changes to.
+//
+// Queries that find entries by a list of keys join k to since_changes with
+// FORCESEEK and OPTION (LOOP JOIN, FORCE ORDER): for each key, one seek.
+// Left to itself the optimizer cannot know how many keys the JSON holds or,
+// for a table whose rows were all written a moment ago, how many entries
+// source_table = @t has; it then sometimes walks every entry of the table
+// once per key, and a plan made while since_changes was small is reused when
+// it is large. On a first copy that turned one second per table into two
+// minutes.
+func keyRows(param string, size int) string {
+	return fmt.Sprintf("(SELECT DISTINCT CONVERT(varbinary(%d), value, 2) AS d FROM OPENJSON(%s)) AS k", size, param)
+}
+
+// seekByKey is the hint that goes with keyRows, at the end of the statement.
+const seekByKey = " OPTION (LOOP JOIN, FORCE ORDER)"
+
+// inList is the varbinary values of a hexList parameter, as a subquery. It
+// is for short lists compared with a column that is not a key of an entry.
 func inList(param string, size int) string {
 	return fmt.Sprintf("(SELECT CONVERT(varbinary(%d), value, 2) FROM OPENJSON(%s))", size, param)
 }
@@ -113,8 +132,9 @@ func lookupEntries(ctx context.Context, q querier, table string, docIDs []string
 	if len(docIDs) == 0 {
 		return out, nil
 	}
-	list, err := queryEntries(ctx, q, "SELECT "+entryColumns+" FROM "+qualifiedTable+
-		" WHERE source_table = @t AND deleted = 0 AND doc_id IN "+inList("@ids", sqlval.MaxKeyBytes),
+	list, err := queryEntries(ctx, q, "SELECT "+entryColumns+" FROM "+keyRows("@ids", sqlval.MaxKeyBytes)+
+		" JOIN "+qualifiedTable+" AS c WITH (FORCESEEK) ON c.source_table = @t AND c.doc_id = k.d"+
+		" WHERE c.deleted = 0"+seekByKey,
 		sql.Named("t", vb(table)), sql.Named("ids", hexList(docIDs)))
 	if err != nil {
 		return nil, err
@@ -152,11 +172,12 @@ func childEntries(ctx context.Context, q querier, childTable string, parentKeys 
 	}
 	return queryEntries(ctx, q, "WITH ch AS (\n"+
 		"  SELECT "+strings.Join(cols, ", ")+", ROW_NUMBER() OVER (PARTITION BY c.doc_id ORDER BY c.deleted, c.position DESC) AS rn\n"+
-		"    FROM "+qualifiedTable+" AS c\n"+
-		"   WHERE c.source_table = @t AND c.parent IN "+inList("@keys", sqlval.MaxKeyBytes)+"\n"+
+		"    FROM "+keyRows("@keys", sqlval.MaxKeyBytes)+"\n"+
+		"    JOIN "+qualifiedTable+" AS c WITH (FORCESEEK) ON c.source_table = @t AND c.parent = k.d\n"+
+		"   WHERE c.parent IS NOT NULL\n"+
 		"     AND (c.deleted = 0 OR (c.position > "+counterOf(changes.DocAppliedThrough)+"\n"+
 		"          AND NOT EXISTS (SELECT 1 FROM "+qualifiedTable+" AS l WHERE l.source_table = c.source_table AND l.doc_id = c.doc_id AND l.deleted = 0))))\n"+
-		"SELECT "+entryColumns+" FROM ch WHERE rn = 1 ORDER BY doc_id",
+		"SELECT "+entryColumns+" FROM ch WHERE rn = 1 ORDER BY doc_id"+seekByKey,
 		sql.Named("t", vb(childTable)), sql.Named("keys", hexList(parentKeys)))
 }
 
@@ -576,10 +597,9 @@ func (w *writeTx) MarkTableDeleted(ctx context.Context, table string, txn int64,
 		return 0, 0, 0, w.abort(err)
 	}
 	_, err = w.tx.ExecContext(ctx, "UPDATE c SET deleted = 1, position = @first + k.i - 1, txn = @x, changed_at = @at, edits = ISNULL(c.edits, 0) + 1\n"+
-		"  FROM "+qualifiedTable+" AS c\n"+
-		"  JOIN OPENJSON(@keys) WITH (d varchar(2000) '$.d', s varchar(1000) '$.s', i int '$.i') AS k\n"+
-		"    ON c.doc_id = CONVERT(varbinary(1000), k.d, 2) AND c.scope = CONVERT(varbinary(500), k.s, 2)\n"+
-		" WHERE c.source_table = @t",
+		"  FROM OPENJSON(@keys) WITH (d varchar(2000) '$.d', s varchar(1000) '$.s', i int '$.i') AS k\n"+
+		"  JOIN "+qualifiedTable+" AS c WITH (FORCESEEK)\n"+
+		"    ON c.source_table = @t AND c.doc_id = CONVERT(varbinary(1000), k.d, 2) AND c.scope = CONVERT(varbinary(500), k.s, 2)"+seekByKey,
 		sql.Named("t", vb(table)), sql.Named("first", first), sql.Named("x", txn), sql.Named("at", at.UTC()), sql.Named("keys", string(list)))
 	if err != nil {
 		return 0, 0, 0, w.fail(ctx, err)
