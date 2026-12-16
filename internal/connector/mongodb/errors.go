@@ -120,7 +120,7 @@ func classify(err error) error {
 		case codeDuplicateKey:
 			name, detail := duplicateKey(se.message)
 			return &dbError{"23505", &connector.ConstraintError{
-				Constraint: name, Detail: detail, LogDetail: "DuplicateKey on index " + name}}
+				Constraint: name, Detail: detail, LogDetail: "DuplicateKey on index " + name, Unique: true}}
 		case codeDocValidation:
 			detail := "document failed validation"
 			if len(se.details) > 0 {

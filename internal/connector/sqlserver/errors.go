@@ -121,7 +121,7 @@ func classify(err error) error {
 	logMsg := fmt.Sprintf("SQL Server error %d: %s", n, redactMessage(me.Message))
 	refusal := func(state, constraint, detail, logDetail string) error {
 		return &dbError{state: state, msg: logMsg, err: &connector.ConstraintError{
-			Constraint: constraint, Detail: detail, LogDetail: logDetail}}
+			Constraint: constraint, Detail: detail, LogDetail: logDetail, Unique: state == "23505"}}
 	}
 	// A rule's own text is written by its author and may quote the row:
 	// it goes to the device, never to logs.

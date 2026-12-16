@@ -353,23 +353,24 @@ type abortedWrite struct {
 func (e *abortedWrite) Error() string { return "a refused write aborted the push transaction" }
 
 // insertRace is a push transaction whose insert of change idx the database
-// refused on a constraint. A row that is missing cannot be locked, so
+// refused on a duplicate key. A row that is missing cannot be locked, so
 // another transaction (very often the same push, sent twice by a device
 // that reconnected) may have inserted the same key after this one looked
 // for it; the insert then fails on the primary key although nothing is
 // wrong with the change. The push runs once more as a fresh transaction,
 // which finds the row and decides the change against it as for any existing
 // row. An insert refused a second time is refused for a reason of its own
-// (a check, another unique index) and its rejection stands.
+// (another unique index holds one of its values) and its rejection stands.
 type insertRace struct{ idx int }
 
 func (e *insertRace) Error() string { return "an insert met a constraint; the push is decided again" }
 
 // racedInsert reports whether err is the database refusing an insert on a
-// constraint for the first time in this push.
+// duplicate key for the first time in this push. Other refusals (a check, a
+// validator) would be the same on a second try and are not tried again.
 func racedInsert(w connector.Write, idx int, raced map[int]bool, err error) bool {
 	var ce *connector.ConstraintError
-	return w.Insert && !raced[idx] && errors.As(err, &ce)
+	return w.Insert && !raced[idx] && errors.As(err, &ce) && ce.Unique
 }
 
 // pushBatches runs a push in one transaction. On a database where a

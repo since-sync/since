@@ -38,6 +38,8 @@ type fakeDB struct {
 	// first, under no lock.
 	refuseInsert map[int]bool
 	onRefuse     func()
+	// refuseOther makes that refusal something other than a duplicate key.
+	refuseOther bool
 	// hold, when set, blocks Lock until it is closed.
 	hold    chan struct{}
 	entered chan struct{}
@@ -110,7 +112,7 @@ func (b *fakeBatch) Apply(ctx context.Context, writes []connector.Write) ([]conn
 			b.db.onRefuse()
 		}
 		for i := range writes {
-			out[i].Err = &connector.ConstraintError{Constraint: "items_pkey", Detail: "duplicate key", LogDetail: "SQLSTATE 23505 items_pkey"}
+			out[i].Err = &connector.ConstraintError{Constraint: "items_pkey", Detail: "duplicate key", LogDetail: "SQLSTATE 23505 items_pkey", Unique: b.db.refuseOther == false}
 		}
 		return out, nil
 	}
@@ -375,4 +377,21 @@ func insertOf(name string) PushChange {
 	c := change(name)
 	c.Version = ""
 	return c
+}
+
+// A refusal that is not a duplicate key (a check, a validator) would be the
+// same on a second try: it is rejected at once.
+func TestPushInsertRefusedForAnotherReasonIsNotTriedAgain(t *testing.T) {
+	db := newFakeDB()
+	delete(db.rows, "a")
+	db.refuseInsert = map[int]bool{1: true}
+	db.refuseOther = true
+	p, set := newFakePusher(t, db, 4)
+	res, err := p.Push(context.Background(), set, []PushChange{insertOf("new")})
+	if err != nil || res[0].Status != Rejected || res[0].Reason != ReasonConstraint {
+		t.Fatalf("result = %+v %v, want rejected on the constraint", res, err)
+	}
+	if db.attempts != 1 {
+		t.Errorf("attempts %d, want 1", db.attempts)
+	}
 }

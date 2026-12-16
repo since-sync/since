@@ -561,9 +561,11 @@ func (c *countingWriter) Begin(ctx context.Context) (connector.Tx, error) {
 
 // TestPushRefusalInsideABatch: a duplicate key or a validator failure
 // aborts the whole MongoDB transaction; the refused change is rejected
-// with the database's reason and the push runs again without it (one
-// rerun). Three refusals: after the second abort the rest run one
-// transaction each (design 8.4).
+// with the database's reason and the push runs again without it. An insert
+// refused on a duplicate key is first decided once more (another push may
+// have saved the same row a moment earlier), so a duplicate key costs one
+// more batch than a validator failure. Three refusals: after the second
+// abort the rest run one transaction each (design 8.4).
 func TestPushRefusalInsideABatch(t *testing.T) {
 	w := newPushWorld(t, `"client"`)
 	site7 := mustScope(t, "tenant_id:42", "site_id:7")
@@ -589,8 +591,8 @@ func TestPushRefusalInsideABatch(t *testing.T) {
 		!strings.Contains(res[1].LogDetail, "work_orders_code") {
 		t.Errorf("duplicate key: %+v", res[1])
 	}
-	if b, x := cw.batches.Load(), cw.txs.Load(); b != 2 || x != 0 {
-		t.Errorf("duplicate key: %d batches, %d single transactions; want 2, 0", b, x)
+	if b, x := cw.batches.Load(), cw.txs.Load(); b != 3 || x != 0 {
+		t.Errorf("duplicate key: %d batches, %d single transactions; want 3, 0", b, x)
 	}
 	for _, n := range []int{8001, 8003} {
 		if _, _, ok := w.stored("work_orders", oid(n).Hex()); !ok {
@@ -616,8 +618,8 @@ func TestPushRefusalInsideABatch(t *testing.T) {
 	if res[0].Reason != engine.ReasonConstraint || !strings.Contains(res[0].Detail, "validation") || strings.Contains(res[0].LogDetail, long) {
 		t.Errorf("validator refusal: %+v", res[0])
 	}
-	if b, x := cw.batches.Load(), cw.txs.Load(); b != 2 || x != 3 {
-		t.Errorf("three refusals: %d batches, %d single transactions; want 2, 3", b, x)
+	if b, x := cw.batches.Load(), cw.txs.Load(); b != 3 || x != 3 {
+		t.Errorf("three refusals: %d batches, %d single transactions; want 3, 3", b, x)
 	}
 	for n, want := range map[int]bool{8011: false, 8012: true, 8013: false, 8014: false, 8015: true} {
 		if _, _, ok := w.stored("work_orders", oid(n).Hex()); ok != want {
