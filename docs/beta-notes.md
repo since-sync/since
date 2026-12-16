@@ -28,20 +28,22 @@ On devices (PostgreSQL): an iPhone 17 (iOS 27.2) and an Android 16 emulator, bot
 
 ## Load
 
-Measured on 2026-12-15 on one Apple M5 laptop that ran the server, the database and every client together (SQL Server under emulation), with default settings. The clients were the real SDK in Node, one SQLite file each. These numbers show how it behaves, not the most it can do.
+Measured on 2026-12-15 on one Apple M5 laptop that ran the server, the database and every client together, with default settings. The clients were the real SDK in Node, one SQLite file each. These numbers show how it behaves, not the most it can do. The guide's Benchmarks page (`site/server/benchmarks.md`) has the full tables and the method.
 
-| 20 tables, half of the rows in every client's scope | PostgreSQL 16 | MongoDB 7 | SQL Server 2022 |
-| --- | --- | --- | --- |
-| First sync, 10 clients at once, 10,000 rows in all | 3 to 4 s | 2 s | 3 s |
-| First sync, 10 clients at once, 200,000 rows in all (100,000 each) | 23 to 25 s | 22 s | 32 s |
-| The same with 50 clients | 133 to 163 s | 133 to 144 s | 205 s |
-| 5,000 rows pushed by 10 clients at once, until saved | 3 s | 3 s | 17 to 18 s |
-| Every client equal to the database after each step | Yes, every run | Yes, every run | Yes, every run |
-| Server memory, highest | 86 MB | 249 MB | 78 MB |
+| 20 tables, half of the rows in every client's scope | PostgreSQL 16 | MongoDB 7 |
+| --- | --- | --- |
+| First sync, 10 clients at once, 10,000 rows in all | 3 to 4 s | 2 s |
+| First sync, 10 clients at once, 200,000 rows in all (100,000 each) | 23 to 25 s | 22 s |
+| The same with 50 clients | 133 to 163 s | 133 to 144 s |
+| 5,000 rows pushed by 10 clients at once, until saved | 3 s | 3 s |
+| Every client equal to the database after each step | Yes, every run | Yes, every run |
+| Server memory, highest | 86 MB | 249 MB |
 
-With the defaults, a change in the database reached every client in 6 to 7 seconds (median) and within 12 in normal runs. A change on one device reached all the others in about 15 seconds. That is the client's 10 second check, not load; `intervalSeconds` sets it.
+SQL Server passed the same checks, with every client equal to the database in every run. Its times are not given: it ran under emulation on this laptop.
 
-On small boxes (the client in Node, 10,000 rows in scope): an arm64 container with 512 MiB and an ARMv7 container with 256 MiB and half a CPU both synced correctly, through a kill, a slow link, a ten minute outage and a stalled connection. Whether the client's memory levels off over hours is not yet known.
+With the defaults, a change made on a device was in the database after 2 seconds (median) and on every other device after about 7. A change made in the database reached every device in 4 to 5 seconds, 10 at most. Those are the client's timers, not load; `intervalSeconds` sets how often a device asks.
+
+On small boxes (the client in Node, 10,000 rows in scope): an arm64 container with 512 MiB and an ARMv7 container with 256 MiB and half a CPU both synced correctly, through a kill, a slow link, a ten minute outage and a stalled connection. In a two hour run the client's own memory stayed flat.
 
 ## Known limits
 
@@ -57,10 +59,10 @@ On small boxes (the client in Node, 10,000 rows in scope): an arm64 container wi
 
 **How it behaves today**
 
-- **Plan for seconds, not instant updates.** See Load above.
+- **Plan for seconds, not instant updates.** About 7 seconds from one device to all the others with the defaults. See Load above.
 - **Under a burst the server turns some uploads away** (`503`, `busy` or, on SQL Server, `locked`). The client sends them again and all arrive. With PostgreSQL and SQL Server ten clients uploading at once is enough; `push.maxConcurrent` (default 8) and `push.lockTimeoutSeconds` set it.
 - **On PostgreSQL the feed saves one source transaction at a time.** If the database is slow to commit (tens of milliseconds each) and writes keep coming, devices fall behind: in one run by up to 48 seconds, and they caught up by themselves. Watch `since_changes_feed_lag_seconds` on `/metrics`.
-- **The first copy of an existing database takes time** before devices can sync: about 8 s (PostgreSQL), 15 s (MongoDB) and 25 to 40 s (SQL Server) for 200,000 rows. The server logs each table as it finishes.
+- **The first copy of an existing database takes time** before devices can sync: about 8 s (PostgreSQL) and 15 s (MongoDB) for 200,000 rows; SQL Server takes longer. The server logs each table as it finishes.
 - **A device's scope is held on the device.** Nothing stops a token from covering more rows than a small device can hold. About 65 to 70 MB of SQLite for 100,000 rows of this size.
 
 - **Whole rows, not fields.** Under `latest`, the later edit of a row wins whole. If one person renames a task and another ticks it later while offline, the rename is lost, and neither device is told. Field-level edits are on the roadmap, after the beta.
