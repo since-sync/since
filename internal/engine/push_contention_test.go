@@ -33,6 +33,11 @@ type fakeDB struct {
 	attempts int
 	commits  int
 	writes   int // writes handed to Apply by batches that committed
+	// refuseInsert names the attempts in which Apply refuses every write
+	// with a constraint error, as a primary key clash does; onRefuse runs
+	// first, under no lock.
+	refuseInsert map[int]bool
+	onRefuse     func()
 	// hold, when set, blocks Lock until it is closed.
 	hold    chan struct{}
 	entered chan struct{}
@@ -100,6 +105,15 @@ func (b *fakeBatch) Apply(ctx context.Context, writes []connector.Write) ([]conn
 		return nil, err
 	}
 	out := make([]connector.WriteResult, len(writes))
+	if b.db.refuseInsert[b.attempt] {
+		if b.db.onRefuse != nil {
+			b.db.onRefuse()
+		}
+		for i := range writes {
+			out[i].Err = &connector.ConstraintError{Constraint: "items_pkey", Detail: "duplicate key", LogDetail: "SQLSTATE 23505 items_pkey"}
+		}
+		return out, nil
+	}
 	b.db.mu.Lock()
 	defer b.db.mu.Unlock()
 	for i, w := range writes {
@@ -314,4 +328,51 @@ func TestPushBusyBeyondMaxConcurrent(t *testing.T) {
 	if _, err := p.Push(context.Background(), set, []PushChange{change("three")}); err != nil {
 		t.Fatalf("after the slot freed: %v", err)
 	}
+}
+
+// The same insert sent twice at the same moment (a device that reconnected
+// and pushed twice): both transactions look for the row before either has
+// saved it, and the second insert meets the primary key. That is not a
+// refusal of the change. The push is decided once more, finds the row the
+// first copy wrote, and answers as it would have one after the other.
+func TestPushInsertThatLostARaceIsDecidedAgain(t *testing.T) {
+	db := newFakeDB()
+	delete(db.rows, "a") // the row is new: the change is an insert
+	db.refuseInsert = map[int]bool{1: true}
+	db.onRefuse = func() {
+		db.mu.Lock()
+		db.rows["a"] = version.Row{"id": "a", "tenant_id": int64(1), "name": "new"}
+		db.mu.Unlock()
+	}
+	p, set := newFakePusher(t, db, 4)
+	res, err := p.Push(context.Background(), set, []PushChange{insertOf("new")})
+	if err != nil || res[0].Status != Applied || len(res[0].Applied) != 0 {
+		t.Fatalf("result = %+v %v, want applied with nothing left to write", res, err)
+	}
+	if db.attempts != 2 || db.writes != 0 {
+		t.Errorf("attempts %d writes %d, want 2 and 0", db.attempts, db.writes)
+	}
+}
+
+// An insert the database refuses for a reason of its own is refused again
+// by the second attempt, and that rejection stands: exactly one more try.
+func TestPushInsertRefusedTwiceIsRejected(t *testing.T) {
+	db := newFakeDB()
+	delete(db.rows, "a")
+	db.refuseInsert = map[int]bool{1: true, 2: true, 3: true}
+	p, set := newFakePusher(t, db, 4)
+	res, err := p.Push(context.Background(), set, []PushChange{insertOf("new")})
+	if err != nil || res[0].Status != Rejected || res[0].Reason != ReasonConstraint {
+		t.Fatalf("result = %+v %v, want rejected on the constraint", res, err)
+	}
+	if db.attempts != 2 || db.commits != 1 {
+		t.Errorf("attempts %d commits %d, want 2 and 1", db.attempts, db.commits)
+	}
+}
+
+// insertOf is change without a version: the device made the row.
+func insertOf(name string) PushChange {
+	c := change(name)
+	c.Version = ""
+	return c
 }

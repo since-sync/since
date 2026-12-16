@@ -352,6 +352,26 @@ type abortedWrite struct {
 
 func (e *abortedWrite) Error() string { return "a refused write aborted the push transaction" }
 
+// insertRace is a push transaction whose insert of change idx the database
+// refused on a constraint. A row that is missing cannot be locked, so
+// another transaction (very often the same push, sent twice by a device
+// that reconnected) may have inserted the same key after this one looked
+// for it; the insert then fails on the primary key although nothing is
+// wrong with the change. The push runs once more as a fresh transaction,
+// which finds the row and decides the change against it as for any existing
+// row. An insert refused a second time is refused for a reason of its own
+// (a check, another unique index) and its rejection stands.
+type insertRace struct{ idx int }
+
+func (e *insertRace) Error() string { return "an insert met a constraint; the push is decided again" }
+
+// racedInsert reports whether err is the database refusing an insert on a
+// constraint for the first time in this push.
+func racedInsert(w connector.Write, idx int, raced map[int]bool, err error) bool {
+	var ce *connector.ConstraintError
+	return w.Insert && !raced[idx] && errors.As(err, &ce)
+}
+
 // pushBatches runs a push in one transaction. On a database where a
 // refused write aborts the whole transaction (docs/design/mongodb.md 8.4)
 // the refused change is recorded as rejected and the push runs again
@@ -360,8 +380,14 @@ func (e *abortedWrite) Error() string { return "a refused write aborted the push
 // change. A push with no refusal is one transaction.
 func (p *Pusher) pushBatches(ctx context.Context, bw connector.BatchWriter, set scope.Set, changes []PushChange) ([]Result, error) {
 	var refused map[int]Result
+	raced := map[int]bool{}
 	for {
-		out, err := withRetry(ctx, p, func() ([]Result, error) { return p.pushBatch(ctx, bw, set, changes, refused) })
+		out, err := withRetry(ctx, p, func() ([]Result, error) { return p.pushBatch(ctx, bw, set, changes, refused, raced) })
+		var ir *insertRace
+		if errors.As(err, &ir) {
+			raced[ir.idx] = true
+			continue
+		}
 		var ab *abortedWrite
 		if !errors.As(err, &ab) {
 			return out, err
@@ -391,7 +417,7 @@ func (p *Pusher) pushEach(ctx context.Context, set scope.Set, changes []PushChan
 				Detail: fmt.Sprintf("over the limit of %d changes per request", p.MaxChanges)}
 			continue
 		}
-		r, err := withRetry(ctx, p, func() (Result, error) { return p.one(ctx, set, c) })
+		r, err := withRetry(ctx, p, func() (Result, error) { return p.one(ctx, set, c, false) })
 		if err != nil {
 			return nil, err
 		}
@@ -408,7 +434,11 @@ func (p *Pusher) pushEach(ctx context.Context, set scope.Set, changes []PushChan
 //
 // refused holds the changes an earlier attempt's database refused: their
 // results stand and they are left out.
-func (p *Pusher) pushBatch(ctx context.Context, bw connector.BatchWriter, set scope.Set, changes []PushChange, refused map[int]Result) ([]Result, error) {
+//
+// raced holds the changes whose insert met a constraint in an earlier
+// attempt (see insertRace); a first such refusal ends this attempt with an
+// insertRace instead of a rejection.
+func (p *Pusher) pushBatch(ctx context.Context, bw connector.BatchWriter, set scope.Set, changes []PushChange, refused map[int]Result, raced map[int]bool) ([]Result, error) {
 	out := make([]Result, len(changes))
 	var todo []prepared
 	for i, c := range changes {
@@ -500,6 +530,9 @@ func (p *Pusher) pushBatch(ctx context.Context, bw connector.BatchWriter, set sc
 		if err != nil {
 			var ae *connector.WriteAbortedError
 			if errors.As(err, &ae) && ae.Index >= 0 && ae.Index < len(pending) {
+				if racedInsert(writes[ae.Index], pending[ae.Index].idx, raced, ae.Err) {
+					return &insertRace{idx: pending[ae.Index].idx}
+				}
 				if res, final := writeError(pending[ae.Index].res, ae.Err); final {
 					return &abortedWrite{idx: pending[ae.Index].idx, res: res}
 				}
@@ -509,6 +542,9 @@ func (p *Pusher) pushBatch(ctx context.Context, bw connector.BatchWriter, set sc
 		for i, q := range pending {
 			r := results[i]
 			if r.Err != nil {
+				if racedInsert(writes[i], q.idx, raced, r.Err) {
+					return &insertRace{idx: q.idx}
+				}
 				res, final := writeError(q.res, r.Err)
 				if !final {
 					return r.Err
@@ -630,7 +666,8 @@ func (p *Pusher) pushBatch(ctx context.Context, bw connector.BatchWriter, set sc
 // unavailable.
 func flushErr(err error) error {
 	var ab *abortedWrite
-	if errors.As(err, &ab) {
+	var ir *insertRace
+	if errors.As(err, &ab) || errors.As(err, &ir) {
 		return err
 	}
 	return unavailable(err)
@@ -721,8 +758,9 @@ func (p *Pusher) prepare(c PushChange) (prepared, *Result) {
 }
 
 // one applies a single change in its own transaction, for connectors that
-// cannot batch.
-func (p *Pusher) one(ctx context.Context, set scope.Set, c PushChange) (Result, error) {
+// cannot batch. again says an insert of this change already met a
+// constraint once (see insertRace).
+func (p *Pusher) one(ctx context.Context, set scope.Set, c PushChange, again bool) (Result, error) {
 	pr, done := p.prepare(c)
 	if done != nil {
 		return *done, nil
@@ -763,6 +801,10 @@ func (p *Pusher) one(ctx context.Context, set scope.Set, c PushChange) (Result, 
 		row, err = tx.Update(ctx, w.Table, w.Key, w.Values)
 	}
 	if err != nil {
+		if !again && racedInsert(*w, 0, nil, err) {
+			tx.Rollback()
+			return p.one(ctx, set, c, true)
+		}
 		res, final := writeError(res, err)
 		if !final {
 			return Result{}, unavailable(err)
