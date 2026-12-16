@@ -50,6 +50,9 @@ await new Promise((r) => setTimeout(r, 3000));          // the push goes out aft
 since.stop();
 ```
 
+{: .warning }
+Make one client for each database, and keep it for the life of the app. Two clients on the same database each push every change, so the server receives it twice. In React Native this happens by accident in development: when you save a file, Fast Refresh runs the file again, a `let client` at the top of it starts empty, and your code makes a second client while the first is still alive. Keep the client on `globalThis` (the Expo example does) or call `stop()` on the old one first.
+
 ## Step 4: Run it
 
 ```sh

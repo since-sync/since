@@ -32,7 +32,24 @@ You will test six things at the end: the first sync, a task added on the phone, 
 
    You should see: at least one name, such as `Pixel_8`. If the file is not there, Android Studio is not installed. If it prints nothing, open Android Studio, then More Actions, then Virtual Device Manager, and create a device.
 
-You can do the simulator, the emulator, the phone, or any of them. The steps say which parts are for which.
+   A name in the list does not prove the device works: the list is read from small files that stay behind when a device's data is deleted. Start the device once to be sure (use a name from the list):
+
+   ```sh
+   ~/Library/Android/sdk/emulator/emulator @Pixel_8
+   ```
+
+   You should see: a phone window that reaches the Android home screen. If it quits at once, delete that device in the Virtual Device Manager and create a new one.
+
+You can do the simulator, the emulator, the phone, or any of them.
+
+**Ports.** This page uses port 8080 for the Since server and lets Expo's Metro use 8081. If 8080 is taken, start the server with `--listen :8082` (or any free port) and use that number everywhere this page says 8080. If 8081 is taken, Expo asks whether to use the next free port: answer yes, or add `-- --port 8083` to the `npm` command.
+
+**A second device.** The checks assume the database holds only the two seeded tasks. Before you repeat the checks on another device, put the table back:
+
+```sh
+psql -d todo -c "DELETE FROM tasks WHERE title NOT IN ('Buy milk', 'Fix the gate today', 'Fix the gate')"
+psql -d todo -c "UPDATE tasks SET title = 'Fix the gate', done = false, updated_at = now() WHERE title = 'Fix the gate today'"
+``` The steps say which parts are for which.
 
 {: .note }
 Expo Go works for a first try. A development build (Step 6, option C) is closer to a real app, and is the better test if you have a free Apple developer account set up in Xcode.
@@ -49,7 +66,7 @@ You should see: `401`. (The server answers, and says you need a token.) If you s
 
 Now look at the address the server listens on. In terminal 1 find the line with `since listening`:
 
-- `"addr":"0.0.0.0:8080"`: the server listens on all addresses. A phone can reach it. Go on.
+- `"addr":"0.0.0.0:8080"` or `"addr":"[::]:8080"`: the server listens on all addresses. A phone can reach it. Go on.
 - `"addr":"127.0.0.1:8080"`: you started it with `--listen 127.0.0.1:8080`. Only the Mac itself can reach it. For the phone, press Control-C and start it again without `--listen`: `./since serve --config examples/todo/since.json`.
 
 The first time a server that listens on all addresses starts, macOS may ask whether `since` may accept incoming network connections. Click **Allow**. If you clicked Deny by mistake, open System Settings, then Network, then Firewall, then Options, and set `since` to allow incoming connections.
@@ -141,9 +158,11 @@ You should see: Metro prints a QR code, the Simulator app opens, and after a min
 npm start
 ```
 
-You should see: a QR code in the terminal. On the phone, open the Camera app, point it at the code, and tap the banner that appears. Expo Go opens and loads the app. The first time, iOS asks whether Expo Go may find and connect to devices on your local network. Tap **Allow**. If you tapped Don't Allow, turn it on in Settings, then Expo Go, then Local Network.
+You should see: a QR code in the terminal. Install Expo Go on the phone first: without it the Camera app says "No usable data found" for a code that is correct. Then open the Camera app, point it at the code, and tap the banner that appears. Expo Go opens and loads the app. The first time, iOS asks whether Expo Go may find and connect to devices on your local network. Tap **Allow**. If you tapped Don't Allow, turn it on in Settings, then Expo Go, then Local Network.
 
 On an Android phone, install **Expo Go** from the Play Store, open it, and tap **Scan QR code**. Everything else on this page is the same; Airplane mode is in the quick settings you pull down from the top.
+
+If the terminal says you are signed in to Expo CLI but not to Expo Go, you can ignore it: the app opens without signing in. If it does not open, sign in to Expo Go with the same account, or run `npx expo logout` on the Mac and scan again.
 
 If Expo Go says the project needs a newer version or a different SDK version, update Expo Go in the App Store and scan again.
 
@@ -209,13 +228,13 @@ You should see: within about fifteen seconds, with no touch, `Added in db` appea
 1. **Real phone:** open Control Center and turn on Airplane mode. Wi-Fi must be off too.
    **Simulator:** the simulator has no airplane mode. In terminal 1 press Control-C to stop the Since server (leave Metro running in its own terminal).
 
-   You should see: on the phone, the top line changes to `Offline` within a few seconds. In the simulator it stays `Online`, and a `Last error:` line may appear when the next sync fails.
+   You should see: on the phone, the top line changes to `Offline, synced` within a few seconds. (`synced` here means the last sync caught up; it does not count the tasks you add while offline.) In the simulator it stays `Online`, and a `Last error:` line may appear when the next sync fails.
 
 2. Add two tasks, `Offline one` and `Offline two`.
 
    You should see: both appear in the list at once, even with no network.
 
-3. Turn Airplane mode off (and Wi-Fi back on). In the simulator, start the server again in terminal 1: `./since serve --config examples/todo/since.json`.
+3. Turn Airplane mode off (and Wi-Fi back on). Check in the phone's Wi-Fi settings that it joined the same network as the Mac again: a phone that joins another network shows `Online, syncing` and nothing else, because it cannot reach the server. In the simulator, start the server again in terminal 1: `./since serve --config examples/todo/since.json`.
 
    You should see: the line changes back to `Online`, and within about fifteen seconds it says `synced`.
 
@@ -237,7 +256,7 @@ You should see: within about fifteen seconds, with no touch, `Added in db` appea
    psql -d todo -c "INSERT INTO tasks (team_id, title) VALUES ('red', 'Added while away')"
    ```
 
-4. Wait one minute. Open the app again (in Expo Go, tap the Expo Go icon; the app is still there).
+4. Wait one minute. Open the app again: on an iPhone tap the Expo Go icon (the app is still there); on Android open the recent apps view and tap the app there, because the Expo Go icon opens Expo Go's home page.
 
    You should see: the top line says `syncing` for a moment and then `synced`, and `Added while away` is in the list within a few seconds. The app did not crash and the list did not go empty.
 
@@ -249,11 +268,11 @@ This tests that the data lives on the phone. A restart with the whole network of
 2. Force-quit the app: swipe up from the bottom and hold, then flick the app away. In the simulator, press Shift, Command and H twice and flick the app up.
 3. Open Expo Go (or the simulator's Expo Go) and tap the project in its list, or scan the QR code again.
 
-   You should see: the list shows every task from before, including `Offline one`, `Offline two` and `Added while away`. The top line may say `Online` with a red `Last error:` line, because the server is down. That is correct.
+   You should see: the list shows every task from before, including `Offline one`, `Offline two` and `Added while away`. The top line says `Online, syncing` and stays that way, because the server is down: the app keeps trying quietly and shows a red `Last error:` line only after ten minutes of failures. That is how it works today.
 
-4. Start the server again (`./since serve --config examples/todo/since.json`). Wait fifteen seconds.
+4. Start the server again (`./since serve --config examples/todo/since.json`). Wait up to a minute: the app tries again after a pause that grows while the server is away.
 
-   You should see: the error line goes away and the top line says `synced`.
+   You should see: the top line says `Online, synced`.
 
 ## Fixing problems
 
@@ -262,6 +281,9 @@ This tests that the data lives on the phone. A restart with the whole network of
 | `Last error: The token was refused` | The token is older than an hour or was pasted wrongly. Make a new one (Step 3), paste it in `App.tsx`, save. The app reloads. |
 | `Last error: sync request failed: Network request failed` on a phone | The phone cannot reach the Mac. Repeat the Safari check in Step 2. Check `SERVER_URL` is the Mac address, not `localhost`. |
 | A red screen with `Unable to resolve module @since-sync/client` | Run `npm run link-client` in `examples/expo-todo`, then press `r` in the Metro terminal. |
+| The Camera says "No usable data found" | Expo Go is not installed on the phone. Install it and scan again. |
+| On Android the first tap on a task does nothing | The keyboard was open: the first tap closes it, the second ticks the task. |
+| The line stays at `Online, syncing` and nothing arrives | The phone cannot reach the server (it is stopped, or the phone is on another Wi-Fi). The app shows an error only after ten minutes. Repeat the Safari check in Step 2. |
 | Expo Go cannot load the project | Phone and Mac must be on the same Wi-Fi. Allow Local Network for Expo Go in the phone's Settings. |
 | A yellow box with `The server refused a change` | A row was refused. Note the reason shown and report it. |
 | The list stays empty and the line says `not synced yet` | The first sync has not finished. Wait a minute, pull down, and look at terminal 1 for `pull` lines. |
