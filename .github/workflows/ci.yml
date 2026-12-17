@@ -1,12 +1,9 @@
-# Automatic runs on push and pull request are switched off for now; CI runs only when started by hand.
-# To switch them back on, replace the `on:` block below with the commented block under it.
 name: CI
 
 on:
-  workflow_dispatch:
-# on:
-#   push:
-#   pull_request:
+  push:
+    branches: [main]
+  pull_request:
 
 permissions:
   contents: read

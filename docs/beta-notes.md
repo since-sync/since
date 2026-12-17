@@ -73,7 +73,7 @@ On small boxes (the client in Node, 10,000 rows in scope): an arm64 container wi
 - **`latest` compares the row's own timestamp column**, which a device fills from its own clock. A phone with a wrong clock wins or loses wrongly.
 - **One client per database in an app.** Two clients push every change twice. The server now accepts that, but it is wasted work. In React Native, keep the client on `globalThis` so a development reload does not make a second one.
 - **Setup is by hand.** There is no one-command quickstart yet; the guide walks through it, and the todo example has a small script that makes development tokens. A C compiler is optional (`make build-nocgo`).
-- **CI is manual.** The test suites are run on a developer machine with `make test-docker` and `npm run e2e:all`.
+- **This beta was tested on a developer machine,** with `make test-docker` and `npm run e2e:all`. CI on GitHub runs on pushes to `main` and on pull requests from the day the repositories became public.
 
 ## Before you put data on it
 
