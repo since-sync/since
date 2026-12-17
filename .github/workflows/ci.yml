@@ -235,11 +235,15 @@ jobs:
           # set and the tests name the members alike. enableTestCommands
           # lets the tests use fail points; 990 MB is the smallest oplog
           # replSetResizeOplog accepts.
+          # Each member's cache is capped at 1 GB: left alone, each takes up
+          # to half the runner's memory, and the oplog rollover test, which
+          # writes more than 1 GB through all three, ran the runner out of
+          # memory and got it shut down.
           docker network create mongo3
           for i in 1 2 3; do
             port=$((27016 + i))
             docker run -d --name m$i --hostname m$i --network mongo3 -p $port:$port mongo:7 \
-              mongod --replSet rs3 --port $port --bind_ip_all --oplogSize 990 \
+              mongod --replSet rs3 --port $port --bind_ip_all --oplogSize 990 --wiredTigerCacheSizeGB 1 \
                 --setParameter enableTestCommands=1
           done
           echo "127.0.0.1 m1 m2 m3" | sudo tee -a /etc/hosts
