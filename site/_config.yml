@@ -1,6 +1,9 @@
 title: Since
 description: Offline sync for an existing Postgres, MongoDB or SQL Server app, for React Native, Expo and Node developers.
 theme: just-the-docs
+url: https://since-sync.github.io
+plugins:
+  - jekyll-sitemap
 search_enabled: true
 mermaid:
   version: "9.1.3"
