@@ -235,11 +235,15 @@ jobs:
           # set and the tests name the members alike. enableTestCommands
           # lets the tests use fail points; 990 MB is the smallest oplog
           # replSetResizeOplog accepts.
+          # Each member's cache is capped at 1 GB: left alone, each takes up
+          # to half the runner's memory, and the oplog rollover test, which
+          # writes more than 1 GB through all three, ran the runner out of
+          # memory and got it shut down.
           docker network create mongo3
           for i in 1 2 3; do
             port=$((27016 + i))
             docker run -d --name m$i --hostname m$i --network mongo3 -p $port:$port mongo:7 \
-              mongod --replSet rs3 --port $port --bind_ip_all --oplogSize 990 \
+              mongod --replSet rs3 --port $port --bind_ip_all --oplogSize 990 --wiredTigerCacheSizeGB 1 \
                 --setParameter enableTestCommands=1
           done
           echo "127.0.0.1 m1 m2 m3" | sudo tee -a /etc/hosts
@@ -281,7 +285,11 @@ jobs:
           sudo apt-get install -y mongodb-mongosh
           mongosh --version
       - name: Fault-injection tests, one package at a time
-        run: go test -p 1 -count=1 -timeout 30m -v -run 'Failover|Stepdown|Rollover|Killed' ./internal/connector/mongodb/
+        run: |
+          # Free memory and disk every 15 seconds, so a runner that dies
+          # mid-test leaves a trace of why.
+          (while sleep 15; do echo "mem $(free -m | awk 'NR==2{print "used "$3" free "$4" avail "$7" MB"}'), disk $(df -m / | awk 'NR==2{print $4" MB free"}'), $(docker stats --no-stream --format '{{.Name}} {{.MemUsage}}' | tr '\n' ';')"; done) &
+          go test -p 1 -count=1 -timeout 30m -v -run 'Failover|Stepdown|Rollover|Killed' ./internal/connector/mongodb/
         env:
           SINCE_TEST_MONGO: "m1:27017,m2:27018,m3:27019"
           SINCE_TEST_MONGO_MEMBERS: "3"
