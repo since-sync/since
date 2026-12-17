@@ -326,9 +326,15 @@ func TestFeedOplogRollover(t *testing.T) {
 	at, _ := tokenTime(recorded)
 	r.insert("shift_types", bson.D{{Key: "_id", Value: oid(1000)}, {Key: "tenant_id", Value: int32(42)}})
 
-	// A burst on another database pushes the recorded position out.
+	// A burst on another database pushes the recorded position out. The
+	// server drops old oplog only up to its last periodic checkpoint, and
+	// it takes one a minute, so more writing does not hurry it: fill the
+	// oplog once, then write a little each second until the checkpoint
+	// has passed and the old entries go.
 	burst := r.admin.Database(mongotest.TempDB(t, r.admin)).Collection("burst")
 	pad := strings.Repeat("x", 1<<20)
+	const fill = 70 // batches of 16 MB: a little more than the 990 MB oplog
+	began := time.Now()
 	for i := 0; ; i++ {
 		docs := make([]any, 16)
 		for j := range docs {
@@ -337,35 +343,22 @@ func TestFeedOplogRollover(t *testing.T) {
 		if _, err := burst.InsertMany(ctx, docs); err != nil {
 			t.Fatal(err)
 		}
-		if i%8 == 0 {
-			// The server drops old oplog only up to its last checkpoint,
-			// and it takes one a minute on its own. Ask for one now, or
-			// the burst can outrun the limit below before any is taken.
-			if err := r.admin.Database("admin").RunCommand(ctx, bson.D{{Key: "fsync", Value: 1}}).Err(); err != nil {
-				t.Fatalf("fsync: %v", err)
-			}
-			var first struct {
-				TS bson.Timestamp `bson:"ts"`
-			}
-			if err := r.admin.Database("local").Collection("oplog.rs").FindOne(ctx, bson.D{}).Decode(&first); err != nil {
-				t.Fatal(err)
-			}
-			if after(first.TS, at) {
-				break
-			}
-			if i%40 == 0 {
-				var cs, ss, rs bson.M
-				r.admin.Database("local").RunCommand(ctx, bson.D{{Key: "collStats", Value: "oplog.rs"}}).Decode(&cs)
-				r.admin.Database("admin").RunCommand(ctx, bson.D{{Key: "serverStatus", Value: 1}}).Decode(&ss)
-				r.admin.Database("admin").RunCommand(ctx, bson.D{{Key: "replSetGetStatus", Value: 1}}).Decode(&rs)
-				var hello bson.M
-				r.admin.Database("admin").RunCommand(ctx, bson.D{{Key: "hello", Value: 1}}).Decode(&hello)
-				t.Logf("TEMP i=%d first=%v at=%v size=%v max=%v trunc=%v stable=%v optimes=%v primary=%v", i, first.TS, at, cs["size"], cs["maxSize"], ss["oplogTruncation"], rs["lastStableRecoveryTimestamp"], rs["optimes"], hello["primary"])
-			}
+		if i < fill {
+			continue
 		}
-		if i > 400 {
+		var first struct {
+			TS bson.Timestamp `bson:"ts"`
+		}
+		if err := r.admin.Database("local").Collection("oplog.rs").FindOne(ctx, bson.D{}).Decode(&first); err != nil {
+			t.Fatal(err)
+		}
+		if after(first.TS, at) {
+			break
+		}
+		if time.Since(began) > 3*time.Minute {
 			t.Fatal("the oplog did not roll over")
 		}
+		time.Sleep(time.Second)
 	}
 	burst.Drop(ctx)
 
