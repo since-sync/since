@@ -10,16 +10,7 @@ nav_order: 5
 
 ## Where the design lives
 
-- Branch `design/carrier` of the `since` repository.
-- `docs/design/carrier.md`: the design, 367 lines.
-- `docs/design/carrier-research.md`: the research the design is based on.
-
-To read them without a checkout:
-
-```sh
-git show design/carrier:docs/design/carrier.md
-git show design/carrier:docs/design/carrier-research.md
-```
+- `docs/design/carrier.md` in the `since` repository: the design.
 
 ## What exists
 
@@ -62,10 +53,6 @@ From the design, section "Decided by the owner (2026-12-15)". The design says th
 | 4. iPhone carrier | Foreground visits over Wi-Fi | The tests of steps 1 to 3 against the iOS port | 3 weeks |
 
 The design says about 20 weeks in all, for one engineer who knows the code, including tests.
-
-## The open item
-
-The design's "For the owner" section, item 1: a patent check. The a third party mining relay patent ((number removed)) has expired. The design says a patent attorney should confirm that no family member is still in force before carriers are described as a product feature.
 
 ## Where to start
 

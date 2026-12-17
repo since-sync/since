@@ -30,7 +30,7 @@ The design turns carrying on in the server config. The switch is `carry.enabled`
 - Never merge a table whose rule is `client`. `check-config` refuses it, per the design.
 
 {: .note }
-The spelling follows the design file: `carry.enabled` and `carry.itemDays` at the top, and `carry.mode` and `carry.share` inside each table. The design file is `docs/design/carrier.md` on the `design/carrier` branch. When the feature exists, check that file again.
+The spelling follows the design file: `carry.enabled` and `carry.itemDays` at the top, and `carry.mode` and `carry.share` inside each table. The design file is `docs/design/carrier.md`. When the feature exists, check that file again.
 
 ## The app side (design)
 

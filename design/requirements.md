@@ -6,7 +6,7 @@ Version 2 · 2026-10-03
 
 A brownfield sync server for small teams: keep your server database, keep your client storage, add offline sync in an afternoon.
 
-Existing sync engines are built for new apps. They own the server dataset (a document store), the client database (a sync service, Zero, a query-sync engine), or push the write path onto the developer (a sync service, Electric). Since owns neither end. It reads your database's native change feed, delivers scoped changes over HTTP, and writes client changes back into your database with conflict detection.
+Existing sync engines are built for new apps. They own the server dataset, or the client database, or push the write path onto the developer. Since owns neither end. It reads your database's native change feed, delivers scoped changes over HTTP, and writes client changes back into your database with conflict detection.
 
 The product is a wrapper over features the databases already have: change feeds, scoping by column, signed tokens. Its value is that someone did the tedious part correctly once, in a single binary a two-person team can run.
 
@@ -14,10 +14,10 @@ The product is a wrapper over features the databases already have: change feeds,
 
 | Engine | Server data lives | Client storage | Write path | Scoping |
 | --- | --- | --- | --- | --- |
-| a document store's sync gateway | In a document store (second dataset) | an embedded document database | Built in | Developer-written sync function assigns channels |
-| a sync service | Your database | a sync service-owned SQLite | Developer implements upload to their own API | Developer-written sync rules |
-| a shape-stream engine | Your Postgres | Developer materializes a stream | Through your API | Developer-defined shapes |
-| Zero / a query-sync engine | Your database | Engine-owned client state | Developer-written server mutators | Developer-defined queries |
+| A document store with a sync gateway | In the document store (a second dataset) | The vendor's embedded database | Built in | Developer-written sync function assigns channels |
+| A sync service with sync rules | Your database | Engine-owned SQLite | Developer implements upload to their own API | Developer-written sync rules |
+| A shape-stream engine | Your Postgres | Developer materializes a stream | Through your API | Developer-defined shapes |
+| A query-sync engine | Your database | Engine-owned client state | Developer-written server mutators | Developer-defined queries |
 | **Since** | **Your database** | **Yours, or a supported engine via adapter** | **Built in, with conflict detection** | **Scope columns declared once; grants in the JWT** |
 
 Two failures recur. Nobody owns the write path end to end, so conflict detection becomes the developer's problem and is usually left unsolved. And scoping is always developer-authored rules that drift from the data and must be maintained forever.
@@ -41,7 +41,6 @@ Two failures recur. Nobody owns the write path end to end, so conflict detection
 - Understanding application entities. The engine knows tables, keys, operations, scopes, sequences, and hashes.
 - Cross-scope queries on the client. One token syncs one scope set, by design.
 - Watching or inspecting application data. The server reads rows only when a client asks for them.
-- a document store as a source database.
 - **Writable tables keyed by integers, sequences, composite or text keys.** Every table devices write needs a single-column UUID primary key; read-only tables may keep any single-column key. Devices mint keys offline; a server-assigned key would mean renumbering rows on the device after every push, and a mapping the journal could never lose. One identity everywhere is the simpler contract.
 
 ## Core principles
@@ -219,7 +218,7 @@ The server owns the decision for every pushed row. The full contract is in [docs
 | `rejected` | Can never apply: scope, read-only, constraint, excluded column, malformed |
 | `gone` | The row was deleted on the server |
 
-**Why this and not what others do.** a document database keeps both versions and picks a winner by edit count; an embedded document database picks by edit count or, since 4.0, by timestamp; another engine replaces the whole object by server arrival order; another product merges per field with CRDTs but only because it owns the whole data model. Since decides whole rows, as most of them do, so a device needs no bookkeeping beyond its own rows. The one idea borrowed from a document database is that a losing row is never silently lost: it comes back to the device; the one rejected is storing conflict branches, which would make the journal a dataset.
+**Why this and not what others do.** Among existing engines, one keeps both versions and picks a winner by edit count; one picks by edit count or by timestamp; one replaces the whole object by server arrival order; one merges per field with CRDTs, but only because it owns the whole data model. Since decides whole rows, as most of them do, so a device needs no bookkeeping beyond its own rows. The one idea borrowed from a document database is that a losing row is never silently lost: it comes back to the device; the one rejected is storing conflict branches, which would make the journal a dataset.
 
 **Idempotency.** No client ids and no retry table. A retried change finds the row already holding its values and is `applied` without a write, before or after a restart.
 
@@ -236,7 +235,7 @@ The server owns the decision for every pushed row. The full contract is in [docs
 | 2 | MySQL / MariaDB | Binlog, ROW format, GTIDs | GTID | Two server flags |
 | 2 | SQL Server | Change Tracking | Change version | `ALTER DATABASE … SET CHANGE_TRACKING = ON` |
 | Later | DynamoDB, CosmosDB, CockroachDB | Native feeds | none | none |
-| Skip | Oracle, SQLite-as-server, a document store | none | none | none |
+| Skip | Oracle, SQLite-as-server | none | none | none |
 
 Each connector converts its native feed into the common journal entry, provides catalog introspection, executes scoped snapshot and fetch-by-id queries, and applies pushed writes inside a transaction. The engine contains no database-specific logic.
 
