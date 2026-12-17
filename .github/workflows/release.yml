@@ -18,13 +18,17 @@ on:
         description: "Publish the release and the image (off: build only, to test this workflow)"
         type: boolean
         default: true
+  # A pull request that changes this workflow or the image builds everything
+  # and publishes nothing, so a mistake shows before a release does.
+  pull_request:
+    paths: [".github/workflows/release.yml", "Dockerfile", ".dockerignore"]
 
 permissions:
   contents: read
 
 env:
-  VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
-  PUBLISH: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
+  VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.event_name == 'pull_request' && 'v0.0.0-test' || github.ref_name }}
+  PUBLISH: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish) }}
   IMAGE: ghcr.io/since-sync/since
 
 jobs:
@@ -103,7 +107,7 @@ jobs:
 
   release:
     needs: [binaries, image]
-    if: github.event_name != 'workflow_dispatch' || inputs.publish
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish)
     runs-on: ubuntu-latest
     permissions:
       contents: write
