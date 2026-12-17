@@ -746,8 +746,6 @@ func describeResolution(c config.Resolution) string {
 	return "no strategy"
 }
 
-// load reads the config file and the database environment, reporting every
-// problem it finds before returning ok=false.
 // databaseEnvSet reports whether any database connection variable is set.
 func databaseEnvSet() bool {
 	for _, k := range []string{"DATABASE_URL", "SYNC_DB_TYPE", "SYNC_DB_HOST", "SYNC_DB_NAME", "SYNC_DB_USER", "SYNC_DB_PASSWORD", "SYNC_DB_PORT", "SYNC_DB_SCHEMA", "SYNC_DB_TLS"} {
@@ -768,6 +766,8 @@ func loadFile(configPath string) (*config.Config, bool) {
 	return cfg, true
 }
 
+// load reads the config file and the database environment, reporting every
+// problem it finds before returning ok=false.
 func load(configPath string) (*config.Config, *config.Database, bool) {
 	ok := true
 	cfg, err := config.Load(configPath)

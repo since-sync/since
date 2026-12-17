@@ -67,6 +67,8 @@ Devices learn what happened to their pushes from the response, but a response ca
 | Series | Meaning |
 | --- | --- |
 | `since_push_changes_total{table,status,reason}` | Every pushed change by outcome. |
+| `since_push_rows_total{status}` | Pushed rows by outcome (`applied`, `rejected`, `conflict`), from the request log. |
+| `since_changes_feed_lag_seconds` | How far the feed is behind the database, in seconds. |
 | `since_push_problem_devices` | Distinct devices with a push problem in the last hour. One series; which devices they are is in the log and the report. |
 | `since_auth_refused_total{reason}` | Requests refused for their token or tier (`401`, `403`), by the `reason` in the `token refused` log line. Counts every refusal, including lines held back by the rate rule. |
 | `since_http_requests_total{route,code}` | `check`, `pull`, `push` responses. |

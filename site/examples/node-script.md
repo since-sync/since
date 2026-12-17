@@ -11,7 +11,7 @@ nav_order: 3
 This is the two-device demo that ships with the client repository, in `examples/node-demo/demo.ts`. It syncs the `tasks` table on two devices and prints the rows. Each device is one SQLite file.
 
 {: .note }
-The demo needs the since-js `main` branch, which has `examples/node-demo`. The SDK is the repository root, so build the root, as shown below. (An older copy of the demo's README told you to build from a `sdk/typescript` folder. That folder does not exist.)
+The demo needs the since-js `main` branch, which has `examples/node-demo`. The SDK is the repository root, so build the root, as shown below.
 
 ## Run it
 

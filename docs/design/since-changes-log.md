@@ -375,7 +375,7 @@ Gate 4 decision (owner): the gate stays as written. The advisory panel's exact r
 
 ## Open items at the merge of wip/fix8
 
-Tracked here so none is lost at the merge. Each is either a measurement still to take, a decision for the owner, or a limit that is documented rather than removed.
+Tracked here so none is lost at the merge. Each is either a measurement still to take, a decision for the maintainer, or a limit that is documented rather than removed.
 
 | # | Item | State | Where |
 | --- | --- | --- | --- |
@@ -385,7 +385,7 @@ Tracked here so none is lost at the merge. Each is either a measurement still to
 | 5 | Applier per-transaction ceiling (a whole source transaction held in memory) and about 7x WAL | Documented limits; not changed. | [DBA page](../dba.md), [troubleshooting](../troubleshooting.md). |
 | 6 | `removedTables`: entries kept and then the table configured again are not re-emitted to devices; with `delete`, a kill during the removal skipped the rewrite | Fixed. Step 12 (rewrite scan for a table configured again; `TestRemovedTableConfiguredAgainReachesNewDevice`) and step 13 (delete mode forgets the table hash before marking entries deleted; `TestRemovedTableKilledMidDeleteConfiguredAgain`). | [configuration](../reference/configuration.md) (`removedTables`). |
 | 7 | A pull page is about 40 percent slower than with the old journal | Declared a known limit (troubleshooting.md); tuning is post-release. | [troubleshooting](../troubleshooting.md#a-pull-page-is-slower-than-before). |
-| 8 | The fallback reading of the fan-out gate (past the staging limit a device may briefly hold a parent with some of its children) was chosen by the owner | Decision recorded (step 10d); listed so it is revisited with real usage. | Step 10c and 10d, [client guide](../client-guide.md#a-long-sync-in-the-app). |
+| 8 | The fallback reading of the fan-out gate (past the staging limit a device may briefly hold a parent with some of its children) was chosen by the maintainer | Decision recorded (step 10d); listed so it is revisited with real usage. | Step 10c and 10d, [client guide](../client-guide.md#a-long-sync-in-the-app). |
 
 ## Step 12: close-out
 
@@ -401,7 +401,7 @@ Tracked here so none is lost at the merge. Each is either a measurement still to
 - Delete mode: the removal now forgets the table's configuration hash in its own committed transaction before it marks any entry deleted, so a kill part way through leaves the table with no stored hash and the next start with the table configured again rewrites it. The test failed first (a device installed in the window missed 27 of 32 rows) and passes. No cursor, vouch or generation logic changed.
 - Example client: a push now sends the version last received for an existing row and none for an unacknowledged create (found by an automated review on the release pull request; the test fails without the change). Large integers inside `json` or `jsonb` columns still become strings in the example client; listed as a known limit.
 - CI: the mongodb job had never run on a pull request. `mongo:8` does not start on the runner's kernel (MongoDB SERVER-121912), so the job uses `mongo:7`; and `go mod tidy` runs after the unpinned driver download, which left `go.sum` incomplete. A step prints the container log if the start fails. Build, postgres and mongodb were green on the final head.
-- Release: pull request 1 merged `feature/core-packages` into `main` (merge commit `130444a`). Open items after the release: 1 (soak) and 2 (write-overhead gate) stay open for the owner to run with the kit in `dev/soak`; 3, 5 and 7 are documented limits; 8 is a recorded decision; 6 is fixed. Development is closed.
+- Release: pull request 1 merged `feature/core-packages` into `main` (merge commit `130444a`). Open items after the release: 1 (soak) and 2 (write-overhead gate) stay open for the maintainer to run with the kit in `dev/soak`; 3, 5 and 7 are documented limits; 8 is a recorded decision; 6 is fixed. Development is closed.
 
 ## Step 14: the cause of a new generation
 

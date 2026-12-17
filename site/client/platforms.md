@@ -23,7 +23,7 @@ Open the file with `better-sqlite3` and pass the handle as `db`. See [First sync
 
 ## React Native with op-sqlite
 
-Pass the handle your app already opens. The package README shows the complete call:
+Pass the handle your app already opens. The call looks like this (`auth`, `ui` and `liveQueries` stand for your own code; [React Native]({% link examples/react-native.md %}) has a complete example):
 
 ```ts
 import { open } from "@op-engineering/op-sqlite";

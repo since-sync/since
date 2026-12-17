@@ -33,7 +33,7 @@ Run this first when the server will not start:
 | --- | --- |
 | `feed disconnected; reconnecting` | The database connection dropped. The server keeps answering from its change table and retries. Nothing to do unless it lasts. After 2 minutes without progress, a `feed-down` alert fires. |
 | `since_changes needs a rebuild: it is rebuilt now, before the feed resumes, and devices keep their cursors` | Expected on a first start. Wait for `since_changes rebuild finished`. |
-| `token could not be verified` | The server could not get the keys to check tokens. Every device gets `401`. Check that `auth.jwks` is the URL of the key set itself, reachable from the server. |
+| `token could not be verified` | The server could not get the keys to check tokens. Every device gets `401`. Check `auth.jwks`. It takes one of two forms: the URL of the key set itself, which must be reachable from the server, or `secret:` followed by a shared secret (the examples use `"secret:${SINCE_JWT_SECRET}"`, for development). |
 | `waiting for the writer lease, which another instance (such as a running serve) holds` | A second server is running. Expected during a rolling update. |
 
 ## Devices and tokens

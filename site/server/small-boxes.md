@@ -26,7 +26,7 @@ The server still needs a reachable database. See the [Log to a file example]({% 
 
 ## Planned: disconnected serving
 
-<span class="label label-blue">Planned</span>. Decided by the owner, not built. The design is that a Since on a small box answers pulls from its local copy, marked stale, while its database is unreachable. Pushes would be answered `503` with detail `disconnected` and `Retry-After`, so the client keeps them pending. None of this exists yet.
+<span class="label label-blue">Planned</span>. Not built yet. The design is that a Since on a small box answers pulls from its local copy, marked stale, while its database is unreachable. Pushes would be answered `503` with detail `disconnected` and `Retry-After`, so the client keeps them pending. None of this exists yet.
 
 ## Shared Wi-Fi, no software on the router
 

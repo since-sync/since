@@ -2,7 +2,9 @@
 
 Since adds offline sync to an app that already has a Postgres, MongoDB or SQL Server database (MongoDB and SQL Server are experimental), for React Native, Expo and Node developers: a small server follows your database's change feed, and a client SDK keeps the app's own SQLite file current while you read and write it with plain SQL.
 
-- **Your database stays yours.** No extra tables, columns, or triggers in it. Your web app and jobs keep writing as they do, and their changes reach devices.
+**How this was built.** Since was designed and directed by one engineer with ten years of building and researching offline sync systems. Most of the code was written by AI agents under that direction. Every decision was made by a human, and every change had to pass the test suites before it was kept (see the [beta notes](docs/beta-notes.md)). Contributions are welcome from people and from AI agents alike, on the same terms: the tests pass, and a named person answers for the change.
+
+- **Your database stays yours.** No extra columns or triggers on your tables. Since keeps one table of its own, `since_changes`, in a separate `since` schema. Your web app and jobs keep writing as they do, and their changes reach devices.
 - **The device keeps its own SQLite.** Since is a transport, not a database. The SDK saves pulled rows into your SQLite file, notices your writes, and pushes them. Other storage (Room, Core Data, IndexedDB) works over the same HTTP API.
 - **Scoping is a column.** Name your tenant or team columns once; the JWT you already issue says which values a device holds.
 - **No silent overwrites.** A device pushes each row whole, and a per-table strategy you choose (latest timestamp wins, device always wins, or create-only) decides whether it is written. A row not written comes back with the database's row, so the device knows.
@@ -16,11 +18,11 @@ Your database ──change feed──▶ Since ──check / pull / push──�
 
 ## Quickstart, server
 
-Needs Go 1.24, `psql`, a C compiler for the local journal (optional: `make build-nocgo` builds without one), and a Postgres with `wal_level = logical`. This uses the todo example; [Getting started](docs/getting-started.md) explains each step and shows how to point it at your own database.
+Needs Go 1.24, `psql`, `openssl`, `python3` and `curl` (the last three only for this example's token and test request), a C compiler for the local journal (optional: `make build-nocgo` builds without one), and a Postgres with `wal_level = logical` where you can connect as a superuser. This uses the todo example; [Getting started](docs/getting-started.md) explains each step and shows how to point it at your own database.
 
 ```sh
 git clone https://github.com/since-sync/since && cd since && make build
-createdb todo && psql -d todo -f examples/todo/setup.sql   # example table, and the role Since uses
+createdb todo && psql -d todo -f examples/todo/setup.sql   # as a superuser: example table, and the role Since uses
 export SYNC_DB_TYPE=postgres SYNC_DB_HOST=localhost SYNC_DB_NAME=todo \
        SYNC_DB_USER=since SYNC_DB_PASSWORD=since SYNC_DB_TLS=false
 export SINCE_JWT_SECRET=$(openssl rand -hex 32)
@@ -50,7 +52,7 @@ The config is `examples/todo/since.json`:
 
 ## Quickstart, client
 
-Node with better-sqlite3 is shown; on React Native pass your expo-sqlite or op-sqlite handle as `db` and add a `connectivity` option ([client repository](https://github.com/since-sync/since-js)). The package is not on npm yet: build it from this repository (`cd sdk/typescript && npm install && npm run build`) and depend on it with `"@since-sync/client": "file:../since/sdk/typescript"`.
+Node with better-sqlite3 is shown; on React Native pass your expo-sqlite or op-sqlite handle as `db` and add a `connectivity` option ([client repository](https://github.com/since-sync/since-js)). The package is not on npm yet: clone the client repository, build it (`git clone https://github.com/since-sync/since-js && cd since-js && npm install && npm run build`), and install it by path in your app (`npm install ../since-js`).
 
 ```ts
 import Database from "better-sqlite3";
@@ -75,7 +77,7 @@ db.prepare("UPDATE tasks SET done = 1, updated_at = ? WHERE title = 'Buy milk'")
 since.notifyChanged();                              // better-sqlite3 has no change hook
 ```
 
-The SDK created the `tasks` table in your file on the first pull; your update is captured and pushed about two seconds later. Run `psql -d todo -c "select title, done from tasks"` to see it arrive. [`examples/client`](examples/client) is a runnable two-device version.
+The SDK created the `tasks` table in your file on the first pull; your update is captured and pushed about two seconds later. Run `psql -d todo -c "select title, done from tasks"` to see it arrive. The client repository's [`examples/node-demo`](https://github.com/since-sync/since-js/tree/main/examples/node-demo) is a runnable two-device version.
 
 ## Documentation
 
@@ -102,7 +104,7 @@ The SDK created the `tasks` table in your file on the first pull; your update is
   | Database | Status |
   | --- | --- |
   | PostgreSQL | Supported in the beta. Logical replication (`wal_level = logical`). Tested on 16 and 17. |
-  | MongoDB | Experimental. It passes the same acceptance, client and restart-and-kill soak tests as PostgreSQL, but has far fewer hours of running behind it, and two fixes made on 2026-12-15 (the purge under load, and the write lease) have not yet been re-proven in a long run. A replica set (a single node is enough), version 7.0; 8.0 runs in a non-blocking test job. Not supported: standalone servers, sharded clusters, views, time-series collections, and a writable collection whose `_id` is not an ObjectId or a UUID. See [the MongoDB page](docs/connectors/mongodb.md). |
+  | MongoDB | Experimental. It passes the same acceptance, client and restart-and-kill soak tests as PostgreSQL, but has far fewer hours of running behind it, and two fixes made on 2026-12-15 (the purge under load, and the write lease) have not yet been re-proven in a long run. A replica set (a single node is enough), version 7.0 or later; tested on 7.0, with 8.0 in a non-blocking test job. Not supported: standalone servers, sharded clusters, views, time-series collections, and a writable collection whose `_id` is not an ObjectId or a UUID. See [the MongoDB page](docs/connectors/mongodb.md). |
   | SQL Server | Experimental. It passes the same tests as PostgreSQL. It first ran against a real server on 2026-12-13, and two data defects (text conversion and TRUNCATE detection) were found and fixed in the release review. Change Tracking (no CDC and no Enterprise edition needed). Tested on SQL Server 2022 (2019 in a non-blocking job); 2016, Azure SQL Database and Managed Instance are expected to work and not yet tested. A table devices write needs a single `uniqueidentifier` key. See [the SQL Server page](docs/connectors/sqlserver.md). |
   | MySQL | Planned. |
 
@@ -111,9 +113,9 @@ The SDK created the `tasks` table in your file on the first pull; your update is
 - **A JWT issuer** you already use, or a shared secret for internal services.
 - **Persistent local or block storage** for the journal.
 
-Since is a preview: the protocol only adds fields and never changes the meaning of existing ones, but expect rough edges.
+Since is pre-release: the protocol only adds fields and never changes the meaning of existing ones, but expect rough edges.
 
-**Not in the preview: optimized transport for large rows.** Every row travels whole inside a JSON pull page, paged by row count only. There is no per-table paging for wide rows, no byte cap per page, and no separate path for files. A table with large columns (base64 images, scanned documents, long JSON bodies) can produce pages of hundreds of megabytes. Until this lands, `exclude` such columns from sync and fetch the files through your own API. See [Large rows](docs/reference/api/pull.md#large-rows).
+**Not in this release: optimized transport for large rows.** Every row travels whole inside a JSON pull page, paged by row count only. There is no per-table paging for wide rows, no byte cap per page, and no separate path for files. A table with large columns (base64 images, scanned documents, long JSON bodies) can produce pages of hundreds of megabytes. Until this lands, `exclude` such columns from sync and fetch the files through your own API. See [Large rows](docs/reference/api/pull.md#large-rows).
 
 ## Build
 

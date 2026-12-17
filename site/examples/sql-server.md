@@ -26,7 +26,7 @@ Wait about 30 seconds. Then `sqlcmd -S localhost -U sa -P 'YourStrong!Passw0rd' 
 {: .warning }
 **Apple chips.** The image is built for x86-64. On a Mac with an Apple chip it may need Rosetta enabled in Docker Desktop (Settings, General, "Use Rosetta for x86_64/amd64 emulation on Apple Silicon"); the project's design notes say it then runs under x86 emulation, slower but correct. **Not tested.**
 
-The sample table below is for trying the steps. It is not from the project's sources. Its shape (a `uniqueidentifier` key, a `team_id` scope column and an `updated_at` time) is what the config below needs. In the Docker case the commands are:
+The sample table below is for trying the steps. Its shape (a `uniqueidentifier` key, a `team_id` scope column and an `updated_at` time) is what the config below needs. In the Docker case the commands are:
 
 ```sh
 sqlcmd -S localhost -U sa -P 'YourStrong!Passw0rd' -C -b -Q "CREATE DATABASE app"

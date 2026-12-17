@@ -56,7 +56,7 @@ func wirePageSource(ctx context.Context, store changes.Store, ch config.Changes,
 		return origin, nil
 	}
 	path := ch.LocalJournal.Path
-	// The directory is made on the way, as the old journal's was.
+	// The directory is made on the way, so a fresh install needs no setup step.
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		log.Warn("the local journal's directory could not be made; pull and check read since_changes", "path", path, "err", err)
 		return origin, nil

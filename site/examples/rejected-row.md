@@ -63,8 +63,9 @@ You should see one row, for `tasks`, with reason `scope`. This is exactly one ro
 ## Step 5: Clear it when the user has seen it
 
 ```ts
+// row is one result of the SELECT in Step 4; select tbl, key and rev there
 db.prepare("DELETE FROM since_rejected WHERE tbl = ? AND key = ? AND rev = ?")
-  .run(table, key, rev);
+  .run(row.tbl, row.key, row.rev);
 ```
 
 The SDK never deletes these rows itself.

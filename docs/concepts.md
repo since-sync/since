@@ -82,7 +82,7 @@ A device may store the version beside the row, for example to skip a row it alre
 
 ## Push: rows, not operations
 
-A device pushes rows: the key and the whole row as its local store holds it. It never says "insert" or "update", and it never says "delete". It sends no version and tracks no edited columns. The server works out the rest:
+A device pushes rows: the key and the whole row as its local store holds it. It never says "insert" or "update", and it never says "delete". It sends the version it last received for the row, if it has one, and tracks no edited columns. The server works out the rest:
 
 | On the server | Result |
 | --- | --- |

@@ -51,7 +51,7 @@ And one sentence under the table: "Experimental means: use it for trials and for
 
 ## 3. Setup aids for a beta distributed as source
 
-Ranked by what they save a first-time user. Prebuilt binaries and published images stay out, by the owner's choice.
+Ranked by what they save a first-time user. Prebuilt binaries and published images stay out, by the maintainer's choice.
 
 | Rank | Aid | What it does | Size |
 | --- | --- | --- | --- |
@@ -81,7 +81,7 @@ Ranks 1 to 4 total about one engineer-week and go into the beta.
 4. No token command in the `since` binary.
 5. The beta notes carry the seven backup and upgrade points of section 4.
 
-## For the owner
+## Open decisions for the maintainer
 
 1. **Hardware and hours for the long soaks.** Checks 1 to 4 need about four overnight runs. Only you know whether there is a machine to leave running, or whether CI time is to be bought for it.
 2. **The Azure and SQL Server 2016 claims.** If you or a customer have run Since on Azure SQL Database, Managed Instance or 2016, say so and the README keeps the claim with that evidence; otherwise it moves to "not yet tested".

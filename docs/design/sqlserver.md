@@ -540,7 +540,7 @@ Seven packages. Packages 0, 3, 4 and 5 are correctness-sensitive: they touch the
 11. **`datetimeoffset` syncs the instant**, not the offset; `rowversion` is excluded automatically (7.2).
 12. **A writable table needs a single `uniqueidentifier` key**, the Postgres rule; string keys of any collation are read-only only (7.1, decided 2026-12-15).
 
-### 13.2 Decided by the owner (2026-12-13)
+### 13.2 Decided by the maintainer (2026-12-13)
 
 1. **Poll interval: 1,000 ms by default**, a setting the operator may raise to 2 to 5 seconds. When nothing changed a poll is one `CHANGE_TRACKING_CURRENT_VERSION()` read and one read of the tables' minimum valid versions (13.3); the change query runs only when either moved. The documentation says so where the setting is described, because it is the first question a DBA asks.
 2. **`changed_at` is the time the poll read `@to`.** Nothing that matters depends on a commit time: conflicts are decided by the row's own timestamp column, as on Postgres; the change table's time serves purge retention and operator display, and a value late by at most one poll is fine for both. The commit-time option is dropped.

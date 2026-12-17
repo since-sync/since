@@ -12,7 +12,7 @@ The carrier SDK is `@since-sync/carrier-sdk`. It finds nearby devices and moves 
 
 ## Install from source
 
-The package is its own repository, `since-sync/carrier-sdk`. It is private and not on npm, so you build it from source and depend on it by path:
+The package is its own repository, `since-sync/carrier-sdk`. It is not on npm, so you build it from source and depend on it by path:
 
 ```sh
 git clone https://github.com/since-sync/carrier-sdk
@@ -58,7 +58,7 @@ The README lists these for the app. Show the sample sentence before you ask for 
 | --- | --- |
 | `NSBluetoothAlwaysUsageDescription` | "Uses Bluetooth to share your work with nearby devices when there is no network." |
 | `NSLocalNetworkUsageDescription` | "Finds nearby devices on your Wi-Fi so your work can sync between them without the internet." |
-| `NSBonjourServices` | Add the single entry `_since-carry._tcp`. |
+| `NSBonjourServices` | No sentence: this key is a list. Add the single entry `_since-carry._tcp`. |
 
 **Android (`AndroidManifest.xml`)**
 

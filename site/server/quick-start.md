@@ -59,16 +59,6 @@ This page uses the `todo` example from the repository's `examples/todo` folder. 
 
 ## Step 1: Build the server
 
-The repository is private. Check your access first:
-
-```sh
-git ls-remote https://github.com/since-sync/since
-```
-
-You should see: a list of branches. If you see `repository not found` or a password prompt, sign in with `gh auth login` (install the GitHub CLI with `brew install gh`), or use the SSH address `git@github.com:since-sync/since.git` in the `git clone` line below.
-
-Then:
-
 ```sh
 git clone https://github.com/since-sync/since
 cd since

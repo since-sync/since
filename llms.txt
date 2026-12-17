@@ -11,7 +11,7 @@ Since follows your database's own change feed and serves each device the rows it
 - [Configuration](docs/reference/configuration.md): every field of the config file and the environment.
 - [PostgreSQL](docs/connectors/postgres.md): how the change feed works and what it needs.
 - [MongoDB](docs/connectors/mongodb.md): the experimental connector, its role, and what is and is not supported.
-- [SQL Server](docs/connectors/sqlserver.md): the connector on Change Tracking (SQL Server 2016 or later, Azure SQL), what it needs and what is not supported.
+- [SQL Server](docs/connectors/sqlserver.md): the connector on Change Tracking (built for SQL Server 2016 or later and Azure SQL; tested on 2022 and 2019), what it needs and what is not supported.
 - [Deployment](docs/deployment.md): Docker, Kubernetes, systemd, the journal, monitoring and alerts.
 - [For the database administrator](docs/dba.md): what Since adds and grants, the writer lease, purge and restores.
 - [How push works](docs/how-push-works.md): what the server does with a push, step by step.

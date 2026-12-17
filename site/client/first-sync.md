@@ -63,7 +63,7 @@ node --experimental-strip-types app.ts
 You should see:
 
 - a `changed: [ 'tasks' ]` line, the first time the pull writes rows;
-- an array with the `red` rows, each with `done` set to `0`. On a fresh example database these are `Buy milk` and `Fix the gate`. If you ran the two-device demo first, its rows are in the list too;
+- an array with the `red` rows, each with `done` set to `0`. On a fresh example database these are `Buy milk` and `Fix the gate`. If you ran the [two-device demo]({% link examples/node-script.md %}) first, its rows are in the list too;
 - one or two more `changed: [ 'tasks' ]` lines after the array, when the push and the pull that follows it write the row again;
 - the program ends with no error.
 

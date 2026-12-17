@@ -1,6 +1,6 @@
 # Transport compression: benchmark notes
 
-A measurement pass for a future transport-compression feature. Pull responses are JSON; this compares gzip and zstd on real response payloads pulled from a customer-shaped dataset over the bootstrap and pull API, at several compression levels, for both compression and decompression. These measurements chose the design that is now built: pull and push responses are compressed with zstd at its default level when the client's `Accept-Encoding` allows it, gzip otherwise (see [Compression](reference/api/pull.md#compression)).
+The measurements behind transport compression. Pull responses are JSON; this compares gzip and zstd on real response payloads pulled from a customer-shaped dataset over the bootstrap and pull API, at several compression levels, for both compression and decompression. These measurements chose the design that is now built: pull and push responses are compressed with zstd at its default level when the client's `Accept-Encoding` allows it, gzip otherwise (see [Compression](reference/api/pull.md#compression)).
 
 ## What was measured
 

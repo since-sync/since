@@ -69,7 +69,7 @@ Problems by where they show up: `check-config`, server startup, the server log, 
 | `the role lacks find, insert, update, remove on since_changes` (or `since_locks`) | Run the `grantPrivilegesToRole` call in the message, or apply the setup script with `-role`. |
 | `collection does not exist in the database "app"` | Check the collection name and `SYNC_DB_NAME`. |
 | `is a view; change streams cannot follow a view` / `is a time-series collection` | Configure a real collection. For a view, the collection it reads. |
-| `is a capped collection that devices write` | Set `writable: false`, or use an uncapped collection. |
+| `is a capped collection` | Use an uncapped collection. A capped collection cannot be synced, writable or not. |
 | `_id type "double" is not supported; use objectId, binData (UUID), string, int or long` | Declare a supported `_id` type in the validator, or change the data. |
 | `has a document with an _id of type string, but the collection's _id type is objectId; mixed _id types ...` | One `_id` type per collection. Fix or remove the documents named, or declare their type in the validator. If a document like that appears while the server runs, the feed stops with a critical event naming the collection and the type, and does not move past it. |
 | `scope "a.b" is below the top level` / `scopeFk "a.b" is below the top level` | Scope fields are top-level fields. Add a top-level field that carries the value. |
@@ -163,7 +163,7 @@ Decode the token with any JWT debugger to compare its claims with the config.
 | Push `rejected`, reason `malformed`, `column "..." is binary and takes base64` | A binary (`bytea`) value that is not standard base64. | Send binary columns back exactly as pull delivered them. |
 | A child row `rejected`, reason `constraint`, with a foreign-key message, when it was pushed with its parent | The relation is not declared, so Since kept the order sent and wrote the child first. | Declare the foreign key in the database and restart, or send the parent first. See [How push works](how-push-works.md#when-the-relation-is-not-declared). |
 | Push `rejected`, reason `constraint` | The database refused the write. `detail` has its message. | Fix the data. A not-null column the device does not send needs a database default. |
-| `400` `bad-request`, `unknown field "base"` (or `"prev"`, `"version"`) | The app sends the earlier push format. | Send each row whole as `{ "table", "key", "values" }`; see [Push](reference/api/push.md). |
+| `400` `bad-request`, `unknown field "base"` (or `"prev"`) | The app sends the earlier push format. | Send each row whole as `{ "table", "key", "values" }`; see [Push](reference/api/push.md). |
 | Push `conflict` on a `create-only` table | The row already exists and differs; devices never change existing rows there. | Replace the local copy with `current`. |
 | A device's edit keeps losing (`conflict` under `latest`) | The row it sends carries an older timestamp than the database's: the app did not set the timestamp column on that local write, the device's clock is behind, or the row was sent back unedited at millisecond precision against a microsecond database value. | Set the timestamp on every local write, from one helper; check the device clock. See [Strategies](reference/api/push.md#strategies). |
 | `503` `unavailable` | Since cannot reach the database. | Retry after `Retry-After`; check the database. |
@@ -203,7 +203,7 @@ An application `TRUNCATE` on a synced table waits for in-flight pulls to finish,
 
 ### A pull page is slower than before
 
-A pull page is about 40 percent slower than it was with the old journal. This was measured. The local copy offsets it. Tuning is planned after the v0.1.0 release.
+A pull page is about 40 percent slower than it was with the old journal. This was measured. The local copy offsets it. Tuning it is not scheduled yet.
 
 ### A device sees a parent before its children
 

@@ -10,7 +10,7 @@ Since is pre-release. Read "Before you put data on it" before you connect a data
 - Pull, push, checks, scopes from token claims, the three conflict rules (`latest`, `client`, `create-only`), purge, rebuild, and recovery after a database restore.
 - Request logs (one line per pull and push), refused-token logs, log files with rotation, and `/metrics`.
 - The TypeScript client for Node, React Native and Expo: a SQLite file the app reads and writes with plain SQL, automatic sync, and events.
-- An Expo example app (`since-js`, `examples/expo-todo`).
+- An Expo example app, in the client repository (`since-js`, folder `examples/expo-todo`).
 
 ## What it was tested with
 
@@ -72,7 +72,7 @@ On small boxes (the client in Node, 10,000 rows in scope): an arm64 container wi
 - **After a long outage the client may take minutes to reconnect by itself:** the pause between tries grows to five minutes. A change in connectivity, the app coming to the foreground, or a call to `syncOnce()` starts a try at once.
 - **`latest` compares the row's own timestamp column**, which a device fills from its own clock. A phone with a wrong clock wins or loses wrongly.
 - **One client per database in an app.** Two clients push every change twice. The server now accepts that, but it is wasted work. In React Native, keep the client on `globalThis` so a development reload does not make a second one.
-- **Setup is by hand.** There is no one-command quickstart and no token helper yet; the guide walks through it. A C compiler is optional (`make build-nocgo`).
+- **Setup is by hand.** There is no one-command quickstart yet; the guide walks through it, and the todo example has a small script that makes development tokens. A C compiler is optional (`make build-nocgo`).
 - **CI is manual.** The test suites are run on a developer machine with `make test-docker` and `npm run e2e:all`.
 
 ## Before you put data on it

@@ -27,13 +27,13 @@ This folder is a GitHub Pages site built with Jekyll and the just-the-docs theme
 GitHub's "Deploy from a branch" option only offers the repository root or a folder named `docs`. It cannot use a folder named `site`, and this repository's `docs` folder holds other documents. So publish with a GitHub Actions workflow that builds the `site` folder:
 
 1. In the repository on GitHub, open **Settings**, then **Pages**. Under **Build and deployment**, set **Source** to **GitHub Actions**.
-2. Add a file named `.github/workflows/pages.yml` to the repository (outside this folder) with this content, and change the branch name to the branch that holds `site/`:
+2. Add a file named `.github/workflows/pages.yml` to the repository (outside this folder) with this content, (it assumes `site/` is on `main`):
 
    ```yaml
    name: pages
    on:
      push:
-       branches: [docs/site]
+       branches: [main]
        paths: ["site/**"]
      workflow_dispatch:
    permissions:

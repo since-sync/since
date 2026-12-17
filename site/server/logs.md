@@ -8,7 +8,7 @@ nav_order: 6
 
 <span class="label label-green">Available</span>
 
-Every pull and every push writes one line to the server log, at info level. Row values, keys and scope values are never logged.
+Every pull and every push writes one line to the server log, at info level. Row values and scope values are never logged. A row's key is logged only on the line for a change that was rejected or came back as a conflict.
 
 ## A pull line
 
@@ -54,7 +54,7 @@ grep '"device":"phone-1"' since.log
 
 ## Picking it up in Grafana or Datadog
 
-The server speaks the Prometheus text format at `/metrics` (the deployment guide in the repository says so) and writes JSON lines to its log. That is all the project's sources say. The rest is how these tools usually work, and none of it was tested with Since:
+The server speaks the Prometheus text format at `/metrics` (the deployment guide in the repository says so) and writes JSON lines to its log. The steps below are how these tools usually work; they were not tested with Since:
 
 - **Grafana.** Grafana reads from a data source. Run a Prometheus server, add one scrape job whose target is your server's address and port (for example `since.internal:8080`), then add that Prometheus as a data source in Grafana. Chart `since_pull_rows_total`, `since_push_rows_total`, `since_auth_refused_total` and `since_feed_up`.
 - **Datadog.** Datadog has an OpenMetrics check that reads a Prometheus-format address. Point one instance of it at `http://your-server:8080/metrics`. For logs, set `log.file` (see below) and tell Datadog to tail that file as JSON.

@@ -29,8 +29,7 @@ A foreign key added while the server runs is picked up on the next start.
 A device that recorded a breakdown offline sends its root-cause analysis before the downtime record it belongs to, each row whole:
 
 ```json
-{ "cursor": "c:9f3c1a07:128034",
-  "changes": [
+{ "changes": [
     { "table": "rcas",            "key": { "id": "b1..." }, "values": { "id": "b1...", "downtime_id": "a7...", "site_id": 7, "tenant_id": 42, "finding": "bearing failure", "updated_at": "2026-10-20T14:31:00.000Z" } },
     { "table": "downtime_events", "key": { "id": "a7..." }, "values": { "id": "a7...", "site_id": 7, "tenant_id": 42, "reason": "conveyor stopped", "updated_at": "2026-10-20T14:30:00.000Z" } }
   ] }
@@ -114,7 +113,7 @@ The transaction commits and results go back **in the order the changes were sent
 { "results": [
     { "table": "rcas",            "key": { "id": "b1..." }, "status": "applied", "version": "h:...", "row": { ... } },
     { "table": "downtime_events", "key": { "id": "a7..." }, "status": "applied", "version": "h:...", "row": { ... } }
-  ], "cursor": "c:9f3c1a07:128034" }
+  ] }
 ```
 
 If the database cannot be reached, or a lock, a write or the commit fails for a reason that says nothing about the change itself (a dropped connection, a deadlock), the whole request gets `503` and no results. Nothing in it is final, so the device keeps its changes and sends the same request again. A commit can fail after it actually landed; the retry then finds rows already holding the device's values and answers `applied` with nothing written.

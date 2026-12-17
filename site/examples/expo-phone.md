@@ -6,7 +6,7 @@ nav_order: 1.5
 
 # Run the to-do app on a phone with Expo
 
-<span class="label label-yellow">In development</span> The client SDK has only run in Node and in tests so far. This page is the first run on the iOS simulator and on a real phone. Expect to find problems, and report them with the brief at the end.
+<span class="label label-yellow">In development</span> The client SDK has run in Expo Go on an iPhone and on an Android emulator, where all six checks on this page passed. A development build and a real Android phone are not tested yet.
 
 This page takes you from the working server of [Try it all on one Mac]({% link examples/try-on-mac.md %}) to a small app on the iOS simulator and on your phone. The app has one screen: a list of tasks, an Add button, tap-to-tick, pull down to sync, and a line at the top that says whether it is online and synced. It uses `expo-sqlite` for the local database and the SDK's React Native connectivity watcher.
 
@@ -40,7 +40,7 @@ You will test six things at the end: the first sync, a task added on the phone, 
 
    You should see: a phone window that reaches the Android home screen. If it quits at once, delete that device in the Virtual Device Manager and create a new one.
 
-You can do the simulator, the emulator, the phone, or any of them.
+You can do the simulator, the emulator, the phone, or any of them. The steps say which parts are for which.
 
 **Ports.** This page uses port 8080 for the Since server and lets Expo's Metro use 8081. If 8080 is taken, start the server with `--listen :8082` (or any free port) and use that number everywhere this page says 8080. If 8081 is taken, Expo asks whether to use the next free port: answer yes, or add `-- --port 8083` to the `npm` command.
 
@@ -49,10 +49,10 @@ You can do the simulator, the emulator, the phone, or any of them.
 ```sh
 psql -d todo -c "DELETE FROM tasks WHERE title NOT IN ('Buy milk', 'Fix the gate today', 'Fix the gate')"
 psql -d todo -c "UPDATE tasks SET title = 'Fix the gate', done = false, updated_at = now() WHERE title = 'Fix the gate today'"
-``` The steps say which parts are for which.
+```
 
 {: .note }
-Expo Go works for a first try. A development build (Step 6, option C) is closer to a real app, and is the better test if you have a free Apple developer account set up in Xcode.
+Expo Go works for a first try. A development build (Step 6, option D) is closer to a real app, and is the better test if you have a free Apple developer account set up in Xcode.
 
 ## Step 1: Check that the server is running and who can reach it
 
@@ -166,7 +166,7 @@ If the terminal says you are signed in to Expo CLI but not to Expo Go, you can i
 
 If Expo Go says the project needs a newer version or a different SDK version, update Expo Go in the App Store and scan again.
 
-**D. The Android emulator**
+**C. The Android emulator**
 
 ```sh
 export ANDROID_HOME=~/Library/Android/sdk
@@ -178,7 +178,7 @@ You should see: the emulator window opens (Expo starts the first virtual device 
 
 In the checks below, do what the page says for a real phone, with these differences. Airplane mode: pull down twice from the top of the emulator screen and tap the airplane, or run `adb shell cmd connectivity airplane-mode enable` (and `disable` to end it). Home: the circle button, or `adb shell input keyevent KEYCODE_HOME`. Force-quit: the square button, then flick the app up.
 
-**C. A development build (optional, not tested)**
+**D. A development build (optional, not tested)**
 
 ```sh
 npx expo run:ios
@@ -291,57 +291,3 @@ This tests that the data lives on the phone. A restart with the whole network of
 ## Stop
 
 Press Control-C in the Metro terminal. The server and database stay as they are.
-
-## Tester brief: the Expo app on a phone
-
-### Goal
-
-Check that the client SDK works inside an Expo app on the iOS simulator and on a real phone, and that this page is clear enough to follow alone. Nobody has run it on a phone yet, so every failure is useful. Write down each step that fails, each place the page is unclear, and how long it took.
-
-### What to run
-
-Follow this page from Step 0 to Check 6, in order. You need the working server from [Try it all on one Mac]({% link examples/try-on-mac.md %}) first. Do the simulator, the phone, or both, and say which in the report.
-
-### The checks
-
-1. The first sync shows the two seeded tasks.
-2. A task added on the phone reaches the database, and a tick reaches it too.
-3. A change made in the database reaches the phone.
-4. Airplane mode (or the server stopped, in the simulator): two tasks added offline arrive after reconnecting.
-5. The app in the background for a minute comes back and catches up.
-6. Force-quit and reopen with the Since server stopped: the data is still there.
-
-### Report back
-
-Copy this template and fill it in.
-
-```
-Name:
-Date:
-Mac hardware and macOS version:
-Tools that were already installed / tools you installed:
-psql option used (A, B, or already had it):
-Total time taken (hours):
-
-Where you ran it (simulator model and iOS version, or phone model and iOS version):
-Expo Go or development build:
-Server address used in App.tsx:
-
-What worked (check numbers):
-
-The first step that failed, with the exact error text:
-- Page and step:
-- Command you ran:
-- Exact error:
-
-Anything in the docs that was unclear or wrong (page, step or line):
--
--
-
-Optional extras run (SQL Server):
-
-Anything else:
-```
-
-{: .note }
-Send the report to the owner. Include the terminal output of any failed step, and a screenshot of the app if the top line or the list looked wrong.

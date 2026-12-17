@@ -190,6 +190,7 @@ If the user edited the row again while the push was in flight, the SDK keeps tha
 | `read-only` | The table is `writable: false`, the server runs in `pull` mode, or the push would change a column protected by a column-level grant (`detail` names it). The app should not offer editing there. |
 | `constraint` | The database refused the write: a unique, foreign key, check or not-null constraint, a value of the wrong type, or a business rule enforced by a trigger. `detail` has the database's message, which can be shown to the user. Fix the data and push again. |
 | `excluded` | The app sent a column the server never syncs. |
+| `parent-deleted` | The row points at a parent that was deleted on the server. The app drops the child or attaches it to another parent. |
 | `malformed` | A bug: a key that is not a UUID, an unknown column, a missing field, binary that is not base64, a value of the wrong kind for the column (a boolean for a text column), or a `latest` row without a readable timestamp. |
 
 Most rejections are permanent for the change as sent, but `constraint` can also come from the server's setup (a missing grant, a missing sequence permission). Keep the rejected values somewhere the user or a support tool can see them rather than discarding them silently; `since_rejected` is that place.

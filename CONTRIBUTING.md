@@ -2,6 +2,10 @@
 
 Thanks for your interest. Since is pre-release. Using it is covered in [docs](docs/); this page is about changing it.
 
+## Who can contribute
+
+People and AI agents alike, on the same terms: the tests pass, the change follows this page, and a named person answers for it. A pull request written by an agent needs a human who has read it and stands behind it.
+
 ## Design notes
 
 - [design/requirements.md](design/requirements.md): what Since is for, the decisions behind it, and what it deliberately does not do.
@@ -85,7 +89,7 @@ or run `docker compose -p since-second ...` directly. Two projects cannot both p
 
 ## Where help is most useful
 
-- **Database connectors.** Every connector implements one interface, `connector.Connector` in `internal/connector/api.go`, and registers itself for its database type; the compiler refuses a connector that misses a method. A connector supplies only its database's side: the catalog, the queries (scoped snapshot, fetch by key, a parent's scope and children), writes in a transaction, and its change stream decoded into plain row events. Everything else is shared and written once: pull and push in `internal/engine`, and turning row events into journal entries (scopes, access revocation, cascade deletes, foreign-key order) in `internal/feed`.
+- **Database connectors.** Every connector implements one interface, `connector.Connector` in `internal/connector/api.go`, and registers itself for its database type; the compiler refuses a connector that misses a method. A connector supplies only its database's side: the catalog, the queries (scoped snapshot, fetch by key, a parent's scope and children), writes in a transaction, and its change stream decoded into plain row events. Everything else is shared and written once: pull and push in `internal/engine`, and turning row events into journal entries (scopes, access revocation, cascade deletes, foreign-key order) in `internal/changes` (the shared feed core is `internal/changes/feedcore`).
 - **Example clients** in Swift, Kotlin or Dart, following the TypeScript client (https://github.com/since-sync/since-js).
 - **Protocol review.** If you have built a sync client before, read the [client guide](docs/client-guide.md) and the [API reference](docs/reference/api/) and tell us what breaks.
 

@@ -1,6 +1,6 @@
 # Field-level edits: design and decision
 
-Status: decided in the review on 2026-12-15. Nothing is built. Recommended for after the beta, opt-in per table; the owner decides whether to build it at all (see "For the owner").
+Status: decided in the review on 2026-12-15. Nothing is built. Recommended for after the beta, opt-in per table; the maintainer decides whether to build it at all (see "For the maintainer").
 
 ## In short
 
@@ -320,7 +320,7 @@ The Kotlin port, when it is built, adds about one week; the fixtures carry most 
 9. A partial `values` object stays accepted on `rows` tables and undocumented; it is refused on `fields` tables.
 10. During the beta, design C is the documented answer.
 
-## For the owner
+## Open decisions for the maintainer
 
 1. **Reversing a founding rule.** The push reference says the server never merges columns from two versions of a row. A2 does exactly that, on opted-in tables. It does not alter values or keep history, but it is a change to what Since promises, so it is yours to approve or refuse.
 2. **Is there real demand?** The roadmap says per-column edits are "driven by users who need concurrent column edits that child rows cannot model". Only you know whether any of the three adopting apps has such a table (a wide form that several roles edit offline, which the team cannot split). If none does, do not build it; keep design C and revisit when one appears.

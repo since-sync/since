@@ -1,6 +1,6 @@
 # For the database administrator
 
-What Since adds to your database, what it needs, and what it costs to run. Everything here is something you can see in the database or the logs. The page is written for PostgreSQL; the [MongoDB](#mongodb) section at the end says what differs.
+What Since adds to your database, what it needs, and what it costs to run. Everything here is something you can see in the database or the logs. The page is written for PostgreSQL; the [MongoDB](#mongodb) and SQL Server sections at the end say what differs.
 
 ## What Since adds
 

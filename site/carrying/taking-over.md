@@ -36,9 +36,9 @@ You should see `npm run check` end with no error, and `npm test` print `# pass 1
 - **`client.useLinks(carrierLinks())`.** The carrier README says it is not available.
 - **Testing on a real phone.** Nothing has run on a real phone.
 
-## The owner's decisions
+## The decisions
 
-From the design, section "Decided by the owner (2026-12-15)". The design says these win over earlier sittings:
+From the design, section "Decisions of 2026-12-15". The design says these win over earlier sittings:
 
 1. Peer carrying is general, not mining only. The main SDK starts every sync. Server data travels peer to peer as well as edits going up. The core owns tokens and all carrying logic. The carrier package is a link helper only: it finds devices, opens a connection, and moves bytes.
 2. Devices connect only if they run the same app and database name. The design adds one `appId` option for apps whose Android and iOS identifiers differ, and one `carry.database` option for apps that name the database per user. Only tables both sides have under the same name are exchanged.
@@ -56,7 +56,7 @@ The design says about 20 weeks in all, for one engineer who knows the code, incl
 
 ## Where to start
 
-1. Read `docs/design/carrier.md` from the top, then the owner's decisions.
+1. Read `docs/design/carrier.md` from the top, then the decisions section.
 2. Run the carrier SDK's tests.
-3. Read `src/link.ts` on `feature/carrier-link`.
+3. Read `src/link.ts` in the `since-js` repository.
 4. Step 1 of the phasing is the first build target. The design says it is built on the client core and the Android port, which come first.

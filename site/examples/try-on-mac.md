@@ -142,23 +142,7 @@ You should see: nothing printed for each check before you start. After Step 3, t
 
 ## Step 1: Clone the server and check out its branch
 
-Both repositories, `since` and `since-js`, are private. Check your access first.
-
-1. Check that you can reach the server repository:
-
-   ```sh
-   git ls-remote https://github.com/since-sync/since
-   ```
-
-   You should see: a list of lines, each with a long code and a branch name such as `refs/heads/main`. If you see this, go to item 2.
-
-   If you see `repository not found`, or a password prompt, sign in with the GitHub command line tool. Install it with `brew install gh`, run `gh auth login`, choose GitHub.com, choose HTTPS, answer Yes when it asks to authenticate Git, and follow the browser steps. Then run the `git ls-remote` line again.
-
-   Another way is SSH. Add an SSH key to your GitHub account, and use the address `git@github.com:since-sync/since.git` in place of `https://github.com/since-sync/since` in every `git clone` command on this page. For since-js use `git@github.com:since-sync/since-js.git`.
-
-   If it still fails, your GitHub account does not have access to `since-sync`. Ask the owner to add you.
-
-2. Clone the server and check out its branch:
+Clone the server:
 
    ```sh
    git clone https://github.com/since-sync/since
@@ -173,15 +157,7 @@ Both repositories, `since` and `since-js`, are private. Check your access first.
 
 ## Step 2: Clone the client and check out its branch
 
-1. Check access to the client repository (the same sign-in as Step 1 covers it):
-
-   ```sh
-   git ls-remote https://github.com/since-sync/since-js
-   ```
-
-   You should see: a list of branches. If you see `repository not found` or a password prompt, sign in as in Step 1, or use `git@github.com:since-sync/since-js.git` in the clone command below.
-
-2. Clone it:
+Clone the client:
 
    ```sh
    cd ..
@@ -428,7 +404,3 @@ The commands for the test steps come from the repositories' `CONTRIBUTING.md`, `
 ## Stop
 
 In terminal 1, press Control-C. Stop the databases with `make dev-down` from the `since` folder. That deletes the test data.
-
-## Next
-
-Use the [tester brief]({% link tester-brief.md %}) to run each check in order.

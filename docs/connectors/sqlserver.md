@@ -1,6 +1,6 @@
 # SQL Server connector
 
-Since follows your database through SQL Server's own Change Tracking. It polls the tracking tables, groups what changed, and writes each change into `since_changes` in a `since` schema of your application database, in the same transaction as the position it follows. It works with SQL Server 2016 or later, Azure SQL Database and Azure SQL Managed Instance. It needs no CDC, no Enterprise edition and no agent job. For what Since adds to the database, see [For the database administrator](../dba.md#sql-server).
+Since follows your database through SQL Server's own Change Tracking. It polls the tracking tables, groups what changed, and writes each change into `since_changes` in a `since` schema of your application database, in the same transaction as the position it follows. It is built for SQL Server 2016 or later, Azure SQL Database and Azure SQL Managed Instance; it is tested on SQL Server 2022 and 2019, and the others are expected to work and not yet tested. It needs no CDC, no Enterprise edition and no agent job. For what Since adds to the database, see [For the database administrator](../dba.md#sql-server).
 
 This connector is experimental.
 
@@ -130,4 +130,4 @@ SQL Server sorts `uniqueidentifier` by its own byte order, which is not the orde
 - `xml`, `sql_variant`, `hierarchyid`, `geography` and `geometry` columns in a synced table.
 - Tables without a primary key, and composite keys.
 - Memory-optimized tables, which cannot have Change Tracking.
-- SQL Server 2016 itself has no Linux image, so it has no automatic test job. It is a version tested by customers, and is run by hand on Windows before a release that lists it. 2017, 2019 and 2022 run in CI.
+- SQL Server 2016 itself has no Linux image, so it has no automatic test job. It is not tested yet. The CI workflow has a job for 2022 and a non-blocking job for 2019.

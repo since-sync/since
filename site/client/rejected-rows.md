@@ -48,8 +48,9 @@ The SDK keeps every rejected edit in a table named `since_rejected`:
 The SDK never removes these rows. Delete them when the user has seen them:
 
 ```ts
-db.prepare("SELECT tbl, key, reason, detail, row_values, server_row FROM since_rejected").all();
-db.prepare("DELETE FROM since_rejected WHERE tbl = ? AND key = ? AND rev = ?").run(table, key, rev);
+const rows = db.prepare("SELECT tbl, key, rev, reason, detail, row_values, server_row FROM since_rejected").all();
+const row = rows[0];
+db.prepare("DELETE FROM since_rejected WHERE tbl = ? AND key = ? AND rev = ?").run(row.tbl, row.key, row.rev);   // row is one result of the SELECT above
 ```
 
 ## What the app should do

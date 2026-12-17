@@ -363,7 +363,7 @@ Kotlin keeps each value as a `JsonElement` and reads numbers through `JsonPrimit
 
 ### 4.4 Network policy
 
-Corrected 2026-11-26 by the owner: the SDK owns the network, and the developer's job is to answer "here is data to save" and "here is data to send". The first draft of this section left "when to sync" to the app; that contradicted the brief and is withdrawn.
+Corrected 2026-11-26 by the maintainer: the SDK owns the network, and the developer's job is to answer "here is data to save" and "here is data to send". The first draft of this section left "when to sync" to the app; that contradicted the brief and is withdrawn.
 
 Each SDK has two layers. The core is the port of the Go client core: timer-free and network-blind, driven by `sync()`, so the conformance fixtures replay it exactly. The scheduler wraps it and is on by default.
 
@@ -517,12 +517,12 @@ The existing SMTP notices gain immediate mails for a resync, a version mismatch,
 20. The SDK core has no timer or connectivity listener, so fixtures replay exactly; the scheduler layer around it owns when to sync (4.4, corrected 2026-11-26).
 21. Conformance fixtures are recorded from the Go core and never hand-written, and compared by structure with exact number text, because one source of truth is the point of the ports.
 
-## 10. Decisions taken by the owner
+## 10. Decisions taken by the maintainer
 
 Decided on 2026-11-23. The options considered are kept so the reasoning stays visible.
 
 1. **Wildcard scope claim for a full copy: none in this release.** A child replicates the scopes its token names. The requirements reject broad tokens on purpose; a disaster-recovery child is revisited when it is a real request, as a `dimension:*` value accepted only from tokens with a replication claim.
-2. **Replication mode is deferred.** Section 3 stays as a design on record, not a commitment: when replication is picked up, the owner expects it to authenticate with database credentials rather than tokens, which points at the direct store-to-store transport (the child reads the parent's change table itself) rather than the HTTP path section 3 describes; the choice between the two is open until then. Order of the work now: packages 1 to 4, then the TypeScript port, then Kotlin Multiplatform. Packages 5 to 9 are not scheduled.
+2. **Replication mode is deferred.** Section 3 stays as a design on record, not a commitment: when replication is picked up, the maintainer expects it to authenticate with database credentials rather than tokens, which points at the direct store-to-store transport (the child reads the parent's change table itself) rather than the HTTP path section 3 describes; the choice between the two is open until then. Order of the work now: packages 1 to 4, then the TypeScript port, then Kotlin Multiplatform. Packages 5 to 9 are not scheduled.
 3. **Kotlin Multiplatform for Android and iOS**, as the roadmap chose. The conformance suite makes a separate Swift port possible later if an iOS customer refuses the framework.
 4. **When the host's apply hook fails.** Two kinds of trouble are told apart. A transport problem (timeout, 503, a dropped connection) is the core's to retry, with backoff, until it clears. An error returned by the host's apply hook is retried up to `maxApplyRetries`, a number the host sets at construction (default 3); the core then ends the cycle, keeps the cursor and staging where they are, and raises `apply-failed` with the page, the batch and the host's error. The host decides what follows (fix and sync again, or resync). No row is ever skipped. Replication mode logs the same event and counts it; `check-config` names the deterministic causes it can detect (a missing column, a unique-value swap).
 5. **Rejected rows in replication mode: as the device contract**, and surfaced as events. The parent's row is restored on the child (a new row the parent refused is deleted), the refused values are kept in `since.replicate_rejected` with the reason and the parent's current values, and a `rejected` event is raised with the same. In the SDKs the host receives the same through `Settle` and the `Event` hook, which is a listener the app registers at construction; nothing is dropped and nothing is decided for the app. Webhooks (an HTTP call from the server) stay a later roadmap item and are a delivery channel for these same events, not a different mechanism.

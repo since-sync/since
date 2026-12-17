@@ -331,7 +331,7 @@ Accepted for the first version, to be revisited from field use:
 
 Where it differs from the first sitting, the second sitting wins.
 
-1. Carriers were first decided as an optional add-on with its own storage; the owner replaced this (see "Decided by the owner"). Carrying is a server feature off by default.
+1. Carriers were first decided as an optional add-on with its own storage; this was replaced (see "Decisions of 2026-12-15"). Carrying is a server feature off by default.
 2. Merge behaviour comes from a server-signed, versioned rule set: per table `mode` (`carry` or `merge`, default `carry`) plus the strategy, timestamp and scope the server already has. Delivered at registration, with server answers and by hop. The newest version a device holds always applies; old edits are decided under the server's current rules.
 3. Rejection and revocation both work the plain way: a receipt or notice arrives, the row is put back, the app is told. Applied edits are never undone by sync.
 4. One cut-off command, `revoke`; the separate `retire` is dropped.
@@ -355,7 +355,7 @@ Where it differs from the earlier sittings, the third sitting wins.
 8. Each device keeps a server copy of rows changed within `itemDays`; tables can be kept out with `share`.
 9. Server data across ships in step 1, which grows from 6 to 9 weeks.
 
-### Decided by the owner (2026-12-15)
+### Decisions of 2026-12-15
 
 Where it differs from the sittings above, this wins.
 

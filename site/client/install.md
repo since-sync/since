@@ -13,16 +13,6 @@ You need Node 22.6 or later (higher is fine), `git` and a C compiler. Step 0 of 
 
 ## Step 1: Build the SDK
 
-The `since-js` repository is private. Check your access first:
-
-```sh
-git ls-remote https://github.com/since-sync/since-js
-```
-
-You should see: a list of branches. If you see `repository not found` or a password prompt, sign in with `gh auth login` (install the GitHub CLI with `brew install gh`), or use the SSH address `git@github.com:since-sync/since-js.git` in the `git clone` command below.
-
-Then build it:
-
 ```sh
 git clone --depth 1 --branch main https://github.com/since-sync/since-js /tmp/since-js && (cd /tmp/since-js && npm install && npm run build)
 ```

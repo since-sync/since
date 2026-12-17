@@ -5,7 +5,7 @@ How to stand up a Since server on a local machine, point a client at it, check y
 ## What you need
 
 - Go 1.24 or later and a C compiler (the local journal's SQLite driver uses cgo).
-- PostgreSQL 16 or 17 with `wal_level = logical`, and a superuser to set up the database. `SHOW wal_level;` tells you; changing it needs a restart. For a throwaway database use `make dev-up` from the repository root: it starts Postgres with logical replication on port 54329 (user and password `postgres`). Set `PGHOST=localhost PGPORT=54329 PGUSER=postgres PGPASSWORD=postgres` and use the `SYNC_DB_PORT=54329` line below.
+- PostgreSQL 16 or 17 with `wal_level = logical`, and a superuser to set up the database. `SHOW wal_level;` tells you; changing it needs a restart. For a throwaway database use `make dev-up` from the repository root: it starts Postgres with logical replication on port 54329 (user and password `postgres`). Set `PGHOST=localhost PGPORT=54329 PGUSER=postgres PGPASSWORD=postgres` and uncomment the `SYNC_DB_PORT=54329` line below.
 - `psql`, `curl`, `openssl` and `python3`.
 - Node 22.6 or later, for the client.
 
@@ -60,7 +60,7 @@ The script reads `SINCE_JWT_SECRET`, and its issuer matches the config. The call
 
 ## The client quickstart
 
-The package is not published to npm; build it from this repository once, then use it by path.
+The package is not published to npm; clone the client repository and build it once, then use it by path.
 
 ```sh
 git clone --depth 1 https://github.com/since-sync/since-js /tmp/since-js && (cd /tmp/since-js && npm install && npm run build)

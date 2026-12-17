@@ -17,7 +17,9 @@ The server reads its settings from a JSON file and its database connection from 
 | `since serve --config since.json` | Run the server. `--listen` sets the address, default `:8080`. |
 | `since check-config --config since.json` | Check the file and the database. `--offline` checks the file alone. |
 | `since setup --config since.json --role NAME` | Print the SQL that prepares the database. It never connects. |
-| `since schema` | Print the config file's JSON Schema, for editors. In this build it is out of date for conflict rules: it still lists the removed `server` rule and does not list `create-only`. Trust `check-config`, not the editor, for that setting. |
+| `since schema` | Print the config file's JSON Schema, for editors. |
+| `since purge --config since.json` | Remove old delete markers from `since_changes` once, by hand. The server also does this on its own schedule. |
+| `since rebuild --config since.json` | Rebuild `since_changes` from the tables. Devices keep their positions. Use it when the log says a rebuild is needed and was interrupted. |
 | `since version` | Print the build version. |
 
 ## Set up the database

@@ -2,6 +2,22 @@
 
 All notable changes to Since are listed here. The format follows Keep a Changelog.
 
+## [0.3.0-beta.1] - 2026-12-16
+
+The first beta. See [the beta notes](docs/beta-notes.md) for what it was tested with and its known limits.
+
+### Added
+- SQL Server as a source, on Change Tracking (experimental).
+- Request logs (one line per pull and push), refused-token logs, a log file with rotation, and more metrics.
+- `since purge` and `since rebuild` on SQL Server; `make build-nocgo`; `make test-docker`, which runs every suite in Docker.
+- An acceptance suite that runs the same scenarios on PostgreSQL, MongoDB and SQL Server.
+
+### Fixed
+- MongoDB: two transactions could hold the write lease at once when they began in the same millisecond; a write conflict could be reported as a restore.
+- The same insert sent twice at the same moment was reported as rejected although the row was stored.
+- SQL Server: the first copy of an existing table could stall for minutes; text in `varchar` columns could be corrupted; a `TRUNCATE` while the server was stopped went unnoticed.
+- After a restart and a purge, a device far behind was told `restored` where `purged` was meant.
+
 ## [0.2.0] - 2026-11-03
 
 ### Added

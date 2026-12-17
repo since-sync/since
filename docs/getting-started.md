@@ -332,7 +332,7 @@ curl -s localhost:8080/sync/push -H "Authorization: Bearer $TOKEN" -d '{
 }
 ```
 
-A push response has no `cursor`: a push does not move the device's pull position, and the request needs none. There is no "insert" or "update" in the request, and no version. The first key is in the database, so the table's strategy decides: the pushed `updated_at` is later than the database's, so the row is written, and only the columns that differ (`applied`). The second key is not in the database, so it is a new row. Each result carries the row as it now stands; the device stores it.
+A push response has no `cursor`: a push does not move the device's pull position, and the request needs none. There is no "insert" or "update" in the request, and these rows carry no `version` because the device has never received one for them. The first key is in the database, so the table's strategy decides: the pushed `updated_at` is later than the database's, so the row is written, and only the columns that differ (`applied`). The second key is not in the database, so it is a new row. Each result carries the row as it now stands; the device stores it.
 
 ## 9. Pull again
 

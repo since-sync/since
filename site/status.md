@@ -5,11 +5,11 @@ nav_order: 9
 
 # Status and roadmap
 
-Every feature, with its status. Statuses follow the project's own design notes. The labels are:
+Every feature, with its status. The labels are:
 
 - <span class="label label-green">Available</span> works today, for the scope stated.
 - <span class="label label-yellow">In development</span> code exists, but it is experimental or not finished.
-- <span class="label label-blue">Planned</span> designed or decided, not built. Never describe a planned feature as working.
+- <span class="label label-blue">Planned</span> designed or decided, not built.
 
 | Feature | Status | Notes |
 | --- | --- | --- |
@@ -18,7 +18,7 @@ Every feature, with its status. Statuses follow the project's own design notes. 
 | Server logs, log file with rotation, `/metrics` | <span class="label label-green">Available</span> | |
 | Response compression (zstd or gzip) | <span class="label label-green">Available</span> | |
 | Client SDK for Node (better-sqlite3) | <span class="label label-green">Available</span> | Preview. Build from source. |
-| Client SDK for React Native (op-sqlite), Expo (expo-sqlite) | <span class="label label-green">Available</span> | Drivers written against op-sqlite 15 and expo-sqlite 16. |
+| Client SDK for React Native (op-sqlite), Expo (expo-sqlite) | <span class="label label-green">Available</span> | Drivers for op-sqlite and expo-sqlite. Tested in Expo Go (Expo SDK 58) on an iPhone and an Android emulator; op-sqlite has run in tests only. |
 | Client SDK for the browser (`BrowserConnectivity`) | <span class="label label-green">Available</span> | |
 | Server on MongoDB | <span class="label label-yellow">In development</span> | Experimental. Replica set, MongoDB 7.0 or later. |
 | Server on SQL Server (Change Tracking) | <span class="label label-yellow">In development</span> | Experimental. SQL Server 2016 or later, Azure SQL. |
@@ -26,7 +26,7 @@ Every feature, with its status. Statuses follow the project's own design notes. 
 | Server on MySQL | <span class="label label-blue">Planned</span> | |
 | Client SDK in Kotlin (Android) and Swift (iOS) | <span class="label label-blue">Planned</span> | Ports of the client core. |
 | Large rows: paging by size | <span class="label label-blue">Planned</span> | Decided, not built. Pages are capped by row count only. |
-| Disconnected serving (stale copy on a small box) | <span class="label label-blue">Planned</span> | Decided by the owner, not built. |
+| Disconnected serving (stale copy on a small box) | <span class="label label-blue">Planned</span> | Not built yet. |
 | Database-to-database replication (hub and spoke) | <span class="label label-blue">Planned</span> | Milestone 6 in the roadmap. |
 | Peer carrying: server side (`carry.enabled`, relay, certificates) | <span class="label label-blue">Planned</span> | Design only. |
 | Peer carrying: client core (rules, receipts, provisional rows) | <span class="label label-blue">Planned</span> | Design only. |
@@ -40,8 +40,8 @@ Every feature, with its status. Statuses follow the project's own design notes. 
 | What you may expect | Status | Notes |
 | --- | --- | --- |
 | Sending a delete made on a device to the server | Not available, by design | A device delete is never sent. Use a soft-delete column. See [Deleting rows]({% link client/deleting-rows.md %}). A delete made in the database does reach devices. |
-| Changing a synced table later (adding or removing tables or columns) | Partly covered by the docs | Adding a table to `tables` and restarting rebuilds it, and every device receives its rows. Removing a table leaves the rows on devices unless `changes.removedTables` is `delete`, which sends deletes. A column added or removed in the database reaches devices only after you run `since check-config` and restart the server, and the app must be able to store it first. Your app's own migrations must never change the columns of the synced tables. See [Adding and removing tables](https://github.com/since-sync/since/blob/feature/sqlserver/docs/reference/configuration.md#adding-and-removing-tables), [Changing the schema](https://github.com/since-sync/since/blob/feature/sqlserver/docs/reference/configuration.md#changing-the-schema) and [the one migration rule](https://github.com/since-sync/since/blob/feature/sqlserver/docs/client-guide.md#the-one-migration-rule). |
-| Photos and files | Not available | The docs say there is no attachment path. A binary column travels inside its row as base64, a page is limited by row count and never by size, so wide rows make very large pages. Paging by size is Planned. The push reference suggests keeping photos in rows of their own (child rows). See [Large rows](https://github.com/since-sync/since/blob/feature/sqlserver/docs/reference/api/pull.md#large-rows). |
+| Changing a synced table later (adding or removing tables or columns) | Partly covered by the docs | Adding a table to `tables` and restarting rebuilds it, and every device receives its rows. Removing a table leaves the rows on devices unless `changes.removedTables` is `delete`, which sends deletes. A column added or removed in the database reaches devices only after you run `since check-config` and restart the server, and the app must be able to store it first. Your app's own migrations must never change the columns of the synced tables. See [Adding and removing tables](https://github.com/since-sync/since/blob/main/docs/reference/configuration.md#adding-and-removing-tables), [Changing the schema](https://github.com/since-sync/since/blob/main/docs/reference/configuration.md#changing-the-schema) and [the one migration rule](https://github.com/since-sync/since/blob/main/docs/client-guide.md#the-one-migration-rule). |
+| Photos and files | Not available | The docs say there is no attachment path. A binary column travels inside its row as base64, a page is limited by row count and never by size, so wide rows make very large pages. Paging by size is Planned. The push reference suggests keeping photos in rows of their own (child rows). See [Large rows](https://github.com/since-sync/since/blob/main/docs/reference/api/pull.md#large-rows). |
 | Encrypting the data stored on the device | Not covered by the docs | The docs describe encrypting the scope claim inside the token (`auth.scopeCipher`). They say nothing about encrypting the device's SQLite file. |
 | Native clients in Kotlin (Android) and Swift (iOS) | <span class="label label-blue">Planned</span> | Ports of the client core. Not built. Today the SDK runs in Node, React Native, Expo and the browser. |
 
