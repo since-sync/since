@@ -2,6 +2,7 @@
 title: First sync
 parent: Client SDK
 nav_order: 2
+description: "Create a Since client, point it at your SQLite file and server, and get the first rows onto the device."
 ---
 
 # First sync

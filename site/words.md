@@ -1,6 +1,7 @@
 ---
 title: Words
 nav_order: 3
+description: "Plain definitions of the words the Since guide uses: scope, cursor, version, conflict rule, resync and more."
 ---
 
 # Words

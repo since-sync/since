@@ -1,6 +1,6 @@
 # Since
 
-Since adds offline sync to an app that already has a Postgres, MongoDB or SQL Server database (MongoDB and SQL Server are experimental), for React Native, Expo and Node developers: a small server follows your database's change feed, and a client SDK keeps the app's own SQLite file current while you read and write it with plain SQL.
+Since is an open-source, offline-first sync server: it adds offline sync to an app that already has a Postgres, MongoDB or SQL Server database (MongoDB and SQL Server are experimental), for React Native, Expo and Node developers: a small server follows your database's change feed, and a client SDK keeps the app's own SQLite file current while you read and write it with plain SQL.
 
 **How this was built.** Since was designed and directed by one engineer with ten years of building and researching offline sync systems. Most of the code was written by AI agents under that direction. Every decision was made by a human, and every change had to pass the test suites before it was kept (see the [beta notes](docs/beta-notes.md)). Contributions are welcome from people and from AI agents alike, on the same terms: the tests pass, and a named person answers for the change.
 

@@ -2,6 +2,7 @@
 title: Rejected rows
 parent: Client SDK
 nav_order: 5
+description: "What the Since client does with a row the server refused, where it keeps it, and how your app shows and clears it."
 ---
 
 # Rejected rows

@@ -2,6 +2,7 @@
 title: Conflicts
 parent: Server
 nav_order: 4
+description: "What happens when two devices change the same row offline: the three conflict rules and how to choose one per table."
 ---
 
 # Conflicts

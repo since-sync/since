@@ -1,0 +1,31 @@
+---
+layout: null
+permalink: /llms.txt
+---
+# Since
+
+> Open-source, offline-first sync for an app that already has a Postgres, MongoDB or SQL Server database. A small Go server follows the database's own change feed; a TypeScript client keeps the app's own SQLite file current on React Native, Expo and Node. MongoDB and SQL Server are experimental.
+
+Since is a transport, not a database. It adds one table of its own (`since_changes`) and no columns or triggers to your tables. Devices read and write rows their token's claims allow. When two devices change the same row, a per-table rule (latest timestamp, device wins, or create-only) picks one whole row; values are never merged.
+
+## Start here
+- [How it fits together]({{ "/how-it-fits.html" | absolute_url }}): the server, the client and your database in one picture
+- [Quick start with Postgres]({{ "/server/quick-start.html" | absolute_url }}): a running server and a first pull
+- [Install the client]({{ "/client/install.html" | absolute_url }}) and [First sync]({{ "/client/first-sync.html" | absolute_url }})
+- [Try it all on one Mac]({{ "/examples/try-on-mac.html" | absolute_url }}): a complete walk-through with two devices
+
+## Server
+- [Databases]({{ "/server/databases.html" | absolute_url }}): what each database needs
+- [Who sees what]({{ "/server/who-sees-what.html" | absolute_url }}): scopes from token claims
+- [Conflicts]({{ "/server/conflicts.html" | absolute_url }}): the three rules
+- [Running it]({{ "/server/running.html" | absolute_url }}), [Logs and monitoring]({{ "/server/logs.html" | absolute_url }}), [Benchmarks]({{ "/server/benchmarks.html" | absolute_url }})
+
+## Client
+- [Writes and sync]({{ "/client/writes-and-sync.html" | absolute_url }}), [Events]({{ "/client/events.html" | absolute_url }}), [Rejected rows]({{ "/client/rejected-rows.html" | absolute_url }})
+
+## Reference
+- [Status and roadmap]({{ "/status.html" | absolute_url }}): what works today and what does not
+- [Troubleshooting]({{ "/troubleshooting.html" | absolute_url }})
+- Wire protocol, configuration and design notes: https://github.com/since-sync/since/tree/main/docs
+- Server source: https://github.com/since-sync/since
+- Client source: https://github.com/since-sync/since-js

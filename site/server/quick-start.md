@@ -2,6 +2,7 @@
 title: Quick start
 parent: Server
 nav_order: 1
+description: "Run the Since sync server against Postgres in about fifteen minutes: build it, apply setup, start it, make a first pull."
 ---
 
 # Quick start with Postgres

@@ -2,6 +2,7 @@
 title: Try it all on one Mac
 parent: Examples
 nav_order: 1
+description: "A full walk-through on one Mac: Postgres, the Since server, and two devices syncing a to-do list."
 ---
 
 # Try it all on one Mac

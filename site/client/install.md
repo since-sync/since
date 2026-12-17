@@ -2,6 +2,7 @@
 title: Install
 parent: Client SDK
 nav_order: 1
+description: "Install the Since client SDK for Node, React Native or Expo."
 ---
 
 # Install the client SDK

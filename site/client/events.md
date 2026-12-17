@@ -2,6 +2,7 @@
 title: Events
 parent: Client SDK
 nav_order: 4
+description: "The events the Since client raises (sync status, conflicts, rejected rows, token problems) and what to do on each."
 ---
 
 # Events

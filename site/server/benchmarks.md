@@ -2,6 +2,7 @@
 title: Benchmarks
 parent: Server
 nav_order: 8
+description: "Measured load figures for Since: first sync for 10 to 50 devices, how long a change takes, bursts, memory and size."
 ---
 
 # Benchmarks

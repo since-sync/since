@@ -2,6 +2,7 @@
 title: Small boxes and routers
 parent: Server
 nav_order: 7
+description: "Running Since on a small box such as an industrial router or a single-board computer."
 ---
 
 # Small boxes and routers

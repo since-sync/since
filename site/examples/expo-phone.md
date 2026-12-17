@@ -2,6 +2,7 @@
 title: On a phone with Expo
 parent: Examples
 nav_order: 1.5
+description: "Run the Expo example app against your Since server in a simulator, an Android emulator or on a real phone with Expo Go."
 ---
 
 # Run the to-do app on a phone with Expo

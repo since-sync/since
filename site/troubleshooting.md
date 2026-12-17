@@ -1,6 +1,7 @@
 ---
 title: Troubleshooting
 nav_order: 8
+description: "Error messages from the Since server and client, what each means, and the fix."
 ---
 
 # Troubleshooting

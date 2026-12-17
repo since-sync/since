@@ -1,6 +1,7 @@
 ---
 title: Status and roadmap
 nav_order: 9
+description: "What is available, experimental, in development and planned in Since, feature by feature."
 ---
 
 # Status and roadmap

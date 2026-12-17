@@ -2,6 +2,7 @@
 title: Logs and monitoring
 parent: Server
 nav_order: 6
+description: "What the Since server logs for each pull and push, how to keep logs in a file, and the metrics it exposes."
 ---
 
 # Logs and monitoring

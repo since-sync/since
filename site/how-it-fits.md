@@ -1,6 +1,7 @@
 ---
 title: How it fits together
 nav_order: 2
+description: "How the Since server, the client SDK and your database fit together, in one picture and five short steps."
 ---
 
 # How it fits together

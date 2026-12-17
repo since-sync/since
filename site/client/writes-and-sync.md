@@ -2,6 +2,7 @@
 title: Writes and sync
 parent: Client SDK
 nav_order: 3
+description: "How writes made in your own SQLite reach the server: what the SDK notices, when it pushes, and how often it checks."
 ---
 
 # Writes and sync

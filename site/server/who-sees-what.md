@@ -2,6 +2,7 @@
 title: Who sees what
 parent: Server
 nav_order: 3
+description: "How Since decides which rows a device may read and write, from the claims in the token your app already issues."
 ---
 
 # Who sees what
