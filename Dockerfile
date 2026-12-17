@@ -1,6 +1,6 @@
 # Since server image.
 #
-#   docker build -t since .
+#   docker pull ghcr.io/since-sync/since        (or: docker build -t since .)
 #   docker run -v since-data:/var/lib/since -v ./since.json:/etc/since/since.json:ro \
 #     -e SYNC_DB_TYPE=postgres -e SYNC_DB_HOST=... -e SYNC_DB_NAME=... \
 #     -e SYNC_DB_USER=... -e SYNC_DB_PASSWORD=... -p 8080:8080 since
@@ -22,6 +22,9 @@ RUN CGO_ENABLED=1 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}"
 RUN install -d -m 0700 -o 65532 -g 65532 /out/var/lib/since
 
 FROM gcr.io/distroless/base-debian12:nonroot
+LABEL org.opencontainers.image.source="https://github.com/since-sync/since" \
+      org.opencontainers.image.description="Since: offline sync server for an existing Postgres, MongoDB or SQL Server database" \
+      org.opencontainers.image.licenses="Apache-2.0"
 COPY --from=build /out/since /usr/local/bin/since
 COPY --from=build --chown=65532:65532 /out/var/lib/since /var/lib/since
 USER 65532:65532

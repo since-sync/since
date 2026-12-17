@@ -2,6 +2,16 @@
 
 All notable changes to Since are listed here. The format follows Keep a Changelog.
 
+## [0.3.0-beta.2] - 2026-12-17
+
+Packaging only; the server's behaviour is unchanged from 0.3.0-beta.1.
+
+### Added
+- A container image at `ghcr.io/since-sync/since` (linux/amd64 and linux/arm64).
+- Ready-made binaries on the Releases page: Linux x86-64, arm64 and armv7, macOS, and Windows (untested).
+- `quickstart/`: Postgres with an example table and a Since server in one `docker compose up`.
+- The guide, published at https://since-sync.github.io/since/.
+
 ## [0.3.0-beta.1] - 2026-12-16
 
 The first beta. See [the beta notes](docs/beta-notes.md) for what it was tested with and its known limits.

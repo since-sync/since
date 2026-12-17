@@ -1,6 +1,6 @@
 # Beta notes: v0.3.0-beta.1
 
-Date: 2026-12-15. Server `since` v0.3.0-beta.1 with client `@since-sync/client` v0.3.0-beta.1 (repository `since-js`). The client is on npm (`npm install @since-sync/client`). The server is distributed as source; there are no published binaries or images yet.
+Date: 2026-12-15. Server `since` v0.3.0-beta.1 with client `@since-sync/client` v0.3.0-beta.1 (repository `since-js`). The client is on npm (`npm install @since-sync/client`). The server comes as a container image (`ghcr.io/since-sync/since`), as ready-made binaries on the Releases page, and as source, from v0.3.0-beta.2 on.
 
 Since is pre-release. Read "Before you put data on it" before you connect a database you care about.
 
@@ -72,7 +72,7 @@ On small boxes (the client in Node, 10,000 rows in scope): an arm64 container wi
 - **After a long outage the client may take minutes to reconnect by itself:** the pause between tries grows to five minutes. A change in connectivity, the app coming to the foreground, or a call to `syncOnce()` starts a try at once.
 - **`latest` compares the row's own timestamp column**, which a device fills from its own clock. A phone with a wrong clock wins or loses wrongly.
 - **One client per database in an app.** Two clients push every change twice. The server now accepts that, but it is wasted work. In React Native, keep the client on `globalThis` so a development reload does not make a second one.
-- **Setup is by hand.** There is no one-command quickstart yet; the guide walks through it, and the todo example has a small script that makes development tokens. A C compiler is optional (`make build-nocgo`).
+- **Setup for your own database is by hand.** The `quickstart/` folder brings up a working example in one command; for your own tables the guide walks through the config and the setup SQL. A C compiler is optional (`make build-nocgo`).
 - **This beta was tested on a developer machine,** with `make test-docker` and `npm run e2e:all`. CI on GitHub runs on pushes to `main` and on pull requests from the day the repositories became public.
 
 ## Before you put data on it

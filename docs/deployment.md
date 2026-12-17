@@ -167,11 +167,14 @@ Plan for about one core per 100 MB/s of ordinary pull traffic, which is more tha
 
 ## Docker
 
-The image runs as an unprivileged user (uid 65532) and keeps the local journal in `/var/lib/since`, which is a declared volume. No image is published yet; build it from the repository:
+The image runs as an unprivileged user (uid 65532) and keeps the local journal in `/var/lib/since`, which is a declared volume. Pull the published image (linux/amd64 and linux/arm64), or build it from the repository:
 
 ```sh
+docker pull ghcr.io/since-sync/since          # or a version tag, such as :v0.3.0-beta.2
 docker build -t since --build-arg VERSION=$(git describe --tags --always) .
 ```
+
+The commands below use the name `since`; with the published image, write `ghcr.io/since-sync/since` in its place.
 
 Then run it with a named volume on that directory (optional: the local journal is rebuilt if it is lost):
 

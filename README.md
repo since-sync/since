@@ -16,6 +16,17 @@ Your database ──change feed──▶ Since ──check / pull / push──�
       └──── pushed writes ───────┘
 ```
 
+## Install
+
+| Way | For | How |
+| --- | --- | --- |
+| **Quickstart** | Trying it in five minutes | `cd quickstart && docker compose up -d --build` brings up Postgres with an example table and a Since server. See [quickstart/](quickstart/). |
+| **Container image** | Running it | `docker pull ghcr.io/since-sync/since` (linux/amd64 and linux/arm64). See [Deployment](docs/deployment.md#docker). |
+| **Binary** | A small box, or no Docker | One static file per system (Linux x86-64, arm64 and armv7, macOS, Windows) on the [Releases page](https://github.com/since-sync/since/releases). Unpack it and run `./since version`. |
+| **From source** | Changing it | `make build`, below. |
+
+The binaries are built without cgo: they run anywhere, and they run without the local journal that the image and a `make build` have (the server then reads `since_changes` directly). The Windows binary is not tested.
+
 ## Quickstart, server
 
 Needs Go 1.24, `psql`, `openssl`, `python3` and `curl` (the last three only for this example's token and test request), a C compiler for the local journal (optional: `make build-nocgo` builds without one), and a Postgres with `wal_level = logical` where you can connect as a superuser. This uses the todo example; [Getting started](docs/getting-started.md) explains each step and shows how to point it at your own database.
