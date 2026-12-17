@@ -353,6 +353,15 @@ func TestFeedOplogRollover(t *testing.T) {
 			if after(first.TS, at) {
 				break
 			}
+			if i%40 == 0 {
+				var cs, ss, rs bson.M
+				r.admin.Database("local").RunCommand(ctx, bson.D{{Key: "collStats", Value: "oplog.rs"}}).Decode(&cs)
+				r.admin.Database("admin").RunCommand(ctx, bson.D{{Key: "serverStatus", Value: 1}}).Decode(&ss)
+				r.admin.Database("admin").RunCommand(ctx, bson.D{{Key: "replSetGetStatus", Value: 1}}).Decode(&rs)
+				var hello bson.M
+				r.admin.Database("admin").RunCommand(ctx, bson.D{{Key: "hello", Value: 1}}).Decode(&hello)
+				t.Logf("TEMP i=%d first=%v at=%v size=%v max=%v trunc=%v stable=%v optimes=%v primary=%v", i, first.TS, at, cs["size"], cs["maxSize"], ss["oplogTruncation"], rs["lastStableRecoveryTimestamp"], rs["optimes"], hello["primary"])
+			}
 		}
 		if i > 400 {
 			t.Fatal("the oplog did not roll over")
