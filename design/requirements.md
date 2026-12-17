@@ -218,7 +218,7 @@ The server owns the decision for every pushed row. The full contract is in [docs
 | `rejected` | Can never apply: scope, read-only, constraint, excluded column, malformed |
 | `gone` | The row was deleted on the server |
 
-**Why this and not what others do.** Among existing engines, one keeps both versions and picks a winner by edit count; one picks by edit count or by timestamp; one replaces the whole object by server arrival order; one merges per field with CRDTs, but only because it owns the whole data model. Since decides whole rows, as most of them do, so a device needs no bookkeeping beyond its own rows. The one idea borrowed from a document database is that a losing row is never silently lost: it comes back to the device; the one rejected is storing conflict branches, which would make the journal a dataset.
+**Why this and not what others do.** Among existing engines, one keeps both versions and picks a winner by edit count; one picks by edit count or by timestamp; one replaces the whole object by server arrival order; one merges per field with CRDTs, but only because it owns the whole data model. Since decides whole rows, as most of them do, so a device needs no bookkeeping beyond its own rows. The one idea borrowed from document databases is that a losing row is never silently lost: it comes back to the device; the one rejected is storing conflict branches, which would make the journal a dataset.
 
 **Idempotency.** No client ids and no retry table. A retried change finds the row already holding its values and is `applied` without a write, before or after a restart.
 
