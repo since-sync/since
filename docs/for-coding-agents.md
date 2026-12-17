@@ -60,13 +60,12 @@ The script reads `SINCE_JWT_SECRET`, and its issuer matches the config. The call
 
 ## The client quickstart
 
-The package is not published to npm; clone the client repository and build it once, then use it by path.
+The package is on npm.
 
 ```sh
-git clone --depth 1 https://github.com/since-sync/since-js /tmp/since-js && (cd /tmp/since-js && npm install && npm run build)
 mkdir -p /tmp/since-app && cd /tmp/since-app
 npm init -y >/dev/null && npm pkg set type=module
-npm install better-sqlite3 /tmp/since-js
+npm install @since-sync/client better-sqlite3
 ```
 
 Save as `app.ts` and run it with `TOKEN=$TOKEN node --experimental-strip-types app.ts`:

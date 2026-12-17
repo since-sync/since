@@ -15,7 +15,7 @@ Your navigation, your auth provider, and your data screens are yours. This file 
 
 ## Step 1: Install the packages
 
-In your React Native app, add the client SDK by path, as shown in [Install]({% link client/install.md %}), and add `@op-engineering/op-sqlite`, `@react-native-community/netinfo`, and your own auth code. Install each package with your app's usual package manager.
+In your React Native app, add the client SDK (`npm install @since-sync/client`, see [Install]({% link client/install.md %})), and add `@op-engineering/op-sqlite`, `@react-native-community/netinfo`, and your own auth code. Install each package with your app's usual package manager.
 
 ## Step 2: Open the database and start the client
 

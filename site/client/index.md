@@ -6,7 +6,7 @@ has_children: true
 
 # Client SDK
 
-<span class="label label-green">Available</span> as a preview. The package is not on npm yet, so you build it from source.
+<span class="label label-green">Available</span> as a preview, on npm as `@since-sync/client`.
 
 The client SDK is `@since-sync/client`. It runs in your app and does the work of sync. You do three things:
 

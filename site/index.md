@@ -17,7 +17,7 @@ Since is for apps that already have a database. It adds no tables, columns or tr
 | Part | What it does | Status | You need it when |
 | --- | --- | --- | --- |
 | **Server** (`since`) | Follows your database and answers devices over HTTP (check, pull, push). | Available for Postgres. MongoDB and SQL Server are in development. | Always, for sync. |
-| **Client SDK** (`@since-sync/client`) | Keeps your app's SQLite file up to date and sends your edits back. | Available as a preview. Not on npm yet, so you build it from source. | Your app runs on a phone or in Node. |
+| **Client SDK** (`@since-sync/client`) | Keeps your app's SQLite file up to date and sends your edits back. | Available as a preview, on npm: `npm install @since-sync/client`. | Your app runs on a phone or in Node. |
 | **Carrier SDK** (`@since-sync/carrier-sdk`) | A radio link for devices that pass each other with no network. | In development. Never run on a real phone. Peer carrying is Planned. | Only for peer carrying, which is Planned. |
 
 {: .status }

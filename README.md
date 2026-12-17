@@ -52,7 +52,7 @@ The config is `examples/todo/since.json`:
 
 ## Quickstart, client
 
-Node with better-sqlite3 is shown; on React Native pass your expo-sqlite or op-sqlite handle as `db` and add a `connectivity` option ([client repository](https://github.com/since-sync/since-js)). The package is not on npm yet: clone the client repository, build it (`git clone https://github.com/since-sync/since-js && cd since-js && npm install && npm run build`), and install it by path in your app (`npm install ../since-js`).
+Node with better-sqlite3 is shown; on React Native pass your expo-sqlite or op-sqlite handle as `db` and add a `connectivity` option ([client repository](https://github.com/since-sync/since-js)). Install it with `npm install @since-sync/client better-sqlite3`.
 
 ```ts
 import Database from "better-sqlite3";

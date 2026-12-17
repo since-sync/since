@@ -1,6 +1,6 @@
 # Beta notes: v0.3.0-beta.1
 
-Date: 2026-12-15. Server `since` v0.3.0-beta.1 with client `@since-sync/client` v0.3.0-beta.1 (repository `since-js`). Both are distributed as source; there are no published packages or images yet.
+Date: 2026-12-15. Server `since` v0.3.0-beta.1 with client `@since-sync/client` v0.3.0-beta.1 (repository `since-js`). The client is on npm (`npm install @since-sync/client`). The server is distributed as source; there are no published binaries or images yet.
 
 Since is pre-release. Read "Before you put data on it" before you connect a database you care about.
 
