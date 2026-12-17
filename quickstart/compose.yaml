@@ -1,0 +1,71 @@
+# The quickstart: Postgres with the to-do example, and a Since server in
+# front of it. From this folder:
+#
+#   docker compose up -d --build
+#
+# The server is then at http://localhost:8080. See README.md beside this file.
+# Everything here is for trying Since on your own machine: the passwords and
+# the token secret are fixed and public. Do not put this on a network.
+name: since-quickstart
+
+services:
+  postgres:
+    image: postgres:16
+    command: ["postgres", "-c", "wal_level=logical"]
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: todo
+    volumes:
+      # Applied once, in name order, when the database is first created:
+      # the example table and the role Since connects as, then what
+      # `since setup` prints for this example (Since's own table and the
+      # publication).
+      - ../examples/todo/setup.sql:/docker-entrypoint-initdb.d/10-app.sql:ro
+      - ./since-setup.sql:/docker-entrypoint-initdb.d/20-since.sql:ro
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:${PG_PORT:-54330}:5432"
+    healthcheck:
+      # Over TCP: while the scripts above run, Postgres listens on its socket
+      # only, and is not ready for Since yet.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "todo"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+
+  since:
+    build:
+      context: ..
+    environment:
+      SYNC_DB_TYPE: postgres
+      SYNC_DB_HOST: postgres
+      SYNC_DB_NAME: todo
+      SYNC_DB_USER: since
+      SYNC_DB_PASSWORD: since
+      SYNC_DB_TLS: "false"
+      SINCE_JWT_SECRET: ${SINCE_JWT_SECRET:-quickstart-secret-for-your-own-machine-only-0000}
+    volumes:
+      - ../examples/todo/since.json:/etc/since/since.json:ro
+      - journal:/var/lib/since
+    ports:
+      # Set SINCE_BIND=0.0.0.0 to reach the server from a phone on your Wi-Fi.
+      - "${SINCE_BIND:-127.0.0.1}:${SINCE_PORT:-8080}:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Prints a development token for one team:
+  #   docker compose run --rm token red
+  token:
+    image: python:3.12-alpine
+    profiles: ["tools"]
+    environment:
+      SINCE_JWT_SECRET: ${SINCE_JWT_SECRET:-quickstart-secret-for-your-own-machine-only-0000}
+    volumes:
+      - ../examples/todo/token.py:/token.py:ro
+    entrypoint: ["python3", "/token.py"]
+
+volumes:
+  pgdata:
+  journal:

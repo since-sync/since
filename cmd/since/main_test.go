@@ -1067,3 +1067,23 @@ func TestWirePageSource(t *testing.T) {
 		t.Errorf("unopenable: %T %v", src, j)
 	}
 }
+
+// quickstart/since-setup.sql is what `since setup` prints for the to-do
+// example. Postgres applies it when the quickstart's database is first
+// created, so it must be what this build would print. To refresh it:
+//
+//	SYNC_DB_TYPE=postgres ./since setup --config examples/todo/since.json --role since > quickstart/since-setup.sql
+func TestQuickstartSetupSQLIsCurrent(t *testing.T) {
+	want, err := os.ReadFile(filepath.Join("..", "..", "quickstart", "since-setup.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, errOut, code := since(t, []string{"SYNC_DB_TYPE=postgres"}, "setup",
+		"--config", filepath.Join("..", "..", "examples", "todo", "since.json"), "--role", "since")
+	if code != 0 {
+		t.Fatalf("setup exit %d: %s", code, errOut)
+	}
+	if out != string(want) {
+		t.Error("quickstart/since-setup.sql is out of date: run the command in this test's comment and commit the result")
+	}
+}
