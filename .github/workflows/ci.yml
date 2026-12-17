@@ -281,7 +281,11 @@ jobs:
           sudo apt-get install -y mongodb-mongosh
           mongosh --version
       - name: Fault-injection tests, one package at a time
-        run: go test -p 1 -count=1 -timeout 30m -v -run 'Failover|Stepdown|Rollover|Killed' ./internal/connector/mongodb/
+        run: |
+          # Free memory and disk every 15 seconds, so a runner that dies
+          # mid-test leaves a trace of why.
+          (while sleep 15; do echo "mem $(free -m | awk 'NR==2{print "used "$3" free "$4" avail "$7" MB"}'), disk $(df -m / | awk 'NR==2{print $4" MB free"}'), $(docker stats --no-stream --format '{{.Name}} {{.MemUsage}}' | tr '\n' ';')"; done) &
+          go test -p 1 -count=1 -timeout 30m -v -run 'Failover|Stepdown|Rollover|Killed' ./internal/connector/mongodb/
         env:
           SINCE_TEST_MONGO: "m1:27017,m2:27018,m3:27019"
           SINCE_TEST_MONGO_MEMBERS: "3"
