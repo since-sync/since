@@ -296,6 +296,12 @@ jobs:
           SINCE_TEST_MONGO_FAULTS: "1"
           SINCE_TEST_MONGO_KILL: "${{ runner.temp }}/member.sh kill"
           SINCE_TEST_MONGO_REVIVE: "${{ runner.temp }}/member.sh revive"
+      - name: TEMP rollover six times
+        run: go test -p 1 -count=6 -timeout 30m -v -run 'Rollover' ./internal/connector/mongodb/ 2>&1 | grep -v "^mem "
+        env:
+          SINCE_TEST_MONGO: "m1:27017,m2:27018,m3:27019"
+          SINCE_TEST_MONGO_MEMBERS: "3"
+          SINCE_TEST_MONGO_FAULTS: "1"
       - name: Show the member logs after a failure
         if: failure()
         run: for i in 1 2 3; do echo "== m$i"; docker logs m$i 2>&1 | tail -60; done

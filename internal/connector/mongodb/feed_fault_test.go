@@ -338,6 +338,12 @@ func TestFeedOplogRollover(t *testing.T) {
 			t.Fatal(err)
 		}
 		if i%8 == 0 {
+			// The server drops old oplog only up to its last checkpoint,
+			// and it takes one a minute on its own. Ask for one now, or
+			// the burst can outrun the limit below before any is taken.
+			if err := r.admin.Database("admin").RunCommand(ctx, bson.D{{Key: "fsync", Value: 1}}).Err(); err != nil {
+				t.Fatalf("fsync: %v", err)
+			}
 			var first struct {
 				TS bson.Timestamp `bson:"ts"`
 			}
