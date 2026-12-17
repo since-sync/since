@@ -18,3 +18,10 @@ exclude:
   - Gemfile
   - Gemfile.lock
   - README.md
+# Every page uses the theme's layout. GitHub's own builder adds this by
+# itself; the build in .github/workflows/pages.yml needs it said.
+defaults:
+  - scope:
+      path: ""
+    values:
+      layout: default
