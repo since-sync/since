@@ -81,6 +81,8 @@ The SDK created the `tasks` table in your file on the first pull; your update is
 
 ## Documentation
 
+**Start with the guide: [since-sync.github.io/since](https://since-sync.github.io/since/).** It walks through the server, the client and worked examples, step by step. The pages below are the reference.
+
 | | |
 | --- | --- |
 | [llms.txt](llms.txt), [llms-full.txt](llms-full.txt) | An index of these docs for coding agents, and the docs concatenated in reading order. |
