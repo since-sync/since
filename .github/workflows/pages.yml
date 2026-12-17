@@ -22,12 +22,23 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/configure-pages@v5
-      - uses: actions/jekyll-build-pages@v1
+      - uses: ruby/setup-ruby@v1
         with:
-          source: ./site
-          destination: ./_site
+          ruby-version: "3.3"
+          bundler-cache: true
+          working-directory: site
+      - id: pages
+        uses: actions/configure-pages@v5
+      # Built with the Jekyll version in site/Gemfile, so links between pages
+      # carry the site's base path (/since).
+      - name: Build the guide
+        working-directory: site
+        env:
+          JEKYLL_ENV: production
+        run: bundle exec jekyll build --baseurl "${{ steps.pages.outputs.base_path }}"
       - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site/_site
   deploy:
     needs: build
     runs-on: ubuntu-latest
