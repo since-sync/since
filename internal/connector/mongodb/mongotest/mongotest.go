@@ -312,11 +312,25 @@ func TempDB(t testing.TB, c *mongo.Client) string {
 	t.Helper()
 	name := Name("since_t_")
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if err := c.Database(name).Drop(ctx); err != nil {
-			t.Errorf("drop %s: %v", name, err)
+		drop := func(d time.Duration) error {
+			ctx, cancel := context.WithTimeout(context.Background(), d)
+			defer cancel()
+			return c.Database(name).Drop(ctx)
 		}
+		err := drop(30 * time.Second)
+		if err == nil {
+			return
+		}
+		// A drop waits for every transaction open on the database. A
+		// process killed inside one leaves it open until the server ends
+		// it, a minute later by default. Say what was open, then wait
+		// that out.
+		held := openTransactions(c)
+		if err2 := drop(2 * time.Minute); err2 != nil {
+			t.Errorf("drop %s: %v (first try: %v; transactions open then: %s)", name, err2, err, held)
+			return
+		}
+		t.Logf("drop %s went through on the second try (first try: %v; transactions open then: %s)", name, err, held)
 	})
 	return name
 }
@@ -385,4 +399,24 @@ func FailPoint(t testing.TB, c *mongo.Client, mode any, data bson.D) {
 		off := bson.D{{Key: "configureFailPoint", Value: "failCommand"}, {Key: "mode", Value: "off"}}
 		c.Database("admin").RunCommand(context.Background(), off)
 	})
+}
+
+// openTransactions describes the transactions open on the server, for a
+// failure message.
+func openTransactions(c *mongo.Client) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cur, err := c.Database("admin").Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$currentOp", Value: bson.D{{Key: "allUsers", Value: true}, {Key: "idleSessions", Value: true}}}},
+		{{Key: "$match", Value: bson.D{{Key: "transaction", Value: bson.D{{Key: "$exists", Value: true}}}}}},
+		{{Key: "$project", Value: bson.D{{Key: "appName", Value: 1}, {Key: "active", Value: 1}, {Key: "ns", Value: 1}, {Key: "transaction.timeOpenMicros", Value: 1}, {Key: "waitingForLock", Value: 1}}}},
+	})
+	if err != nil {
+		return "unknown: " + err.Error()
+	}
+	var ops []bson.M
+	if err := cur.All(ctx, &ops); err != nil {
+		return "unknown: " + err.Error()
+	}
+	return fmt.Sprint(len(ops), " ", ops)
 }

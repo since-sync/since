@@ -15,6 +15,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"go.mongodb.org/mongo-driver/v2/mongo/readconcern"
 
 	"github.com/since-sync/since/internal/changes"
 	"github.com/since-sync/since/internal/config"
@@ -85,7 +86,12 @@ func newFeedRun(t *testing.T, section string) *feedRun {
 	t.Helper()
 	admin := mongotest.Client(t, "")
 	name := setUpDatabase(t, admin, true)
-	r := &feedRun{t: t, admin: admin, name: name, db: admin.Database(name), section: section, owner: "feed-test"}
+	// The run reads what the store reads: data a majority has committed.
+	// A plain read sees a commit a moment before the store's own reads
+	// do, and a check made in that moment finds an entry "beyond" a
+	// counter that the same commit moved.
+	db := admin.Database(name, options.Database().SetReadConcern(readconcern.Majority()))
+	r := &feedRun{t: t, admin: admin, name: name, db: db, section: section, owner: "feed-test"}
 	r.fixture()
 	r.configure(false)
 	return r
@@ -768,6 +774,8 @@ func TestFeedDropAndRename(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.waitFor("the drop", func() bool { return r.live("shift_types") == 0 })
+	// The feed records the rebuild a moment after the rebuild's last write.
+	r.waitFor("the rebuild recorded", func() bool { return strings.HasPrefix(r.feed.lastRebuild().Reason, collectionGoneReason) })
 	if res := r.feed.lastRebuild(); !strings.HasPrefix(res.Reason, collectionGoneReason) || len(res.Tables) != 1 || res.Tables[0] != "shift_types" {
 		t.Errorf("rebuild %+v, want a rebuild of shift_types alone", res)
 	}
