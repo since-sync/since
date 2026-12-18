@@ -451,6 +451,39 @@ func (r *changesRun) exec(q string, args ...any) {
 	}
 }
 
+// dropSlot drops the feed's slot after stop. Run returning does not mean
+// the server has let go: the walsender notices the closed connection a
+// moment later (a long moment on a loaded machine), and a slot that is
+// still active cannot be dropped. So it waits for the slot to be inactive.
+func (r *changesRun) dropSlot() {
+	r.t.Helper()
+	r.waitFor("the walsender to let go of the slot", func() bool {
+		var active bool
+		err := r.su.QueryRow(`SELECT active FROM pg_replication_slots WHERE slot_name = $1`, r.slot).Scan(&active)
+		return err != nil || !active
+	})
+	r.exec(`SELECT pg_drop_replication_slot($1)`, r.slot)
+}
+
+// restoreSnapshot plays a DBA putting since_changes back to public.snapshot
+// while the feed runs. The lease row is put back in place with an UPDATE,
+// first, instead of being deleted and inserted again. That keeps the order
+// the feed itself locks in (the lease row, then the rest), so the restore
+// cannot deadlock with a feed write, and a feed write or renewal that was
+// waiting on the lease row finds the restored row and carries on, instead
+// of finding its row deleted and reporting the lease lost. A restore under
+// a live writer is then noticed by the position counter guard, as the
+// tests expect.
+func (r *changesRun) restoreSnapshot() {
+	r.t.Helper()
+	const isLease = `source_table = '~since' AND scope = '' AND doc_id = 'lease'`
+	r.exec(`UPDATE since.since_changes c SET data = s.data FROM public.snapshot s
+			WHERE c.source_table = '~since' AND c.scope = '' AND c.doc_id = 'lease'
+			AND s.source_table = '~since' AND s.scope = '' AND s.doc_id = 'lease';
+		DELETE FROM since.since_changes WHERE NOT (` + isLease + `);
+		INSERT INTO since.since_changes SELECT * FROM public.snapshot WHERE NOT (` + isLease + `)`)
+}
+
 // feedState reads DocFeedPosition and the rebuild mark as stored.
 func (r *changesRun) feedState() (lsn, rebuild string, ok bool) {
 	var l sql.NullString
@@ -762,7 +795,7 @@ func TestFeedChangesSlotLostRebuilds(t *testing.T) {
 	r.start()
 	r.settle()
 	r.stop()
-	r.exec(`SELECT pg_drop_replication_slot($1)`, r.slot)
+	r.dropSlot()
 	r.exec(`INSERT INTO shift_types VALUES (u(400), 42, 'Lost')`)
 	r.start()
 	if res := r.feed.lastRebuild(); !strings.Contains(res.Reason, "replication slot ahead of recorded feed position") || res.FirstSetup {

@@ -169,7 +169,7 @@ func TestRebuildSlotLostUnderLoad(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.stop()
-	r.exec(`SELECT pg_drop_replication_slot($1)`, r.slot)
+	r.dropSlot()
 
 	// Changes the lost slot never delivers.
 	r.exec(`UPDATE employees SET title = 'gap' WHERE id = u(4)`)

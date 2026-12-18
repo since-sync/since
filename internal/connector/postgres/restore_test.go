@@ -365,7 +365,7 @@ func TestRestoreUnderRunningFeed(t *testing.T) {
 	// state the finding described; the guard must still catch the restore.
 	r.waitFor("a renewal past the snapshot", func() bool { return latestGeneration(t, r.pg).End >= past })
 
-	r.exec(`DELETE FROM since.since_changes; INSERT INTO since.since_changes SELECT * FROM public.snapshot`)
+	r.restoreSnapshot()
 	r.waitFor("a new generation after the restore", func() bool {
 		gens := generations(t, r.pg)
 		return len(gens) == 2 && gens[1].ID != g1.ID
