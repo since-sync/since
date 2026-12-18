@@ -95,11 +95,20 @@ func (e *e2e) do(method, path, token string, body any) (int, map[string]any) {
 func (e *e2e) pullAll(tok, cursor string) (map[string]map[string]any, map[string]string, string) {
 	e.t.Helper()
 	rows, versions := map[string]map[string]any{}, map[string]string{}
-	for i := 0; i < 50; i++ {
+	deadline := time.Now().Add(60 * time.Second)
+	for pages := 0; pages < 50 && time.Now().Before(deadline); {
 		code, body := e.do("GET", "/sync/pull?limit=2&cursor="+url.QueryEscape(cursor), tok, nil)
 		if code != 200 {
 			e.t.Fatalf("pull: %d %v", code, body)
 		}
+		// A waiting page: nothing, the same cursor, more. The next rows
+		// depend on a change still in flight, and the server asks the
+		// device to come back shortly, as a device does.
+		if len(body["changes"].([]any)) == 0 && body["cursor"] == cursor && body["more"] == true {
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+		pages++
 		for _, c := range body["changes"].([]any) {
 			ch := c.(map[string]any)
 			k := ch["table"].(string) + "/" + ch["key"].(map[string]any)["_id"].(string)

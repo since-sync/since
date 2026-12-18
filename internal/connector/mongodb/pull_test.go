@@ -57,10 +57,17 @@ func newPullSide(r *feedRun) *pullSide {
 func (p *pullSide) pages(t *testing.T, set scope.Set, cursor string, limit int) []*engine.PullResult {
 	t.Helper()
 	var out []*engine.PullResult
-	for i := 0; i < 100; i++ {
+	deadline := time.Now().Add(60 * time.Second)
+	for len(out) < 100 && time.Now().Before(deadline) {
 		res, err := p.puller.Pull(context.Background(), set, cursor, limit)
 		if err != nil {
 			t.Fatalf("pull: %v", err)
+		}
+		// A waiting page (nothing, the same cursor, more) asks the device
+		// to come back shortly; it is not one of the pages counted here.
+		if res.More && len(res.Changes) == 0 && res.Cursor == cursor {
+			time.Sleep(50 * time.Millisecond)
+			continue
 		}
 		out = append(out, res)
 		cursor = res.Cursor

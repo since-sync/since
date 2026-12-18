@@ -261,7 +261,10 @@ func newServer(t *testing.T, f fixture, o cfgOpts) *server {
 	serverBinary(t)
 	s.setUp()
 	t.Cleanup(func() {
-		s.end(syscall.SIGKILL)
+		// A clean stop, as an operator's: a server killed here is often
+		// inside a transaction, which MongoDB then holds open for a
+		// minute, and the drop of the test's database waits behind it.
+		s.end(syscall.SIGTERM)
 		if t.Failed() {
 			t.Logf("server log (tail):\n%s", s.tail())
 		}
