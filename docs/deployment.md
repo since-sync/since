@@ -276,6 +276,11 @@ Run the binary under a service manager as a dedicated user, with the local journ
 
 ```ini
 # /etc/systemd/system/since.service
+[Unit]
+Description=Since sync server
+After=network-online.target
+Wants=network-online.target
+
 [Service]
 User=since
 StateDirectory=since
@@ -284,6 +289,9 @@ WorkingDirectory=/var/lib/since
 EnvironmentFile=/etc/since/env
 ExecStart=/usr/local/bin/since serve --config /etc/since/since.json
 Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
 ```
 
 `StateDirectory` creates `/var/lib/since` owned by the service user with the right mode on first start.

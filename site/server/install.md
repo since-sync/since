@@ -76,6 +76,22 @@ docker run --rm -v "$PWD/since.json:/etc/since/since.json:ro" \
   setup --config /etc/since/since.json --role since > since-setup.sql
 ```
 
+### Check the image
+
+To be sure you run exactly the image you looked at, pull it by its digest. A digest is the fingerprint of one image. Find it with:
+
+```sh
+docker images --digests ghcr.io/since-sync/since
+```
+
+You should see: a `DIGEST` column with a value that starts with `sha256:`. The same value is on the package page of the repository on GitHub. Then pull and run by that value:
+
+```sh
+docker pull ghcr.io/since-sync/since@sha256:...
+```
+
+Replace `sha256:...` with the whole digest. Docker refuses an image whose content does not match it. The image is not signed.
+
 ## Binary
 
 Download the file for your system from the [Releases page](https://github.com/since-sync/since/releases). While Since is in beta, every release there is marked "Pre-release"; take the newest.
@@ -119,4 +135,7 @@ You need Go 1.24 and a C compiler. `make build-nocgo` needs no compiler and give
 
 ## Next
 
-[Quick start with Postgres]({% link server/quick-start.md %}) for your own database, or [Install the client]({% link client/install.md %}).
+- [Quick start with Postgres]({% link server/quick-start.md %}) for your own database.
+- [Running it]({% link server/running.md %}) to keep the server running as a service, on Linux or macOS.
+- [Upgrade and remove]({% link server/upgrade-and-remove.md %}) to move to a newer version, or to take Since out of your database.
+- [Install the client]({% link client/install.md %}).
