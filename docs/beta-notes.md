@@ -73,6 +73,7 @@ On small boxes (the client in Node, 10,000 rows in scope): an arm64 container wi
 - **`latest` compares the row's own timestamp column**, which a device fills from its own clock. A phone with a wrong clock wins or loses wrongly.
 - **One client per database in an app.** Two clients push every change twice. The server now accepts that, but it is wasted work. In React Native, keep the client on `globalThis` so a development reload does not make a second one.
 - **Setup for your own database is by hand.** The `quickstart/` folder brings up a working example in one command; for your own tables the guide walks through the config and the setup SQL. A C compiler is optional (`make build-nocgo`).
+- **A restore of `since_changes` under a running server on PostgreSQL may be logged under the wrong cause.** If the restore removes the lease row while the feed is renewing it, the log says `cause=lease_expired` where it should say `restore_detected`. The server still starts a new generation and rebuilds; only the label differs. A restore can also be refused by PostgreSQL as a deadlock with a feed write; stop the server before a restore, or run the restore again.
 - **This beta was tested on a developer machine,** with `make test-docker` and `npm run e2e:all`. CI on GitHub runs on pushes to `main` and on pull requests from the day the repositories became public.
 
 ## Before you put data on it
