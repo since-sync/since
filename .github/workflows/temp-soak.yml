@@ -1,0 +1,35 @@
+name: temp-soak
+on:
+  pull_request:
+    paths: [".github/workflows/temp-soak.yml"]
+jobs:
+  soak:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Start a single-node replica set
+        run: |
+          docker run -d --name mongo -p 27017:27017 mongo:7 \
+            mongod --replSet rs0 --bind_ip_all --setParameter enableTestCommands=1
+          for i in $(seq 1 30); do docker exec mongo mongosh --quiet --eval 'db.adminCommand("ping").ok' && break; sleep 1; done
+          docker run --rm --network host -e MONGO_HOST=localhost:27017 -v $PWD/dev/mongo/init.js:/init.js:ro mongo:7 mongosh --host localhost --quiet /init.js
+      - name: Install mongosh on the runner
+        run: |
+          curl -fsSL https://www.mongodb.org/static/pgp/server-8.0.asc | sudo gpg --dearmor -o /usr/share/keyrings/mongodb-server-8.0.gpg
+          echo "deb [ signed-by=/usr/share/keyrings/mongodb-server-8.0.gpg ] https://repo.mongodb.org/apt/ubuntu noble/mongodb-org/8.0 multiverse" | sudo tee /etc/apt/sources.list.d/mongodb-org-8.0.list
+          sudo apt-get update
+          sudo apt-get install -y mongodb-mongosh
+      - name: Connector tests, three times
+        run: go test -count=3 -timeout 40m ./internal/connector/mongodb/...
+        env: { SINCE_TEST_MONGO: "localhost:27017" }
+      - name: Acceptance, four times
+        if: always()
+        run: set -o pipefail; go test -count=4 -timeout 30m -v ./internal/acceptance/... 2>&1 | grep -v "^=== RUN\|--- PASS\|--- SKIP\|is not set"
+        env: { SINCE_TEST_MONGO: "localhost:27017" }
