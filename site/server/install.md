@@ -34,7 +34,7 @@ Check that it is up:
 curl -i localhost:8080/healthz
 ```
 
-You should see: `HTTP/1.1 204 No Content`.
+You should see: output starting with `HTTP/1.1 204 No Content`.
 
 Make a token and pull:
 
@@ -66,9 +66,9 @@ docker run -d --name since \
   -p 8080:8080 ghcr.io/since-sync/since
 ```
 
-`SYNC_DB_TYPE` is `postgres`, `mongodb` or `sqlserver`.
+`SYNC_DB_TYPE` is `postgres`, `mongodb` or `sqlserver`. The health check from the Quickstart works here too: `curl -i localhost:8080/healthz`.
 
-Before the first start, the database needs Since's own table. [Quick start]({% link server/quick-start.md %}) shows how to write `since.json` and apply the setup SQL. The same `since` commands run in the image. This one prints the setup SQL for a `since.json` in the current folder:
+Before the first start, the database needs Since's own table. [Quick start]({% link server/quick-start.md %}) shows how to write `since.json` and apply the setup SQL. The same `since` commands run in the image. This one prints the setup SQL for a `since.json` in the current folder. It writes `since-setup.sql` there, over any file of that name, so run it in a folder of your own:
 
 ```sh
 docker run --rm -v "$PWD/since.json:/etc/since/since.json:ro" \
@@ -78,7 +78,7 @@ docker run --rm -v "$PWD/since.json:/etc/since/since.json:ro" \
 
 ## Binary
 
-Download the file for your system from the [Releases page](https://github.com/since-sync/since/releases):
+Download the file for your system from the [Releases page](https://github.com/since-sync/since/releases). While Since is in beta, every release there is marked "Pre-release"; take the newest.
 
 | System | File name ends in |
 | --- | --- |
@@ -89,7 +89,9 @@ Download the file for your system from the [Releases page](https://github.com/si
 | macOS, Intel chip | `darwin_amd64.tar.gz` |
 | Windows | `windows_amd64.zip` |
 
-Unpack it and run it. With the Linux arm64 file:
+To check the download, get `checksums.txt` from the same release into the same folder and run `sha256sum -c --ignore-missing checksums.txt` (on macOS, `shasum -a 256 -c --ignore-missing checksums.txt`). You should see the file's name followed by `OK`.
+
+Then unpack it and run it. With the Linux arm64 file:
 
 ```sh
 tar -xzf since_*_linux_arm64.tar.gz
@@ -99,7 +101,7 @@ cd since_*_linux_arm64
 
 You should see: `since` followed by the version you downloaded and your system, for example `since v0.3.0-beta.2 linux/arm64`.
 
-To check the download, get `checksums.txt` from the same release into the same folder and run `sha256sum -c --ignore-missing checksums.txt` (on macOS, `shasum -a 256 -c --ignore-missing checksums.txt`). You should see the file's name followed by `OK`.
+On macOS, a program downloaded with a browser can be stopped with "Apple could not verify". The binaries are not signed with an Apple developer account. Allow it once with `xattr -d com.apple.quarantine ./since`, or under System Settings, Privacy & Security. On Windows, unpack the zip and run `since.exe version` in a terminal.
 
 There is one file for each system in the table. Each is a single static program with nothing to install beside it, which is what a router or another small box needs.
 

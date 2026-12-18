@@ -14,6 +14,10 @@ docker compose up -d --build
 
 The first run builds the server inside Docker and takes a few minutes. You should see `postgres` become healthy and `since` start. The server is then at `http://localhost:8080`.
 
+If port 8080 is already in use, start it on another one, `SINCE_PORT=8082 docker compose up -d --build`, and use that port in place of 8080 in the commands below.
+
+The server's first log lines include two warnings (`max_slot_wal_keep_size` and `auth.audience`) and a line saying `since_changes` needs a rebuild. All three are expected on a first start of this example. Because it is built from the source on your machine, this server reports its version as `dev`.
+
 ## Make a first pull
 
 The example has two teams, `red` and `blue`. A token says which team a device belongs to. Make one for `red` and pull:
@@ -22,6 +26,8 @@ The example has two teams, `red` and `blue`. A token says which team a device be
 TOKEN=$(docker compose run --rm token red)
 curl -s localhost:8080/sync/pull -H "Authorization: Bearer $TOKEN"
 ```
+
+The first time, the token line downloads a small image and prints its progress; the token still ends up in `TOKEN`.
 
 You should see JSON with two tasks, "Buy milk" and "Fix the gate". The third task in the table belongs to team `blue` and is not sent.
 
@@ -34,7 +40,13 @@ docker compose exec postgres psql -U postgres -d todo \
   -c "INSERT INTO tasks (team_id, title) VALUES ('red', 'Call the plumber')"
 ```
 
-Pull again with the `cursor` value from the last answer and only the new task comes back. [Getting started](../docs/getting-started.md) continues from here: pushing an edit, and what happens when two edits race. Use the commands there from step 7 on.
+Pull again with the `cursor` value from the last answer, whole, and only the new task comes back:
+
+```sh
+CUR='v2.eyJ...'    # the cursor from your first pull
+curl -s "localhost:8080/sync/pull?cursor=$CUR" -H "Authorization: Bearer $TOKEN"
+```
+ [Getting started](../docs/getting-started.md) continues from here: pushing an edit, and what happens when two edits race. Use the commands there from step 7 on.
 
 ## Connect an app
 
@@ -60,10 +72,15 @@ Set them in front of the command, for example `SINCE_PORT=8082 docker compose up
 ## Look inside, stop, and remove
 
 ```sh
-docker compose logs -f since        # one line per pull and push
+docker compose logs -f since        # one line per pull and push; Ctrl-C to leave
+```
+
+```sh
 docker compose down                 # stop; the data is kept
 docker compose down -v              # stop and delete the data
 ```
+
+After `docker compose down`, `docker compose up -d` starts it again with the same data. `--build` is needed again only after the source changes.
 
 ## What it runs
 
